@@ -1,0 +1,2905 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/check_pre_push.aln -- Fail-closed Pure-Alien pre-commit, pre-push, and CI hygiene gate.
+;;;
+;;; Enforces canonical Alien + MobileOS repository rules on staged changes (`--staged`) and on every
+;;; introduced commit in a range (`--base <ref> --head <ref>`):
+;;;   1. STRICT_IP_HITS=0: zero internal hostnames, session UUIDs, RFC 1918 IPs, workstation paths,
+;;;      credential prefixes, FNV-1a hashed proprietary identifiers, or env-configured blocked tokens.
+;;;   2. First-parent commits on main require canonical maintainer committer + single exact bot
+;;;      Co-authored-by trailer + canonical or clean external OSS contributor author; non-first-parent
+;;;      merged PR commits and --pr mode require clean non-corporate contributor identities (including
+;;;      Co-authored-by and Signed-off-by) and reject control bytes or IP/secret leaks.
+;;;   3. Reviewed-By: trailer required on main first-parent commits (unless --skip-review-trailer or --pr),
+;;;      with 3-LLM panel on critical hook/CI/Makefile/HAL/security/ALIEN_REV paths across every parent diff
+;;;      and net range diff.
+;;;   4. alien-fmt --check on changed .aln and .als blobs staged to flat sanitized temp files (object-only).
+;;;   5. Full snapshot Alien compile check on push (unless --skip-compile or --pr) and staged index compile
+;;;      check on commit.
+;;;   6. <= 3000 LOC per file (handling LF, CRLF, and bare CR) and <= 50 direct tracked files per directory
+;;;      (plus merge-tree density and aggregate glue-cap checks in --pr).
+;;;   7. Plain ASCII prose: zero non-ASCII bytes (including em/en dashes), zero Markdown or HTML tables.
+;;;   8. Zero hook bypass flags in scripts, workflows, hooks, Makefile, and source files.
+;;;   9. MobileOS boundaries: regular files only, zero path traversal or .git components, .als restricted to
+;;;      hal/, non-Alien glue restricted to hal/web/ and hal/bare/ within 600 lines, 48 KiB, and 240 B/line,
+;;;      balanced S-expressions on .aln/.als.
+;;;
+;;; Usage: tools/scripts/check_pre_push.aln [--self-test] [--staged] [--base REV] [--head REV]
+;;;                                         [--trusted-ref REV] [--require-ff] [--skip-review-trailer]
+;;;                                         [--skip-compile] [--pr] [--local-ref REF] [--remote-ref REF]
+
+(import sh :as sh)
+(import str :as s)
+
+;; ===========================================================================
+;; Constants and limits
+;; ===========================================================================
+
+;; Maximum combined non-Alien glue lines across hal/web/ and hal/bare/.
+(def MAX-GLUE-LINES () -> i64 600)
+
+;; Maximum combined non-Alien glue bytes (48 KiB) across hal/web/ and hal/bare/.
+(def MAX-GLUE-BYTES () -> i64 49152)
+
+;; Maximum byte length of a single non-Alien glue line.
+(def MAX-GLUE-LINE-LEN () -> i64 240)
+
+;; Maximum lines of code per tracked file.
+(def MAX-FILE-LOC () -> i64 3000)
+
+;; Maximum direct tracked files per directory.
+(def MAX-DIR-FILES () -> i64 50)
+
+;; Canonical author and committer identity required on every commit.
+(def OWNER () -> str "Yariv Sadan <12111+yariv@users.noreply.github.com>")
+
+;; Canonical bot co-author trailer required once in the parsed Git trailer block of every commit.
+(def BOT-TRAILER () -> str
+  "Co-authored-by: alienlang-bot[bot] <373006809+alienlang-bot[bot]@users.noreply.github.com>")
+
+;; ===========================================================================
+;; Pure byte, string, and list helpers (tail-recursive, O(N))
+;; ===========================================================================
+
+;; True when string p ends with any suffix in sfxs.
+(def- ends-any? ((p str) (sfxs (list str))) -> bool
+  (cond
+    ((null sfxs) nil)
+    ((s/ends-with p (car sfxs)) t)
+    (t (ends-any? p (cdr sfxs)))))
+
+;; True when string p starts with any prefix in pfxs.
+(def- starts-any? ((p str) (pfxs (list str))) -> bool
+  (cond
+    ((null pfxs) nil)
+    ((s/starts-with p (car pfxs)) t)
+    (t (starts-any? p (cdr pfxs)))))
+
+;; True when string p contains any substring in subs.
+(def- contains-any? ((p str) (subs (list str))) -> bool
+  (cond
+    ((null subs) nil)
+    ((and (fx> (len (car subs)) 0) (s/contains p (car subs))) t)
+    (t (contains-any? p (cdr subs)))))
+
+;; Exact membership test for string x in list xs.
+(def- in-list? ((x str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal x (car xs)) t)
+    (t (in-list? x (cdr xs)))))
+
+;; Count exact occurrences of x in xs.
+(def- count-eq ((x str) (xs (list str)) (n i64)) -> i64
+  (cond
+    ((null xs) n)
+    ((equal x (car xs)) (count-eq x (cdr xs) (fx+ n 1)))
+    (t (count-eq x (cdr xs) n))))
+
+;; Drop empty strings from xs while preserving order.
+(def- non-empty ((xs (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null xs) (reverse acc))
+    ((equal (car xs) "") (non-empty (cdr xs) acc))
+    (t (non-empty (cdr xs) (cons (car xs) acc)))))
+
+;; Prepend elements of xs onto acc in O(len xs), avoiding O(N^2) append chains.
+(def- rev-prepend ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    acc
+    (rev-prepend (cdr xs) (cons (car xs) acc))))
+
+;; True when string s[i..n) consists of one or more ASCII digits.
+(def- digits-nonempty? ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) (fx> n 0))
+    ((digit? (byte s i)) (digits-nonempty? s (fx+ i 1) n))
+    (t nil)))
+
+;; True for an uppercase ASCII alphanumeric byte [A-Z0-9].
+(def- upper-alnum? ((c i64)) -> bool
+  (or (digit? c) (and (fx>= c 65) (fx<= c 90))))
+
+;; True when string s[i..hi) consists exclusively of uppercase ASCII alphanumerics.
+(def- all-upper-alnum? ((s str) (i i64) (hi i64)) -> bool
+  (cond
+    ((fx>= i hi) t)
+    ((upper-alnum? (byte s i)) (all-upper-alnum? s (fx+ i 1) hi))
+    (t nil)))
+
+;; Append elements of xs onto acc without duplicates (preserving first appearance).
+(def- union-strs ((xs (list str)) (seen (map str bool)) (acc (list str))) -> (vec any)
+  (if (null xs)
+    (vec seen acc)
+    (let ((x (car xs)))
+      (if (has seen x)
+        (union-strs (cdr xs) seen acc)
+        (union-strs (cdr xs) (put seen x t) (cons x acc))))))
+
+;; Lowercase one ASCII byte.
+(def- lower-byte ((c i64)) -> i64
+  (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))
+
+;; Tail-recursive worker for lower-str.
+(def- lower-loop ((x str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (lower-loop x (fx+ i 1) n (strbuf-push-byte! sb (lower-byte (byte x i))))))
+
+;; Return an ASCII-lowercased copy of x in O(N).
+(def- lower-str ((x str)) -> str
+  (lower-loop x 0 (len x) (strbuf-new (len x))))
+
+;; True for an ASCII decimal digit.
+(def- digit? ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
+
+;; True for an ASCII octal digit '0'..'7'.
+(def- oct-digit? ((c i64)) -> bool (and (fx>= c 48) (fx<= c 55)))
+
+;; True for an ASCII alphanumeric byte [a-zA-Z0-9].
+(def- alnum? ((c i64)) -> bool
+  (or (digit? c) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))))
+
+;; True for a lowercase hexadecimal digit.
+(def- hex? ((c i64)) -> bool (or (digit? c) (and (fx>= c 97) (fx<= c 102))))
+
+;; True for ASCII word bytes used in host names and UUIDs.
+(def- word-byte? ((c i64)) -> bool (or (alnum? c) (fx= c 45) (fx= c 46)))
+
+;; True for ASCII path-component identifier bytes [a-zA-Z0-9._-].
+(def- user-char? ((c i64)) -> bool (or (alnum? c) (fx= c 46) (fx= c 95) (fx= c 45)))
+
+;; True for bytes that can continue a URL host or parent path segment.
+(def- path-cont-char? ((c i64)) -> bool
+  (or (user-char? c) (fx= c 126) (fx= c 37) (fx= c 47)))
+
+;; Split raw string s on single byte delimiter sep in O(N).
+(def- split-byte-loop ((s str) (sep i64) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((z (bytes-find-byte-in s i n sep)))
+      (if (fx< z 0)
+        (reverse (cons (sub s i n) acc))
+        (split-byte-loop s sep (fx+ z 1) n (cons (sub s i z) acc))))))
+
+;; Split NUL-delimited Git output into non-empty entries.
+(def- split-nul ((x str)) -> (list str)
+  (non-empty (split-byte-loop x 0 0 (len x) nil) nil))
+
+;; Tail-recursive line splitter treating LF, CRLF, and bare CR identically as line breaks.
+(def- split-any-eol-loop ((s str) (i i64) (start i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse (if (fx> n start) (cons (sub s start n) acc) acc))
+    (let ((c (byte s i)))
+      (cond
+        ((fx= c 13)
+         (let ((nxt (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 10)) (fx+ i 2) (fx+ i 1))))
+           (split-any-eol-loop s nxt nxt n (cons (sub s start i) acc))))
+        ((fx= c 10)
+         (split-any-eol-loop s (fx+ i 1) (fx+ i 1) n (cons (sub s start i) acc)))
+        (t (split-any-eol-loop s (fx+ i 1) start n acc))))))
+
+;; Split string s into lines on LF, CRLF, or bare CR so bare-CR payloads cannot hide lines.
+(def split-lines-any-eol ((s str)) -> (list str)
+  (split-any-eol-loop s 0 0 (len s) nil))
+
+;; Tail-recursive worker for count-lines handling LF, CRLF, and bare CR.
+(def- count-lines-loop ((s str) (i i64) (n i64) (lines i64) (cur i64)) -> i64
+  (if (fx>= i n)
+    (if (fx> cur 0) (fx+ lines 1) lines)
+    (let ((c (byte s i)))
+      (cond
+        ((fx= c 13)
+         (let ((nxt (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 10)) (fx+ i 2) (fx+ i 1))))
+           (count-lines-loop s nxt n (fx+ lines 1) 0)))
+        ((fx= c 10) (count-lines-loop s (fx+ i 1) n (fx+ lines 1) 0))
+        (t (count-lines-loop s (fx+ i 1) n lines (fx+ cur 1)))))))
+
+;; Count lines in string s in O(N), treating LF, CRLF, and bare CR as line breaks.
+(def count-lines ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (fx+ acc (count-lines-loop s i n 0 0)))
+
+;; Return the parent directory of slash-separated repo path p (or "." for root files).
+(def- dir-of-loop ((p str) (i i64)) -> str
+  (cond
+    ((fx< i 0) ".")
+    ((fx= (byte p i) 47) (if (fx= i 0) "." (sub p 0 i)))
+    (t (dir-of-loop p (fx- i 1)))))
+
+;; Return the directory key for repo-relative path p.
+(def dir-of ((p str)) -> str
+  (dir-of-loop p (fx- (len p) 1)))
+
+;; ===========================================================================
+;; Path traversal guard, file classification, glue caps, S-expr, and density
+;; ===========================================================================
+
+;; Strip trailing ASCII spaces (32) and dots (46) for Windows path equivalence checks.
+(def- rtrim-space-dot ((s str) (hi i64)) -> str
+  (cond
+    ((fx<= hi 0) "")
+    ((let ((b (byte s (fx- hi 1)))) (or (fx= b 32) (fx= b 46)))
+     (rtrim-space-dot s (fx- hi 1)))
+    (t (sub s 0 hi))))
+
+;; True when lowercased segment lo is a Windows .git or dot-segment equivalent (trailing space/dot, git~N, NTFS ADS).
+(def- win-unsafe-seg? ((lo str)) -> bool
+  (let* ((colon (bytes-find-byte-in lo 0 (len lo) 58))
+         (pre (if (fx>= colon 0) (sub lo 0 colon) lo))
+         (base (rtrim-space-dot pre (len pre))))
+    (or (equal base ".")
+        (equal base "..")
+        (equal base ".git")
+        (and (s/starts-with base "git~")
+             (digits-nonempty? base 4 (len base))))))
+
+;; True when any slash-separated segment in segs is empty, ".", "..", ".git", or a Windows .git equivalent.
+(def- unsafe-path-seg? ((segs (list str))) -> bool
+  (if (null segs)
+    nil
+    (let ((seg (car segs)))
+      (if (or (fx= (len seg) 0)
+              (equal seg ".")
+              (equal seg "..")
+              (win-unsafe-seg? (lower-str seg)))
+        t
+        (unsafe-path-seg? (cdr segs))))))
+
+;; True when repo path p attempts path traversal, touches .git, or has leading/trailing slash, backslash, or NUL.
+(def unsafe-repo-path? ((p str)) -> bool
+  (or (fx= (len p) 0)
+      (s/starts-with p "/")
+      (s/ends-with p "/")
+      (fx>= (bytes-find-byte-in p 0 (len p) 92) 0)
+      (fx>= (bytes-find-byte-in p 0 (len p) 0) 0)
+      (unsafe-path-seg? (split-byte-loop p 47 0 (len p) nil))))
+
+;; True when any path in paths fails unsafe-repo-path?.
+(def- any-unsafe-path? ((paths (list str))) -> bool
+  (cond
+    ((null paths) nil)
+    ((unsafe-repo-path? (car paths)) t)
+    (t (any-unsafe-path? (cdr paths)))))
+
+;; True when path p is inside a forbidden tracked build or dependency directory.
+(def- forbidden-dir? ((p str)) -> bool
+  (or (starts-any? p '("build/" ".build_cache/" "node_modules/"))
+      (contains-any? p '("/build/" "/.build_cache/" "/node_modules/"))))
+
+;; Classify a tracked file entry: "alien", "ok", "glue", or "bad".
+;; Enforces regular files only (no symlinks/submodules), .als under hal/ only, and strict non-Alien boundaries.
+(def classify ((mode str) (path str)) -> str
+  (cond
+    ((unsafe-repo-path? path) "bad")
+    ((not (in-list? mode '("100644" "100755"))) "bad")
+    ((forbidden-dir? path) "bad")
+    ((s/ends-with path ".aln") "alien")
+    ((and (s/starts-with path "hal/") (s/ends-with path ".als")) "alien")
+    ((s/ends-with path ".md") "ok")
+    ((in-list? path '("LICENSE" "Makefile" ".gitignore" "ALIEN_REV"
+                      ".githooks/pre-commit" ".githooks/pre-push")) "ok")
+    ((and (s/starts-with path ".github/workflows/") (s/ends-with path ".yml")) "ok")
+    ((and (s/starts-with path "tools/ci/") (s/ends-with path ".yml")) "ok")
+    ((and (s/starts-with path "hal/web/") (ends-any? path '(".mjs" ".css" ".html"))) "glue")
+    ((and (s/starts-with path "hal/bare/") (ends-any? path '(".S" ".ld"))) "glue")
+    (t "bad")))
+
+;; Measure a glue file: returns (lines max-line-len), handling LF, CR, and CRLF line breaks.
+(def glue-stats ((x str) (i i64) (n i64) (lines i64) (cur i64) (best i64)) -> (list i64)
+  (if (fx>= i n)
+    (list
+      (cond
+        ((fx= n 0) 0)
+        ((fx> cur 0) (fx+ lines 1))
+        (t lines))
+      (if (fx> cur best) cur best))
+    (let ((c (byte x i)))
+      (cond
+        ((fx= c 13)
+         (let ((nxt (if (and (fx< (fx+ i 1) n) (fx= (byte x (fx+ i 1)) 10)) (fx+ i 2) (fx+ i 1))))
+           (glue-stats x nxt n (fx+ lines 1) 0 (if (fx> cur best) cur best))))
+        ((fx= c 10) (glue-stats x (fx+ i 1) n (fx+ lines 1) 0 (if (fx> cur best) cur best)))
+        (t (glue-stats x (fx+ i 1) n lines (fx+ cur 1) best))))))
+
+;; Advance past the rest of a comment or shebang line.
+(def- skip-line ((x str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) i)
+    ((or (fx= (byte x i) 10) (fx= (byte x i) 13)) (fx+ i 1))
+    (t (skip-line x (fx+ i 1) n))))
+
+;; Advance past a double-quoted string literal starting after its opening quote; returns -1 if unclosed.
+(def- skip-string ((x str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx= (byte x i) 92) (if (fx>= (fx+ i 1) n) -1 (skip-string x (fx+ i 2) n)))
+    ((fx= (byte x i) 34) (fx+ i 1))
+    (t (skip-string x (fx+ i 1) n))))
+
+;; Validate that an .aln or .als file consists solely of balanced parenthesized top-level S-expressions.
+(def- sexp-scan ((x str) (i i64) (n i64) (depth i64) (forms i64)) -> bool
+  (if (fx>= i n)
+    (and (fx= depth 0) (fx> forms 0))
+    (let ((c (byte x i)))
+      (cond
+        ((or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)) (sexp-scan x (fx+ i 1) n depth forms))
+        ((fx= c 59) (sexp-scan x (skip-line x (fx+ i 1) n) n depth forms))
+        ((fx= c 40) (sexp-scan x (fx+ i 1) n (fx+ depth 1) (if (fx= depth 0) (fx+ forms 1) forms)))
+        ((fx= c 41) (if (fx= depth 0) nil (sexp-scan x (fx+ i 1) n (fx- depth 1) forms)))
+        ((fx= depth 0) nil)
+        ((fx= c 34)
+         (let ((e (skip-string x (fx+ i 1) n)))
+           (if (fx< e 0) nil (sexp-scan x e n depth forms))))
+        (t (sexp-scan x (fx+ i 1) n depth forms))))))
+
+;; Entry point for S-expression validation, skipping an optional #! shebang on line 1.
+(def alien-sexp-ok? ((x str)) -> bool
+  (let ((start (if (s/starts-with x "#!") (skip-line x 2 (len x)) 0)))
+    (sexp-scan x start (len x) 0 0)))
+
+;; Count direct tracked files per directory from a list of repo-relative paths.
+(def- count-dir-files-loop ((paths (list str)) (m (map str i64))) -> (map str i64)
+  (if (null paths)
+    m
+    (let* ((d (dir-of (car paths))) (cur (if (has m d) (get m d) 0)))
+      (count-dir-files-loop (cdr paths) (put m d (fx+ cur 1))))))
+
+;; Return violation messages for any directory exceeding MAX-DIR-FILES direct tracked files.
+(def check-dir-density-paths ((paths (list str)) (ctx str)) -> (list str)
+  (let* ((counts (count-dir-files-loop paths (make-map)))
+         (dirs (s/sort-strings (map-keys counts))))
+    (check-dir-density-keys dirs counts ctx nil)))
+
+;; Collect violation messages for sorted directory names exceeding MAX-DIR-FILES.
+(def- check-dir-density-keys ((dirs (list str)) (counts (map str i64)) (ctx str) (acc (list str))) -> (list str)
+  (if (null dirs)
+    (reverse acc)
+    (let* ((d (car dirs)) (cnt (get counts d)))
+      (check-dir-density-keys (cdr dirs) counts ctx
+        (if (fx> cnt (MAX-DIR-FILES))
+          (cons (cat ctx ": directory " d " has " (str cnt) " files (limit " (str (MAX-DIR-FILES)) ")") acc)
+          acc)))))
+
+;; ===========================================================================
+;; Clean ASCII, dash, Markdown/HTML table, and bypass flag checks
+;; ===========================================================================
+
+;; True when string s contains UTF-8 em-dash (E2 80 94) or en-dash (E2 80 93) at or after i.
+(def- has-unicode-dash-loop ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx> (fx+ i 3) n) nil)
+    ((and (fx= (byte s i) 226) (fx= (byte s (fx+ i 1)) 128)
+          (or (fx= (byte s (fx+ i 2)) 148) (fx= (byte s (fx+ i 2)) 147))) t)
+    (t (has-unicode-dash-loop s (fx+ i 1) n))))
+
+;; True when string s contains a UTF-8 em-dash or en-dash.
+(def has-unicode-dash? ((s str)) -> bool
+  (has-unicode-dash-loop s 0 (len s)))
+
+;; True when string s contains any non-ASCII byte (>= 128) at or after i.
+(def- has-non-ascii-loop ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((fx>= (byte s i) 128) t)
+    (t (has-non-ascii-loop s (fx+ i 1) n))))
+
+;; True when string s contains any byte outside 7-bit ASCII.
+(def has-non-ascii? ((s str)) -> bool
+  (has-non-ascii-loop s 0 (len s)))
+
+;; True when string s contains any NUL byte (0x00).
+(def has-nul-byte? ((s str)) -> bool
+  (fx>= (bytes-find-byte-in s 0 (len s) 0) 0))
+
+;; True when string s contains any ASCII control byte (< 32 or 127) at or after i.
+(def- has-ctrl-byte-loop ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((let ((b (byte s i))) (or (fx< b 32) (fx= b 127))) t)
+    (t (has-ctrl-byte-loop s (fx+ i 1) n))))
+
+;; True when string s contains any ASCII control byte (< 32 or 127).
+(def has-ctrl-byte? ((s str)) -> bool
+  (has-ctrl-byte-loop s 0 (len s)))
+
+;; True when byte b is HTML whitespace (space, tab, LF, VT, FF, CR).
+(def- html-ws? ((b i64)) -> bool
+  (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 11) (fx= b 12) (fx= b 13)))
+
+;; True when byte b is Markdown horizontal or VT/FF whitespace (space, tab, VT, FF).
+(def- md-ws? ((b i64)) -> bool
+  (or (fx= b 32) (fx= b 9) (fx= b 11) (fx= b 12)))
+
+;; First index at or after i that is not Markdown whitespace.
+(def- trim-md-ws-lo ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (md-ws? (byte s i))) (trim-md-ws-lo s (fx+ i 1) n) i))
+
+;; Index just past the last byte before hi that is not Markdown whitespace.
+(def- trim-md-ws-hi ((s str) (lo i64) (hi i64)) -> i64
+  (if (and (fx> hi lo) (md-ws? (byte s (fx- hi 1)))) (trim-md-ws-hi s lo (fx- hi 1)) hi))
+
+;; Trim leading and trailing Markdown whitespace (space, tab, VT, FF) from s.
+(def- trim-md-ws ((s str)) -> str
+  (let* ((n (len s))
+         (lo (trim-md-ws-lo s 0 n))
+         (hi (trim-md-ws-hi s lo n)))
+    (sub s lo hi)))
+
+;; Lowercased HTML open-tag prefix for tables, built from parts so this file never matches itself.
+(def- HTML-TABLE-PREFIX () -> str (cat "<" "table"))
+
+;; True when lowercased lo has HTML table open tag at index lt followed by '>', '/', whitespace, or EOL.
+(def- html-table-at? ((lo str) (lt i64) (n i64)) -> bool
+  (and (fx<= (fx+ lt 6) n)
+       (equal (sub lo lt (fx+ lt 6)) (HTML-TABLE-PREFIX))
+       (or (fx= (fx+ lt 6) n)
+           (let ((c (byte lo (fx+ lt 6))))
+             (or (fx= c 62) (fx= c 47) (html-ws? c))))))
+
+;; Scan lowercased line lo for any HTML table open tag (ignoring placeholders like table_dir).
+(def- html-table-loop ((lo str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((and (fx= (byte lo i) 60) (html-table-at? lo i n)) t)
+    (t (html-table-loop lo (fx+ i 1) n))))
+
+;; True when line ln contains an HTML table open tag (enforced across all tracked text files).
+(def has-html-table? ((ln str)) -> bool
+  (let ((lo (lower-str ln)))
+    (html-table-loop lo 0 (len lo))))
+
+;; Strip leading Markdown blockquote '>' markers and whitespace so quoted pipe tables are caught too.
+(def- strip-md-quote ((s str) (i i64) (n i64)) -> str
+  (if (fx>= i n)
+    ""
+    (let ((c (byte s i)))
+      (if (or (md-ws? c) (fx= c 62))
+        (strip-md-quote s (fx+ i 1) n)
+        (trim-md-ws (sub s i n))))))
+
+;; Verify every byte in s is a GFM delimiter byte ('-', ':', '|', space, tab, VT, FF) with >=1 dash and >=1 pipe.
+(def- md-table-chars-ok? ((s str) (i i64) (n i64) (dashes i64) (pipes i64)) -> bool
+  (if (fx>= i n)
+    (and (fx>= dashes 1) (fx>= pipes 1))
+    (let ((b (byte s i)))
+      (cond
+        ((fx= b 45) (md-table-chars-ok? s (fx+ i 1) n (fx+ dashes 1) pipes))
+        ((fx= b 124) (md-table-chars-ok? s (fx+ i 1) n dashes (fx+ pipes 1)))
+        ((or (fx= b 58) (md-ws? b)) (md-table-chars-ok? s (fx+ i 1) n dashes pipes))
+        (t nil)))))
+
+;; True when string s[i..n) consists of one or more ASCII '-' bytes only.
+(def- all-dashes? ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) (fx> n 0))
+    ((fx= (byte s i) 45) (all-dashes? s (fx+ i 1) n))
+    (t nil)))
+
+;; True when one trimmed GFM delimiter cell has optional leading/trailing ':' and 1+ '-' bytes.
+(def- valid-md-delim-cell? ((cell str)) -> bool
+  (let* ((tc (trim-md-ws cell))
+         (n (len tc))
+         (lo (if (and (fx> n 0) (fx= (byte tc 0) 58)) 1 0))
+         (hi (if (and (fx> n lo) (fx= (byte tc (fx- n 1)) 58)) (fx- n 1) n)))
+    (and (fx> hi lo) (all-dashes? (sub tc lo hi) 0 (fx- hi lo)))))
+
+;; True when every cell in cells is a valid GFM delimiter cell and count > 0.
+(def- all-valid-delim-cells? ((cells (list str)) (cnt i64)) -> bool
+  (if (null cells)
+    (fx> cnt 0)
+    (and (valid-md-delim-cell? (car cells))
+         (all-valid-delim-cells? (cdr cells) (fx+ cnt 1)))))
+
+;; True when trimmed line t0 is a GFM pipe table delimiter row with 1+ dashes per cell (e.g. |-|-| or | --- | --- |).
+(def- md-table-sep? ((t0 str)) -> bool
+  (let ((n (len t0)))
+    (if (not (md-table-chars-ok? t0 0 n 0 0))
+      nil
+      (let* ((lo (if (and (fx> n 0) (fx= (byte t0 0) 124)) 1 0))
+             (hi (if (and (fx> n lo) (fx= (byte t0 (fx- n 1)) 124)) (fx- n 1) n))
+             (inner (sub t0 lo hi)))
+        (all-valid-delim-cells? (split-byte-loop inner 124 0 (len inner) nil) 0)))))
+
+;; True when Markdown line ln introduces a Markdown pipe table separator or HTML table open tag.
+(def md-table-line? ((ln str)) -> bool
+  (let ((t0 (strip-md-quote ln 0 (len ln))))
+    (or (has-html-table? t0)
+        (md-table-sep? t0))))
+
+;; Scan all lines of a Markdown blob for forbidden Markdown or HTML tables.
+(def- md-blob-has-table? ((lines (list str))) -> bool
+  (cond
+    ((null lines) nil)
+    ((md-table-line? (car lines)) t)
+    (t (md-blob-has-table? (cdr lines)))))
+
+;; Scan all lines of any tracked text blob for forbidden HTML table open tags.
+(def- blob-has-html-table? ((lines (list str))) -> bool
+  (cond
+    ((null lines) nil)
+    ((has-html-table? (car lines)) t)
+    (t (blob-has-html-table? (cdr lines)))))
+
+;; True when byte b separates shell or S-expression command tokens.
+(def- cmd-sep? ((b i64)) -> bool
+  (or (fx= b 32) (fx= b 9) (fx= b 40) (fx= b 41) (fx= b 44)))
+
+;; Tokenize a lowercased line into whitespace/paren-delimited raw tokens for Git command scanning.
+(def- cmd-tokens-loop ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i n) (reverse acc))
+    ((cmd-sep? (byte s i)) (cmd-tokens-loop s (fx+ i 1) n acc))
+    (t
+     (let ((e (cmd-tok-end s i n)))
+       (cmd-tokens-loop s e n (cons (sub s i e) acc))))))
+
+;; Find end index of one raw command token starting at i.
+(def- cmd-tok-end ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (not (cmd-sep? (byte s i))))
+    (cmd-tok-end s (fx+ i 1) n)
+    i))
+
+;; Strip matching surrounding single or double quotes from a command token.
+(def- unquote-tok ((tok str)) -> str
+  (let ((n (len tok)))
+    (if (and (fx>= n 2)
+             (or (and (fx= (byte tok 0) 34) (fx= (byte tok (fx- n 1)) 34))
+                 (and (fx= (byte tok 0) 39) (fx= (byte tok (fx- n 1)) 39))))
+      (sub tok 1 (fx- n 1))
+      tok)))
+
+;; True when token starts with quote byte q and does not close it at the end.
+(def- opens-unclosed-quote? ((tok str) (q i64)) -> bool
+  (and (fx>= (len tok) 1)
+       (fx= (byte tok 0) q)
+       (not (and (fx>= (len tok) 2) (fx= (byte tok (fx- (len tok) 1)) q)))))
+
+;; Skip tokens until a token ending with quote byte q is consumed.
+(def- skip-quoted-toks ((toks (list str)) (q i64)) -> (list str)
+  (if (null toks)
+    nil
+    (let* ((tk (car toks)) (n (len tk)))
+      (if (and (fx> n 0) (fx= (byte tk (fx- n 1)) q))
+        (cdr toks)
+        (skip-quoted-toks (cdr toks) q)))))
+
+;; Skip one option argument token (including a multi-word quoted string argument).
+(def- skip-opt-arg ((toks (list str))) -> (list str)
+  (if (null toks)
+    nil
+    (let ((tk (car toks)))
+      (cond
+        ((opens-unclosed-quote? tk 34) (skip-quoted-toks (cdr toks) 34))
+        ((opens-unclosed-quote? tk 39) (skip-quoted-toks (cdr toks) 39))
+        (t (cdr toks))))))
+
+;; True when a short-option cluster like -an or -qn includes -n before any -m message payload.
+(def- commit-short-n-cluster? ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((fx= (byte s i) 109) nil)
+    ((fx= (byte s i) 110) t)
+    (t (commit-short-n-cluster? s (fx+ i 1) n))))
+
+;; Scan options following a `git commit` subcommand for a short `-n` bypass flag.
+(def- scan-git-commit-n ((toks (list str))) -> bool
+  (if (null toks)
+    nil
+    (let* ((raw (car toks)) (tk (unquote-tok raw)))
+      (cond
+        ((in-list? tk '(";" "|" "&&" "||" "&" "#" "--")) (scan-git-n-toks (cdr toks)))
+        ((equal tk "git") (scan-git-n-toks toks))
+        ((in-list? tk '("-m" "-f" "--message" "--file" "--author" "--date" "-c" "-C"))
+         (scan-git-commit-n (skip-opt-arg (cdr toks))))
+        ((equal tk "-n") t)
+        ((and (fx>= (len tk) 2)
+              (fx= (byte tk 0) 45)
+              (not (fx= (byte tk 1) 45))
+              (commit-short-n-cluster? tk 1 (len tk))) t)
+        ((opens-unclosed-quote? raw 34) (scan-git-commit-n (skip-quoted-toks (cdr toks) 34)))
+        ((opens-unclosed-quote? raw 39) (scan-git-commit-n (skip-quoted-toks (cdr toks) 39)))
+        (t (scan-git-commit-n (cdr toks)))))))
+
+;; Skip global `git` flags (-c, -C, --git-dir, --work-tree, --no-pager) before matching `commit`
+;; (never flagging `git push -n`, where `-n` means `--dry-run`, not hook bypass).
+(def- scan-git-after ((toks (list str))) -> bool
+  (if (null toks)
+    nil
+    (let ((tk (unquote-tok (car toks))))
+      (cond
+        ((in-list? tk '("-c" "--git-dir" "--work-tree" "--namespace"))
+         (scan-git-after (skip-opt-arg (cdr toks))))
+        ((or (equal tk "-p") (equal tk "--no-pager") (equal tk "--bare")
+             (s/starts-with tk "--git-dir=") (s/starts-with tk "--work-tree="))
+         (scan-git-after (cdr toks)))
+        ((equal tk "commit")
+         (scan-git-commit-n (cdr toks)))
+        (t (scan-git-n-toks (cdr toks)))))))
+
+;; Scan command tokens for short `-n` bypass flags on `git commit` invocations.
+(def- scan-git-n-toks ((toks (list str))) -> bool
+  (cond
+    ((null toks) nil)
+    ((equal (unquote-tok (car toks)) "git") (scan-git-after (cdr toks)))
+    (t (scan-git-n-toks (cdr toks)))))
+
+;; True when a line contains a forbidden hook bypass flag (Git's shortest unambiguous prefix or commit `-n`).
+(def has-no-verify? ((line str)) -> bool
+  (let ((lo (lower-str line))
+        (nv (cat "--" "no-veri")))
+    (or (s/contains lo nv)
+        (scan-git-n-toks (cmd-tokens-loop lo 0 (len lo) nil)))))
+
+;; True when path p is part of the trusted hook/gate infrastructure allowed to reference core.hooksPath safely.
+(def- hook-infra-path? ((p str)) -> bool
+  (in-list? p '(".githooks/pre-commit" ".githooks/pre-push"
+                "tools/scripts/check_pre_push.aln" "tools/test_check_pre_push.aln")))
+
+;; True when line in path overrides core.hooksPath outside the legitimate Makefile install-hooks idioms.
+(def has-hookspath-override? ((path str) (line str)) -> bool
+  (let ((lo (lower-str line))
+        (hp (cat "core." "hookspath")))
+    (cond
+      ((not (s/contains lo hp)) nil)
+      ((hook-infra-path? path) nil)
+      ((equal path "Makefile")
+       (not (or (s/contains lo (cat "--get " hp))
+                (s/contains lo (cat hp " \"$$vdir\""))
+                (s/contains lo "echo \"[fail] install-hooks:")
+                (and (s/contains lo (cat "-c " hp "=/dev/null"))
+                     (contains-any? lo '(" status " " rev-parse " " show "))
+                     (not (contains-any? lo '(" commit" " push" " merge" " rebase")))))))
+      (t t))))
+
+;; True when line in guarded path contains any forbidden hook bypass pattern.
+(def has-hook-bypass? ((path str) (line str)) -> bool
+  (or (has-no-verify? line)
+      (has-hookspath-override? path line)))
+
+;; True when any line in lines contains a forbidden hook bypass pattern for path.
+(def- blob-has-hook-bypass? ((path str) (lines (list str))) -> bool
+  (cond
+    ((null lines) nil)
+    ((has-hook-bypass? path (car lines)) t)
+    (t (blob-has-hook-bypass? path (cdr lines)))))
+
+;; True when path p is subject to zero hook-bypass enforcement (all scripts, workflows, hooks, Makefile, code).
+(def- bypass-guarded-path? ((p str)) -> bool
+  (not (s/ends-with (lower-str p) ".md")))
+
+;; ===========================================================================
+;; STRICT_IP_HITS=0 scanner (zero literal proprietary strings)
+;; ===========================================================================
+
+;; Return true if 32-bit FNV-1a token hash h matches a blocked proprietary identifier (matching upstream).
+(def- blocked-token-hash? ((h i64)) -> bool
+  (or (fx= h 3075738792) (fx= h 3576244316) (fx= h 2528972496)
+      (fx= h 4104707433) (fx= h 2011985325) (fx= h 3567067810)
+      (fx= h 1376097165) (fx= h 1087179567) (fx= h 1184665413)))
+
+;; Tail-recursive 32-bit FNV-1a alphanumeric token scanner.
+(def- scan-fnv-tokens ((line str) (i i64) (n i64) (in-tok bool) (h i64)) -> bool
+  (if (fx>= i n)
+    (and in-tok (blocked-token-hash? h))
+    (let ((c (byte line i)))
+      (cond
+        ((alnum? c)
+         (let ((nh (fxand (fx* (fxxor h (lower-byte c)) 16777619) 4294967295)))
+           (scan-fnv-tokens line (fx+ i 1) n t nh)))
+        ((and in-tok (blocked-token-hash? h)) t)
+        (t (scan-fnv-tokens line (fx+ i 1) n nil 2166136261))))))
+
+;; True when any alphanumeric token in line matches a blocked FNV-1a proprietary hash.
+(def has-blocked-token? ((line str)) -> bool
+  (scan-fnv-tokens line 0 (len line) nil 2166136261))
+
+;; Index just past the run of word bytes starting at i.
+(def- word-end ((x str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (word-byte? (byte x i))) (word-end x (fx+ i 1) n) i))
+
+;; Index just past the run of ASCII digits starting at i.
+(def- skip-digits ((x str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (digit? (byte x i))) (skip-digits x (fx+ i 1) n) i))
+
+;; Strip leading and trailing dots and hyphens so punctuation does not hide a host name.
+(def- trim-dots ((w str) (lo i64) (hi i64)) -> str
+  (cond
+    ((fx>= lo hi) "")
+    ((or (fx= (byte w lo) 46) (fx= (byte w lo) 45)) (trim-dots w (fx+ lo 1) hi))
+    ((or (fx= (byte w (fx- hi 1)) 46) (fx= (byte w (fx- hi 1)) 45)) (trim-dots w lo (fx- hi 1)))
+    (t (sub w lo hi))))
+
+;; True when 36 bytes at i have the 8-4-4-4-12 lowercase hex UUID shape.
+(def- uuid-at? ((w str) (i i64) (k i64)) -> bool
+  (cond
+    ((fx= k 36) t)
+    ((or (fx= k 8) (fx= k 13) (fx= k 18) (fx= k 23))
+     (and (fx= (byte w (fx+ i k)) 45) (uuid-at? w i (fx+ k 1))))
+    (t (and (hex? (byte w (fx+ i k))) (uuid-at? w i (fx+ k 1))))))
+
+;; True when a UUID appears anywhere in lowercased word w at or after i.
+(def- has-uuid? ((w str) (i i64)) -> bool
+  (cond
+    ((fx> (fx+ i 36) (len w)) nil)
+    ((uuid-at? w i 0) t)
+    (t (has-uuid? w (fx+ i 1)))))
+
+;; Parse a 1..3 digit decimal octet at i into (val next-pos), or (-1 i) when out of 0..255.
+(def- read-octet ((x str) (i i64) (n i64) (acc i64) (cnt i64)) -> (list i64)
+  (cond
+    ((and (fx< i n) (digit? (byte x i)))
+     (if (fx>= cnt 3) (list -1 i)
+       (read-octet x (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte x i) 48)) (fx+ cnt 1))))
+    ((or (fx= cnt 0) (fx> acc 255)) (list -1 i))
+    (t (list acc i))))
+
+;; True when four octets form an RFC 1918 private IPv4 address (10.0.2.x is allowed for QEMU user net).
+(def- private-quad? ((a i64) (b i64) (c i64) (d i64)) -> bool
+  (and (fx>= a 0) (fx>= b 0) (fx>= c 0) (fx>= d 0)
+       (or (and (fx= a 10) (not (and (fx= b 0) (fx= c 2))))
+           (and (fx= a 192) (fx= b 168))
+           (and (fx= a 172) (fx>= b 16) (fx<= b 31)))))
+
+;; True when a private IPv4 address begins at byte index i with non-digit boundaries.
+(def- private-ip-at? ((x str) (i i64) (n i64)) -> bool
+  (let* ((r1 (read-octet x i n 0 0)) (a (at r1 0)) (p1 (at r1 1)))
+    (if (or (fx< a 0) (fx>= p1 n) (not (fx= (byte x p1) 46))) nil
+      (let* ((r2 (read-octet x (fx+ p1 1) n 0 0)) (b (at r2 0)) (p2 (at r2 1)))
+        (if (or (fx< b 0) (fx>= p2 n) (not (fx= (byte x p2) 46))) nil
+          (let* ((r3 (read-octet x (fx+ p2 1) n 0 0)) (c (at r3 0)) (p3 (at r3 1)))
+            (if (or (fx< c 0) (fx>= p3 n) (not (fx= (byte x p3) 46))) nil
+              (let* ((r4 (read-octet x (fx+ p3 1) n 0 0)) (d (at r4 0)) (p4 (at r4 1)))
+                (and (private-quad? a b c d)
+                     (or (fx>= p4 n) (not (digit? (byte x p4)))))))))))))
+
+;; Single-pass O(N) scanner for RFC 1918 IPv4 addresses anywhere in x.
+(def- has-private-ip? ((x str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((not (digit? (byte x i))) (has-private-ip? x (fx+ i 1) n))
+    ((and (fx> i 0) (digit? (byte x (fx- i 1)))) (has-private-ip? x (skip-digits x i n) n))
+    ((private-ip-at? x i n) t)
+    (t (has-private-ip? x (skip-digits x i n) n))))
+
+;; Private network DNS labels constructed from parts so this file never matches itself.
+(def- PRIVATE-LABELS () -> (list str)
+  (list (cat "inter" "nal") (cat "co" "rp") (cat "lo" "cal") (cat "intra" "net") (cat "la" "n")))
+
+;; Leading host DNS labels blocked across prose, URLs, and hostnames.
+(def- PRIVATE-LEAD-LABELS () -> (list str)
+  (list (cat "intra" "net") (cat "co" "rp")))
+
+;; True when any whole DNS label in labels equals an entry in blocked-labels.
+(def- any-label-in? ((labels (list str)) (blocked-labels (list str))) -> bool
+  (cond
+    ((null labels) nil)
+    ((in-list? (car labels) blocked-labels) t)
+    (t (any-label-in? (cdr labels) blocked-labels))))
+
+;; True when dot-separated host word w has >=2 DNS labels and contains a whole private network label.
+(def- private-host-label? ((w str)) -> bool
+  (let ((labels (split-byte-loop w 46 0 (len w) nil)))
+    (and (pairp labels)
+         (pairp (cdr labels))
+         (or (in-list? (car labels) (PRIVATE-LEAD-LABELS))
+             (any-label-in? (cdr labels) (PRIVATE-LABELS))))))
+
+;; Common credential prefixes constructed from parts so this file never matches itself.
+(def- SECRET-MARKS () -> (list str)
+  (list (cat "gh" "p_") (cat "gh" "s_") (cat "gh" "o_") (cat "gh" "u_") (cat "gh" "r_")
+        (cat "github" "_pat_") (cat "AK" "IA")
+        (cat "gl" "pat-") (cat "xox" "b-") (cat "xox" "p-")
+        (cat "xox" "e-") (cat "xap" "p-") (cat "AI" "za")
+        (cat "PRIVATE" " KEY-----")))
+
+;; True when s contains an anchored AWS temporary key ID (ASIA followed by 16 [A-Z0-9] at token boundaries).
+(def- has-aws-asia-key? ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    nil
+    (let ((p (string-find s (cat "AS" "IA") i)))
+      (if (fx< p 0)
+        nil
+        (let ((end (fx+ p 20)))
+          (if (and (fx<= end n)
+                   (or (fx= p 0) (not (alnum? (byte s (fx- p 1)))))
+                   (or (fx= end n) (not (alnum? (byte s end))))
+                   (all-upper-alnum? s (fx+ p 4) end))
+            t
+            (has-aws-asia-key? s (fx+ p 4) n)))))))
+
+;; Scan the words of a lowercased line for a UUID or private host name.
+(def- bad-word? ((x str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((not (word-byte? (byte x i))) (bad-word? x (fx+ i 1) n))
+    (t
+     (let* ((e (word-end x i n)) (raw (sub x i e)) (w (trim-dots raw 0 (len raw))))
+       (if (or (has-uuid? raw 0) (private-host-label? w))
+         t
+         (bad-word? x e n))))))
+
+;; Walk backward over flag-glued path prefixes (e.g. -I/path/...) stopping at '/' or delimiter.
+(def- flag-path-prefix? ((s str) (i i64) (fb i64)) -> bool
+  (cond
+    ((fx< i 0) (or (fx= fb 45) (fx= fb 64) (fx= fb 43)))
+    ((fx= (byte s i) 47) nil)
+    ((let ((b (byte s i))) (or (user-char? b) (fx= b 64) (fx= b 43)))
+     (flag-path-prefix? s (fx- i 1) (byte s i)))
+    (t (or (fx= fb 45) (fx= fb 64) (fx= fb 43)))))
+
+;; True when index p in s begins a standalone filesystem path token (never mid-URL like https://x/path/).
+(def- standalone-path-start? ((s str) (p i64)) -> bool
+  (cond
+    ((fx<= p 0) t)
+    ((and (fx>= p 7) (equal (lower-str (sub s (fx- p 7) p)) "file://")) t)
+    ((and (fx>= p 16) (equal (lower-str (sub s (fx- p 16) p)) "file://localhost")) t)
+    ((not (path-cont-char? (byte s (fx- p 1)))) t)
+    (t (flag-path-prefix? s (fx- p 1) 0))))
+
+;; Scan identifier bytes starting at i; return end index (with or without trailing '/') if non-empty, else -1.
+(def- scan-user-seg ((s str) (i i64) (n i64) (cnt i64)) -> i64
+  (cond
+    ((fx>= i n) (if (fx> cnt 0) i -1))
+    ((user-char? (byte s i)) (scan-user-seg s (fx+ i 1) n (fx+ cnt 1)))
+    (t (if (fx> cnt 0) i -1))))
+
+;; True when lowercased home-path username u is an approved generic placeholder.
+(def- generic-home-user? ((u str)) -> bool
+  (in-list? u '("user" "username" "runner" "ci" "ubuntu"
+                "alice" "bob" "shared" "dev" "u" "example")))
+
+;; O(N) scanner for standalone `<pfx><user>` workstation paths (with or without trailing '/'), allowing generic placeholders only.
+(def- has-home-leak? ((s str) (pfx str) (plen i64) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    nil
+    (let ((p (string-find s pfx i)))
+      (if (fx< p 0)
+        nil
+        (let ((abs-u (fx+ p plen)))
+          (if (not (standalone-path-start? s p))
+            (has-home-leak? s pfx plen abs-u n)
+            (let ((ue (scan-user-seg s abs-u n 0)))
+              (cond
+                ((fx< ue 0) (has-home-leak? s pfx plen abs-u n))
+                ((generic-home-user? (lower-str (sub s abs-u ue)))
+                 (has-home-leak? s pfx plen ue n))
+                (t t)))))))))
+
+;; O(N) scanner for double-slash user home paths without false-positiving on URLs.
+(def- has-dbl-slash-home-leak? ((lo str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    nil
+    (let ((p (string-find lo (cat "//" "home" "/") i)))
+      (if (fx< p 0)
+        nil
+        (let ((abs-u (fx+ p 7)))
+          (if (and (fx> p 0)
+                   (or (fx= (byte lo (fx- p 1)) 58)
+                       (path-cont-char? (byte lo (fx- p 1)))))
+            (has-dbl-slash-home-leak? lo abs-u n)
+            (let ((ue (scan-user-seg lo abs-u n 0)))
+              (cond
+                ((fx< ue 0) (has-dbl-slash-home-leak? lo abs-u n))
+                ((generic-home-user? (sub lo abs-u ue))
+                 (has-dbl-slash-home-leak? lo ue n))
+                (t t)))))))))
+
+;; O(N) scanner for Windows drive-letter user home paths on lowercased input.
+(def- has-win-users-leak? ((lo str) (pfx str) (plen i64) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    nil
+    (let ((p (string-find lo pfx i)))
+      (if (fx< p 0)
+        nil
+        (let ((abs-u (fx+ p plen)))
+          (if (or (fx< p 1)
+                  (let ((drv (byte lo (fx- p 1)))) (or (fx< drv 97) (fx> drv 122)))
+                  (and (fx>= p 2) (alnum? (byte lo (fx- p 2)))))
+            (has-win-users-leak? lo pfx plen abs-u n)
+            (let ((ue (scan-user-seg lo abs-u n 0)))
+              (cond
+                ((fx< ue 0) (has-win-users-leak? lo pfx plen abs-u n))
+                ((generic-home-user? (sub lo abs-u ue))
+                 (has-win-users-leak? lo pfx plen ue n))
+                (t t)))))))))
+
+;; Paths allowed to use the inline `alien-ip-allow` marker for synthetic home-path unit tests only.
+(def- approved-fixture-path? ((p str)) -> bool
+  (in-list? p '("tools/scripts/check_pre_push.aln" "tools/test_check_pre_push.aln")))
+
+;; Return a diagnostic reason when line contains a private/IP/secret leak, or "" when clean.
+(def ip-hit-reason ((cur-path str) (line str) (blocked (list str))) -> str
+  (let* ((lo (lower-str line))
+         (allow-home (and (approved-fixture-path? cur-path) (s/contains lo "alien-ip-allow"))))
+    (cond
+      ((or (contains-any? line (SECRET-MARKS)) (has-aws-asia-key? line 0 (len line))) "secret credential marker")
+      ((contains-any? lo blocked) "blocked token")
+      ((has-blocked-token? line) "blocked proprietary identifier")
+      ((has-private-ip? lo 0 (len lo)) "private RFC 1918 IP address")
+      ((bad-word? lo 0 (len lo)) "private hostname or UUID")
+      (allow-home "")
+      ((has-home-leak? lo (cat "/" "home" "/") 6 0 (len lo)) (cat "/" "home" "/<user> path"))
+      ((has-dbl-slash-home-leak? lo 0 (len lo)) (cat "//" "home" "/<user> path"))
+      ((has-home-leak? lo (cat "/mnt/" "home" "/") 10 0 (len lo)) (cat "/mnt/" "home" "/<user> path"))
+      ((has-home-leak? line (cat "/" "Users" "/") 7 0 (len line)) (cat "/" "Users" "/<user> path"))
+      ((has-win-users-leak? lo (cat ":/" "users" "/") 8 0 (len lo)) (cat "C:/" "Users" "/<user> path"))
+      ((has-win-users-leak? lo (cat ":\\\\" "users" "\\\\") 10 0 (len lo)) (cat "C:\\\\" "Users" "\\\\<user> path"))
+      ((has-win-users-leak? lo (cat ":\\" "users" "\\") 8 0 (len lo)) (cat "C:\\" "Users" "\\<user> path"))
+      ((has-home-leak? lo (cat "/" "data/" "repos/") 12 0 (len lo)) (cat "/" "data/" "repos/<repo> path"))
+      ((has-home-leak? lo (cat "/" "data/" "users/") 12 0 (len lo)) (cat "/" "data/" "users/<user> path"))
+      (t ""))))
+
+;; True when line holds any private/IP/secret pattern.
+(def private-line? ((line str) (blocked (list str))) -> bool
+  (fx> (len (ip-hit-reason "" line blocked)) 0))
+
+;; Check plain text lines (branch/ref/tag/commit metadata) for IP hits or non-ASCII bytes.
+(def- scan-plain-text-loop ((lines (list str)) (blocked (list str))) -> str
+  (if (null lines)
+    ""
+    (let* ((ln (car lines)) (ip (ip-hit-reason "" ln blocked)))
+      (cond
+        ((fx> (len ip) 0) ip)
+        ((has-unicode-dash? ln) "Unicode em/en dash")
+        ((has-non-ascii? ln) "non-ASCII text")
+        (t (scan-plain-text-loop (cdr lines) blocked))))))
+
+;; Return a failure reason for plain text txt, or "" if clean.
+(def plain-text-problem ((txt str) (blocked (list str))) -> str
+  (scan-plain-text-loop (split-lines-any-eol txt) blocked))
+
+;; ===========================================================================
+;; Commit identity, Co-authored-by:, Reviewed-By:, and tag header validation
+;; ===========================================================================
+
+;; Count co-author lines other than the exact allowed BOT-TRAILER, normalizing whitespace before ':'.
+(def- other-coauthors ((lines (list str)) (n i64)) -> i64
+  (if (null lines)
+    n
+    (let* ((ln (car lines)) (colon (s/index-of ln ":")))
+      (if (and (fx>= colon 0)
+               (equal (lower-str (s/trim (sub ln 0 colon))) "co-authored-by")
+               (not (equal ln (BOT-TRAILER))))
+        (other-coauthors (cdr lines) (fx+ n 1))
+        (other-coauthors (cdr lines) n)))))
+
+;; Tail-recursive 32-bit FNV-1a hash over ASCII-lowercased bytes of s[i..n).
+(def- fnv1a-loop ((s str) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n)
+    h
+    (fnv1a-loop s (fx+ i 1) n (fxand (fx* (fxxor h (lower-byte (byte s i))) 16777619) 4294967295))))
+
+;; Compute 32-bit FNV-1a hash of lowercased string s (zero literal corporate strings in source).
+(def- fnv1a-str ((s str)) -> i64
+  (fnv1a-loop s 0 (len s) 2166136261))
+
+;; True when 32-bit FNV-1a hash h matches a blocked corporate email domain.
+(def- blocked-email-domain-hash? ((h i64)) -> bool
+  (or (fx= h 1325872294) (fx= h 505756027) (fx= h 2828393398) (fx= h 744978819)
+      (fx= h 744380143) (fx= h 903904724) (fx= h 8309320) (fx= h 4100653877)))
+
+;; True when email domain dom or any parent domain suffix matches a blocked corporate domain hash.
+(def- domain-blocked-hash? ((dom str) (pos i64) (n i64)) -> bool
+  (if (fx>= pos n)
+    nil
+    (let ((cand (if (fx= pos 0) dom (sub dom pos n))))
+      (if (blocked-email-domain-hash? (fnv1a-str cand))
+        t
+        (let ((dot (bytes-find-byte-in dom pos n 46)))
+          (if (fx< dot 0) nil (domain-blocked-hash? dom (fx+ dot 1) n)))))))
+
+;; True when email domain dom or any parent domain suffix is listed in env-configured blocked-doms.
+(def- domain-in-list? ((dom str) (pos i64) (n i64) (bdoms (list str))) -> bool
+  (if (or (fx>= pos n) (null bdoms))
+    nil
+    (let ((cand (if (fx= pos 0) dom (sub dom pos n))))
+      (if (in-list? cand bdoms)
+        t
+        (let ((dot (bytes-find-byte-in dom pos n 46)))
+          (if (fx< dot 0) nil (domain-in-list? dom (fx+ dot 1) n bdoms)))))))
+
+;; Strip leading '@' or '.' bytes from an env-configured blocked email domain entry.
+(def- skip-lead-dom-punct ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (or (fx= (byte s i) 64) (fx= (byte s i) 46)))
+    (skip-lead-dom-punct s (fx+ i 1) n)
+    i))
+
+;; Strip trailing '.' bytes from an env-configured blocked email domain entry.
+(def- skip-trail-dom-dot ((s str) (lo i64) (hi i64)) -> i64
+  (if (and (fx> hi lo) (fx= (byte s (fx- hi 1)) 46))
+    (skip-trail-dom-dot s lo (fx- hi 1))
+    hi))
+
+;; Normalize one blocked email domain token from ALIEN_BLOCKED_EMAIL_DOMAINS.
+(def- normalize-dom-list ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (let* ((s (car xs)) (n (len s))
+           (lo (skip-lead-dom-punct s 0 n))
+           (hi (skip-trail-dom-dot s lo n)))
+      (normalize-dom-list (cdr xs) (if (fx> hi lo) (cons (sub s lo hi) acc) acc)))))
+
+;; Load optional extra blocked email domains from ALIEN_BLOCKED_EMAIL_DOMAINS.
+(def- env-blocked-email-domains () -> (list str) !exec
+  (normalize-dom-list (parse-env-words (sh/getenv-or "ALIEN_BLOCKED_EMAIL_DOMAINS" "")) nil))
+
+;; True when byte b is an RFC 5322 dot-atom atext character (lowercased).
+(def- email-atext? ((b i64)) -> bool
+  (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57))
+      (fx= b 33) (and (fx>= b 35) (fx<= b 39)) (fx= b 42) (fx= b 43) (fx= b 45) (fx= b 47)
+      (fx= b 61) (fx= b 63) (and (fx>= b 94) (fx<= b 96)) (and (fx>= b 123) (fx<= b 126))))
+
+;; True when lowercased local-part s[i..end) is a valid RFC 5322 dot-atom.
+(def- email-local-ok? ((s str) (i i64) (end i64) (prev i64)) -> bool
+  (cond
+    ((fx>= i end) (not (fx= prev 46)))
+    ((fx= (byte s i) 46)
+     (if (or (fx= i 0) (fx= prev 46)) nil (email-local-ok? s (fx+ i 1) end 46)))
+    ((email-atext? (byte s i)) (email-local-ok? s (fx+ i 1) end (byte s i)))
+    (t nil)))
+
+;; True when lowercased domain s[i..n) has valid RFC 1035 labels and at least one dot (dots > 0).
+(def- email-dom-ok? ((s str) (i i64) (n i64) (lbl-len i64) (prev i64) (dots i64)) -> bool
+  (cond
+    ((fx>= i n) (and (fx> lbl-len 0) (fx<= lbl-len 63) (not (fx= prev 45)) (fx> dots 0)))
+    ((fx= (byte s i) 46)
+     (if (or (fx= lbl-len 0) (fx> lbl-len 63) (fx= prev 45))
+       nil
+       (email-dom-ok? s (fx+ i 1) n 0 46 (fx+ dots 1))))
+    ((let ((b (byte s i)))
+       (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (and (fx= b 45) (fx> lbl-len 0))))
+     (if (fx>= lbl-len 63) nil (email-dom-ok? s (fx+ i 1) n (fx+ lbl-len 1) (byte s i) dots)))
+    (t nil)))
+
+;; Parse and syntax-validate raw contributor email (allowing GitHub `[bot]@users.noreply.github.com`);
+;; returns lowercased domain on success or "" if malformed.
+(def- pr-email-domain ((em str)) -> str
+  (let* ((lo (lower-str em))
+         (n (len lo))
+         (atp (bytes-find-byte-in lo 0 n 64))
+         (dlen (if (fx>= atp 0) (fx- n (fx+ atp 1)) 0)))
+    (if (or (fx<= atp 0) (fx> atp 64) (fx<= dlen 0) (fx> dlen 253))
+      ""
+      (let* ((local (sub lo 0 atp))
+             (dom (sub lo (fx+ atp 1) n))
+             (loc-ok (cond
+                       ((and (equal dom "users.noreply.github.com")
+                             (s/ends-with local "[bot]")
+                             (fx> (len local) 5))
+                        (email-local-ok? local 0 (fx- (len local) 5) 0))
+                       (t (email-local-ok? local 0 atp 0)))))
+        (if (and loc-ok (email-dom-ok? dom 0 dlen 0 0 0)) dom "")))))
+
+;; True when email domain dom contains any whole internal or local DNS label (leading, interior, or trailing).
+(def- internal-email-domain? ((dom str)) -> bool
+  (let ((labels (split-byte-loop dom 46 0 (len dom) nil)))
+    (any-label-in? labels (cons "localhost" (cons "localdomain" (PRIVATE-LABELS))))))
+
+;; Validate one raw contributor email for --pr mode without echoing raw email addresses into logs.
+(def pr-email-err ((em str) (blocked (list str)) (bdoms (list str))) -> str
+  (if (fx= (len em) 0)
+    "empty email"
+    (let ((dom (pr-email-domain em)))
+      (cond
+        ((fx= (len dom) 0) "malformed email")
+        ((internal-email-domain? dom) "internal/local email domain")
+        ((domain-blocked-hash? dom 0 (len dom)) "blocked corporate email domain")
+        ((domain-in-list? dom 0 (len dom) bdoms) "blocked email domain")
+        ((fx> (len (ip-hit-reason "" em blocked)) 0) (ip-hit-reason "" em blocked))
+        (t "")))))
+
+;; Validate one trailer line's `Name <email>` value against pr-email-err; returns error string or "".
+(def- check-ident-trailer-rhs ((key-label str) (rhs str) (blocked (list str)) (bdoms (list str))) -> str
+  (let* ((lt (bytes-find-byte-in rhs 0 (len rhs) 60))
+         (gt (if (fx>= lt 0) (bytes-find-byte-in rhs (fx+ lt 1) (len rhs) 62) -1)))
+    (cond
+      ((or (fx<= lt 0) (fx< gt lt) (not (fx= (fx+ gt 1) (len rhs)))
+           (fx= (len (s/trim (sub rhs 0 lt))) 0))
+       (cat "malformed " key-label " trailer"))
+      (t
+       (let ((eerr (pr-email-err (sub rhs (fx+ lt 1) gt) blocked bdoms)))
+         (if (fx> (len eerr) 0)
+           (cat "rejected " key-label " email (" eerr ")")
+           ""))))))
+
+;; Validate any Signed-off-by: lines (rejecting malformed, internal, or blocked corporate emails).
+(def- check-signed-off-by ((lines (list str)) (blocked (list str)) (bdoms (list str))) -> str
+  (if (null lines)
+    ""
+    (let* ((ln (car lines)) (colon (s/index-of ln ":")))
+      (if (and (fx>= colon 0)
+               (equal (lower-str (s/trim (sub ln 0 colon))) "signed-off-by"))
+        (let ((err (check-ident-trailer-rhs "Signed-off-by" (s/trim (sub ln (fx+ colon 1) (len ln))) blocked bdoms)))
+          (if (fx> (len err) 0) err (check-signed-off-by (cdr lines) blocked bdoms)))
+        (check-signed-off-by (cdr lines) blocked bdoms)))))
+
+;; Validate Co-authored-by: and Signed-off-by: lines in a contributor commit (allowing exact BOT-TRAILER
+;; or clean external contributors, while rejecting malformed, internal, or blocked corporate emails).
+(def- check-pr-coauthors ((lines (list str)) (blocked (list str)) (bdoms (list str))) -> str
+  (if (null lines)
+    ""
+    (let* ((ln (car lines)) (colon (s/index-of ln ":")))
+      (if (fx>= colon 0)
+        (let ((key (lower-str (s/trim (sub ln 0 colon)))))
+          (cond
+            ((and (equal key "co-authored-by") (not (equal ln (BOT-TRAILER))))
+             (let ((err (check-ident-trailer-rhs "Co-authored-by" (s/trim (sub ln (fx+ colon 1) (len ln))) blocked bdoms)))
+               (if (fx> (len err) 0) (cat "PR commit: " err) (check-pr-coauthors (cdr lines) blocked bdoms))))
+            ((equal key "signed-off-by")
+             (let ((err (check-ident-trailer-rhs "Signed-off-by" (s/trim (sub ln (fx+ colon 1) (len ln))) blocked bdoms)))
+               (if (fx> (len err) 0) (cat "PR commit: " err) (check-pr-coauthors (cdr lines) blocked bdoms))))
+            (t (check-pr-coauthors (cdr lines) blocked bdoms))))
+        (check-pr-coauthors (cdr lines) blocked bdoms)))))
+
+;; Validate contributor commit identity (--pr and non-first-parent merged PR commits): requires
+;; non-empty ASCII names without control bytes and clean non-corporate emails across author, committer,
+;; Co-authored-by, and Signed-off-by trailers.
+(def pr-identity-err ((an str) (ae str) (cn str) (ce str)
+                      (trailers str) (body str) (blocked (list str)) (bdoms (list str))) -> str
+  (let ((ae-err (pr-email-err ae blocked bdoms))
+        (ce-err (pr-email-err ce blocked bdoms)))
+    (cond
+      ((or (has-ctrl-byte? an) (has-ctrl-byte? ae) (has-ctrl-byte? cn) (has-ctrl-byte? ce))
+       "PR commit: control byte in commit identity header")
+      ((fx= (len (s/trim an)) 0) "PR commit: missing Author name")
+      ((fx= (len (s/trim cn)) 0) "PR commit: missing Committer name")
+      ((fx> (len (plain-text-problem an blocked)) 0)
+       (cat "PR commit: Author name violation (" (plain-text-problem an blocked) ")"))
+      ((fx> (len (plain-text-problem cn blocked)) 0)
+       (cat "PR commit: Committer name violation (" (plain-text-problem cn blocked) ")"))
+      ((fx> (len ae-err) 0) (cat "PR commit: rejected Author email (" ae-err ")"))
+      ((fx> (len ce-err) 0) (cat "PR commit: rejected Committer email (" ce-err ")"))
+      (t
+       (let ((tc-err (check-pr-coauthors (split-lines-any-eol trailers) blocked bdoms)))
+         (if (fx> (len tc-err) 0)
+           tc-err
+           (check-pr-coauthors (split-lines-any-eol body) blocked bdoms)))))))
+
+;; Validate an Author (name and email) for first-parent main commits and staged commits:
+;; allows either canonical maintainer or a clean external OSS contributor passing non-corporate,
+;; non-internal, env-blocked, IP, and control-byte checks.
+(def- main-author-err ((an str) (ae str) (blocked (list str)) (bdoms (list str))) -> str
+  (let ((author (s/trim (cat an " <" ae ">"))))
+    (cond
+      ((or (has-ctrl-byte? an) (has-ctrl-byte? ae))
+       "control byte in Author identity")
+      ((equal author (OWNER)) "")
+      ((fx= (len (s/trim an)) 0)
+       "missing Author name")
+      ((fx> (len (plain-text-problem an blocked)) 0)
+       (cat "Author name: " (plain-text-problem an blocked)))
+      (t
+       (let ((ae-err (pr-email-err ae blocked bdoms)))
+         (if (fx> (len ae-err) 0)
+           (cat "Author email: " ae-err)
+           ""))))))
+
+;; Validate first-parent landing commit identity on main: requires canonical maintainer Committer,
+;; single exact BOT-TRAILER, zero foreign Co-authored-by lines, clean Signed-off-by emails, and either
+;; canonical maintainer Author or a clean external OSS contributor Author (for squash-merged PRs).
+(def main-first-parent-identity-err ((an str) (ae str) (cn str) (ce str)
+                                     (trailers str) (body str) (blocked (list str)) (bdoms (list str))) -> str
+  (let* ((committer (s/trim (cat cn " <" ce ">")))
+         (tlines (split-lines-any-eol trailers))
+         (blines (split-lines-any-eol body))
+         (sob-t (check-signed-off-by tlines blocked bdoms))
+         (sob-b (if (fx> (len sob-t) 0) sob-t (check-signed-off-by blines blocked bdoms))))
+    (cond
+      ((or (has-ctrl-byte? an) (has-ctrl-byte? ae) (has-ctrl-byte? cn) (has-ctrl-byte? ce))
+       "control byte in commit identity header")
+      ((or (not (equal committer (OWNER)))
+           (not (fx= (count-eq (BOT-TRAILER) tlines 0) 1))
+           (not (fx= (other-coauthors tlines 0) 0))
+           (not (fx= (other-coauthors blines 0) 0)))
+       "wrong author, committer or Co-authored-by trailer")
+      ((fx> (len sob-b) 0) sob-b)
+      (t
+       (let ((aerr (main-author-err an ae blocked bdoms)))
+         (if (fx> (len aerr) 0)
+           (cat "wrong author, committer or Co-authored-by trailer (" aerr ")")
+           ""))))))
+
+;; Strip at most one trailing LF or CRLF from s without stripping other control bytes or whitespace.
+(def- strip-one-eol ((s str)) -> str
+  (let ((n (len s)))
+    (cond
+      ((and (fx>= n 2) (fx= (byte s (fx- n 2)) 13) (fx= (byte s (fx- n 1)) 10)) (sub s 0 (fx- n 2)))
+      ((and (fx>= n 1) (fx= (byte s (fx- n 1)) 10)) (sub s 0 (fx- n 1)))
+      (t s))))
+
+;; Extract "Name <email>" from `git var GIT_{AUTHOR,COMMITTER}_IDENT` output ("Name <email> timestamp tz").
+(def parse-git-ident ((raw str)) -> str
+  (let* ((t0 (s/trim raw)) (gt (bytes-find-byte-in t0 0 (len t0) 62)))
+    (if (fx> gt 0) (sub t0 0 (fx+ gt 1)) "")))
+
+;; Validate raw `git var GIT_AUTHOR_IDENT` output for staged commits (canonical maintainer or clean
+;; external OSS contributor for squash merges, rejecting control bytes and corporate/internal emails).
+(def staged-author-err ((raw str) (blocked (list str)) (bdoms (list str))) -> str
+  (let ((line (strip-one-eol raw)))
+    (if (has-ctrl-byte? line)
+      "staged commit: control byte in Author identity"
+      (let* ((n (len line))
+             (lt (bytes-find-byte-in line 0 n 60))
+             (gt (if (fx>= lt 0) (bytes-find-byte-in line (fx+ lt 1) n 62) -1)))
+        (if (or (fx< lt 0) (fx<= gt lt)
+                (fx>= (bytes-find-byte-in line (fx+ lt 1) gt 60) 0)
+                (fx>= (bytes-find-byte-in line (fx+ gt 1) n 62) 0))
+          "staged commit: malformed Author identity"
+          (let* ((an (if (and (fx>= lt 1) (fx= (byte line (fx- lt 1)) 32))
+                       (sub line 0 (fx- lt 1))
+                       (sub line 0 lt)))
+                 (ae (sub line (fx+ lt 1) gt))
+                 (aerr (main-author-err an ae blocked bdoms)))
+            (if (fx> (len aerr) 0)
+              (cat "staged commit: invalid Author identity (" aerr ")")
+              "")))))))
+
+;; Validate raw `git var GIT_COMMITTER_IDENT` output for staged commits (must be canonical maintainer).
+(def staged-committer-err ((raw str)) -> str
+  (let ((line (strip-one-eol raw)))
+    (cond
+      ((has-ctrl-byte? line) "staged commit: control byte in Committer identity")
+      ((not (equal (parse-git-ident line) (OWNER)))
+       (cat "staged commit: Committer identity must be " (OWNER)))
+      (t ""))))
+
+;; Validate exact outcome token inside `(...)`: strictly `0C/0H/0M` or `0C/0H/0M/<digits>L` (case-insensitive).
+(def- valid-pass-outcome? ((inside str)) -> bool
+  (let ((lo (lower-str (s/trim inside))))
+    (cond
+      ((equal lo "0c/0h/0m") t)
+      ((and (s/starts-with lo "0c/0h/0m/") (s/ends-with lo "l"))
+       (digits-nonempty? (sub lo 9 (fx- (len lo) 1)) 0 (fx- (len lo) 10)))
+      (t nil))))
+
+;; Return #(any-bit panel-bit) for one allowlisted reviewer model ID.
+(def- reviewer-bits ((tok str)) -> (vec i64)
+  (let ((tk (lower-str (s/trim tok))))
+    (cond
+      ((in-list? tk '("gemini-4-neon" "neon")) (vec 1 1))
+      ((in-list? tk '("claude-opus-5-6" "opus" "claude-opus-5-5")) (vec 2 2))
+      ((in-list? tk '("gpt-6.2-sol" "sol" "gpt-6.1-sol" "gpt-6-luna" "gpt-6.3-astra" "gpt-6.3-astra-aws")) (vec 4 4))
+      ((in-list? tk '("gemini-4-carbon" "gemini-4-argon" "gemini-3.8-flash")) (vec 1 0))
+      ((in-list? tk '("claude-opus-5" "claude-opus-4-8" "claude-opus-4-7"
+                      "claude-sonnet-5-6" "claude-sonnet-5-5" "claude-sonnet-5")) (vec 2 0))
+      ((equal tk "gpt-5.6-sol") (vec 4 0))
+      (t (vec 0 0)))))
+
+;; Parse comma-separated reviewer list into #(ok any-mask panel-mask).
+(def- parse-reviewer-list ((xs (list str)) (amask i64) (pmask i64)) -> (vec any)
+  (if (null xs)
+    (vec (fx> amask 0) amask pmask)
+    (let ((t0 (s/trim (car xs))))
+      (if (fx= (len t0) 0)
+        (vec nil 0 0)
+        (let* ((bs (reviewer-bits t0)) (ab (at bs 0)) (pb (at bs 1)))
+          (if (fx= ab 0)
+            (vec nil 0 0)
+            (parse-reviewer-list (cdr xs) (fxor amask ab) (fxor pmask pb))))))))
+
+;; Validate one Reviewed-By: value against `<model>[, <model>...] (0C/0H/0M[/<N>L])`.
+(def- parse-one-review-trailer ((val str)) -> (vec any)
+  (let* ((t0 (s/trim val)) (n (len t0))
+         (lp (bytes-find-byte-in t0 0 n 40))
+         (rp (if (fx>= lp 0) (bytes-find-byte-in t0 (fx+ lp 1) n 41) -1)))
+    (if (or (fx<= lp 0) (fx< rp 0) (not (fx= (fx+ rp 1) n)))
+      (vec nil 0 0)
+      (let ((lhs (s/trim (sub t0 0 lp))) (rhs (sub t0 (fx+ lp 1) rp)))
+        (if (not (valid-pass-outcome? rhs))
+          (vec nil 0 0)
+          (parse-reviewer-list (s/split-char lhs 44) 0 0))))))
+
+;; Extract value after `Reviewed-By:` from one trailer record, preserving empty values so they fail.
+(def- strip-reviewed-by-key ((rec str)) -> (vec any)
+  (let* ((t0 (s/trim rec)) (co (bytes-find-byte-in t0 0 (len t0) 58)))
+    (cond
+      ((fx= (len t0) 0) (vec nil ""))
+      ((and (fx>= co 0) (equal (lower-str (s/trim (sub t0 0 co))) "reviewed-by"))
+       (vec t (s/trim (sub t0 (fx+ co 1) (len t0)))))
+      (t (vec t t0)))))
+
+;; Validate all RS-delimited Reviewed-By: records independently.
+(def- eval-review-trailers ((recs (list str)) (seen i64) (amask i64) (pmask i64)) -> (vec any)
+  (if (null recs)
+    (vec t seen amask pmask "")
+    (let* ((kv (strip-reviewed-by-key (car recs))) (has-rec (at kv 0)) (val (at kv 1)))
+      (if (not has-rec)
+        (eval-review-trailers (cdr recs) seen amask pmask)
+        (let ((pr (parse-one-review-trailer val)))
+          (if (not (at pr 0))
+            (vec nil seen amask pmask (if (fx= (len val) 0) "<empty Reviewed-By:>" val))
+            (eval-review-trailers (cdr recs) (fx+ seen 1) (fxor amask (at pr 1)) (fxor pmask (at pr 2)))))))))
+
+;; True when repo path p is critical and requires full 3-LLM panel review on main.
+(def three-llm-path? ((p str)) -> bool
+  (let ((lo (lower-str p)))
+    (or (starts-any? p '(".githooks/" ".github/" "tools/" "hal/"))
+        (in-list? p '("Makefile" "ALIEN_REV"))
+        (and (s/starts-with lo "core/")
+             (contains-any? lo '("authority" "consent" "pin" "crypto" "sandbox" "security"
+                                 "capability" "keystore" "keychain"))))))
+
+;; True when any path in xs requires full 3-LLM panel review.
+(def- any-three-llm-path? ((xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((three-llm-path? (car xs)) t)
+    (t (any-three-llm-path? (cdr xs)))))
+
+;; Validate RS-separated Git Reviewed-By: records for commit sha; returns error string or "".
+(def check-review-trailer ((sha str) (trailer-raw str) (need-3 bool)) -> str
+  (let* ((res (eval-review-trailers (split-byte-loop trailer-raw 30 0 (len trailer-raw) nil) 0 0 0))
+         (ok (at res 0)) (seen (at res 1)) (amask (at res 2)) (pmask (at res 3)) (bad (at res 4)))
+    (cond
+      ((not ok)
+       (cat "invalid or failing Reviewed-By: trailer (expected '<model>[, ...] (0C/0H/0M[/NL])'): " bad))
+      ((fx= seen 0) "missing git Reviewed-By: trailer (required on main)")
+      ((and need-3 (not (fx= pmask 7)))
+       "3-LLM scope requires all three panel families in Reviewed-By: (gemini-4-neon, claude-opus-5-6, gpt-6.2-sol)")
+      ((fx= amask 0) "Reviewed-By: must name at least one allowlisted frontier reviewer")
+      (t ""))))
+
+;; Validate annotated Git tag headers: direct commit target only (no nested tags) and tagger == OWNER.
+(def tag-header-ok? ((lines (list str)) (saw-commit bool) (saw-tagger bool)) -> bool
+  (cond
+    ((or (null lines) (equal (car lines) "")) (and saw-commit saw-tagger))
+    ((equal (car lines) "type commit") (tag-header-ok? (cdr lines) t saw-tagger))
+    ((s/starts-with (car lines) "type ") nil)
+    ((s/starts-with (car lines) (cat "tagger " (OWNER) " ")) (tag-header-ok? (cdr lines) saw-commit t))
+    ((s/starts-with (car lines) "tagger ") nil)
+    (t (tag-header-ok? (cdr lines) saw-commit saw-tagger))))
+
+;; ===========================================================================
+;; Unified diff scanner (C-unescaping, bare-CR splitting, IP/ASCII/table/bypass)
+;; ===========================================================================
+
+;; Unescape C-quoted Git diff path interior (\t, \n, \r, \", \\, \a, \b, \f, \v, \ooo).
+(def- unescape-c-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((c (byte s i)))
+      (if (and (fx= c 92) (fx< (fx+ i 1) n))
+        (let ((c1 (byte s (fx+ i 1))))
+          (cond
+            ((fx= c1 92) (unescape-c-loop s (fx+ i 2) n (strbuf-push-byte! sb 92)))
+            ((fx= c1 34) (unescape-c-loop s (fx+ i 2) n (strbuf-push-byte! sb 34)))
+            ((fx= c1 116) (unescape-c-loop s (fx+ i 2) n (strbuf-push-byte! sb 9)))
+            ((fx= c1 110) (unescape-c-loop s (fx+ i 2) n (strbuf-push-byte! sb 10)))
+            ((fx= c1 114) (unescape-c-loop s (fx+ i 2) n (strbuf-push-byte! sb 13)))
+            ((fx= c1 97) (unescape-c-loop s (fx+ i 2) n (strbuf-push-byte! sb 7)))
+            ((fx= c1 98) (unescape-c-loop s (fx+ i 2) n (strbuf-push-byte! sb 8)))
+            ((fx= c1 102) (unescape-c-loop s (fx+ i 2) n (strbuf-push-byte! sb 12)))
+            ((fx= c1 118) (unescape-c-loop s (fx+ i 2) n (strbuf-push-byte! sb 11)))
+            ((and (fx< (fx+ i 3) n)
+                  (oct-digit? c1)
+                  (oct-digit? (byte s (fx+ i 2)))
+                  (oct-digit? (byte s (fx+ i 3))))
+             (let ((ov (fxand (fx+ (fx+ (fx* (fx- c1 48) 64)
+                                        (fx* (fx- (byte s (fx+ i 2)) 48) 8))
+                                   (fx- (byte s (fx+ i 3)) 48))
+                              255)))
+               (unescape-c-loop s (fx+ i 4) n (strbuf-push-byte! sb ov))))
+            (t (unescape-c-loop s (fx+ i 2) n (strbuf-push-byte! sb c1)))))
+        (unescape-c-loop s (fx+ i 1) n (strbuf-push-byte! sb c))))))
+
+;; Decode a Git diff `+++ b/<path>` header (trimming optional trailing tab, C-unescaping, and stripping `b/`).
+(def decode-plus-path ((raw str)) -> str
+  (let* ((n (len raw))
+         (r1 (if (and (fx> n 0) (fx= (byte raw (fx- n 1)) 9)) (sub raw 0 (fx- n 1)) raw))
+         (n1 (len r1))
+         (unq (if (and (fx>= n1 2) (fx= (byte r1 0) 34) (fx= (byte r1 (fx- n1 1)) 34))
+                (unescape-c-loop r1 1 (fx- n1 1) (strbuf-new n1))
+                r1)))
+    (if (s/starts-with unq "b/") (sub unq 2 (len unq)) unq)))
+
+;; Scan one or more logical lines (split on bare CR) extracted from a single unified diff '+' line.
+(def- scan-added-sublines ((cur str) (sublines (list str)) (blocked (list str)) (acc (list str))) -> (list str)
+  (if (null sublines)
+    acc
+    (let* ((body (car sublines))
+           (ip (ip-hit-reason cur body blocked))
+           (a1 (if (fx> (len ip) 0) (cons (cat "STRICT_IP_HITS (" ip ") in " cur) acc) acc))
+           (a2 (cond
+                 ((has-unicode-dash? body) (cons (cat "Unicode em/en dash in " cur) a1))
+                 ((has-non-ascii? body) (cons (cat "NON_ASCII byte in " cur) a1))
+                 (t a1)))
+           (a3 (cond
+                 ((and (s/ends-with (lower-str cur) ".md") (md-table-line? body))
+                  (cons (cat "disallowed Markdown/HTML table in " cur) a2))
+                 ((has-html-table? body)
+                  (cons (cat "disallowed HTML table in " cur) a2))
+                 (t a2)))
+           (a4 (if (and (bypass-guarded-path? cur) (has-hook-bypass? cur body))
+                 (cons (cat "forbidden hook bypass flag in " cur) a3) a3)))
+      (scan-added-sublines cur (cdr sublines) blocked a4))))
+
+;; Scan added lines of a unified diff for IP leaks, non-ASCII/dashes, Markdown/HTML tables, and bypass flags.
+(def- scan-diff-loop ((lines (list str)) (cur str) (in-hunk bool) (blocked (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let ((ln (car lines)))
+      (cond
+        ((s/starts-with ln "diff --git ")
+         (scan-diff-loop (cdr lines) "" nil blocked acc))
+        ((and (not in-hunk) (s/starts-with ln "+++ "))
+         (if (s/starts-with ln "+++ /dev/null")
+           (scan-diff-loop (cdr lines) "" nil blocked acc)
+           (let* ((p (decode-plus-path (sub ln 4 (len ln))))
+                  (ip (ip-hit-reason p p blocked))
+                  (a1 (if (fx> (len ip) 0) (cons (cat "private text in path (" ip "): " p) acc) acc))
+                  (a2 (if (has-non-ascii? p) (cons (cat "non-ASCII path: " p) a1) a1)))
+             (scan-diff-loop (cdr lines) p nil blocked a2))))
+        ((s/starts-with ln "@@ ")
+         (scan-diff-loop (cdr lines) cur t blocked acc))
+        ((and in-hunk (s/starts-with ln "+"))
+         (let* ((body (sub ln 1 (len ln)))
+                (subs (split-lines-any-eol body))
+                (a4 (scan-added-sublines cur (if (null subs) (list body) subs) blocked acc)))
+           (scan-diff-loop (cdr lines) cur t blocked a4)))
+        (t (scan-diff-loop (cdr lines) cur in-hunk blocked acc))))))
+
+;; Public entry point for unified diff scanning.
+(def scan-unified-diff ((diff str) (blocked (list str))) -> (list str)
+  (scan-diff-loop (s/split-lines diff) "" nil blocked nil))
+
+;; ===========================================================================
+;; Git execution, trusted tool resolution, and env blocked words
+;; ===========================================================================
+
+;; Run git with replacement objects, grafts, attributes, and signature output disabled for deterministic parsing.
+(def- git-cmd ((args (list str))) -> (vec any) !exec
+  (sh/exec-cmd (append (list "env" "GIT_NO_REPLACE_OBJECTS=1" "GIT_GRAFT_FILE=/dev/null"
+                             "git" "-c" "advice.graftFileDeprecated=false"
+                             "-c" "core.attributesFile=/dev/null"
+                             "-c" "log.showSignature=false"
+                             "-c" "core.quotePath=false" "-c" "diff.external="
+                             "-c" "color.ui=never" "-c" "color.diff=never"
+                             "-c" "diff.noprefix=false" "-c" "core.hooksPath=/dev/null")
+                       args)
+               nil))
+
+;; Run git and return stdout on exit 0, or nil on failure.
+(def- git-out ((args (list str))) -> (? str) !exec
+  (let ((r (git-cmd args)))
+    (if (fx= (at r 0) 0) (at r 1) nil)))
+
+;; Resolve a Git revision to its 40-hex commit SHA, or "" on failure.
+(def- resolve-commit-sha ((rev str)) -> str !exec
+  (if (fx= (len rev) 0)
+    ""
+    (let ((o (git-out (list "rev-parse" "--verify" "--end-of-options" (cat rev "^{commit}")))))
+      (if (null o) "" (s/trim o)))))
+
+;; True when Git confirms cwd is the repository root (so root-relative checks never miss paths).
+(def- at-repo-root? () -> bool !exec
+  (let ((o (git-out (list "rev-parse" "--show-prefix"))))
+    (and (not (null o)) (fx= (len (s/trim o)) 0))))
+
+;; Resolve the running script's .aln source path from ALIEN_SCRIPT_PATH, falling back to argv[0] only if it ends with .aln.
+(def- resolve-self-script-path () -> str (!io !exec)
+  (let ((sp (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))
+        (a0 (car (sys-argv))))
+    (cond
+      ((and (fx> (len sp) 0) (s/ends-with sp ".aln")) sp)
+      ((s/ends-with a0 ".aln") a0)
+      (t ""))))
+
+;; Validate --trusted-ref: fail closed on bad ref, missing trusted blob, unreadable script path, or byte mismatch.
+(def- validate-trusted-ref ((trusted-ref str)) -> str (!io !fs-ro !exec !try)
+  (if (fx= (len trusted-ref) 0)
+    ""
+    (let ((tr-sha (resolve-commit-sha trusted-ref)))
+      (if (fx= (len tr-sha) 0)
+        (cat "cannot resolve --trusted-ref: " trusted-ref)
+        (let ((tr-blob (git-out (list "show" (cat tr-sha ":tools/scripts/check_pre_push.aln")))))
+          (if (null tr-blob)
+            (cat "trusted gate script missing from --trusted-ref "
+                 (sub tr-sha 0 (if (fx> (len tr-sha) 12) 12 (len tr-sha)))
+                 ":tools/scripts/check_pre_push.aln")
+            (let ((self-path (resolve-self-script-path)))
+              (if (or (fx= (len self-path) 0) (not (sh/file-p self-path)))
+                "cannot resolve readable .aln source path for --trusted-ref self-verification"
+                (let ((self-body (sh/read-file-or self-path nil)))
+                  (cond
+                    ((null self-body)
+                     (cat "cannot read running script for --trusted-ref self-verification: " self-path))
+                    ((equal self-body tr-blob) "")
+                    (t (cat "running check_pre_push.aln does not match --trusted-ref "
+                            (sub tr-sha 0 (if (fx> (len tr-sha) 12) 12 (len tr-sha)))))))))))))))
+
+;; Parse comma- or newline-separated extra blocked words from an env var.
+(def- parse-env-words ((raw str)) -> (list str)
+  (if (fx= (len raw) 0)
+    nil
+    (parse-env-words-loop (s/split-char (s/replace-all raw "\n" ",") 44) nil)))
+
+;; Trim and lowercase non-empty blocked word entries.
+(def- parse-env-words-loop ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (let ((t0 (lower-str (s/trim (car xs)))))
+      (parse-env-words-loop (cdr xs) (if (fx> (len t0) 0) (cons t0 acc) acc)))))
+
+;; Load optional extra blocked words from MOBILEOS_BLOCKED_WORDS and ALIEN_EXTRA_IP_TOKENS.
+(def- env-blocked () -> (list str) !exec
+  (append (parse-env-words (sh/getenv-or "MOBILEOS_BLOCKED_WORDS" ""))
+          (parse-env-words (sh/getenv-or "ALIEN_EXTRA_IP_TOKENS" ""))))
+
+;; Resolve an existing filesystem path to a canonical absolute path before changing into temp directories.
+(def- canon-existing-path ((p str)) -> str !exec
+  (if (fx= (len p) 0)
+    ""
+    (let ((r (sh/realpath-existing p)))
+      (if (null r) "" r))))
+
+;; Resolve the trusted alien-fmt binary as a canonical absolute path from hook env, ALIEN_HOME, or explicit PATH.
+(def- resolve-fmt-bin () -> str (!fs-ro !exec)
+  (let ((tf (sh/getenv-or "ALIEN_TRUSTED_FMT" ""))
+        (td (sh/getenv-or "ALIEN_TRUSTED_BIN_DIR" ""))
+        (ah (sh/getenv-or "ALIEN_HOME" "")))
+    (canon-existing-path
+      (cond
+        ((and (fx> (len tf) 0) (sh/exec-p tf)) tf)
+        ((and (fx> (len td) 0) (sh/exec-p (cat td "/alien-fmt"))) (cat td "/alien-fmt"))
+        ((and (fx> (len ah) 0) (sh/exec-p (cat ah "/build/alien-fmt"))) (cat ah "/build/alien-fmt"))
+        (t (let ((w (sh/which "alien-fmt"))) (if (null w) "" w)))))))
+
+;; Resolve the trusted alien CLI binary as a canonical absolute path from hook env, ALIEN_HOME, or explicit PATH.
+(def- resolve-cli-bin () -> str (!fs-ro !exec)
+  (let ((tc (sh/getenv-or "ALIEN_TRUSTED_CLI" ""))
+        (td (sh/getenv-or "ALIEN_TRUSTED_BIN_DIR" ""))
+        (ah (sh/getenv-or "ALIEN_HOME" "")))
+    (canon-existing-path
+      (cond
+        ((and (fx> (len tc) 0) (sh/exec-p tc)) tc)
+        ((and (fx> (len td) 0) (sh/exec-p (cat td "/alien"))) (cat td "/alien"))
+        ((and (fx> (len ah) 0) (sh/exec-p (cat ah "/build/alien"))) (cat ah "/build/alien"))
+        (t (let ((w (sh/which "alien"))) (if (null w) "" w)))))))
+
+;; Resolve alien-run as a canonical absolute path from hook env, ALIEN_HOME, or explicit PATH.
+(def- resolve-run-bin () -> str (!fs-ro !exec)
+  (let ((tr (sh/getenv-or "ALIEN_TRUSTED_RUN" ""))
+        (td (sh/getenv-or "ALIEN_TRUSTED_BIN_DIR" ""))
+        (ah (sh/getenv-or "ALIEN_HOME" "")))
+    (canon-existing-path
+      (cond
+        ((and (fx> (len tr) 0) (sh/exec-p tr)) tr)
+        ((and (fx> (len td) 0) (sh/exec-p (cat td "/alien-run"))) (cat td "/alien-run"))
+        ((and (fx> (len ah) 0) (sh/exec-p (cat ah "/build/alien-run"))) (cat ah "/build/alien-run"))
+        (t (let ((w (sh/which "alien-run"))) (if (null w) "" w)))))))
+
+;; Resolve Alien stdlib lib/ as a canonical absolute path from hook env, ALIEN_HOME, or sibling of run-bin.
+(def- resolve-lib-dir ((run-bin str)) -> str (!fs-ro !exec)
+  (let ((tdir (sh/getenv-or "ALIEN_TRUSTED_BIN_DIR" ""))
+        (ah (sh/getenv-or "ALIEN_HOME" "")))
+    (canon-existing-path
+      (cond
+        ((and (fx> (len tdir) 0) (sh/dir-p (cat tdir "/lib"))) (cat tdir "/lib"))
+        ((and (fx> (len ah) 0) (sh/dir-p (cat ah "/lib"))) (cat ah "/lib"))
+        ((fx= (len run-bin) 0) "")
+        (t (let ((sib (cat (sh/dirname run-bin) "/lib"))
+                 (up (cat (sh/dirname (sh/dirname run-bin)) "/lib")))
+             (cond
+               ((sh/dir-p sib) sib)
+               ((sh/dir-p up) up)
+               (t ""))))))))
+
+;; Build a path -> blob-oid lookup map from parsed tree entries #(mode oid path).
+(def- entries-oid-map ((entries (list any)) (m (map str str))) -> (map str str)
+  (if (null entries)
+    m
+    (let ((e (car entries)))
+      (entries-oid-map (cdr entries) (put m (at e 2) (at e 1))))))
+
+;; Check each .aln/.als blob with alien-fmt --check using flat sanitized temp files and fcache deduplication.
+;; Returns #(errs fcache).
+(def- fmt-blobs-loop ((sha str) (oid-map (map str str)) (td str) (fmt-bin str)
+                      (paths (list str)) (idx i64) (fcache (map str str))
+                      (errs (list str))) -> (vec any) (!fs !fs-ro !exec !try)
+  (if (null paths)
+    (vec errs fcache)
+    (let ((p (car paths)))
+      (if (unsafe-repo-path? p)
+        (fmt-blobs-loop sha oid-map td fmt-bin (cdr paths) (fx+ idx 1) fcache
+                        (cons (cat "refusing unsafe path for alien-fmt: " p) errs))
+        (let* ((ext (if (s/ends-with p ".als") ".als" ".aln"))
+               (oid (if (has oid-map p) (get oid-map p) ""))
+               (ckey (if (fx> (len oid) 0) (cat oid "\t" ext) "")))
+          (if (and (fx> (len ckey) 0) (has fcache ckey))
+            (let ((cached (get fcache ckey)))
+              (fmt-blobs-loop sha oid-map td fmt-bin (cdr paths) (fx+ idx 1) fcache
+                              (if (fx= (len cached) 0)
+                                errs
+                                (cons (cat "alien-fmt --check failed on " p " (run alien-fmt -i): " cached) errs))))
+            (let ((body (if (fx> (len oid) 0)
+                          (git-out (list "cat-file" "blob" oid))
+                          (git-out (list "show" (if (fx= (len sha) 0) (cat ":" p) (cat sha ":" p)))))))
+              (if (null body)
+                (fmt-blobs-loop sha oid-map td fmt-bin (cdr paths) (fx+ idx 1) fcache
+                                (cons (cat "cannot read git blob for alien-fmt: " p) errs))
+                (let* ((flat (cat "f" (str idx) ext))
+                       (dst (cat td "/" flat))
+                       (wok (sh/write-atomic dst body nil)))
+                  (if (not wok)
+                    (fmt-blobs-loop sha oid-map td fmt-bin (cdr paths) (fx+ idx 1) fcache
+                                    (cons (cat "cannot stage blob for alien-fmt: " p) errs))
+                    (let* ((fr (sh/exec-in-dir td nil (list fmt-bin "--check" "--" flat) ""))
+                           (rc (at fr 0))
+                           (raw-msg (s/trim (cat (at fr 1) " " (at fr 2))))
+                           (detail (cond
+                                     ((fx= rc 0) "")
+                                     ((fx> (len raw-msg) 0) raw-msg)
+                                     (t (cat "exit code " (str rc) " (no output)"))))
+                           (fcache1 (if (and (fx= rc 0) (fx> (len ckey) 0)) (put fcache ckey "") fcache))
+                           (errs1 (if (fx= rc 0)
+                                    errs
+                                    (cons (cat "alien-fmt --check failed on " p " (run alien-fmt -i): " detail) errs))))
+                      (fmt-blobs-loop sha oid-map td fmt-bin (cdr paths) (fx+ idx 1) fcache1 errs1))))))))))))
+
+;; Run trusted `alien-fmt --check --` on staged or committed .aln/.als blobs in an isolated temp dir.
+;; Returns #(errs fcache).
+(def- run-fmt-check ((sha str) (oid-map (map str str)) (paths (list str))
+                     (fcache (map str str)) (errs (list str))) -> (vec any) (!fs !fs-ro !exec !try)
+  (let ((aln-paths (filter-fmt-paths paths nil)))
+    (cond
+      ((null aln-paths) (vec errs fcache))
+      ((any-unsafe-path? aln-paths)
+       (vec (cons "skipping alien-fmt due to unsafe repo path" errs) fcache))
+      (t
+       (let ((fmt-bin (resolve-fmt-bin)))
+         (if (fx= (len fmt-bin) 0)
+           (vec (cons "cannot locate trusted alien-fmt binary (set ALIEN_HOME or re-run make install-hooks)" errs) fcache)
+           (let* ((td (sh/mktemp-dir "mobileos-fmt-"))
+                  (res (fmt-blobs-loop sha oid-map td fmt-bin aln-paths 0 fcache errs))
+                  (_rm (sh/rm-rf td)))
+             res)))))))
+
+;; Filter paths to .aln and .als files eligible for alien-fmt and compile checks.
+(def- filter-fmt-paths ((paths (list str)) (acc (list str))) -> (list str)
+  (if (null paths)
+    (reverse acc)
+    (let ((p (car paths)))
+      (filter-fmt-paths (cdr paths) (if (ends-any? p '(".aln" ".als")) (cons p acc) acc)))))
+
+;; Extract all .aln and .als paths from parsed tree entries #(mode oid path).
+(def- snapshot-aln-paths ((entries (list any)) (acc (list str))) -> (list str)
+  (if (null entries)
+    (reverse acc)
+    (let ((p (at (car entries) 2)))
+      (snapshot-aln-paths (cdr entries) (if (ends-any? p '(".aln" ".als")) (cons p acc) acc)))))
+
+;; ===========================================================================
+;; Tree inspection (works for both committed trees and staged index)
+;; ===========================================================================
+
+;; Parse NUL-delimited `git ls-tree -r -z` (staged=nil) or `git ls-files --stage -z` (staged=t)
+;; entries into #(mode oid path) records.
+(def- parse-tree-rows ((rows (list str)) (staged bool) (acc (list any)) (bad bool)) -> (vec any)
+  (if (null rows)
+    (vec (not bad) (reverse acc))
+    (let* ((row (car rows)) (tab (s/index-of row "\t")))
+      (if (fx< tab 6)
+        (parse-tree-rows (cdr rows) staged acc t)
+        (let* ((hdr (sub row 0 tab))
+               (path (sub row (fx+ tab 1) (len row)))
+               (parts (non-empty (s/split-char hdr 32) nil)))
+          (if (not (fx= (len parts) 3))
+            (parse-tree-rows (cdr rows) staged acc t)
+            (let ((mode (at parts 0))
+                  (oid (if staged (at parts 1) (at parts 2))))
+              (if (fx< (len oid) 40)
+                (parse-tree-rows (cdr rows) staged acc t)
+                (parse-tree-rows (cdr rows) staged (cons (vec mode oid path) acc) bad)))))))))
+
+;; Scan all lines of a blob for IP/secret leaks, Unicode dashes, and non-ASCII bytes (deduplicated per category).
+(def- scan-blob-text-lines ((path str) (lines (list str)) (blocked (list str))
+                            (saw-ip bool) (saw-dash bool) (saw-na bool) (acc (list str))) -> (list str)
+  (if (or (null lines) (and saw-ip saw-dash saw-na))
+    acc
+    (let* ((ln (car lines))
+           (ip (if saw-ip "" (ip-hit-reason path ln blocked)))
+           (hit-ip (fx> (len ip) 0))
+           (a1 (if hit-ip (cons (cat "STRICT_IP_HITS (" ip ") in " path) acc) acc))
+           (hit-dash (and (not saw-dash) (has-unicode-dash? ln)))
+           (hit-na (and (not saw-na) (not hit-dash) (has-non-ascii? ln)))
+           (a2 (cond
+                 (hit-dash (cons (cat "Unicode em/en dash in " path) a1))
+                 (hit-na (cons (cat "NON_ASCII byte in " path) a1))
+                 (t a1))))
+      (scan-blob-text-lines path (cdr lines) blocked
+                            (or saw-ip hit-ip) (or saw-dash hit-dash) (or saw-na hit-na) a2))))
+
+;; Validate one blob's content by OID and return #(glines gbytes unprefixed-errs).
+;; When full-text is true (used by --pr merged-tree checks), also scans every line for IP/secret/non-ASCII hits.
+(def- inspect-blob-oid ((oid str) (cls str) (path str) (blocked (list str)) (full-text bool)) -> (vec any) !exec
+  (let ((body (git-out (list "cat-file" "blob" oid))))
+    (if (null body)
+      (vec 0 0 (list (cat "cannot read blob: " path)))
+      (let* ((loc (count-lines body 0 (len body) 0))
+             (blines (split-lines-any-eol body))
+             (a0 (if (fx> loc (MAX-FILE-LOC))
+                   (list (cat "file exceeds " (str (MAX-FILE-LOC)) " LOC (" (str loc) "): " path))
+                   nil))
+             (a1 (if (has-nul-byte? body)
+                   (cons (cat "binary NUL byte in tracked file: " path) a0) a0))
+             (a2 (cond
+                   ((and (s/ends-with (lower-str path) ".md") (md-blob-has-table? blines))
+                    (cons (cat "disallowed Markdown/HTML table in " path) a1))
+                   ((blob-has-html-table? blines)
+                    (cons (cat "disallowed HTML table in " path) a1))
+                   (t a1)))
+             (a3 (if (and (bypass-guarded-path? path) (blob-has-hook-bypass? path blines))
+                   (cons (cat "forbidden hook bypass flag in " path) a2) a2))
+             (a4 (if full-text
+                   (scan-blob-text-lines path blines blocked nil nil nil a3)
+                   a3)))
+        (cond
+          ((equal cls "alien")
+           (let ((a5 (if (alien-sexp-ok? body) a4 (cons (cat "invalid Alien syntax: " path) a4))))
+             (vec 0 0 (reverse a5))))
+          ((equal cls "glue")
+           (let* ((st (glue-stats body 0 (len body) 0 0 0)) (gl (at st 0)) (ml (at st 1))
+                  (a5 (if (fx> ml (MAX-GLUE-LINE-LEN))
+                        (cons (cat "glue line too long (" (str ml) " B): " path) a4) a4)))
+             (vec gl (len body) (reverse a5))))
+          (t (vec 0 0 (reverse a4))))))))
+
+;; Inspect every entry in a tree (using bcache to deduplicate unchanged blob scans across commits).
+;; Returns #(errs-rev bcache).
+(def- check-tree-entries ((entries (list any)) (blocked (list str)) (ctx str)
+                          (glines i64) (gbytes i64) (paths (list str))
+                          (bcache (map str any)) (acc (list str))) -> (vec any) !exec
+  (if (null entries)
+    (let* ((a1 (if (or (fx> glines (MAX-GLUE-LINES)) (fx> gbytes (MAX-GLUE-BYTES)))
+                 (cons (cat ctx ": non-Alien code is " (str glines) " lines and " (str gbytes) " bytes") acc)
+                 acc))
+           (derrs (check-dir-density-paths paths ctx)))
+      (vec (rev-prepend derrs a1) bcache))
+    (let* ((e (car entries)) (mode (at e 0)) (oid (at e 1)) (path (at e 2))
+           (paths1 (cons path paths)))
+      (if (unsafe-repo-path? path)
+        (check-tree-entries (cdr entries) blocked ctx glines gbytes paths1 bcache
+                            (cons (cat ctx ": unsafe path traversal or .git component: " path) acc))
+        (let* ((cls (classify mode path))
+               (ip (ip-hit-reason path path blocked))
+               (a0 (if (fx> (len ip) 0) (cons (cat ctx ": private text in path (" ip "): " path) acc) acc))
+               (a1 (if (has-non-ascii? path) (cons (cat ctx ": NON_ASCII path: " path) a0) a0)))
+          (if (equal cls "bad")
+            (check-tree-entries (cdr entries) blocked ctx glines gbytes paths1 bcache
+                                (cons (cat ctx ": file not allowed: " path) a1))
+            (let* ((ckey (cat oid "\t" path))
+                   (cached (if (has bcache ckey) (get bcache ckey) nil))
+                   (bres (if (null cached) (inspect-blob-oid oid cls path blocked nil) cached))
+                   (bcache1 (if (null cached) (put bcache ckey bres) bcache))
+                   (a2 (prefix-errs ctx (at bres 2) a1)))
+              (check-tree-entries (cdr entries) blocked ctx
+                                  (fx+ glines (at bres 0)) (fx+ gbytes (at bres 1))
+                                  paths1 bcache1 a2))))))))
+
+;; Check numstat lines for any binary diff (`-\t-\t<path>`).
+(def- check-numstat-binary ((lines (list str)) (ctx str) (acc (list str))) -> (list str)
+  (if (null lines)
+    acc
+    (let ((ln (car lines)))
+      (check-numstat-binary (cdr lines) ctx
+        (if (s/starts-with ln "-\t-\t")
+          (cons (cat ctx ": binary diff not allowed: " (sub ln 4 (len ln))) acc)
+          acc)))))
+
+;; Parse NUL-delimited `git diff --name-status -z` into list of live (non-deleted) changed paths.
+(def- parse-live-paths ((recs (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((or (null recs) (null (cdr recs))) (reverse acc))
+    ((fx= (len (car recs)) 0) (parse-live-paths (cdr recs) acc))
+    (t
+     (let ((st (car recs)) (p (cadr recs)) (rest (cddr recs)))
+       (parse-live-paths rest (if (s/starts-with st "D") acc (cons p acc)))))))
+
+;; Parse NUL-delimited `git diff --name-status -z` into all touched paths (including deletions).
+(def- parse-all-paths ((recs (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((or (null recs) (null (cdr recs))) (reverse acc))
+    ((fx= (len (car recs)) 0) (parse-all-paths (cdr recs) acc))
+    (t (parse-all-paths (cddr recs) (cons (cadr recs) acc)))))
+
+;; ===========================================================================
+;; Fail-closed Alien compile check (direct blob materialization, zero checkout-index)
+;; ===========================================================================
+
+;; Materialize all .aln/.als blobs from validated #(mode oid path) entries directly via `git cat-file blob`
+;; so repository .gitattributes or checkout filters can never alter compiled bytes relative to inspected blobs.
+(def- materialize-aln-entries ((snap str) (entries (list any))) -> str (!fs !fs-ro !exec !try)
+  (if (null entries)
+    ""
+    (let* ((e (car entries))
+           (mode (at e 0))
+           (oid (at e 1))
+           (path (at e 2)))
+      (cond
+        ((not (ends-any? path '(".aln" ".als")))
+         (materialize-aln-entries snap (cdr entries)))
+        ((unsafe-repo-path? path)
+         (cat "refusing unsafe path during snapshot materialization: " path))
+        ((not (in-list? mode '("100644" "100755")))
+         (cat "refusing non-regular file during snapshot materialization: " path))
+        (t
+         (let ((body (git-out (list "cat-file" "blob" oid))))
+           (if (null body)
+             (cat "cannot read blob " oid " for compile snapshot: " path)
+             (let* ((d (dir-of path))
+                    (dok (if (equal d ".") t (sh/mkdir-p (cat snap "/" d))))
+                    (wok (and dok (sh/write-atomic (cat snap "/" path) body nil))))
+               (if (not wok)
+                 (cat "cannot materialize blob for compile snapshot: " path)
+                 (materialize-aln-entries snap (cdr entries)))))))))))
+
+;; Type-check each .aln or .als file inside extracted tree snapshot td.
+(def- typecheck-paths-loop ((td str) (cli str) (lib-dir str) (obj str) (paths (list str)) (errs (list str))) -> (list str) !exec
+  (if (null paths)
+    errs
+    (let* ((p (car paths))
+           (r (if (s/ends-with p ".als")
+                (sh/exec-in-dir td nil (list cli "--target" "aarch64-none" "--alien-s" "--file" p "--out-obj" obj) "")
+                (sh/exec-in-dir td nil (list cli "--lib-dir" lib-dir "--lib-dir" "." "--check-only" "--file" p) ""))))
+      (typecheck-paths-loop td cli lib-dir obj (cdr paths)
+                            (if (fx= (at r 0) 0)
+                              errs
+                              (cons (cat "Alien compile check failed on " p ": "
+                                         (s/trim (cat (at r 1) " " (at r 2)))) errs))))))
+
+;; Compile-check .aln/.als files materialized directly from validated blob OIDs in an isolated temp dir.
+;; Fails closed if alien CLI or lib/ cannot be resolved; refuses staging on unsafe paths.
+(def- run-type-check ((entries (list any)) (paths (list str)) (errs (list str))) -> (list str) (!fs !fs-ro !exec !try)
+  (let ((aln-paths (filter-fmt-paths paths nil)))
+    (cond
+      ((null aln-paths) errs)
+      ((any-unsafe-path? aln-paths)
+       (cons "skipping compile check due to unsafe repo path" errs))
+      (t
+       (let* ((cli (resolve-cli-bin))
+              (lib-dir (resolve-lib-dir (resolve-run-bin))))
+         (if (or (fx= (len cli) 0) (fx= (len lib-dir) 0))
+           (cons "cannot locate trusted alien CLI or stdlib lib/ for compile check (set ALIEN_HOME or re-run make install-hooks)" errs)
+           (let* ((td (sh/mktemp-dir "mobileos-chk-"))
+                  (snap (cat td "/tree"))
+                  (obj (cat td "/out.o"))
+                  (mkok (sh/mkdir-p snap))
+                  (merr (if mkok (materialize-aln-entries snap entries) "cannot create compile snapshot directory"))
+                  (e1 (if (fx> (len merr) 0)
+                        (cons merr errs)
+                        (typecheck-paths-loop snap cli lib-dir obj aln-paths errs)))
+                  (_rm (sh/rm-rf td)))
+             e1)))))))
+
+;; ===========================================================================
+;; Staged gate (`--staged`, invoked by `.githooks/pre-commit`)
+;; ===========================================================================
+
+;; Check staged effective Author (canonical maintainer or clean external OSS contributor)
+;; and Committer (canonical maintainer) identities via `git var`.
+(def- check-staged-identity ((blocked (list str)) (bdoms (list str)) (errs (list str))) -> (list str) !exec
+  (let* ((ra (git-cmd (list "var" "GIT_AUTHOR_IDENT")))
+         (rc (git-cmd (list "var" "GIT_COMMITTER_IDENT")))
+         (aerr (if (not (fx= (at ra 0) 0))
+                 "staged commit: cannot read Git Author identity"
+                 (staged-author-err (at ra 1) blocked bdoms)))
+         (cerr (if (not (fx= (at rc 0) 0))
+                 "staged commit: cannot read Git Committer identity"
+                 (staged-committer-err (at rc 1))))
+         (e1 (if (fx> (len aerr) 0) (cons aerr errs) errs)))
+    (if (fx> (len cerr) 0) (cons cerr e1) e1)))
+
+;; Check for unresolved merge conflict entries (stage != 0) in `git ls-files --stage -z` rows.
+(def- has-unmerged-stage? ((rows (list str))) -> bool
+  (if (null rows)
+    nil
+    (let* ((row (car rows)) (tab (s/index-of row "\t")))
+      (if (and (fx>= tab 1) (not (fx= (byte row (fx- tab 1)) 48)))
+        t
+        (has-unmerged-stage? (cdr rows))))))
+
+;; Print failure lines and return 1.
+(def- print-errs ((errs (list str))) -> i64 !io
+  (if (null errs)
+    1
+    (progn (print (cat "[FAIL] " (car errs))) (print-errs (cdr errs)))))
+
+;; Run the staged index pre-commit gate.
+(def- run-staged-gate ((trusted-ref str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((tr-err (validate-trusted-ref trusted-ref)))
+    (if (fx> (len tr-err) 0)
+      (print-errs (list tr-err))
+      (let* ((blocked (env-blocked))
+             (bdoms (env-blocked-email-domains))
+             (branch (git-out (list "rev-parse" "--abbrev-ref" "HEAD")))
+             (stage-raw (git-out (list "ls-files" "--stage" "-z")))
+             (has-head (not (null (git-out (list "rev-parse" "--verify" "HEAD^{commit}")))))
+             (diff-base (if has-head (list "HEAD") (list)))
+             (ns-raw (git-out (append (list "diff" "--cached" "--no-color" "--src-prefix=a/" "--dst-prefix=b/"
+                                            "--no-ext-diff" "--no-renames" "--ignore-submodules=none"
+                                            "--name-status" "-z")
+                                      diff-base)))
+             (num-raw (git-out (append (list "diff" "--cached" "--no-color" "--src-prefix=a/" "--dst-prefix=b/"
+                                             "--no-ext-diff" "--no-renames" "--ignore-submodules=none"
+                                             "--numstat")
+                                       diff-base)))
+             (diff-raw (git-out (append (list "diff" "--cached" "--no-color" "--src-prefix=a/" "--dst-prefix=b/"
+                                              "--no-ext-diff" "--no-textconv" "--no-renames"
+                                              "--ignore-submodules=none" "--text" "-U0")
+                                        diff-base))))
+        (if (or (null stage-raw) (null ns-raw) (null num-raw) (null diff-raw))
+          (print-errs (list "cannot read staged Git index or diff (corrupted index or git failure)"))
+          (let* ((srows (split-nul stage-raw))
+                 (parsed (parse-tree-rows srows t nil nil))
+                 (entries (at parsed 1))
+                 (oid-map (if (at parsed 0) (entries-oid-map entries (make-map)) (make-map)))
+                 (ns-toks (split-byte-loop ns-raw 0 0 (len ns-raw) nil))
+                 (live-paths (parse-live-paths ns-toks nil))
+                 (all-paths (parse-all-paths ns-toks nil))
+                 (unmerged (has-unmerged-stage? srows))
+                 (e0 (if unmerged (list "staged index has unresolved merge conflicts") nil))
+                 (e1 (if (not (at parsed 0)) (cons "unreadable staged index entry" e0) e0))
+                 (e2 (if (and (not (null branch)) (not (equal (s/trim branch) "HEAD")))
+                       (let ((bp (plain-text-problem (s/trim branch) blocked)))
+                         (if (fx> (len bp) 0) (cons (cat "branch name violation (" bp ")") e1) e1))
+                       e1))
+                 (e3 (check-staged-identity blocked bdoms e2))
+                 (e4 (check-numstat-binary (s/split-lines num-raw) "staged" e3))
+                 (e5 (rev-prepend (scan-unified-diff diff-raw blocked) e4))
+                 (tr-res (if (at parsed 0)
+                           (check-tree-entries entries blocked "staged" 0 0 nil (make-map) nil)
+                           (vec nil (make-map))))
+                 (tree-errs (at tr-res 0))
+                 (tree-ok (and (not unmerged) (at parsed 0) (null tree-errs)
+                               (not (any-unsafe-path? live-paths))))
+                 (e6 (rev-prepend (reverse tree-errs) e5))
+                 (fr (if tree-ok (run-fmt-check "" oid-map live-paths (make-map) e6) (vec e6 (make-map))))
+                 (e7 (at fr 0))
+                 (e8 (if (and tree-ok (pairp (filter-fmt-paths all-paths nil)))
+                       (run-type-check entries (snapshot-aln-paths entries nil) e7)
+                       e7))
+                 (errs (reverse e8)))
+            (if (null errs)
+              (progn
+                (print (cat "[PASS] check_pre_push --staged: " (str (len live-paths))
+                            " staged file(s), 0 violations"))
+                0)
+              (print-errs errs))))))))
+
+;; ===========================================================================
+;; Commit range, pre-push, and PR gate
+;; ===========================================================================
+
+;; Return #(ok parents) for commit sha (empty list for root commit; ok=nil on git error).
+(def- all-parents ((sha str)) -> (vec any) !exec
+  (let ((line (git-out (list "rev-list" "--parents" "-n" "1" sha))))
+    (if (null line)
+      (vec nil nil)
+      (let ((parts (non-empty (s/split-char (s/trim line) 32) nil)))
+        (if (null parts) (vec nil nil) (vec t (cdr parts)))))))
+
+;; Compute Git's native empty-tree OID read-only (zero writes into .git/objects/).
+(def- empty-tree-oid () -> str !exec
+  (let ((r (git-cmd (list "hash-object" "-t" "tree" "--stdin"))))
+    (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+
+;; Prefix each error message in xs with "<tag>: " and prepend onto acc.
+(def- prefix-errs ((tag str) (xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    acc
+    (prefix-errs tag (cdr xs) (cons (cat tag ": " (car xs)) acc))))
+
+;; Record all critical paths in xs into covered map.
+(def- mark-3llm-covered ((xs (list str)) (covered (map str bool))) -> (map str bool)
+  (if (null xs)
+    covered
+    (let ((p (car xs)))
+      (mark-3llm-covered (cdr xs) (if (three-llm-path? p) (put covered p t) covered)))))
+
+;; Return the first critical path in xs that is NOT covered by a 3-LLM-reviewed commit, or "".
+(def- first-uncovered-3llm ((xs (list str)) (covered (map str bool))) -> str
+  (if (null xs)
+    ""
+    (let ((p (car xs)))
+      (if (and (three-llm-path? p) (not (has covered p)))
+        p
+        (first-uncovered-3llm (cdr xs) covered)))))
+
+;; Diff sha against every comparison commit in cmps (all parents for merge commits, or empty-tree for root).
+;; Returns #(ok live-paths all-paths errs-rev).
+(def- diff-against-cmps ((sha str) (short str) (cmps (list str)) (blocked (list str))
+                         (seen-live (map str bool)) (live-acc (list str))
+                         (seen-all (map str bool)) (all-acc (list str))
+                         (errs (list str))) -> (vec any) !exec
+  (if (null cmps)
+    (vec t (reverse live-acc) (reverse all-acc) errs)
+    (let* ((cmp (car cmps))
+           (ns-raw (git-out (list "diff" "--no-color" "--src-prefix=a/" "--dst-prefix=b/"
+                                  "--no-ext-diff" "--no-renames" "--ignore-submodules=none"
+                                  "--name-status" "-z" cmp sha)))
+           (num-raw (git-out (list "diff" "--no-color" "--src-prefix=a/" "--dst-prefix=b/"
+                                   "--no-ext-diff" "--no-renames" "--ignore-submodules=none"
+                                   "--numstat" cmp sha)))
+           (diff-raw (git-out (list "diff" "--no-color" "--src-prefix=a/" "--dst-prefix=b/"
+                                    "--no-ext-diff" "--no-textconv" "--no-renames"
+                                    "--ignore-submodules=none" "--text" "-U0" cmp sha))))
+      (if (or (null ns-raw) (null num-raw) (null diff-raw))
+        (vec nil nil nil (cons (cat short ": cannot read commit diff") errs))
+        (let* ((ns-toks (split-byte-loop ns-raw 0 0 (len ns-raw) nil))
+               (ul (union-strs (parse-live-paths ns-toks nil) seen-live live-acc))
+               (ua (union-strs (parse-all-paths ns-toks nil) seen-all all-acc)))
+          (->> (check-numstat-binary (s/split-lines num-raw) short errs)
+            (prefix-errs short (scan-unified-diff diff-raw blocked))
+            (diff-against-cmps sha
+              short
+              (cdr cmps)
+              blocked
+              (at ul 0)
+              (at ul 1)
+              (at ua 0)
+              (at ua 1))))))))
+
+;; Check one introduced commit: tree, identity, trailers, Reviewed-By:, every parent diff, binary,
+;; alien-fmt, and (when neither --pr nor --skip-compile) full snapshot compile check.
+;; Threads bcache, fcache, and covered-3llm map; returns #(errs-fwd bcache fcache covered-3llm).
+(def- check-one-commit ((sha str) (empty-tree str) (blocked (list str)) (bdoms (list str))
+                        (skip-review bool) (pr bool) (skip-compile bool) (fp-set (map str bool))
+                        (bcache (map str any)) (fcache (map str str))
+                        (covered (map str bool))) -> (vec any) (!fs !fs-ro !exec !try)
+  (let* ((short (sub sha 0 (if (fx> (len sha) 12) 12 (len sha))))
+         (p-res (all-parents sha))
+         (tree-raw (git-out (list "ls-tree" "-r" "-z" sha)))
+         (ident-raw (git-out (list "show" "-s" "--format=%an%x00%ae%x00%cn%x00%ce%x00X" sha)))
+         (trailers (git-out (list "show" "-s" "--format=%(trailers:unfold)" sha)))
+         (body (git-out (list "show" "-s" "--format=%B" sha)))
+         (raw-commit (git-out (list "cat-file" "commit" sha)))
+         (rev-tr (git-out (list "show" "-s" "--format=%(trailers:key=Reviewed-By,separator=%x1e)" sha))))
+    (if (or (not (at p-res 0)) (null tree-raw) (null ident-raw)
+            (null trailers) (null body) (null raw-commit) (null rev-tr))
+      (vec (list (cat short ": cannot read commit metadata or tree")) bcache fcache covered)
+      (let* ((id-fields (split-byte-loop ident-raw 0 0 (len ident-raw) nil))
+             (ident-ok (and (fx= (len id-fields) 5)
+                            (equal (s/trim (at id-fields 4)) "X")
+                            (not (has-ctrl-byte? (at id-fields 0)))
+                            (not (has-ctrl-byte? (at id-fields 1)))
+                            (not (has-ctrl-byte? (at id-fields 2)))
+                            (not (has-ctrl-byte? (at id-fields 3)))))
+             (parents (at p-res 1))
+             (cmps (if (null parents) (list empty-tree) parents))
+             (dr (diff-against-cmps sha short cmps blocked (make-map) nil (make-map) nil nil)))
+        (if (or (not ident-ok) (not (at dr 0)))
+          (vec (if (not ident-ok)
+                 (list (cat short ": malformed commit identity or control byte in identity header"))
+                 (reverse (at dr 3)))
+               bcache fcache covered)
+          (let* ((an (at id-fields 0))
+                 (ae (at id-fields 1))
+                 (cn (at id-fields 2))
+                 (ce (at id-fields 3))
+                 (is-fp (has fp-set sha))
+                 (live-paths (at dr 1))
+                 (all-paths (at dr 2))
+                 (diff-errs (at dr 3))
+                 (parsed (parse-tree-rows (split-nul tree-raw) nil nil nil))
+                 (entries (at parsed 1))
+                 (oid-map (if (at parsed 0) (entries-oid-map entries (make-map)) (make-map)))
+                 (id-err
+                   (if (or pr (not is-fp))
+                     (pr-identity-err an ae cn ce trailers body blocked bdoms)
+                     (main-first-parent-identity-err an ae cn ce trailers body blocked bdoms)))
+                 (e0 (if (fx> (len id-err) 0)
+                       (list (cat short ": " id-err))
+                       nil))
+                 (mp (plain-text-problem raw-commit blocked))
+                 (e1 (if (fx> (len mp) 0)
+                       (cons (cat short ": commit metadata or message violation (" mp ")") e0) e0))
+                 (need-3 (any-three-llm-path? all-paths))
+                 (eff-skip-rev (or skip-review (not is-fp)))
+                 (rev-err (if eff-skip-rev "" (check-review-trailer short rev-tr need-3)))
+                 (e2 (if (fx> (len rev-err) 0) (cons (cat short ": " rev-err) e1) e1))
+                 (covered1 (if (and (not eff-skip-rev) need-3 (fx= (len rev-err) 0))
+                             (mark-3llm-covered all-paths covered)
+                             covered))
+                 (e3 (rev-prepend (reverse diff-errs) e2))
+                 (tr-res (if (at parsed 0)
+                           (check-tree-entries entries blocked short 0 0 nil bcache nil)
+                           (vec (list (cat short ": unreadable tree entry")) bcache)))
+                 (tree-errs (at tr-res 0))
+                 (bcache1 (at tr-res 1))
+                 (tree-ok (and (at parsed 0) (null tree-errs) (not (any-unsafe-path? live-paths))))
+                 (e4 (rev-prepend (reverse tree-errs) e3))
+                 (fr (if tree-ok (run-fmt-check sha oid-map live-paths fcache e4) (vec e4 fcache)))
+                 (e5 (at fr 0))
+                 (fcache1 (at fr 1))
+                 (e6 (if (and tree-ok (not pr) (not skip-compile))
+                       (run-type-check entries (snapshot-aln-paths entries nil) e5)
+                       e5)))
+            (vec (reverse e6) bcache1 fcache1 covered1)))))))
+
+;; Check every commit in shas with O(N) error accumulation and deduplicated blob/fmt caches.
+;; Returns #(errs-fwd bcache fcache covered-3llm).
+(def- check-commit-list ((shas (list str)) (empty-tree str) (blocked (list str)) (bdoms (list str))
+                         (skip-review bool) (pr bool) (skip-compile bool) (fp-set (map str bool))
+                         (bcache (map str any)) (fcache (map str str))
+                         (covered (map str bool)) (acc (list str))) -> (vec any) (!fs !fs-ro !exec !try)
+  (if (null shas)
+    (vec (reverse acc) bcache fcache covered)
+    (let ((r (check-one-commit (car shas) empty-tree blocked bdoms skip-review pr skip-compile fp-set
+                               bcache fcache covered)))
+      (check-commit-list (cdr shas) empty-tree blocked bdoms skip-review pr skip-compile fp-set
+                         (at r 1) (at r 2) (at r 3) (rev-prepend (at r 0) acc)))))
+
+;; Inspect the net range diff cmp-net..head-sha to defeat merge -s ours and multi-commit bypasses,
+;; while allowing valid multi-commit pushes where every commit touching a critical path passed 3-LLM review.
+;; Returns #(errs-fwd fcache).
+(def- check-net-range ((cmp-net str) (head-sha str) (blocked (list str))
+                       (skip-review bool) (pr bool)
+                       (covered (map str bool)) (fcache (map str str))) -> (vec any) (!fs !fs-ro !exec !try)
+  (let* ((short (sub head-sha 0 (if (fx> (len head-sha) 12) 12 (len head-sha))))
+         (tag (cat "range " short))
+         (dr (diff-against-cmps head-sha tag (list cmp-net) blocked (make-map) nil (make-map) nil nil)))
+    (if (not (at dr 0))
+      (vec (reverse (at dr 3)) fcache)
+      (let* ((live-paths (at dr 1))
+             (all-paths (at dr 2))
+             (e0 (at dr 3))
+             (uncov (if skip-review "" (first-uncovered-3llm all-paths covered)))
+             (e1 (if (fx> (len uncov) 0)
+                   (cons (cat tag ": 3-LLM scope requires all three panel families in Reviewed-By: for critical path " uncov) e0)
+                   e0))
+             (tree-raw (git-out (list "ls-tree" "-r" "-z" head-sha)))
+             (parsed (if (null tree-raw) (vec nil nil) (parse-tree-rows (split-nul tree-raw) nil nil nil)))
+             (entries (at parsed 1))
+             (oid-map (if (at parsed 0) (entries-oid-map entries (make-map)) (make-map)))
+             (tree-safe (and (at parsed 0)
+                             (not (any-unsafe-path? live-paths))
+                             (not (any-unsafe-entry? entries))))
+             (fr (if tree-safe (run-fmt-check head-sha oid-map live-paths fcache e1) (vec e1 fcache))))
+        (vec (reverse (at fr 0)) (at fr 1))))))
+
+;; True when any parsed tree entry #(mode oid path) fails unsafe-repo-path?.
+(def- any-unsafe-entry? ((entries (list any))) -> bool
+  (cond
+    ((null entries) nil)
+    ((unsafe-repo-path? (at (car entries) 2)) t)
+    (t (any-unsafe-entry? (cdr entries)))))
+
+;; Build a membership map from a list of string paths.
+(def- list-to-set ((xs (list str)) (m (map str bool))) -> (map str bool)
+  (if (null xs) m (list-to-set (cdr xs) (put m (car xs) t))))
+
+;; Check aggregate glue caps, directory density, and per-file object-only rules on PR-touched blobs in merged tree mtree.
+;; Returns #(errs-rev bcache).
+(def- check-merged-pr-loop ((entries (list any)) (touched (map str bool)) (blocked (list str))
+                            (glines i64) (gbytes i64) (paths (list str))
+                            (bcache (map str any)) (acc (list str))) -> (vec any) !exec
+  (if (null entries)
+    (let* ((a1 (if (or (fx> glines (MAX-GLUE-LINES)) (fx> gbytes (MAX-GLUE-BYTES)))
+                 (cons (cat "pr-merge: non-Alien code is " (str glines) " lines and " (str gbytes)
+                            " bytes (limit " (str (MAX-GLUE-LINES)) " lines, " (str (MAX-GLUE-BYTES)) " bytes)")
+                       acc)
+                 acc))
+           (derrs (check-dir-density-paths paths "pr-merge")))
+      (vec (rev-prepend derrs a1) bcache))
+    (let* ((e (car entries)) (mode (at e 0)) (oid (at e 1)) (path (at e 2))
+           (paths1 (cons path paths))
+           (is-touched (has touched path)))
+      (if (unsafe-repo-path? path)
+        (check-merged-pr-loop (cdr entries) touched blocked glines gbytes paths1 bcache
+                              (cons (cat "pr-merge: unsafe path traversal or .git component: " path) acc))
+        (let ((cls (classify mode path)))
+          (cond
+            (is-touched
+             (let* ((ip (ip-hit-reason path path blocked))
+                    (a0 (if (fx> (len ip) 0) (cons (cat "pr-merge: private text in path (" ip "): " path) acc) acc))
+                    (a1 (if (has-non-ascii? path) (cons (cat "pr-merge: NON_ASCII path: " path) a0) a0)))
+               (if (equal cls "bad")
+                 (check-merged-pr-loop (cdr entries) touched blocked glines gbytes paths1 bcache
+                                       (cons (cat "pr-merge: file not allowed: " path) a1))
+                 (let* ((ckey (cat "pr\t" oid "\t" path))
+                        (cached (if (has bcache ckey) (get bcache ckey) nil))
+                        (bres (if (null cached) (inspect-blob-oid oid cls path blocked t) cached))
+                        (bcache1 (if (null cached) (put bcache ckey bres) bcache))
+                        (a2 (prefix-errs "pr-merge" (at bres 2) a1)))
+                   (check-merged-pr-loop (cdr entries) touched blocked
+                                         (fx+ glines (at bres 0)) (fx+ gbytes (at bres 1))
+                                         paths1 bcache1 a2)))))
+            ((equal cls "glue")
+             (let* ((ckey (cat oid "\t" path))
+                    (cached (if (has bcache ckey) (get bcache ckey) nil))
+                    (bres (if (null cached) (inspect-blob-oid oid cls path blocked nil) cached))
+                    (bcache1 (if (null cached) (put bcache ckey bres) bcache))
+                    (a1 (prefix-errs "pr-merge" (at bres 2) acc)))
+               (check-merged-pr-loop (cdr entries) touched blocked
+                                     (fx+ glines (at bres 0)) (fx+ gbytes (at bres 1))
+                                     paths1 bcache1 a1)))
+            (t (check-merged-pr-loop (cdr entries) touched blocked glines gbytes paths1 bcache acc))))))))
+
+;; Validate --pr mergeability, directory density, aggregate glue budget, and per-file object-only checks
+;; (<=3000 LOC, plain ASCII, zero tables, zero binary/IP/secret/bypass hits, alien-fmt --check) on merged tree.
+;; Returns #(errs-fwd bcache fcache).
+(def- check-pr-merge-tree ((base-sha str) (head-sha str) (blocked (list str))
+                           (bcache (map str any)) (fcache (map str str))) -> (vec any) (!fs !fs-ro !exec !try)
+  (let ((r (git-cmd (list "merge-tree" "--write-tree" "--name-only" "--no-messages" base-sha head-sha))))
+    (if (not (fx= (at r 0) 0))
+      (vec (list (cat "PR does not merge cleanly into base " (sub base-sha 0 10) ": " (s/trim (cat (at r 1) " " (at r 2)))))
+           bcache fcache)
+      (let* ((ls (s/split-lines (at r 1)))
+             (mtree (if (pairp ls) (s/trim (car ls)) "")))
+        (if (fx< (len mtree) 40)
+          (vec (list "cannot read merged tree oid for --pr check") bcache fcache)
+          (let ((rows-raw (git-out (list "ls-tree" "-r" "-z" mtree)))
+                (ns-raw (git-out (list "diff" "--no-color" "--no-ext-diff" "--no-renames"
+                                       "--ignore-submodules=none" "--name-status" "-z" base-sha mtree))))
+            (if (or (null rows-raw) (null ns-raw))
+              (vec (list "cannot list or diff merged PR tree") bcache fcache)
+              (let ((parsed (parse-tree-rows (split-nul rows-raw) nil nil nil)))
+                (if (not (at parsed 0))
+                  (vec (list "cannot parse merged PR tree entries") bcache fcache)
+                  (let* ((entries (at parsed 1))
+                         (oid-map (entries-oid-map entries (make-map)))
+                         (touched-live (parse-live-paths (split-byte-loop ns-raw 0 0 (len ns-raw) nil) nil))
+                         (touched-set (list-to-set touched-live (make-map)))
+                         (mr (check-merged-pr-loop entries touched-set blocked 0 0 nil bcache nil))
+                         (e0 (at mr 0))
+                         (bcache1 (at mr 1))
+                         (tree-safe (and (not (any-unsafe-path? touched-live))
+                                         (not (any-unsafe-entry? entries))))
+                         (fr (if tree-safe (run-fmt-check mtree oid-map touched-live fcache e0) (vec e0 fcache))))
+                    (vec (reverse (at fr 0)) bcache1 (at fr 1))))))))))))
+
+;; Validate head-rev (peeling annotated tag if needed) into #(ok commit-sha errs).
+(def- inspect-head-object ((head-rev str) (blocked (list str))) -> (vec any) !exec
+  (let ((otype (git-out (list "cat-file" "-t" head-rev))))
+    (cond
+      ((null otype) (vec nil "" (list (cat "cannot inspect --head object: " head-rev))))
+      ((equal (s/trim otype) "commit")
+       (let ((csha (resolve-commit-sha head-rev)))
+         (if (fx= (len csha) 0)
+           (vec nil "" (list (cat "cannot resolve --head commit: " head-rev)))
+           (vec t csha nil))))
+      ((equal (s/trim otype) "tag")
+       (let ((tbody (git-out (list "cat-file" "tag" head-rev)))
+             (target (resolve-commit-sha head-rev)))
+         (cond
+           ((or (null tbody) (fx= (len target) 0))
+            (vec nil "" (list "cannot inspect annotated tag or target commit")))
+           ((not (tag-header-ok? (split-lines-any-eol tbody) nil nil))
+            (vec nil "" (list "annotated tag must point directly to a commit (no nested tags) with approved tagger identity")))
+           ((fx> (len (plain-text-problem tbody blocked)) 0)
+            (vec nil "" (list (cat "annotated tag metadata violation (" (plain-text-problem tbody blocked) ")"))))
+           (t (vec t target nil)))))
+      (t (vec nil "" (list (cat "unsupported pushed object type: " (s/trim otype))))))))
+
+;; Run the commit-range / pre-push / PR gate.
+(def- run-range-gate ((base-rev str) (head-rev str) (trusted-ref str) (require-ff bool)
+                      (skip-review bool) (pr bool) (skip-compile bool)
+                      (local-ref str) (remote-ref str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((blocked (env-blocked))
+         (bdoms (env-blocked-email-domains))
+         (shallow (git-out (list "rev-parse" "--is-shallow-repository")))
+         (branch (git-out (list "rev-parse" "--abbrev-ref" "HEAD")))
+         (empty-tree (empty-tree-oid))
+         (tr-err (validate-trusted-ref trusted-ref)))
+    (cond
+      ((or (null shallow) (fx= (len empty-tree) 0))
+       (print-errs (list "cannot inspect repository history")))
+      ((equal (s/trim shallow) "true")
+       (print-errs (list "shallow repository cannot verify complete history; unshallow first")))
+      ((fx> (len tr-err) 0)
+       (print-errs (list tr-err)))
+      ((and (fx> (len local-ref) 0) (fx> (len (plain-text-problem local-ref blocked)) 0))
+       (print-errs (list (cat "pushed ref name violation (" (plain-text-problem local-ref blocked) "): " local-ref))))
+      ((and (fx> (len remote-ref) 0) (fx> (len (plain-text-problem remote-ref blocked)) 0))
+       (print-errs (list (cat "pushed ref name violation (" (plain-text-problem remote-ref blocked) "): " remote-ref))))
+      ((and (not (null branch)) (not (equal (s/trim branch) "HEAD"))
+            (fx> (len (plain-text-problem (s/trim branch) blocked)) 0))
+       (print-errs (list (cat "private or non-ASCII text in branch name (" (plain-text-problem (s/trim branch) blocked) ")"))))
+      (t
+       (let ((ho (inspect-head-object head-rev blocked)))
+         (if (not (at ho 0))
+           (print-errs (at ho 2))
+           (let* ((head-sha (at ho 1))
+                  (is-root (equal base-rev "root"))
+                  (base-sha (if is-root "" (resolve-commit-sha base-rev))))
+             (cond
+               ((and (not is-root) (fx= (len base-sha) 0))
+                (print-errs (list (cat "cannot resolve --base commit: " base-rev))))
+               ((and (not is-root) (equal base-sha head-sha))
+                (progn (print "[PASS] check_pre_push: ref already up to date (0 new commits)") 0))
+               ((and require-ff (not is-root)
+                     (null (git-out (list "merge-base" "--is-ancestor" base-sha head-sha))))
+                (print-errs (list "HEAD does not fast-forward from BASE (--require-ff); rebase first")))
+               (t
+                (let* ((mb-sha (cond
+                                 (is-root "")
+                                 (require-ff base-sha)
+                                 (t (let ((mb (git-out (list "merge-base" base-sha head-sha))))
+                                      (if (null mb) "" (s/trim mb)))))))
+                  (if (and (not is-root) (fx= (len mb-sha) 0))
+                    (print-errs (list "HEAD shares no common history with BASE"))
+                    (let* ((range-spec (if is-root head-sha (cat mb-sha ".." head-sha)))
+                           (log-raw (git-out (list "rev-list" range-spec)))
+                           (fp-raw (git-out (list "rev-list" "--first-parent" range-spec)))
+                           (shas (if (null log-raw) nil (non-empty (s/split-lines log-raw) nil)))
+                           (fp-set (if (null fp-raw) (make-map) (list-to-set (non-empty (s/split-lines fp-raw) nil) (make-map))))
+                           (eff-skip (or skip-review pr))
+                           (cmp-net (if is-root empty-tree mb-sha)))
+                      (cond
+                        ((or (null log-raw) (null fp-raw)) (print-errs (list "cannot enumerate commits in range")))
+                        ((null shas)
+                         (let* ((pr-res (if (and pr (not is-root))
+                                          (check-pr-merge-tree base-sha head-sha blocked (make-map) (make-map))
+                                          (vec nil (make-map) (make-map))))
+                                (pr-errs (at pr-res 0)))
+                           (if (null pr-errs)
+                             (progn (print "[PASS] check_pre_push: 0 new commits") 0)
+                             (print-errs pr-errs))))
+                        (t
+                         (let* ((c-res (check-commit-list shas empty-tree blocked bdoms eff-skip pr skip-compile fp-set
+                                                          (make-map) (make-map) (make-map) nil))
+                                (c-errs (at c-res 0))
+                                (bcache1 (at c-res 1))
+                                (fcache1 (at c-res 2))
+                                (covered1 (at c-res 3))
+                                (n-res (check-net-range cmp-net head-sha blocked eff-skip pr covered1 fcache1))
+                                (net-errs (at n-res 0))
+                                (fcache2 (at n-res 1))
+                                (pr-res (if (and pr (not is-root))
+                                          (check-pr-merge-tree base-sha head-sha blocked bcache1 fcache2)
+                                          (vec nil bcache1 fcache2)))
+                                (pr-errs (at pr-res 0))
+                                (errs (reverse (rev-prepend pr-errs (rev-prepend net-errs (rev-prepend c-errs nil))))))
+                           (if (null errs)
+                             (progn
+                               (print (cat "[PASS] check_pre_push: " (str (len shas))
+                                           " commit(s), 0 violations"))
+                               0)
+                             (print-errs errs)))))))))))))))))
+
+;; ===========================================================================
+;; CLI parser (fail-closed on duplicate selectors or conflicting modes/flags)
+;; ===========================================================================
+
+;; Reject duplicate security-sensitive CLI selectors before parsing.
+(def- dup-selector-err ((args (list str)) (seen (map str bool))) -> str
+  (if (null args)
+    ""
+    (let ((a (car args)))
+      (if (in-list? a '("--base" "--head" "--trusted-ref" "--local-ref" "--remote-ref"))
+        (if (has seen a)
+          (cat "duplicate selector " a " is forbidden")
+          (dup-selector-err (if (pairp (cdr args)) (cddr args) nil) (put seen a t)))
+        (dup-selector-err (cdr args) seen)))))
+
+;; Inner recursive CLI parser returning #(ok base head trusted staged req-ff skip-rev pr self-test lref rref skip-comp err).
+(def- parse-cli-loop ((args (list str)) (base str) (head str) (tr str) (staged bool)
+                      (req-ff bool) (skip-rev bool) (pr bool) (st bool) (lref str) (rref str)
+                      (skip-comp bool) (has-range bool) (has-tr bool)) -> (vec any)
+  (if (null args)
+    (let ((cf (cond
+                ((and st (or staged pr skip-comp has-range has-tr))
+                 "conflicting flags: --self-test cannot be combined with other mode or range flags")
+                ((and staged (or pr skip-comp has-range))
+                 "conflicting flags: --staged cannot be combined with --pr, --skip-compile, or range flags")
+                ((and pr (or staged req-ff))
+                 "conflicting flags: --pr cannot be combined with --staged or --require-ff")
+                (t ""))))
+      (vec (equal cf "") base head tr staged req-ff skip-rev pr st lref rref skip-comp cf))
+    (let ((a (car args)) (more (pairp (cdr args))))
+      (cond
+        ((and (equal a "--base") more)
+         (parse-cli-loop (cddr args) (cadr args) head tr staged req-ff skip-rev pr st lref rref skip-comp t has-tr))
+        ((and (equal a "--head") more)
+         (parse-cli-loop (cddr args) base (cadr args) tr staged req-ff skip-rev pr st lref rref skip-comp t has-tr))
+        ((and (equal a "--trusted-ref") more)
+         (parse-cli-loop (cddr args) base head (cadr args) staged req-ff skip-rev pr st lref rref skip-comp has-range t))
+        ((and (equal a "--local-ref") more)
+         (parse-cli-loop (cddr args) base head tr staged req-ff skip-rev pr st (cadr args) rref skip-comp t has-tr))
+        ((and (equal a "--remote-ref") more)
+         (parse-cli-loop (cddr args) base head tr staged req-ff skip-rev pr st lref (cadr args) skip-comp t has-tr))
+        ((equal a "--staged")
+         (parse-cli-loop (cdr args) base head tr t req-ff skip-rev pr st lref rref skip-comp has-range has-tr))
+        ((equal a "--require-ff")
+         (parse-cli-loop (cdr args) base head tr staged t skip-rev pr st lref rref skip-comp t has-tr))
+        ((equal a "--skip-review-trailer")
+         (parse-cli-loop (cdr args) base head tr staged req-ff t pr st lref rref skip-comp t has-tr))
+        ((equal a "--skip-compile")
+         (parse-cli-loop (cdr args) base head tr staged req-ff skip-rev pr st lref rref t t has-tr))
+        ((equal a "--pr")
+         (parse-cli-loop (cdr args) base head tr staged req-ff skip-rev t st lref rref skip-comp has-range has-tr))
+        ((equal a "--self-test")
+         (parse-cli-loop (cdr args) base head tr staged req-ff skip-rev pr t lref rref skip-comp has-range has-tr))
+        (t (vec nil base head tr staged req-ff skip-rev pr st lref rref skip-comp (cat "unknown or incomplete argument: " a)))))))
+
+;; Parse CLI flags with duplicate-selector and mixed-mode conflict checks.
+(def parse-cli ((args (list str))) -> (vec any)
+  (let ((de (dup-selector-err args (make-map))))
+    (if (fx> (len de) 0)
+      (vec nil "origin/main" "HEAD" "" nil nil nil nil nil "" "" nil de)
+      (parse-cli-loop args "origin/main" "HEAD" "" nil nil nil nil nil "" "" nil nil nil))))
+
+;; ===========================================================================
+;; Self-test suite (`--self-test`): unit checks + live temp-Git end-to-end checks
+;; ===========================================================================
+
+;; Record one self-test assertion and return updated failure count.
+(def- st-chk ((ok bool) (msg str) (fails i64)) -> i64 !io
+  (if ok
+    (progn (print (cat "  [PASS] " msg)) fails)
+    (progn (print (cat "  [FAIL] " msg)) (fx+ fails 1))))
+
+;; Build n repeated lines with separator sep for boundary self-tests.
+(def- repeat-lines ((line str) (sep str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (repeat-lines line sep (fx- n 1) (strbuf-push-str! (strbuf-push-str! sb line) sep))))
+
+;; Generate n synthetic paths in directory dir for directory-density boundary self-tests.
+(def- make-dir-paths ((dir str) (n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (make-dir-paths dir (fx- n 1) (cons (cat dir "/f" (str n) ".aln") acc))))
+
+;; Run a git command inside temporary repo td with canonical or custom author/committer env.
+(def- st-git ((td str) (env-extra any) (args (list str))) -> (vec any) !exec
+  (sh/exec-in-dir td env-extra
+                  (append (list "git" "-c" "core.hooksPath=/dev/null" "-c" "commit.gpgsign=false") args)
+                  ""))
+
+;; Write n valid .aln files into dir inside td for live directory-density test.
+(def- write-n-aln ((td str) (dir str) (n i64)) -> bool (!fs !try)
+  (if (fx<= n 0)
+    t
+    (and (sh/write-atomic (cat td "/" dir "/f" (str n) ".aln")
+                          (cat ";; File " (str n) ".\n(def f () -> i64 " (str n) ")\n") nil)
+         (write-n-aln td dir (fx- n 1)))))
+
+;; Live end-to-end temp-Git-repo self-tests covering --staged, --base/--head, --require-ff, --pr, and all negative cases.
+(def- run-live-self-test ((fails i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((run-bin (resolve-run-bin))
+         (lib-dir (resolve-lib-dir run-bin))
+         (ah-abs (canon-existing-path (sh/getenv-or "ALIEN_HOME" "")))
+         (self-aln-raw (resolve-self-script-path))
+         (self-aln (if (fx> (len self-aln-raw) 0) (canon-existing-path self-aln-raw) ""))
+         (argv0 (car (sys-argv)))
+         (cwd0 (sh/cwd))
+         (cwd (if (null cwd0) "." cwd0))
+         (self-abs (if (s/starts-with argv0 "/") argv0 (cat cwd "/" argv0)))
+         (is-aln (s/ends-with self-abs ".aln"))
+         (self-argv (cond
+                      ((and (not is-aln) (sh/exec-p self-abs) (fx> (len self-aln) 0))
+                       (list self-abs))
+                      ((and (fx> (len self-aln) 0) (fx> (len run-bin) 0) (fx> (len lib-dir) 0) (sh/file-p self-aln))
+                       (list run-bin "--lib-dir" lib-dir self-aln))
+                      (t nil))))
+    (cond
+      ((equal (sh/getenv-or "ALIEN_PRE_PUSH_NO_LIVE_TEST" "") "1")
+       (progn (print "  [SKIP] live temp-Git self-test skipped (ALIEN_PRE_PUSH_NO_LIVE_TEST=1)") fails))
+      ((or (null self-argv) (fx= (len self-aln) 0) (not (sh/file-p self-aln)))
+       (progn (print "  [SKIP] live temp-Git self-test skipped (cannot resolve alien-run, lib/, or .aln source)") fails))
+      (t
+       (let* ((td (sh/mktemp-dir "mobileos-gate-st-"))
+              (self-src (sh/read-file-or self-aln ""))
+              (git-clean-base (list (cons "GIT_DIR" nil) (cons "GIT_WORK_TREE" nil) (cons "GIT_INDEX_FILE" nil)
+                                    (cons "GIT_CONFIG_COUNT" nil) (cons "GIT_CONFIG_PARAMETERS" nil)
+                                    (cons "GIT_CONFIG_GLOBAL" nil) (cons "GIT_CONFIG_SYSTEM" nil)
+                                    (cons "GIT_CONFIG_NOSYSTEM" "1")
+                                    (cons "ALIEN_SCRIPT_PATH" self-aln)
+                                    (cons "ALIEN_PRE_PUSH_NO_LIVE_TEST" "1")))
+              (git-clean (if (fx> (len ah-abs) 0) (cons (cons "ALIEN_HOME" ah-abs) git-clean-base) git-clean-base))
+              (id-ok (append git-clean
+                             (list (cons "GIT_AUTHOR_NAME" "Yariv Sadan")
+                                   (cons "GIT_AUTHOR_EMAIL" "12111+yariv@users.noreply.github.com")
+                                   (cons "GIT_COMMITTER_NAME" "Yariv Sadan")
+                                   (cons "GIT_COMMITTER_EMAIL" "12111+yariv@users.noreply.github.com"))))
+              (id-ext-ok (append git-clean
+                                 (list (cons "GIT_AUTHOR_NAME" "Alice Dev")
+                                       (cons "GIT_AUTHOR_EMAIL" "alice@example.org")
+                                       (cons "GIT_COMMITTER_NAME" "Yariv Sadan")
+                                       (cons "GIT_COMMITTER_EMAIL" "12111+yariv@users.noreply.github.com"))))
+              (id-bad-comm (append git-clean
+                                   (list (cons "GIT_AUTHOR_NAME" "Alice Dev")
+                                         (cons "GIT_AUTHOR_EMAIL" "alice@example.org")
+                                         (cons "GIT_COMMITTER_NAME" "Bad Dev")
+                                         (cons "GIT_COMMITTER_EMAIL" "bad@example.com"))))
+              (id-bad-corp (append git-clean
+                                   (list (cons "GIT_AUTHOR_NAME" "Bob Dev")
+                                         (cons "GIT_AUTHOR_EMAIL" (cat "bob@" "me" "ta" ".com"))
+                                         (cons "GIT_COMMITTER_NAME" "Yariv Sadan")
+                                         (cons "GIT_COMMITTER_EMAIL" "12111+yariv@users.noreply.github.com"))))
+              (run-g (lambda ((env any) (args (list str))) -> (vec any)
+                       (sh/exec-in-dir td env (append self-argv args) "")))
+              (rc-of (lambda ((r (vec any))) -> i64 (at r 0)))
+              (_i (st-git td id-ok (list "init" "-q" "-b" "main")))
+              (_w00 (sh/write-atomic (cat td "/README.md") "# Demo\n" nil))
+              (_a00 (st-git td id-ok (list "add" "README.md")))
+              (_c00 (st-git td id-ok (list "commit" "-q" "-m"
+                                           (cat "init without gate\n\nReviewed-By: gemini-4-neon (0C/0H/0M)\n"
+                                                (BOT-TRAILER)))))
+              (c-nogate (s/trim (at (st-git td id-ok (list "rev-parse" "HEAD")) 1)))
+              (_mks (sh/mkdir-p (cat td "/tools/scripts")))
+              (_w0 (sh/write-atomic (cat td "/tools/scripts/check_pre_push.aln") self-src nil))
+              (_a0 (st-git td id-ok (list "add" "tools/scripts/check_pre_push.aln")))
+              (_c0 (st-git td id-ok (list "commit" "-q" "-m"
+                                          (cat "add gate\n\nReviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.2-sol (0C/0H/0M)\n"
+                                               (BOT-TRAILER)))))
+              (c0 (s/trim (at (st-git td id-ok (list "rev-parse" "HEAD")) 1)))
+              (_mk (sh/mkdir-p (cat td "/core")))
+              ;; 0. --trusted-ref fails closed when trusted ref lacks tools/scripts/check_pre_push.aln
+              (rc-tr-miss (rc-of (run-g id-ok (list "--staged" "--trusted-ref" c-nogate))))
+              ;; 1. --staged PASS on clean formatted, compiling .aln
+              (_w1 (sh/write-atomic (cat td "/core/ok.aln") ";; Return one.\n(def one () -> i64\n  1)\n" nil))
+              (_a1 (st-git td id-ok (list "add" "core/ok.aln")))
+              (r-st-ok (run-g id-ok (list "--staged" "--trusted-ref" c0)))
+              (rc-st-ok (rc-of r-st-ok))
+              ;; 2. --staged FAIL on type error in staged .aln
+              (_w1b (sh/write-atomic (cat td "/core/ok.aln") ";; Bad type.\n(def one () -> i64\n  \"nope\")\n" nil))
+              (_a1b (st-git td id-ok (list "add" "core/ok.aln")))
+              (rc-st-type (rc-of (run-g id-ok (list "--staged" "--trusted-ref" c0))))
+              ;; 3. --staged PASS on clean external author + canonical committer, FAIL on bad committer or corporate author
+              (_w1c (sh/write-atomic (cat td "/core/ok.aln") ";; Return one.\n(def one () -> i64\n  1)\n" nil))
+              (_a1c (st-git td id-ok (list "add" "core/ok.aln")))
+              (rc-st-ext (rc-of (run-g id-ext-ok (list "--staged" "--trusted-ref" c0))))
+              (rc-st-id (rc-of (run-g id-bad-comm (list "--staged" "--trusted-ref" c0))))
+              (rc-st-corp (rc-of (run-g id-bad-corp (list "--staged" "--trusted-ref" c0))))
+              ;; 4. --staged FAIL on unformatted .aln
+              (_w2 (sh/write-atomic (cat td "/core/ok.aln") ";; Bad fmt.\n(def one () -> i64\n1)\n" nil))
+              (_a2 (st-git td id-ok (list "add" "core/ok.aln")))
+              (rc-st-fmt (rc-of (run-g id-ok (list "--staged" "--trusted-ref" c0))))
+              ;; 5. --staged FAIL on IP hit
+              (_w3 (sh/write-atomic (cat td "/README.md") (cat "host box." "corp" ".example\n") nil))
+              (_a3 (st-git td id-ok (list "add" "README.md")))
+              (rc-st-ip (rc-of (run-g id-ok (list "--staged" "--trusted-ref" c0))))
+              ;; 6. --staged FAIL on em dash, Markdown table, and HTML table in hal/web/*.html
+              (_r1 (st-git td id-ok (list "reset" "--hard" "-q" c0)))
+              (_w4 (sh/write-atomic (cat td "/README.md") (cat "a " (s/hex-to-bytes "e28094") " b\n") nil))
+              (_a4 (st-git td id-ok (list "add" "README.md")))
+              (rc-st-em (rc-of (run-g id-ok (list "--staged" "--trusted-ref" c0))))
+              (_w5 (sh/write-atomic (cat td "/README.md") "|a|b|\n|-|-|\n" nil))
+              (_a5 (st-git td id-ok (list "add" "README.md")))
+              (rc-st-tbl (rc-of (run-g id-ok (list "--staged" "--trusted-ref" c0))))
+              (_r1b (st-git td id-ok (list "reset" "--hard" "-q" c0)))
+              (_mkh (sh/mkdir-p (cat td "/hal/web")))
+              (_w5b (sh/write-atomic (cat td "/hal/web/index.html") (cat "<div><" "table></table></div>\n") nil))
+              (_a5b (st-git td id-ok (list "add" "hal/web/index.html")))
+              (rc-st-html (rc-of (run-g id-ok (list "--staged" "--trusted-ref" c0))))
+              ;; 7. --staged FAIL on hook bypass flag in script
+              (_r2 (st-git td id-ok (list "reset" "--hard" "-q" c0)))
+              (_w6 (sh/write-atomic (cat td "/Makefile") (cat "all:\n\tgit commit " "--" "no-verify\n") nil))
+              (_a6 (st-git td id-ok (list "add" "Makefile")))
+              (rc-st-nv (rc-of (run-g id-ok (list "--staged" "--trusted-ref" c0))))
+              ;; 8. --staged FAIL on > 3000 LOC file and > 50 files/dir
+              (_r3 (st-git td id-ok (list "reset" "--hard" "-q" c0)))
+              (_w7 (sh/write-atomic (cat td "/README.md") (repeat-lines "ok" "\n" 3001 (strbuf-new 9003)) nil))
+              (_a7 (st-git td id-ok (list "add" "README.md")))
+              (rc-st-loc (rc-of (run-g id-ok (list "--staged" "--trusted-ref" c0))))
+              (_r4 (st-git td id-ok (list "reset" "--hard" "-q" c0)))
+              (_mk2 (sh/mkdir-p (cat td "/apps/many")))
+              (_w8 (write-n-aln td "apps/many" 51))
+              (_a8 (st-git td id-ok (list "add" "apps/many")))
+              (rc-st-dir (rc-of (run-g id-ok (list "--staged" "--trusted-ref" c0))))
+              ;; 9. --base/--head: missing Reviewed-By fails on main, passes with --skip-review-trailer and --pr
+              (_r5 (st-git td id-ok (list "reset" "--hard" "-q" c0)))
+              (_w9 (sh/write-atomic (cat td "/README.md") "# Demo v2\n" nil))
+              (_a9 (st-git td id-ok (list "add" "README.md")))
+              (_c1 (st-git td id-ok (list "commit" "-q" "-m" (cat "unreviewed\n\n" (BOT-TRAILER)))))
+              (c1 (s/trim (at (st-git td id-ok (list "rev-parse" "HEAD")) 1)))
+              (rc-no-rev (rc-of (run-g id-ok (list "--base" c0 "--head" c1 "--trusted-ref" c0 "--require-ff"))))
+              (r-skip-rev (run-g id-ok (list "--base" c0 "--head" c1 "--trusted-ref" c0 "--skip-review-trailer")))
+              (rc-skip-rev (rc-of r-skip-rev))
+              (r-pr-ok (run-g id-ok (list "--base" c0 "--head" c1 "--trusted-ref" c0 "--pr")))
+              (rc-pr-ok (rc-of r-pr-ok))
+              ;; 10. --base/--head --require-ff PASS with valid Reviewed-By, FAIL on non-FF
+              (_r6 (st-git td id-ok (list "reset" "--hard" "-q" c0)))
+              (_w10 (sh/write-atomic (cat td "/README.md") "# Demo v3\n" nil))
+              (_a10 (st-git td id-ok (list "add" "README.md")))
+              (_c2 (st-git td id-ok (list "commit" "-q" "-m"
+                                           (cat "reviewed\n\nReviewed-By: gemini-4-neon (0C/0H/0M)\n"
+                                                (BOT-TRAILER)))))
+              (c2 (s/trim (at (st-git td id-ok (list "rev-parse" "HEAD")) 1)))
+              (r-ff-ok (run-g id-ok (list "--base" c0 "--head" c2 "--trusted-ref" c0 "--require-ff")))
+              (rc-ff-ok (rc-of r-ff-ok))
+              (rc-non-ff (rc-of (run-g id-ok (list "--base" c1 "--head" c2 "--trusted-ref" c0 "--require-ff"))))
+              ;; 11. --pr FAIL on merge conflict (c1 vs c2 both modified README.md)
+              (rc-pr-conf (rc-of (run-g id-ok (list "--base" c1 "--head" c2 "--trusted-ref" c0 "--pr"))))
+              (_rm (sh/rm-rf td))
+              (st-ok (and (not (fx= rc-tr-miss 0)) (fx= rc-st-ok 0) (not (fx= rc-st-type 0))
+                          (fx= rc-st-ext 0) (not (fx= rc-st-id 0)) (not (fx= rc-st-corp 0))
+                          (not (fx= rc-st-fmt 0)) (not (fx= rc-st-ip 0)) (not (fx= rc-st-em 0))
+                          (not (fx= rc-st-tbl 0)) (not (fx= rc-st-html 0)) (not (fx= rc-st-nv 0))
+                          (not (fx= rc-st-loc 0)) (not (fx= rc-st-dir 0))))
+              (rg-ok (and (not (fx= rc-no-rev 0)) (fx= rc-skip-rev 0) (fx= rc-pr-ok 0)
+                          (fx= rc-ff-ok 0) (not (fx= rc-non-ff 0)) (not (fx= rc-pr-conf 0)))))
+         (if (not st-ok)
+           (print-err (cat "  [DBG staged] tr-miss=" (str rc-tr-miss) " ok=" (str rc-st-ok) " type=" (str rc-st-type)
+                           " ext=" (str rc-st-ext) " id=" (str rc-st-id) " corp=" (str rc-st-corp)
+                           " fmt=" (str rc-st-fmt) " ip=" (str rc-st-ip) " em=" (str rc-st-em)
+                           " tbl=" (str rc-st-tbl) " html=" (str rc-st-html) " nv=" (str rc-st-nv)
+                           " loc=" (str rc-st-loc) " dir=" (str rc-st-dir)
+                           " out=" (at r-st-ok 1) " err=" (at r-st-ok 2)))
+           nil)
+         (if (not rg-ok)
+           (print-err (cat "  [DBG range] no-rev=" (str rc-no-rev) " skip=" (str rc-skip-rev) " pr=" (str rc-pr-ok)
+                           " ff=" (str rc-ff-ok) " non-ff=" (str rc-non-ff) " conf=" (str rc-pr-conf)
+                           " skip-out=" (at r-skip-rev 1) " ff-out=" (at r-ff-ok 1) " pr-out=" (at r-pr-ok 1)))
+           nil)
+         (let ((f1 (st-chk st-ok
+                           "live --staged verifies --trusted-ref, passes clean .aln and external author, and blocks type errors, bad committer, corporate author, unformatted .aln, IP, em dash, tables, bypass, >3000 LOC, >50 files/dir"
+                           fails)))
+           (st-chk rg-ok
+                   "live --base/--head/--require-ff/--skip-review-trailer/--pr enforces Reviewed-By, FF ancestry, and merge conflicts"
+                   f1)))))))
+
+;; Run all pure unit self-tests and live temp-Git end-to-end self-tests.
+(def- run-self-test () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((o (OWNER)) (on "Yariv Sadan") (oe "12111+yariv@users.noreply.github.com")
+         (f "100644") (hx "0a1b2c3d") (h4 "4e5f")
+         (tr (cat (BOT-TRAILER) "\n"))
+         (em (s/hex-to-bytes "e28094")) (en (s/hex-to-bytes "e28093"))
+         (rs (s/hex-to-bytes "1e"))
+         (f0 0)
+         (f1 (st-chk (and (equal (classify f "core/a.aln") "alien")
+                          (equal (classify f "hal/bare/a.als") "alien")
+                          (equal (classify f "core/a.als") "bad")
+                          (equal (classify f "hal/web/x.mjs") "glue")
+                          (equal (classify f "core/x.mjs") "bad")
+                          (equal (classify f "hal/bare/boot.S") "glue")
+                          (equal (classify "100755" ".githooks/pre-commit") "ok")
+                          (equal (classify "100755" ".githooks/pre-push") "ok")
+                          (equal (classify f ".githooks/other.sh") "bad")
+                          (equal (classify f "tools/ci/pre-push-gate.yml") "ok")
+                          (equal (classify f ".github/workflows/ci.yml") "ok")
+                          (equal (classify f ".github/workflows/pre-push-gate.yml") "ok")
+                          (equal (classify f "a.o") "bad")
+                          (equal (classify f "a.py") "bad")
+                          (equal (classify f "core/x.c") "bad")
+                          (equal (classify f "core/x.rs") "bad")
+                          (equal (classify f "sub/LICENSE") "bad")
+                          (equal (classify f "build/out.aln") "bad")
+                          (equal (classify "120000" "a.aln") "bad")
+                          (equal (classify "160000" "a.aln") "bad")
+                          (unsafe-repo-path? "../evil.aln")
+                          (unsafe-repo-path? "a/../b.aln")
+                          (unsafe-repo-path? "./a.aln")
+                          (unsafe-repo-path? ".git/config")
+                          (unsafe-repo-path? "sub/.GIT/hooks")
+                          (unsafe-repo-path? ".git /config")
+                          (unsafe-repo-path? ".git./config")
+                          (unsafe-repo-path? "sub/git~1/config")
+                          (unsafe-repo-path? "sub/GIT~2./hooks")
+                          (unsafe-repo-path? ".git::/config")
+                          (unsafe-repo-path? ".git::$DATA/config")
+                          (unsafe-repo-path? "/abs.aln")
+                          (unsafe-repo-path? "a\\b.aln")
+                          (unsafe-repo-path? "a//b.aln")
+                          (not (unsafe-repo-path? ".gitignore"))
+                          (not (unsafe-repo-path? ".githooks/pre-push"))
+                          (not (unsafe-repo-path? "core/ok.aln")))
+                     "file allowlist and path-traversal guard enforce MobileOS boundaries and reject ../.git/Windows .git/symlinks/submodules" f0))
+         (f2 (st-chk (and (equal (main-first-parent-identity-err on oe on oe tr (cat "t\n\n" tr) nil nil) "")
+                          (fx> (len (main-first-parent-identity-err on oe on oe "" (cat "t\n\n" tr "more\n") nil nil)) 0)
+                          (fx> (len (main-first-parent-identity-err on oe on oe (cat tr tr) (cat "t\n\n" tr tr) nil nil)) 0)
+                          (fx> (len (main-first-parent-identity-err on oe on oe "" "t\n" nil nil)) 0)
+                          (fx> (len (main-first-parent-identity-err on oe "X" "x@example.com" tr tr nil nil)) 0)
+                          (fx> (len (main-first-parent-identity-err "" "alice@example.org" on oe tr tr nil nil)) 0)
+                          (fx> (len (main-first-parent-identity-err on oe on oe tr (cat "t\n\n  Co-authored-by: Evil <e@example.com>\n\n" tr) nil nil)) 0)
+                          (fx> (len (main-first-parent-identity-err on oe on oe tr (cat "t\n\n\tCo-authored-by : Evil <e@example.com>\n\n" tr) nil nil)) 0)
+                          (equal (parse-git-ident (cat o " 1700000000 +0000")) o)
+                          (equal (staged-author-err (cat o " 1700000000 +0000\n") nil nil) "")
+                          (equal (staged-author-err "Alice Dev <alice@example.org> 1700000000 +0000\n" nil nil) "")
+                          (fx> (len (staged-author-err (cat "Bob <bob@" "me" "ta" ".com> 1700000000 +0000\n") nil nil)) 0)
+                          (fx> (len (staged-author-err "Alice <alice@localhost> 1700000000 +0000\n" nil nil)) 0)
+                          (fx> (len (staged-author-err "Alice <alice@secret.org> 1700000000 +0000\n" nil '("secret.org"))) 0)
+                          (fx> (len (staged-author-err (cat "Alice" rs "Dev <alice@example.org> 1700000000 +0000\n") nil nil)) 0)
+                          (fx> (len (staged-author-err "Alice <> 1700000000 +0000\n" nil nil)) 0)
+                          (equal (staged-committer-err (cat o " 1700000000 +0000\n")) "")
+                          (fx> (len (staged-committer-err "Alice Dev <alice@example.org> 1700000000 +0000\n")) 0)
+                          (fx> (len (staged-committer-err (cat o rs " 1700000000 +0000\n"))) 0)
+                          (equal (pr-identity-err "Alice Dev" "alice@example.org" "Alice Dev" "alice@example.org" "" "docs\n" nil nil) "")
+                          (equal (pr-identity-err "Alice Dev" "alice@example.org" "Alice Dev" "alice@example.org"
+                                                  (cat (BOT-TRAILER) "\n") (cat "docs\n\n" (BOT-TRAILER) "\n") nil nil) "")
+                          (equal (pr-identity-err "Alice Dev" "alice@example.org" "Alice Dev" "alice@example.org"
+                                                  "Co-authored-by: Carol <carol@example.org>\n" "docs\n" nil nil) "")
+                          (fx> (len (pr-identity-err "" "alice@example.org" "Alice Dev" "alice@example.org" "" "docs\n" nil nil)) 0)
+                          (fx> (len (pr-identity-err "Alice Dev" "" "Alice Dev" "alice@example.org" "" "docs\n" nil nil)) 0)
+                          (fx> (len (pr-identity-err "Alice Dev" "alice@localhost" "Alice Dev" "alice@example.org" "" "docs\n" nil nil)) 0)
+                          (fx> (len (pr-identity-err "Bob" (cat "bob@" "me" "ta" ".com") "Bob" "bob@example.org" "" "docs\n" nil nil)) 0)
+                          (fx> (len (pr-identity-err "Bob" (cat "bob@sub." "me" "ta" ".com") "Bob" "bob@example.org" "" "docs\n" nil nil)) 0)
+                          (fx> (len (pr-identity-err "Bob" (cat "bob@" "f" "b" ".com") "Bob" "bob@example.org" "" "docs\n" nil nil)) 0)
+                          (fx> (len (pr-identity-err "Bob" (cat "bob@" "face" "book" ".com") "Bob" "bob@example.org" "" "docs\n" nil nil)) 0)
+                          (fx> (len (pr-identity-err "Bob" (cat "bob@internal" "fb" ".com") "Bob" "bob@example.org" "" "docs\n" nil nil)) 0)
+                          (fx> (len (pr-identity-err "Bob" (cat "bob@box." "corp" ".example") "Bob" "bob@example.org" "" "docs\n" nil nil)) 0)
+                          (fx> (len (pr-identity-err "Bob" (cat "bob@" "co" "rp.example.org") "Bob" "bob@example.org" "" "docs\n" nil nil)) 0)
+                          (equal (pr-identity-err "Alice Dev" "alice@incorporate.example.org" "Alice Dev" "alice@corps.example.org" "" "docs\n" nil nil) "")
+                          (fx> (len (pr-identity-err (cat "Yariv" rs "Bad") "alice@example.org" "Alice" "alice@example.org" "" "docs\n" nil nil)) 0)
+                          (fx> (len (pr-identity-err "Alice Dev" "alice@example.org" "Alice Dev" "alice@example.org"
+                                                     (cat "Co-authored-by: Bob <bob@" "me" "ta" ".com>\n") "docs\n" nil nil)) 0)
+                          (fx> (len (pr-identity-err "Alice Dev" "alice@example.org" "Alice Dev" "alice@example.org"
+                                                     (cat "Signed-off-by: Bob <bob@" "me" "ta" ".com>\n") "docs\n" nil nil)) 0)
+                          (equal (pr-identity-err "Alice Dev" "alice@example.org" "Alice Dev" "alice@example.org"
+                                                  "Signed-off-by: Alice Dev <alice@example.org>\n" "docs\n" nil nil) "")
+                          (equal (main-first-parent-identity-err "Yariv Sadan" "12111+yariv@users.noreply.github.com"
+                                                                 "Yariv Sadan" "12111+yariv@users.noreply.github.com" tr (cat "t\n\n" tr) nil nil) "")
+                          (equal (main-first-parent-identity-err "Alice Dev" "alice@example.org"
+                                                                 "Yariv Sadan" "12111+yariv@users.noreply.github.com" tr (cat "t\n\n" tr) nil nil) "")
+                          (fx> (len (main-first-parent-identity-err "Alice Dev" "alice@example.org"
+                                                                    "Alice Dev" "alice@example.org" tr (cat "t\n\n" tr) nil nil)) 0)
+                          (fx> (len (main-first-parent-identity-err "Bob" (cat "bob@" "me" "ta" ".com")
+                                                                    "Yariv Sadan" "12111+yariv@users.noreply.github.com" tr (cat "t\n\n" tr) nil nil)) 0))
+                     "canonical main first-parent rules, --pr contributor rules, control-byte guards, and Signed-off-by checks pass" f1))
+         (f3 (st-chk (and (equal (check-review-trailer "a" "Reviewed-By: gemini-4-neon (0C/0H/0M)" nil) "")
+                          (equal (check-review-trailer "a" "Reviewed-By: claude-opus-5-6 (0C/0H/0M/2L)" nil) "")
+                          (equal (check-review-trailer "a" "Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.2-sol (0C/0H/0M)" t) "")
+                          (fx> (len (check-review-trailer "a" "" nil)) 0)
+                          (fx> (len (check-review-trailer "a" "Reviewed-By:" nil)) 0)
+                          (fx> (len (check-review-trailer "a" "Reviewed-By: gemini-4-neon (0C/1H/0M)" nil)) 0)
+                          (fx> (len (check-review-trailer "a" "Reviewed-By: gemini-4-neon, claude-opus-5-6 (0C/0H/0M)" t)) 0)
+                          (fx> (len (check-review-trailer "a" (cat "Reviewed-By: gpt-6.2-sol (0C/2H/0M)" rs "Reviewed-By: gemini-4-neon, claude-opus-5-6 (0C/0H/0M)") t)) 0)
+                          (three-llm-path? ".githooks/pre-push")
+                          (three-llm-path? "Makefile")
+                          (three-llm-path? "ALIEN_REV")
+                          (three-llm-path? "tools/test_check_pre_push.aln")
+                          (three-llm-path? "tools/scripts/str.aln")
+                          (three-llm-path? "tools/helper.aln")
+                          (three-llm-path? "hal/bare/boot.als")
+                          (three-llm-path? "core/authority.aln")
+                          (three-llm-path? "core/capability.aln")
+                          (three-llm-path? "core/keystore/keys.aln")
+                          (three-llm-path? "core/keychain.aln")
+                          (not (three-llm-path? "apps/notes.aln")))
+                     "Reviewed-By: validates single frontier reviewers and 3-LLM panel on critical paths (tools/, hal/, core/capability|keystore|keychain, ALIEN_REV)" f2))
+         (f4 (st-chk (and (tag-header-ok? (list "object abc" "type commit" "tag v1" (cat "tagger " o " 1 +0000") "" "ok") nil nil)
+                          (not (tag-header-ok? (list "object abc" "type tag" "tag v2" (cat "tagger " o " 1 +0000") "") nil nil))
+                          (not (tag-header-ok? (list "object abc" "type commit" "tag v1" "tagger X <x@example.com> 1 +0000" "") nil nil)))
+                     "annotated tag validator allows direct commit tags and rejects nested tags or bad tagger" f3))
+         (f5 (st-chk (and (private-line? (cat "id " hx "-" h4 "-" h4 "-" h4 "-" hx h4) nil)
+                          (private-line? (cat "docs/build01." "corp" ".example.md") nil)
+                          (private-line? (cat "visit " "co" "rp.example.org") nil)
+                          (private-line? (cat "https://" "co" "rp.example.org/foo") nil)
+                          (not (private-line? "visit incorporate.example.org and https://corps.example.org/foo" nil))
+                          (private-line? (cat "visit " "intranet" ".example.com") nil)
+                          (private-line? (cat "docs/foo-192.168" ".1.9.md") nil)
+                          (private-line? (cat "at 172.20" ".0.1") nil)
+                          (private-line? (cat "token gh" "p_abc") nil)
+                          (private-line? (cat "token gh" "u_abc") nil)
+                          (private-line? (cat "token gh" "r_abc") nil)
+                          (private-line? (cat "token xox" "p-abc") nil)
+                          (private-line? (cat "token gl" "pat-abc123") nil)
+                          (private-line? (cat "token xox" "e-abc123") nil)
+                          (private-line? (cat "token xap" "p-abc123") nil)
+                          (private-line? (cat "token AI" "zaSyTest123") nil)
+                          (private-line? (cat "key AS" "IA0123456789ABCDEF") nil)
+                          (not (private-line? "EURASIA and ASIA12345 and EURASIA0123456789ABCDEF" nil))
+                          (private-line? "see Acme docs" '("acme"))
+                          (fx> (len (ip-hit-reason "core/a.aln" (cat "path /" "home/jdoe/work") nil)) 0)
+                          (fx> (len (ip-hit-reason "core/a.aln" (cat "path /" "home/jdoe") nil)) 0)
+                          (fx> (len (ip-hit-reason "core/a.aln" (cat "path //" "home/jdoe/work") nil)) 0)
+                          (fx> (len (ip-hit-reason "core/a.aln" (cat "path /mnt/" "home/jdoe/work") nil)) 0)
+                          (fx> (len (ip-hit-reason "core/a.aln" (cat "path /" "Users/jdoe/work") nil)) 0)
+                          (fx> (len (ip-hit-reason "core/a.aln" (cat "path /" "Users/jdoe") nil)) 0)
+                          (fx> (len (ip-hit-reason "core/a.aln" (cat "path C:/" "Users/jdoe/work") nil)) 0)
+                          (fx> (len (ip-hit-reason "core/a.aln" (cat "path C:\\" "Users\\jdoe\\work") nil)) 0)
+                          (fx> (len (ip-hit-reason "core/a.aln" (cat "path \"C:\\\\" "Users\\\\jdoe\\\\work\"") nil)) 0)
+                          (fx> (len (ip-hit-reason "core/a.aln" (cat "dir /" "data/repos/myrepo/x") nil)) 0)
+                          (fx> (len (ip-hit-reason "core/a.aln" (cat "dir /" "data/" "users/jdoe/x") nil)) 0)
+                          (equal (ip-hit-reason "tools/scripts/check_pre_push.aln" (cat "path /" "home" "/jdoe/work ;; alien-ip-allow") nil) "")
+                          (fx> (len (ip-hit-reason "core/a.aln" (cat "path /" "home" "/jdoe/work ;; alien-ip-allow") nil)) 0)
+                          (not (private-line? "docs/foo-10.0.2.15.md version 210.1.2.3" nil))
+                          (not (private-line? (cat "https://github.com/alienlang/mobileos https://" "home" "/demo") '("acme")))
+                          (not (private-line? (cat "/" "home" "/user/demo /" "Users" "/Shared C:\\" "Users" "\\runner\\x C:\\\\" "Users" "\\\\runner\\\\x") nil)))
+                     "STRICT_IP_HITS scanner catches UUIDs, private hosts, RFC 1918 IPs, secrets (anchored ASIA<16>, EURASIA clean), and Unix/Windows home paths" f4))
+         (f6 (st-chk (and (has-unicode-dash? (cat "a " em " b"))
+                          (has-unicode-dash? (cat "a " en " b"))
+                          (not (has-unicode-dash? "a -- b"))
+                          (has-non-ascii? (cat "caf" (s/hex-to-bytes "c3a9")))
+                          (not (has-non-ascii? "plain ASCII 0-9 -- ()"))
+                          (not (md-table-line? "| a | b |"))
+                          (md-table-line? "| --- | --- |")
+                          (md-table-line? "|-|-|")
+                          (md-table-line? "|-|")
+                          (md-table-line? "-|-")
+                          (md-table-line? "  --- | ---  ")
+                          (md-table-line? "> | --- | --- |")
+                          (md-table-line? (cat "|" (s/hex-to-bytes "0c") "---" "|" (s/hex-to-bytes "0b") "---|"))
+                          (not (md-table-line? "---"))
+                          (not (md-table-line? "| | |"))
+                          (has-html-table? (cat "  <" "TABLE border=1>"))
+                          (md-table-line? (cat "  <" "TABLE border=1>"))
+                          (not (has-html-table? (cat "placeholder `<" "table_dir>`")))
+                          (md-blob-has-table? (split-lines-any-eol "| a | b |\r|-|-|\r"))
+                          (pairp (scan-unified-diff "diff --git a/a.md b/a.md\n+++ b/a.md\n@@ -0,0 +1 @@\n+|a|b|\r|-|-|\n" nil))
+                          (pairp (scan-unified-diff (cat "diff --git a/hal/web/x.html b/hal/web/x.html\n+++ b/hal/web/x.html\n@@ -0,0 +1 @@\n+<" "table></table>\n") nil))
+                          (equal (decode-plus-path "\"b/a\\tb\\\"c\\\\d\"") "a\tb\"c\\d")
+                          (has-non-ascii? (decode-plus-path "\"b/caf\\303\\251.md\""))
+                          (has-no-verify? (cat "g" "it push " "--" "no-verify origin main"))
+                          (has-no-verify? (cat "g" "it push " "--" "no-veri origin main"))
+                          (has-no-verify? (cat "g" "it commit " "--" "no-veri -m hi"))
+                          (has-no-verify? (cat "g" "it commit " "-n -m hi"))
+                          (has-no-verify? (cat "g" "it commit -an -m hi"))
+                          (has-no-verify? (cat "g" "it -C repo commit " "-n"))
+                          (not (has-no-verify? (cat "g" "it push " "-n origin main")))
+                          (not (has-no-verify? (cat "g" "it push origin main")))
+                          (not (has-no-verify? (cat "g" "it commit -q -m \"fix -n flag\"")))
+                          (has-hook-bypass? ".github/workflows/ci.yml" (cat "g" "it -c core." "hooksPath=/dev/null commit"))
+                          (has-hook-bypass? "Makefile" (cat "g" "it config core." "hooksPath /dev/null"))
+                          (not (has-hook-bypass? "Makefile" (cat "until g" "it config \"$$CFG_ARG\" core." "hooksPath \"$$VDIR\""))))
+                     "ASCII prose, 1-dash/VT/FF/HTML/bare-CR tables, C-quoted diff paths, and hook bypass detectors pass" f5))
+         (lf600 (repeat-lines "a" "\n" 600 (strbuf-new 1200)))
+         (lf601 (repeat-lines "a" "\n" 601 (strbuf-new 1202)))
+         (cr600 (repeat-lines "a" "\r" 600 (strbuf-new 1200)))
+         (cl601 (repeat-lines "a" "\r\n" 601 (strbuf-new 1803)))
+         (loc3000 (repeat-lines "x" "\n" 3000 (strbuf-new 6000)))
+         (loc3001 (repeat-lines "x" "\n" 3001 (strbuf-new 6002)))
+         (cr3001 (repeat-lines "x" "\r" 3001 (strbuf-new 6002)))
+         (f7 (st-chk (and (alien-sexp-ok? "#!/usr/bin/env alien-run\n;; ok\n(def f () -> i64 1)\n")
+                          (not (alien-sexp-ok? "int main() { return 0; }\n"))
+                          (not (alien-sexp-ok? "(def f ("))
+                          (not (alien-sexp-ok? "(def f \"unclosed)"))
+                          (equal (glue-stats lf600 0 (len lf600) 0 0 0) '(600 1))
+                          (equal (glue-stats lf601 0 (len lf601) 0 0 0) '(601 1))
+                          (equal (glue-stats cr600 0 (len cr600) 0 0 0) '(600 1))
+                          (equal (glue-stats cl601 0 (len cl601) 0 0 0) '(601 1))
+                          (fx= (count-lines loc3000 0 (len loc3000) 0) 3000)
+                          (fx= (count-lines loc3001 0 (len loc3001) 0) 3001)
+                          (fx= (count-lines cr3001 0 (len cr3001) 0) 3001)
+                          (null (check-dir-density-paths (make-dir-paths "core" 50 nil) "t"))
+                          (pairp (check-dir-density-paths (make-dir-paths "core" 51 nil) "t")))
+                     "S-expr balance, glue LF/CR/CRLF 600-line cap, 3000-LOC cap (including bare CR), and 50-files/dir cap pass" f6))
+         (f8 (st-chk (and (at (parse-cli '("--self-test")) 0)
+                          (at (parse-cli '("--staged" "--trusted-ref" "origin/main")) 0)
+                          (at (parse-cli '("--base" "a" "--head" "b" "--require-ff")) 0)
+                          (at (parse-cli '("--base" "a" "--head" "b" "--require-ff" "--skip-compile")) 0)
+                          (at (parse-cli '("--base" "a" "--head" "b" "--pr")) 0)
+                          (not (at (parse-cli '("--base" "a" "--base" "b")) 0))
+                          (not (at (parse-cli '("--pr" "--staged")) 0))
+                          (not (at (parse-cli '("--pr" "--require-ff")) 0))
+                          (not (at (parse-cli '("--self-test" "--staged")) 0))
+                          (not (at (parse-cli '("--self-test" "--base" "a")) 0))
+                          (not (at (parse-cli '("--self-test" "--pr")) 0))
+                          (not (at (parse-cli '("--self-test" "--skip-compile")) 0))
+                          (not (at (parse-cli '("--staged" "--skip-compile")) 0))
+                          (not (at (parse-cli '("--staged" "--base" "a")) 0))
+                          (not (at (parse-cli '("--unknown-flag")) 0)))
+                     "CLI parser accepts canonical flags (including --skip-compile) and rejects duplicates and conflicting modes fail-closed" f7))
+         (f9 (run-live-self-test f8)))
+    (if (fx= f9 0)
+      (progn (print "[PASS] check_pre_push self-test: ALL PASSED") 0)
+      (progn (print (cat "[FAIL] check_pre_push self-test: " (str f9) " FAILED")) 1))))
+
+;; ===========================================================================
+;; Entry point
+;; ===========================================================================
+
+;; Dispatch parsed CLI arguments after ensuring replacement objects and grafts are disabled.
+(def- run-cli () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((o (parse-cli (cdr (sys-argv)))))
+    (cond
+      ((not (at o 0))
+       (progn (print (cat "[FAIL] check_pre_push: " (at o 12))) 2))
+      ((at o 8) (run-self-test))
+      ((not (at-repo-root?))
+       (progn (print "[FAIL] check_pre_push: must run from repository root (fail-closed)") 1))
+      ((at o 4) (run-staged-gate (at o 3)))
+      (t (run-range-gate (at o 1) (at o 2) (at o 3) (at o 5) (at o 6) (at o 7) (at o 11) (at o 9) (at o 10))))))
+
+;; Main entry point: every git invocation runs through git-cmd with GIT_NO_REPLACE_OBJECTS=1 and GIT_GRAFT_FILE=/dev/null.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (run-cli))
