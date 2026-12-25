@@ -1,0 +1,393 @@
+# AlienMobile OS Architecture
+
+Status: DRAFT 2, under design review. No subsystem is implemented yet. **Measured** facts were observed on a running
+system. **Unproven** plans need a named gate to pass before anyone may claim them.
+
+## 1. Goal
+
+One pure-Alien phone userspace (compositor, lock screen, launcher, permission prompts, apps) that runs unchanged on
+three hosts:
+
+- **Backend A, bare metal:** the AlienOS `unified_a64` microkernel, no Linux. First target: QEMU AArch64 `virt`.
+- **Backend B, real phones:** a Linux kernel for drivers, scheduling, memory protection and process isolation, with
+  our userspace as PID 1. No Android userspace.
+- **Backend W, browser preview:** the same userspace compiled to Wasm32, zero server.
+
+### 1.1 Non-goals for Milestone 1
+
+- Cellular calls, SMS, camera capture, GPU acceleration, and suspend/resume. The protocol reserves room for them.
+- Third-party app installation. Milestone 1 apps are bundled.
+- A security claim for Backend B against a hostile Linux kernel, device firmware or DMA-capable peripheral.
+- Android app compatibility, at any milestone.
+
+## 2. Starting point: what upstream provides
+
+Upstream is [`alienlang/alien`](https://github.com/alienlang/alien). This repo consumes it at the commit in
+`ALIEN_REV` and never forks it.
+
+Reused, with the upstream extensions listed:
+
+- **`lib/os/`** (display scenes, input routing, consent, shell model, AlienFS, network, keystore). Needs: framebuffer
+  height above the current 2160 limit, multi-contact touch, and phone capability kinds with "while in use" grants.
+- **`lib/touch/`** (UI tree, layout, animation). `touch.desktop_host` redraws the whole tree into a new full-frame
+  buffer on each call, so it serves as a reference image only. Needs: a damage-clipped renderer.
+- **`lib/browser/`** (engine, painter, glyph atlas), **`lib/db_mobile/`** and **`lib/audio_rt/`**.
+- **`examples/alien_os/unified_a64/`:** the AArch64 microkernel, with hybrid post-quantum verified boot.
+
+### 2.1 Measured facts that shape the design
+
+These come from building upstream `0f79e4c9abd` and booting it under `qemu-system-aarch64` 11.1.1 (TCG, `virt-8.2`,
+GICv3).
+
+- **The kernel boots live, then stalls.** It passes verified boot, enters EL0, and `init` spawns three more signed
+  services. They never run. A 12 s trace shows roughly 3,700 to 4,500 `SVC` entries, all from `init`, and no EL1 fault.
+- **Cause of the stall.** The kernel gives each service its own CPU and spins in place on a blocking receive. The
+  design needs four CPUs, but no code starts CPUs 1 to 3. There is also no saved register state per domain, so one CPU
+  cannot switch between domains.
+- **The documented launcher does not work.** QEMU assigns `-device` entries from the top MMIO slot down, while the
+  kernel expects slots 0, 1 and 2. The documented boot-info address (`0x40006200`) is also stale: the kernel reads
+  `0x43fff000`.
+- **The `unified_a64` suite has no live boot test.** It accepts `--require-a64-qemu` but only checks that tools exist.
+- **No console.** The kernel has no UART driver, so a failed boot is silent.
+- **Domains are tiny.** A domain has a 2 MiB address window, 268 KiB of pool RAM and a 256 KiB program limit. There
+  are four pool slots and four fixed service ids. IPC moves one 4 KiB page per message. Floating point and SIMD trap.
+- **Garbage-collected Alien cannot run on bare metal today.** `--target aarch64-none` accepts only Typed Alien-S.
+- **The runtime needs few system calls but a lot of address space.** One allocation-heavy `aarch64-linux` program used
+  eight kinds of call and reserved two 1 GiB regions with lazy commit. Other programs also call `getrandom` at start.
+  The runtime reads `RLIMIT_AS` and adapts. The limit it can live with depends on the program.
+
+## 3. Structure
+
+### 3.1 Layers
+
+- **Apps:** pure `.aln` reducers plus a view function. No ambient authority.
+- **Mobile core:** pure `.aln`, `--caps none`. Session and lock state, launcher, gestures, status strip,
+  notifications, prompts, keyboard, app lifecycle.
+- **Compositor:** pure `.aln`. Takes validated display lists, produces damaged pixel rectangles.
+- **HAL port (AMHAL-1):** the only boundary between userspace and a backend.
+- **Backend:** Typed Alien-S and thin `.aln` adapters. The only code that differs between hosts.
+
+### 3.2 The pure core and replay
+
+    step   : State * Event -> State * (list Effect)
+    render : State -> DisplayList
+
+- `Event` covers touch, key, text, clock tick, mode change, HAL reply, app message and app exit.
+- The core never reads a clock, random source or device. All of these arrive as events.
+- **Replay fixture:** a versioned file with canonical little-endian initial state, assets, fonts, display mode and
+  scale, and a totally ordered event list. Asynchronous replies are recorded in delivery order. Touch coordinates use
+  1/256 density-independent fixed-point pixels with round-half-even.
+- **Claim:** the same fixture gives the same canonical state and the same 32-bit RGBA software-rendered pixels on every
+  architecture. The hash covers the compositor output, before the host presents it.
+- **Limit of the claim:** surfaces fed by pixel buffers (video, camera, canvas) are masked to a fixed constant
+  (`0xFF202020`), because their content is not in the log. Rendering uses integer or fixed-point math so results do not
+  depend on the host. Finite fixture parity is regression evidence, not a formal proof over all inputs.
+- Recording is off by default. Raw and derived PIN and secure-field events are never recorded.
+- Replay checks determinism. It is not evidence that a real user approved anything.
+
+### 3.3 AMHAL-1
+
+AMHAL-1 is a message protocol, not a set of function calls, so the transport can change without touching userspace:
+in-process on W, Unix sockets with shared memory on B, kernel IPC on A.
+
+**Framing**
+
+- A session starts with `hello(version, features)`. Unknown features are off. Unknown opcodes return an error.
+- Headers are fixed-size little-endian: port, opcode, sequence number, payload length, generation.
+- The peer's identity comes from the transport, never from the message. Both requests and object handles carry
+  session and object generations; any request or handle with an old generation is rejected.
+- Payloads and queues have per-opcode bounds. A full queue refuses the sender instead of growing.
+- Decoders are total. Recoverable decode errors return an error with no state change and keep the channel open. Fatal
+  channel errors (framing violations, forged handle ownership, or repeated overflow) close the channel and trigger
+  teardown.
+
+**Buffers**
+
+- Every buffer belongs to one pool, and every pool to one app and generation. Pools are never shared or recycled
+  between apps, and freed memory is zeroed.
+- On peer exit or fatal channel error, the backend closes the channel, stops or replaces any active or queued scanout
+  referencing that peer's buffers independently of the peer, waits for `released`, then zeros and frees the pool. If
+  fencing fails or times out, the memory is quarantined and never reused.
+- Wire opcodes will align with upstream `os.hal_core` and `os.display` before M1a freezes AMHAL-1.
+- The receiver validates only bytes the sender can no longer change:
+  - On A, page moves remove the sender's mapping, and K3 multi-page shared objects revoke the sender's mapping before
+    validation.
+  - On B, passing a file descriptor does not. The compositor therefore copies display lists before validating them,
+    and copies pixel buffers on commit (or requires `F_SEAL_WRITE` on a fresh unmapped file). Shared files are sealed
+    against resizing (`F_SEAL_SHRINK | F_SEAL_GROW`) before they are mapped, since a shrunk file would crash the reader.
+
+**`display` port**
+
+- Requests: `get-mode`, `alloc-buffer`, `present(buffer, damage, mode-epoch, content-digest)`.
+- Events: `presented(seq, time, present-gen, content-digest, event-seq)`, `released(buffer)`, and
+  `mode-changed(size, scale, rotation, safe-insets, mode-epoch, event-seq)`. Presented and released are separate
+  events.
+- `content-digest` is optional on frames with no prompt; when a prompt is shown, it covers the prompt's own display list
+  and geometry. `present-gen` advances only when the prompt or anything covering it changes, so a status-strip clock
+  tick does not cancel an open prompt.
+- The trusted display backend repeats `content-digest` in `presented` only once that complete frame is on scanout,
+  stamping `event-seq` from one shared trusted ordering stream covering display, focus, mode, touch, key and system
+  accessibility events. Each trusted producer assigns `event-seq` at its effective transition point so earlier
+  transitions cannot enter the stream out of order.
+- The compositor keeps one canonical back buffer and copies damage into scanout buffers. Each scanout buffer records
+  the last frame it holds, and receives all damage since then. A stale buffer is never shown.
+
+**`input` port**
+
+- Touch frames carry `event-seq` from the shared trusted stream, contact id, position, phase and time, plus optional
+  contact size, pressure and tool type.
+- Key events carry `event-seq` and a key code. Text arrives through the keyboard (Section 3.6), not as key codes.
+- Every frame carries the mode epoch. Mode changes and resume advance the epoch together for display and input; input
+  from an old epoch cancels its gesture instead of being re-mapped.
+- Lost or dropped input cancels every active contact.
+
+**`clock` port**
+
+- One monotonic clock times `input`, `display` and `clock`. A second clock that includes suspend is reserved.
+
+**`power` port**
+
+- Events: `memory-pressure(level)`. Reserved: `suspend`, `resume`.
+
+The `store`, `net` and `audio` ports are named here and specified before the stage that first uses them. `radio`,
+`camera` and `sensor` are reserved numbers only.
+
+### 3.4 Rendering
+
+- Apps submit display lists, not pixels. The compositor validates and rasterizes them.
+- **Cost limits:** each app has a per-frame budget for operations, pixels touched and effects. Past the budget, the
+  compositor keeps the app's last good frame. System surfaces are drawn first, so an app cannot stall the lock screen
+  or a prompt.
+- Rendering starts in software. A 1080 x 2400 frame is about 10 MB, so full redraws at 60 Hz write about 620 MB/s
+  before overdraw and scanout copies.
+- **Unproven:** smooth software scrolling at 1080 x 2400. We make no 60 Hz claim until gate P1 passes. If it fails, the
+  options are a lower internal resolution, hardware planes for scrolling, or a GPU backend behind `display`.
+- The reference preview is 360 x 800 at scale 1. Layout uses density-independent units.
+
+### 3.5 Process model
+
+- System roles: `init`, `compositor` (with mobile core and input routing), `authority`, `store`, `net`, `audio`.
+- Each app instance is its own process: an EL0 domain on A, a sandboxed process on B, a Wasm instance on W.
+- **Compositor and mobile core share a process**, because the prompt, the pixels under a tap and the input routing
+  must agree. That process is trusted for consent and PIN entry on every backend, and stores no long-term secrets. It
+  has no parsers for images, app fonts, or media. Keeping `authority` separate protects stored keys, the PIN verifier,
+  retry counters and the capability ledger.
+- **App channels:** an app has one channel to the compositor and one to each service it holds a grant for. The
+  `authority` role creates service channels. Apps never receive a raw device, network, or service-owned file descriptor.
+- An app crash returns to the launcher. A compositor crash restarts it in the locked state.
+
+### 3.6 Text input
+
+- The keyboard is a system surface. Milestone 1 has no third-party keyboards.
+- The focused app opens a text session. The keyboard sends commit, composition, delete and selection events to that
+  session only. Losing focus ends the session.
+- The keyboard reports its height, and the app view shrinks to fit.
+- PIN entry uses a separate system keypad owned by the compositor. While it is active, raw touch coordinates and
+  derived keypad events are routed only to the keypad handler, never delivered to any app, and never written to replay
+  logs. Completed PIN candidate submissions are sent to `authority`, which alone verifies the PIN, charges the retry
+  counter and returns an unlock result. Routing keypad input directly to `authority` is a later hardening option.
+
+### 3.7 Accessibility
+
+- Every view carries a semantic tree (role, label, actions) beside its display list, as upstream `browser.a11y` does.
+- For a prompt, an authenticated system-owned accessibility service may submit
+  `accessible-activate(request-id, button-id, present-gen, content-digest, action-time, event-seq)` in the same
+  trusted ordering domain, under the same exposure dwell, watermark, generation/digest binding, cancellation and
+  single-use rules as a touch tap. Apps can never issue it.
+- Milestone 1 ships the tree and tests accessible activation from the system harness. A full screen reader comes later.
+
+## 4. Capabilities and prompts
+
+### 4.1 Authority
+
+- An app starts with a surface, its input and a private storage space. Everything else is a capability.
+- `authority` owns the capability table. A capability names an object, rights, the app instance and an epoch.
+- Services enforce it. Each service serializes live-epoch validation with effect commit so a concurrent revoke cannot
+  race past the check.
+- **Revocation** is complete only after each affected service has cancelled queued work, closed live streams,
+  unmapped or closed active shared handles, and acknowledged within a fixed deadline. A service that misses the
+  deadline is killed, quarantined and disconnected before revocation finishes. Data already delivered to an app cannot
+  be recalled, and the UI must not suggest otherwise.
+- **Lifecycle session fence:** on screen lock, the compositor immediately covers app content, shows the lock screen and
+  stops app input without waiting. Screen unlock, focus-loss grant completion (for `once` and `while in use` grants),
+  and compositor restart do not issue or honor grants until `authority` finishes this revocation barrier across every
+  affected service. If `authority` fails to respond within its deadline, the system stays locked while `init` restarts
+  `authority` (dropping all grants).
+- **Decision epoch binding:** every pending prompt decision is bound to the app instance and its current focus and
+  session epoch. `authority` rechecks that epoch and consumes the decision atomically at grant issuance, serialized
+  with epoch transitions, so a delayed decision arriving after focus loss and regain or lock and unlock is rejected.
+- **Grant lifetimes:**
+  - `once` covers one single operation or one foreground stream, and ends on screen lock, focus loss, app exit or
+    `authority` restart.
+  - `while in use` ends when the app leaves the foreground, the screen locks, the app exits, or `authority` restarts.
+  - Services drop all live grants and streams when `authority` restarts. There is no silent permanent grant.
+
+### 4.2 Prompt integrity
+
+An app can always draw something that looks like a prompt or a lock screen. The design makes a fake prompt grant
+nothing, and gives the user a recognizable system strip and gesture to spot a fake lock screen.
+
+- **System strip:** a strip that apps can never draw in, even in full-screen mode. It shows system state only.
+- **Secure gesture:** PIN entry requires a system gesture that apps never receive. A lock screen drawn by an app cannot
+  trigger the strip's secure state.
+- While a prompt is up, app layers are dimmed, app input stops, and contacts already down are cancelled.
+- **A decision counts only if** all of these hold:
+  - The trusted display backend attested full prompt presentation (`presented`) with a matching `content-digest`, and
+    the prompt has stayed fully visible and unchanged for the minimum time since that `presented` timestamp.
+  - Either one touch contact goes down strictly after both that minimum time and the `presented` `event-seq` barrier
+    and comes up on the same button with no other contact, or an authenticated system accessibility service issues
+    `accessible-activate` whose original trusted `action-time` and `event-seq` (never receipt time) satisfy the same
+    dwell, button and barrier rules.
+  - Before committing a grant, the decision handler verifies per-source completeness across all trusted event sources
+    (display, focus, mode, input and accessibility) through the action's completion timestamp and `event-seq` watermark
+    with no invalidation; if any source is stalled or incomplete past the action time, the decision is rejected.
+  - The decision binds to the request, button, app identity, focus/session epoch, `present-gen` and `content-digest`,
+    and is consumed once by `authority`. Any delayed, reordered, ambiguous or superseded presentation evidence, or any
+    change in content, focus, visibility, mode or input continuity up to that completion watermark, cancels it.
+- **A request is accepted only if** the app is in the foreground, had a recent user gesture, and is not in a cooldown.
+- The system supplies the app name and all prompt wording. Text from an app is one quoted, length-limited line with
+  control and direction-override characters removed.
+
+These rules extend upstream `os.consent_state`, `os.consent_admit`, `os.input` and `os.display`. We do not write a
+second consent engine.
+
+### 4.3 App identity
+
+- An app id is bound to a publisher signing key. A signed manifest lists the capabilities the app may ask for.
+- Storage and grants belong to the app id, never to a process slot.
+- An update must have the same key and a higher version. A key change is a different app. Uninstall deletes storage
+  and grants.
+- Milestone 1 apps are bundled and use the same id format. Signature formats and verification come from upstream.
+
+## 5. Backend A: bare metal
+
+### 5.1 Running the shared userspace
+
+- **Chosen: A1, a runtime port.** A compiler target whose platform layer calls AlienOS directly.
+- **Rejected: A2, accepting Linux system calls in the kernel.** It is more than a call list. It would need Linux process
+  entry (`auxv` stack), all six argument registers, register preservation, `getrandom`, restricted `mmap` rules, and a
+  bridge to native IPC. A disposable unmerged lab spike may use it to answer a bring-up question, never exposed to
+  untrusted apps and never merged.
+- **Rejected: a Wasm interpreter in EL0,** because of its cost on rendering.
+
+**Unproven** until gate K5 passes.
+
+### 5.2 Kernel work required, all upstream
+
+- **K1, live boot:** a real QEMU boot test, a correct launcher, a UART log, and startup of CPUs 1 to 3. Exit test: all
+  four existing services report ready.
+- **K2, devices:** VirtIO-GPU 2D and VirtIO-Input over MMIO, reusing the queue leaves from `unified_x64`.
+- **K3, memory:** a page allocator, a wide address space with demand-zero paging, larger programs, multi-page shared
+  objects with revoke, and per-domain limits that also charge page tables. Memory is never writable and executable.
+- **K4, scheduling:** saved state per domain including FP and SIMD, a timer, preemption, and an idle CPU when all wait.
+- **K5, runtime:** the A1 target runs a garbage-collected program with limits enforced.
+- **K6, apps:** admission of signed apps beyond the four fixed services, IPC routes per instance, exit and reclaim, and
+  process quotas.
+- **K7, later:** VirtIO-Net and VirtIO-Snd for userspace.
+
+### 5.3 Boards
+
+Raspberry Pi 4 and 5 and PinePhone need new interrupt, display and storage drivers, and come after QEMU works. Pixel
+hardware is not a Backend A target: its display, touch and modem have no open bare-metal description.
+
+## 6. Backend B: Linux
+
+- Our `init` is PID 1. It mounts the minimum, opens devices, and starts each role with only the descriptors it needs.
+- **Display:** DRM/KMS atomic modesetting with dumb buffers, through `ioctl`. No Mesa, no Wayland.
+- **Touch:** `/dev/input/event*` with multitouch protocol B, set to the monotonic clock.
+- **Audio:** the ALSA PCM and control interfaces, owned by the `audio` role. Device-specific routing stays in the
+  backend.
+- **Direct kernel interfaces** instead of `libinput` and PipeWire. Alien binaries are static with no libc, so C
+  libraries would add a libc to the trusted code. Device quirks, calibration and loss recovery stay behind the HAL, so
+  a broker using those libraries can be added later without changing apps.
+- **Modem and Wi-Fi:** ModemManager and NetworkManager as separate daemons over D-Bus. Optional, sandboxed, and not in
+  Milestone 1.
+- **App sandbox:** separate mount, PID, IPC and network namespaces set up by PID 1, an unprivileged user id,
+  `no_new_privs`, a seccomp allow-list that also blocks new namespaces, and cgroup limits on memory and process count.
+  System roles are protected from the out-of-memory killer.
+- **Trust statement:** Linux, device firmware and DMA-capable peripherals are trusted. A kernel exploit defeats the
+  capability model.
+
+### 6.1 Devices, in order
+
+1. QEMU AArch64 with a stock Linux kernel and `virtio-gpu`. Real DRM/KMS and evdev paths, testable in CI.
+2. PinePhone Pro and Raspberry Pi with a touchscreen, on mainline Linux.
+3. Fairphone, on mainline or vendor kernels.
+4. Pixel with an unlocked bootloader and the vendor GKI kernel. **Unproven:** display bring-up depends on vendor modules
+   that expect Android userspace, and the modem needs a proprietary interface. No claim until it boots.
+
+### 6.2 Later: Linux as an untrusted island
+
+AlienOS could run at EL2 with Linux as a guest that owns only drivers. AMHAL-1 would keep its messages and change its
+transport. This is a direction, not a commitment, and it has two hard parts:
+
+- **DMA isolation** needs an SMMU or stage-2 control.
+- **Trusted input and display.** If the guest drives the panel or the touch controller, it can fake both what the user
+  sees and what they tap. AlienOS would have to own those devices during prompts and PIN entry.
+
+## 7. Backend W: browser preview
+
+- The core, compositor and apps compile to Wasm32. The page blits compositor RGBA bytes to a canvas via `putImageData`
+  unchanged, and never draws text or shapes with Canvas2D. Pointer events become touch frames.
+- It is the fastest way to develop, and it runs the same replay fixtures.
+- It is not a security boundary. The preview relies on the browser's isolation, not ours.
+
+## 8. Gates
+
+Gates fail closed. A gate that cannot run reports SKIP, never PASS, and a stage is complete only with zero SKIP,
+except for the board-only 1080 x 2400 half of P1 noted below.
+
+- **P1, frame cost:** a pinned runner replays a recorded list scroll and an app-open animation against a fixed expected
+  frame schedule (60 Hz, period 1000/60 ms = 16.667 ms, 0.5 ms vsync jitter tolerance). Report p50 and p99
+  raster-plus-copy time and the count of missing or late expected frames across the full trace (including stalls and
+  trace end).
+  - Pass at 360 x 800: p99 raster-plus-copy at or below 16.0 ms in the browser preview and on the CI host (does not
+    claim 60 Hz scanout on a phone).
+  - Pass at 1080 x 2400: p99 raster-plus-copy at or below 16.0 ms and under 1% missing or late expected 60 Hz frames on
+    a named phone-class board (such as PinePhone Pro or Raspberry Pi 4/5). QEMU numbers do not count. Until a board is
+    measured, this half reports SKIP and blocks only the 60 Hz claim, not a stage.
+- **P2, replay:** identical canonical state and pre-host 32-bit RGBA frame hashes for each fixture across the targets
+  the stage has.
+- **P3, decoding:** explicit bounds per message in the decoder, checked by mutation tests that verify rejection with no
+  trap and no state change (mutation testing is a regression check, not a standalone proof of totality).
+- **P4, consent:** property tests over event sequences: no grant without a decision that meets Section 4.2 (including
+  invalidations delayed before sequence assignment as well as during delivery, delayed pre-dwell activation, delayed
+  decisions arriving after focus loss/regain or lock/unlock, reordered and superseded presentation evidence, and
+  app-forged accessible actions), and no effect after revocation completes. A proof of the state machine is a later
+  goal, tracked upstream.
+- **P5, Backend B boot:** QEMU with a fixed RTC (`-rtc base=2026-01-01,clock=vm`), stock Linux, our PID 1. A scripted
+  touch trace unlocks, opens Notes, types a line and returns home. QEMU screendumps captured at those four settled
+  checkpoints are normalized to 32-bit RGBA with the status-strip clock masked, and compared against a P5 capture
+  oracle (distinct from P2 pure-core hashes). Time limit 120 s.
+- **P6, Backend A boot:** the P5 scenario and capture oracle on `unified_a64`.
+- **P7, isolation:** a hostile bundled app must fail at each of these:
+  - read or draw over another surface, or leave an unretired buffer on scanout after exit
+  - forge input, a decision, or a system accessible action
+  - change a buffer after it was validated
+  - exceed its memory, process, queue or raster limits, or stall a prompt
+  - use a capability after revocation, including racing with effect commit, a live stream, broker timeout/quarantine,
+    delayed broker notification exercised during lock/focus-loss/`authority`/compositor restart transitions
+
+P5 and P6 inject touch through the emulated device and read frames from QEMU screendump, so no production build
+contains an input-injection or screenshot-capture API.
+
+## 9. Repository rules
+
+- Userspace is `.aln`. Typed Alien-S is only for device, kernel and C-ABI boundaries.
+- Non-Alien code has one home each: page glue in `hal/web/`, boot assembly and linker scripts in `hal/bare/`. Together
+  they may hold 600 lines and 48 KiB in Milestone 1.
+- General improvements go to `alienlang/alien` first. This repo then moves `ALIEN_REV` forward.
+- Planned layout: `core/`, `apps/`, `hal/`, `tests/`, `tools/`, `docs/`.
+
+## 10. Milestone 1
+
+Each stage is useful alone, so kernel delays cannot block the userspace.
+
+- **M1a, preview:** lock screen, launcher, gestures, keyboard, a permission prompt, Notes, Terminal and AlienBrowser.
+  Terminal is a sandboxed Alien prompt over the app's own storage, not a host shell. AlienBrowser opens bundled pages.
+  Gates P1 (360 x 800), P2 (Wasm32 and x86-64), P3 and P4.
+- **M1b, Linux:** the same userspace on QEMU AArch64 with Linux. Adds P2 on AArch64, P5 and P7.
+- **M1c, bare metal:** the same userspace on `unified_a64`. Needs K1 to K6. Adds P2 on A1, P6, and P7 on Backend A.
+
+M1c carries the most risk. If K5 fails, the fallback is a Typed Alien-S compositor on bare metal. That would break the
+single-userspace goal and needs a new design review.

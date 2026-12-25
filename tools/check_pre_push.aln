@@ -1,0 +1,637 @@
+#!/usr/bin/env alien-run
+;;; tools/check_pre_push.aln -- Fail-closed hygiene gate for this repository.
+;;;
+;;; Checks every outgoing commit on its own, because a later commit cannot un-publish what an earlier one added.
+;;; Refuses shallow clones where history is incomplete. For each commit:
+;;;   - the upstream content scan: home paths, hashed blocked words, non-ASCII text, binary blobs, tables
+;;;   - private patterns on paths, added lines and messages: internal domains, UUIDs, RFC 1918 IPs, secret prefixes
+;;;   - file rules: regular files only, fixed locations per file type, S-expression balance on .aln/.als, glue limits
+;;;   - commit identity, parsed Git trailer block, active branch name, and (in --pre-push) pushed refs and tags
+;;; Full compiler checks on HEAD .aln and .als files run in Makefile alongside this gate.
+;;; Extra blocked words can be supplied as a comma-separated list in MOBILEOS_BLOCKED_WORDS.
+;;; Never writes objects into .git/objects/. A command that fails to run counts as a failure, never as a pass.
+;;;
+;;; Usage: alien-run --lib-dir $ALIEN_HOME/lib tools/check_pre_push.aln ALIEN_HOME BASE HEAD
+;;;        BASE may be "root", which checks the whole history of HEAD.
+;;;        alien-run --lib-dir $ALIEN_HOME/lib tools/check_pre_push.aln --pre-push ALIEN_HOME REFS_FILE
+;;;        alien-run --lib-dir $ALIEN_HOME/lib tools/check_pre_push.aln --self-test
+
+(import sh :as sh)
+(import str :as s)
+
+;; Limits for page glue, boot assembly and linker scripts together.
+(def MAX-GLUE-LINES () -> i64 600)
+(def MAX-GLUE-BYTES () -> i64 49152)
+(def MAX-GLUE-LINE-LEN () -> i64 240)
+
+;; All-zero Git object id used by git pre-push hooks for branch creation or deletion.
+(def ZERO-SHA () -> str "0000000000000000000000000000000000000000")
+
+;; Author and committer required on every commit. Maintainers land outside contributions under this identity.
+(def OWNER () -> str "Yariv Sadan <12111+yariv@users.noreply.github.com>")
+
+;; The only co-author allowed, and required exactly once in the parsed Git trailer block of every commit.
+(def BOT-TRAILER () -> str
+  "Co-authored-by: alienlang-bot[bot] <373006809+alienlang-bot[bot]@users.noreply.github.com>")
+
+;; ---------------------------------------------------------------------------
+;; Pure rules
+;; ---------------------------------------------------------------------------
+
+;; True when path ends with any of the given suffixes.
+(def- ends-any? ((path str) (sfxs (list str))) -> bool
+  (cond ((null sfxs) nil)
+        ((s/ends-with path (car sfxs)) t)
+        (t (ends-any? path (cdr sfxs)))))
+
+;; Exact membership test for a string in a list.
+(def- in-list? ((x str) (xs (list str))) -> bool
+  (cond ((null xs) nil)
+        ((equal x (car xs)) t)
+        (t (in-list? x (cdr xs)))))
+
+;; Count exact occurrences of x in xs.
+(def- count-eq ((x str) (xs (list str)) (n i64)) -> i64
+  (cond ((null xs) n)
+        ((equal x (car xs)) (count-eq x (cdr xs) (+ n 1)))
+        (t (count-eq x (cdr xs) n))))
+
+;; Classify a tracked file: "alien", "ok", "glue" or "bad". Only regular files are allowed, since a symlink or
+;; submodule named like source would otherwise pass. Typed Alien-S (.als) is allowed only under hal/.
+(def classify ((mode str) (path str)) -> str
+  (cond
+    ((not (in-list? mode '("100644" "100755"))) "bad")
+    ((s/ends-with path ".aln") "alien")
+    ((and (s/starts-with path "hal/") (s/ends-with path ".als")) "alien")
+    ((s/ends-with path ".md") "ok")
+    ((in-list? path '("LICENSE" "Makefile" ".gitignore" "ALIEN_REV")) "ok")
+    ((and (s/starts-with path ".github/workflows/") (s/ends-with path ".yml")) "ok")
+    ((and (s/starts-with path "hal/web/") (ends-any? path '(".mjs" ".css" ".html"))) "glue")
+    ((and (s/starts-with path "hal/bare/") (ends-any? path '(".S" ".ld"))) "glue")
+    (t "bad")))
+
+;; True for an ASCII decimal digit.
+(def- digit? ((c i64)) -> bool (and (>= c 48) (<= c 57)))
+
+;; True for ASCII letters, digits, dot and hyphen: the bytes that make up host names and UUIDs.
+(def- word-byte? ((c i64)) -> bool
+  (or (digit? c) (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122)) (= c 45) (= c 46)))
+
+;; Lowercase one ASCII byte.
+(def- lower ((c i64)) -> i64 (if (and (>= c 65) (<= c 90)) (+ c 32) c))
+
+;; Lowercase copy of an ASCII string.
+(def- lower-str ((x str)) -> str (lower-loop x 0 (len x) (strbuf-new (len x))))
+
+;; Tail-recursive worker for lower-str.
+(def- lower-loop ((x str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (>= i n) (strbuf-to-str sb) (lower-loop x (+ i 1) n (strbuf-push-byte! sb (lower (byte x i))))))
+
+;; Index just past the run of word bytes that starts at i.
+(def- word-end ((x str) (i i64) (n i64)) -> i64
+  (if (and (< i n) (word-byte? (byte x i))) (word-end x (+ i 1) n) i))
+
+;; Index just past the run of ASCII digits starting at i.
+(def- skip-digits ((x str) (i i64) (n i64)) -> i64
+  (if (and (< i n) (digit? (byte x i))) (skip-digits x (+ i 1) n) i))
+
+;; Strip leading and trailing dots and hyphens so sentence punctuation does not hide a host name.
+(def- trim-dots ((w str) (lo i64) (hi i64)) -> str
+  (cond ((>= lo hi) "")
+        ((or (= (byte w lo) 46) (= (byte w lo) 45)) (trim-dots w (+ lo 1) hi))
+        ((or (= (byte w (- hi 1)) 46) (= (byte w (- hi 1)) 45)) (trim-dots w lo (- hi 1)))
+        (t (sub w lo hi))))
+
+;; True for a hexadecimal digit in lower case.
+(def- hex? ((c i64)) -> bool (or (digit? c) (and (>= c 97) (<= c 102))))
+
+;; True when the 36 bytes at i have the 8-4-4-4-12 UUID shape. k counts bytes already matched.
+(def- uuid-at? ((w str) (i i64) (k i64)) -> bool
+  (cond ((= k 36) t)
+        ((or (= k 8) (= k 13) (= k 18) (= k 23)) (and (= (byte w (+ i k)) 45) (uuid-at? w i (+ k 1))))
+        (t (and (hex? (byte w (+ i k))) (uuid-at? w i (+ k 1))))))
+
+;; True when a UUID starts anywhere in w at or after i.
+(def- has-uuid? ((w str) (i i64)) -> bool
+  (cond ((> (+ i 36) (len w)) nil)
+        ((uuid-at? w i 0) t)
+        (t (has-uuid? w (+ i 1)))))
+
+;; Parse a 1..3 digit decimal octet at i into (val next-pos), or (-1 i) when out of 0..255 or followed by a digit.
+(def- read-octet ((x str) (i i64) (n i64) (acc i64) (cnt i64)) -> (list i64)
+  (cond
+    ((and (< i n) (digit? (byte x i)))
+     (if (>= cnt 3) (list -1 i)
+       (read-octet x (+ i 1) n (+ (* acc 10) (- (byte x i) 48)) (+ cnt 1))))
+    ((or (= cnt 0) (> acc 255)) (list -1 i))
+    (t (list acc i))))
+
+;; True when four octets form an RFC 1918 IPv4 address (10.0.2.x is allowed for QEMU user networking).
+(def- private-quad? ((a i64) (b i64) (c i64) (d i64)) -> bool
+  (and (>= a 0) (>= b 0) (>= c 0) (>= d 0)
+       (or (and (= a 10) (not (and (= b 0) (= c 2))))
+           (and (= a 192) (= b 168))
+           (and (= a 172) (>= b 16) (<= b 31)))))
+
+;; True when a private IPv4 address begins at byte index i (with explicit non-digit boundaries on both ends).
+(def- private-ip-at? ((x str) (i i64) (n i64)) -> bool
+  (let* ((r1 (read-octet x i n 0 0)) (a (at r1 0)) (p1 (at r1 1)))
+    (if (or (< a 0) (>= p1 n) (not (= (byte x p1) 46))) nil
+      (let* ((r2 (read-octet x (+ p1 1) n 0 0)) (b (at r2 0)) (p2 (at r2 1)))
+        (if (or (< b 0) (>= p2 n) (not (= (byte x p2) 46))) nil
+          (let* ((r3 (read-octet x (+ p2 1) n 0 0)) (c (at r3 0)) (p3 (at r3 1)))
+            (if (or (< c 0) (>= p3 n) (not (= (byte x p3) 46))) nil
+              (let* ((r4 (read-octet x (+ p3 1) n 0 0)) (d (at r4 0)) (p4 (at r4 1)))
+                (and (private-quad? a b c d) (or (>= p4 n) (not (digit? (byte x p4)))))))))))))
+
+;; Single-pass O(n) scanner for RFC 1918 IPv4 addresses anywhere in x, including hyphen-prefixed filenames.
+(def- has-private-ip? ((x str) (i i64) (n i64)) -> bool
+  (cond
+    ((>= i n) nil)
+    ((not (digit? (byte x i))) (has-private-ip? x (+ i 1) n))
+    ((and (> i 0) (digit? (byte x (- i 1)))) (has-private-ip? x (skip-digits x i n) n))
+    ((private-ip-at? x i n) t)
+    (t (has-private-ip? x (skip-digits x i n) n))))
+
+;; Host name endings used for private networks. Built from parts so this file does not match itself.
+(def- PRIVATE-ENDINGS () -> (list str)
+  (list (cat "." "internal") (cat "." "corp") (cat "." "local") (cat "." "intranet") (cat "." "lan")))
+
+;; True when a host name carries a private label at the end or before a public suffix.
+(def- private-label? ((w str) (xs (list str))) -> bool
+  (cond ((null xs) nil)
+        ((or (s/ends-with w (car xs)) (s/contains w (cat (car xs) "."))) t)
+        (t (private-label? w (cdr xs)))))
+
+;; Prefixes of common credentials, also built from parts.
+(def- SECRET-MARKS () -> (list str)
+  (list (cat "gh" "p_") (cat "gh" "s_") (cat "gh" "o_") (cat "github" "_pat_") (cat "AK" "IA")
+        (cat "xox" "b-") (cat "PRIVATE" " KEY-----")))
+
+;; True when text contains any needle.
+(def- has-any? ((text str) (needles (list str))) -> bool
+  (cond ((null needles) nil)
+        ((and (> (len (car needles)) 0) (s/contains text (car needles))) t)
+        (t (has-any? text (cdr needles)))))
+
+;; Scan the words of a lowercased line for a UUID or private host name.
+(def- bad-word? ((x str) (i i64) (n i64)) -> bool
+  (cond ((>= i n) nil)
+        ((not (word-byte? (byte x i))) (bad-word? x (+ i 1) n))
+        (t (let* ((e (word-end x i n)) (raw (sub x i e)) (w (trim-dots raw 0 (len raw))))
+             (if (or (has-uuid? raw 0) (private-label? w (PRIVATE-ENDINGS))) t
+               (bad-word? x e n))))))
+
+;; True when one line holds something private. blocked is a list of extra lowercase words.
+(def private-line? ((line str) (blocked (list str))) -> bool
+  (let ((lo (lower-str line)))
+    (or (has-any? line (SECRET-MARKS)) (has-any? lo blocked)
+        (has-private-ip? lo 0 (len lo)) (bad-word? lo 0 (len lo)))))
+
+;; Count the private lines in a text.
+(def- count-private ((lines (list str)) (blocked (list str)) (n i64)) -> i64
+  (if (null lines) n
+    (count-private (cdr lines) blocked (if (private-line? (car lines) blocked) (+ n 1) n))))
+
+;; Keep the added lines of a unified diff, plus file headers so that paths are scanned too.
+(def- added-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (cond ((null lines) acc)
+        ((s/starts-with (car lines) "+") (added-lines (cdr lines) (cons (car lines) acc)))
+        (t (added-lines (cdr lines) acc))))
+
+;; Count co-author lines other than the exact allowed trailer, normalizing key whitespace before ':'
+;; so Git-recognized forms like "\tCo-authored-by : ..." in the commit body cannot evade detection.
+(def- other-coauthors ((lines (list str)) (n i64)) -> i64
+  (if (null lines) n
+    (let* ((ln (car lines)) (colon (s/index-of ln ":")))
+      (if (and (>= colon 0)
+               (equal (lower-str (s/trim (sub ln 0 colon))) "co-authored-by")
+               (not (equal ln (BOT-TRAILER))))
+        (other-coauthors (cdr lines) (+ n 1))
+        (other-coauthors (cdr lines) n)))))
+
+;; True when a commit has the required author and committer, exactly one canonical bot co-author in the
+;; parsed Git trailer block, and no other or indented co-author line anywhere in the commit message or trailers.
+(def identity-ok? ((author str) (committer str) (trailers str) (body str)) -> bool
+  (let ((tlines (s/split-lines trailers)) (blines (s/split-lines body)))
+    (and (equal author (OWNER)) (equal committer (OWNER))
+         (= (count-eq (BOT-TRAILER) tlines 0) 1)
+         (= (other-coauthors tlines 0) 0)
+         (= (other-coauthors blines 0) 0))))
+
+;; Measure a glue file: returns (lines max-line-len), treating LF, CR and CRLF as line breaks and counting a
+;; trailing segment only when it is non-empty (so a 600-line LF-terminated file counts as 600 lines).
+(def glue-stats ((x str) (i i64) (n i64) (lines i64) (cur i64) (best i64)) -> (list i64)
+  (if (>= i n)
+    (list
+      (cond
+        ((= n 0) 0)
+        ((> cur 0) (+ lines 1))
+        (t lines))
+      (if (> cur best) cur best))
+    (let ((c (byte x i)))
+      (cond
+        ((= c 13)
+         (let ((nxt (if (and (< (+ i 1) n) (= (byte x (+ i 1)) 10)) (+ i 2) (+ i 1))))
+           (glue-stats x nxt n (+ lines 1) 0 (if (> cur best) cur best))))
+        ((= c 10) (glue-stats x (+ i 1) n (+ lines 1) 0 (if (> cur best) cur best)))
+        (t (glue-stats x (+ i 1) n lines (+ cur 1) best))))))
+
+;; Advance past the rest of a comment or shebang line.
+(def- skip-line ((x str) (i i64) (n i64)) -> i64
+  (cond ((>= i n) i)
+        ((or (= (byte x i) 10) (= (byte x i) 13)) (+ i 1))
+        (t (skip-line x (+ i 1) n))))
+
+;; Advance past a double-quoted string literal starting after its opening quote; returns -1 if unclosed.
+(def- skip-string ((x str) (i i64) (n i64)) -> i64
+  (cond ((>= i n) -1)
+        ((= (byte x i) 92) (if (>= (+ i 1) n) -1 (skip-string x (+ i 2) n)))
+        ((= (byte x i) 34) (+ i 1))
+        (t (skip-string x (+ i 1) n))))
+
+;; Validate that an .aln or .als file consists solely of balanced parenthesized top-level S-expression forms,
+;; optional leading #! shebang, comments and whitespace. Rejects C/JS/Python disguised as .aln and syntax errors.
+(def- sexp-scan ((x str) (i i64) (n i64) (depth i64) (forms i64)) -> bool
+  (if (>= i n) (and (= depth 0) (> forms 0))
+    (let ((c (byte x i)))
+      (cond
+        ((or (= c 32) (= c 9) (= c 10) (= c 13)) (sexp-scan x (+ i 1) n depth forms))
+        ((= c 59) (sexp-scan x (skip-line x (+ i 1) n) n depth forms))
+        ((= c 40) (sexp-scan x (+ i 1) n (+ depth 1) (if (= depth 0) (+ forms 1) forms)))
+        ((= c 41) (if (= depth 0) nil (sexp-scan x (+ i 1) n (- depth 1) forms)))
+        ((= depth 0) nil)
+        ((= c 34) (let ((e (skip-string x (+ i 1) n))) (if (< e 0) nil (sexp-scan x e n depth forms))))
+        (t (sexp-scan x (+ i 1) n depth forms))))))
+
+;; Entry point for S-expression validation, skipping an optional #! shebang on line 1.
+(def alien-sexp-ok? ((x str)) -> bool
+  (let ((start (if (s/starts-with x "#!") (skip-line x 2 (len x)) 0)))
+    (sexp-scan x start (len x) 0 0)))
+
+;; Split a NUL-delimited string into non-empty entries.
+(def- split-nul ((x str) (i i64) (start i64) (n i64) (acc (list str))) -> (list str)
+  (cond ((>= i n) (reverse (if (> i start) (cons (sub x start i) acc) acc)))
+        ((= (byte x i) 0)
+         (split-nul x (+ i 1) (+ i 1) n (if (> i start) (cons (sub x start i) acc) acc)))
+        (t (split-nul x (+ i 1) start n acc))))
+
+;; ---------------------------------------------------------------------------
+;; Git access
+;; ---------------------------------------------------------------------------
+
+;; Run a command and return stdout, or nil when it fails.
+(def- out-of ((argv (list str))) -> (? str) !exec
+  (let ((r (sh/exec-cmd argv nil)))
+    (if (= (at r 0) 0) (at r 1) nil)))
+
+;; Validate the header block of an annotated Git tag: target must be a direct commit (rejects nested tags
+;; and tags to trees/blobs) and the tagger identity must match OWNER.
+(def tag-header-ok? ((lines (list str)) (saw-commit bool) (saw-tagger bool)) -> bool
+  (cond
+    ((or (null lines) (equal (car lines) "")) (and saw-commit saw-tagger))
+    ((equal (car lines) "type commit") (tag-header-ok? (cdr lines) t saw-tagger))
+    ((s/starts-with (car lines) "type ") nil)
+    ((s/starts-with (car lines) (cat "tagger " (OWNER) " ")) (tag-header-ok? (cdr lines) saw-commit t))
+    ((s/starts-with (car lines) "tagger ") nil)
+    (t (tag-header-ok? (cdr lines) saw-commit saw-tagger))))
+
+;; Run git with replacement objects disabled and settings that a user configuration cannot change.
+(def- git-out ((args (list str))) -> (? str) !exec
+  (out-of (append (list "env" "GIT_NO_REPLACE_OBJECTS=1" "git"
+                        "-c" "core.quotePath=false" "-c" "diff.external=" "-c" "color.ui=never")
+                  args)))
+
+;; Drop empty strings and keep order.
+(def- non-empty ((xs (list str)) (acc (list str))) -> (list str)
+  (cond ((null xs) (reverse acc))
+        ((equal (car xs) "") (non-empty (cdr xs) acc))
+        (t (non-empty (cdr xs) (cons (car xs) acc)))))
+
+;; Prefix an argv with env vars disabling replacement objects and directing synthetic objects into tmpdir.
+(def- with-tmp-obj ((tmp str) (real-obj str) (argv (list str))) -> (list str)
+  (append (list "env" "GIT_NO_REPLACE_OBJECTS=1"
+                (cat "GIT_OBJECT_DIRECTORY=" tmp) (cat "GIT_ALTERNATE_OBJECT_DIRECTORIES=" real-obj))
+          argv))
+
+;; Create an empty commit in the temporary object dir so .git/objects/ stays completely untouched.
+(def- make-empty-commit ((tmp str) (real-obj str)) -> (? str) !exec
+  (let ((tree (out-of (with-tmp-obj tmp real-obj
+                        (list "git" "hash-object" "-w" "-t" "tree" "/dev/null")))))
+    (if (null tree) nil
+      (let ((c (out-of (with-tmp-obj tmp real-obj
+                         (list "env" "GIT_AUTHOR_DATE=1000000000 +0000" "GIT_COMMITTER_DATE=1000000000 +0000"
+                               "git" "-c" "user.name=empty" "-c" "user.email=empty@example.com"
+                               "commit-tree" (s/trim tree) "-m" "empty")))))
+        (if (null c) nil (s/trim c))))))
+
+;; First parent of a commit, or the temporary empty commit for a root commit.
+(def- parent-of ((sha str) (empty-sha str)) -> (? str) !exec
+  (let ((line (git-out (list "rev-list" "--parents" "-n" "1" sha))))
+    (if (null line) nil
+      (let ((parts (non-empty (s/split-char (s/trim line) 32) nil)))
+        (if (> (len parts) 1) (nth 1 parts) empty-sha)))))
+
+;; Scan arbitrary text (branch name, ref name, or annotated tag payload) with both private-line? and the
+;; upstream OSS scanner via a synthetic commit in the temporary object directory.
+(def- text-ok? ((home str) (tmp str) (real-obj str) (empty-sha str) (txt str) (blocked (list str))) -> bool !exec
+  (if (> (count-private (s/split-lines txt) blocked 0) 0) nil
+    (let* ((tree (out-of (with-tmp-obj tmp real-obj (list "git" "hash-object" "-w" "-t" "tree" "/dev/null"))))
+           (bc (if (null tree) nil
+                 (out-of (with-tmp-obj tmp real-obj
+                           (list "env" "GIT_AUTHOR_DATE=1000000000 +0000" "GIT_COMMITTER_DATE=1000000000 +0000"
+                                 "git" "-c" "user.name=empty" "-c" "user.email=empty@example.com"
+                                 "commit-tree" (s/trim tree) "-p" empty-sha "-m" txt))))))
+      (if (null bc) nil
+        (let ((up (sh/exec-cmd
+                    (with-tmp-obj tmp real-obj
+                      (list (cat home "/build/alien-run") "--lib-dir" (cat home "/lib")
+                            (cat home "/tools/scripts/check-oss-hygiene.aln") (cat empty-sha ".." (s/trim bc))))
+                    nil)))
+          (= (at up 0) 0))))))
+
+;; Parse extra comma-separated blocked words from MOBILEOS_BLOCKED_WORDS.
+(def- env-blocked () -> (list str) !exec
+  (let ((env (sh/getenv "MOBILEOS_BLOCKED_WORDS")))
+    (if (null env) nil (non-empty (s/split-char (lower-str env) 44) nil))))
+
+;; ---------------------------------------------------------------------------
+;; Per-commit checks. Each returns a list of problem descriptions.
+;; ---------------------------------------------------------------------------
+
+;; Check every file and path in a commit tree using NUL-delimited ls-tree entries.
+;; Checking private-line? on every path catches empty files and exact renames that produce no diff hunks.
+(def- tree-problems ((sha str) (rows (list str)) (blocked (list str)) (lines i64) (bytes i64) (acc (list str)))
+    -> (list str) !exec
+  (if (null rows)
+    (append (if (or (> lines (MAX-GLUE-LINES)) (> bytes (MAX-GLUE-BYTES)))
+              (list (cat "non-Alien code is " (str lines) " lines and " (str bytes) " bytes")) nil)
+            acc)
+    (let* ((row (car rows)) (tab (s/index-of row "\t")))
+      (if (< tab 6) (cons "unreadable tree entry" acc)
+        (let* ((mode (sub row 0 6)) (path (sub row (+ tab 1) (len row))) (cls (classify mode path))
+               (acc0 (if (private-line? path blocked) (cons (cat "private text in path: " path) acc) acc)))
+          (cond
+            ((equal cls "bad")
+             (tree-problems sha (cdr rows) blocked lines bytes (cons (cat "file not allowed: " path) acc0)))
+            ((equal cls "alien")
+             (let ((body (git-out (list "show" (cat sha ":" path)))))
+               (cond
+                 ((null body) (cons (cat "cannot read " path) acc0))
+                 ((not (alien-sexp-ok? body))
+                  (tree-problems sha (cdr rows) blocked lines bytes (cons (cat "invalid Alien syntax: " path) acc0)))
+                 (t (tree-problems sha (cdr rows) blocked lines bytes acc0)))))
+            ((equal cls "glue")
+             (let ((body (git-out (list "show" (cat sha ":" path)))))
+               (if (null body) (cons (cat "cannot read " path) acc0)
+                 (let* ((st (glue-stats body 0 (len body) 0 0 0)) (gl (at st 0)) (ml (at st 1))
+                        (acc2 (if (> ml (MAX-GLUE-LINE-LEN))
+                                (cons (cat "glue line too long (" (str ml) " B): " path) acc0) acc0)))
+                   (tree-problems sha (cdr rows) blocked (+ lines gl) (+ bytes (len body)) acc2)))))
+            (t (tree-problems sha (cdr rows) blocked lines bytes acc0))))))))
+
+;; Check the author, committer, parsed trailer block, message text and raw commit object (including mergetag
+;; headers) of one commit.
+(def- message-problems ((home str) (tmp str) (real-obj str) (empty-sha str) (sha str) (blocked (list str)))
+    -> (list str) !exec
+  (let ((a (git-out (list "show" "-s" "--format=%an <%ae>" sha)))
+        (c (git-out (list "show" "-s" "--format=%cn <%ce>" sha)))
+        (tr (git-out (list "show" "-s" "--format=%(trailers:unfold)" sha)))
+        (b (git-out (list "show" "-s" "--format=%B" sha)))
+        (raw (git-out (list "cat-file" "commit" sha))))
+    (if (or (null a) (null c) (null tr) (null b) (null raw)) (list "cannot read commit")
+      (append (if (identity-ok? (s/trim a) (s/trim c) tr b) nil (list "wrong author, committer or trailer"))
+              (if (and (= (count-private (s/split-lines b) blocked 0) 0)
+                       (text-ok? home tmp real-obj empty-sha raw blocked))
+                nil
+                (list "private or non-ASCII text in commit metadata or message"))))))
+
+;; Run the upstream scanner and the private patterns over what one commit adds.
+(def- content-problems ((home str) (tmp str) (real-obj str) (parent str) (sha str) (blocked (list str)))
+    -> (list str) !exec
+  (let ((up (sh/exec-cmd
+              (with-tmp-obj tmp real-obj
+                (list (cat home "/build/alien-run") "--lib-dir" (cat home "/lib")
+                      (cat home "/tools/scripts/check-oss-hygiene.aln") (cat parent ".." sha)))
+              nil))
+        (diff (out-of (with-tmp-obj tmp real-obj
+                        (list "git" "-c" "core.quotePath=false" "-c" "diff.external=" "-c" "color.ui=never"
+                              "diff" "--no-ext-diff" "--no-textconv" "--text" "-U0" parent sha)))))
+    (append
+      (if (= (at up 0) 0) nil (list (s/trim (cat (at up 1) (at up 2)))))
+      (cond ((null diff) (list "cannot read the diff"))
+            ((= (count-private (added-lines (s/split-lines diff) nil) blocked 0) 0) nil)
+            (t (list "private text in added lines"))))))
+
+;; All problems in one commit.
+(def- commit-problems ((home str) (tmp str) (real-obj str) (empty-sha str) (sha str) (blocked (list str)))
+    -> (list str) !exec
+  (let ((parent (parent-of sha empty-sha)) (tree (git-out (list "ls-tree" "-r" "-z" sha))))
+    (if (or (null parent) (null tree)) (list "cannot read commit")
+      (append (tree-problems sha (split-nul tree 0 0 (len tree) nil) blocked 0 0 nil)
+              (append (message-problems home tmp real-obj empty-sha sha blocked)
+                      (content-problems home tmp real-obj parent sha blocked))))))
+
+;; Print each problem under a short commit id.
+(def- report ((sha str) (xs (list str))) -> i64 !io
+  (if (null xs) 0
+    (progn (print (cat "[FAIL] " (sub sha 0 12) ": " (car xs))) (report sha (cdr xs)))))
+
+;; Check commits one by one and return how many had problems.
+(def- check-commits ((home str) (tmp str) (real-obj str) (empty-sha str) (shas (list str)) (blocked (list str))
+                     (bad i64)) -> i64 (!io !exec)
+  (if (null shas) bad
+    (let ((ps (commit-problems home tmp real-obj empty-sha (car shas) blocked)))
+      (report (car shas) ps)
+      (check-commits home tmp real-obj empty-sha (cdr shas) blocked (if (null ps) bad (+ bad 1))))))
+
+;; Print a failure and return exit status 1.
+(def- fail ((why str)) -> i64 !io (progn (print (cat "[FAIL] " why)) 1))
+
+;; Clean up the temporary object dir and return status code rc.
+(def- finish-tmp ((tmp str) (rc i64)) -> i64 !exec
+  (progn (sh/exec-cmd (list "rm" "-rf" tmp) nil) rc))
+
+;; Check a range. Refuses shallow clones, requires HEAD to descend from BASE, and checks at least one commit.
+(def- check-range ((home str) (base str) (head str)) -> i64 (!io !exec)
+  (let* ((shallow (git-out (list "rev-parse" "--is-shallow-repository")))
+         (root (equal base "root"))
+         (linear (or root (not (null (git-out (list "merge-base" "--is-ancestor" base head))))))
+         (log (git-out (list "rev-list" (if root head (cat base ".." head)))))
+         (branch (git-out (list "rev-parse" "--abbrev-ref" "HEAD")))
+         (real-obj (git-out (list "rev-parse" "--git-path" "objects")))
+         (tmp (out-of (list "mktemp" "-d")))
+         (blocked (env-blocked)))
+    (cond
+      ((or (null shallow) (null log) (null branch) (null real-obj) (null tmp))
+       (progn (if (not (null tmp)) (sh/exec-cmd (list "rm" "-rf" (s/trim tmp)) nil) nil)
+              (fail "cannot read the requested range")))
+      ((equal (s/trim shallow) "true")
+       (finish-tmp (s/trim tmp) (fail "shallow repository cannot verify complete history; unshallow first")))
+      ((not linear) (finish-tmp (s/trim tmp) (fail "HEAD does not descend from BASE. Rebase first.")))
+      (t
+       (let* ((td (s/trim tmp)) (ro (s/trim real-obj)) (empty-sha (make-empty-commit td ro)))
+         (cond
+           ((null empty-sha) (finish-tmp td (fail "cannot create temporary root parent")))
+           ((not (text-ok? home td ro empty-sha (s/trim branch) blocked))
+            (finish-tmp td (fail "private or non-ASCII text in the branch name")))
+           (t
+            (let* ((shas (non-empty (s/split-lines log) nil))
+                   (bad (check-commits home td ro empty-sha shas blocked 0)))
+              (finish-tmp td
+                (cond
+                  ((null shas) (fail "no commits to check"))
+                  ((> bad 0) (fail (cat (str bad) " of " (str (len shas)) " commits have problems")))
+                  (t (progn
+                       (print (cat "[PASS] " (str (len shas)) " commits, " (str (len blocked)) " extra blocked words"))
+                       0))))))))))))
+
+;; Peel a remote object id (commit or annotated tag) to its target commit SHA, or "root" for ZERO-SHA.
+(def- resolve-remote-base ((rsha str)) -> (? str) !exec
+  (if (equal rsha (ZERO-SHA)) "root"
+    (let ((p (git-out (list "rev-parse" "--verify" (cat rsha "^{commit}")))))
+      (if (null p) nil (s/trim p)))))
+
+;; Verify one pushed object (commit or direct-to-commit annotated tag) and its target commit range.
+;; Requires the pushed target commit to match checked-out HEAD so Makefile source compilation covers it.
+(def- check-push-object ((home str) (td str) (ro str) (empty-sha str) (checked-head str)
+                         (lsha str) (rsha str) (blocked (list str)))
+    -> i64 (!io !exec)
+  (let ((otype (git-out (list "cat-file" "-t" lsha)))
+        (base (resolve-remote-base rsha)))
+    (cond
+      ((or (null otype) (null base)) (fail (cat "cannot inspect pushed object or remote base: " lsha)))
+      ((equal (s/trim otype) "commit")
+       (cond
+         ((not (equal lsha checked-head))
+          (fail "pushed commit does not match checked-out HEAD; check it out before pushing"))
+         ((equal base lsha) (progn (print "[PASS] ref already up to date") 0))
+         (t (check-range home base lsha))))
+      ((equal (s/trim otype) "tag")
+       (let ((tag-body (git-out (list "cat-file" "tag" lsha)))
+             (target (git-out (list "rev-parse" "--verify" (cat lsha "^{commit}")))))
+         (cond
+           ((or (null tag-body) (null target)) (fail "cannot inspect annotated tag or target commit"))
+           ((not (tag-header-ok? (s/split-lines tag-body) nil nil))
+            (fail "annotated tag must point directly to a commit (no nested tags) with approved tagger identity"))
+           ((not (text-ok? home td ro empty-sha tag-body blocked))
+            (fail "private or non-ASCII text in annotated tag metadata"))
+           ((not (equal (s/trim target) checked-head))
+            (fail "pushed tag commit does not match checked-out HEAD; check it out before pushing"))
+           ((equal base (s/trim target))
+            (progn (print "[PASS] annotated tag metadata verified (commit already on remote)") 0))
+           (t (check-range home base (s/trim target))))))
+      (t (fail (cat "unsupported pushed object type: " (s/trim otype)))))))
+
+;; Check every line from git pre-push ref input: "<local_ref> <local_sha> <remote_ref> <remote_sha>".
+;; Allows empty input (up-to-date push) and skips ref-name blocking on remote ref deletions.
+(def- check-push-lines ((home str) (td str) (ro str) (empty-sha str) (checked-head str)
+                        (lines (list str)) (blocked (list str)) (checked i64)) -> i64 (!io !exec)
+  (if (null lines)
+    (if (= checked 0) (progn (print "[PASS] nothing to push") 0) 0)
+    (let ((parts (non-empty (s/split-char (s/trim (car lines)) 32) nil)))
+      (cond
+        ((null parts) (check-push-lines home td ro empty-sha checked-head (cdr lines) blocked checked))
+        ((not (= (len parts) 4)) (fail "malformed pre-push line"))
+        ((equal (nth 1 parts) (ZERO-SHA))
+         (check-push-lines home td ro empty-sha checked-head (cdr lines) blocked (+ checked 1)))
+        ((or (not (text-ok? home td ro empty-sha (nth 0 parts) blocked))
+             (not (text-ok? home td ro empty-sha (nth 2 parts) blocked)))
+         (fail "private or non-ASCII text in pushed ref name"))
+        (t (let ((rc (check-push-object home td ro empty-sha checked-head
+                                        (nth 1 parts) (nth 3 parts) blocked)))
+             (if (= rc 0)
+               (check-push-lines home td ro empty-sha checked-head (cdr lines) blocked (+ checked 1))
+               rc)))))))
+
+;; Read Git pre-push ref update lines from a file and verify each actual outgoing push ref, tag and commit range.
+(def- run-pre-push ((home str) (refs-file str)) -> i64 (!io !exec !fs-ro)
+  (let* ((shallow (git-out (list "rev-parse" "--is-shallow-repository")))
+         (checked-head (git-out (list "rev-parse" "--verify" "HEAD")))
+         (real-obj (git-out (list "rev-parse" "--git-path" "objects")))
+         (tmp (out-of (list "mktemp" "-d")))
+         (raw (out-of (list "cat" "--" refs-file)))
+         (blocked (env-blocked)))
+    (cond
+      ((or (null shallow) (null checked-head) (null real-obj) (null tmp) (null raw))
+       (progn (if (not (null tmp)) (sh/exec-cmd (list "rm" "-rf" (s/trim tmp)) nil) nil)
+              (fail "cannot read pre-push refs file")))
+      ((equal (s/trim shallow) "true")
+       (finish-tmp (s/trim tmp) (fail "shallow repository cannot verify complete history; unshallow first")))
+      (t
+       (let* ((td (s/trim tmp)) (ro (s/trim real-obj)) (empty-sha (make-empty-commit td ro)))
+         (if (null empty-sha)
+           (finish-tmp td (fail "cannot create temporary root parent"))
+           (finish-tmp td (check-push-lines home td ro empty-sha (s/trim checked-head)
+                                            (s/split-lines raw) blocked 0))))))))
+
+;; ---------------------------------------------------------------------------
+;; Self-test
+;; ---------------------------------------------------------------------------
+
+;; Build n repeated lines with separator sep for exact glue line-boundary self-tests.
+(def- repeat-lines ((line str) (sep str) (n i64) (sb !strbuf)) -> str
+  (if (<= n 0) (strbuf-to-str sb)
+    (repeat-lines line sep (- n 1) (strbuf-push-str! (strbuf-push-str! sb line) sep))))
+
+;; Check the pure rules against known good and bad inputs.
+(def- self-test () -> i64 !io
+  (let* ((o (OWNER)) (f "100644") (hx "0a1b2c3d") (h4 "4e5f")
+         (tr (cat (BOT-TRAILER) "\n"))
+         (files (and (equal (classify f "core/a.aln") "alien") (equal (classify f "hal/bare/a.als") "alien")
+                     (equal (classify f "core/a.als") "bad") (equal (classify f "hal/web/x.mjs") "glue")
+                     (equal (classify f "core/x.mjs") "bad") (equal (classify f "hal/bare/boot.S") "glue")
+                     (equal (classify f "a.o") "bad") (equal (classify f "sub/LICENSE") "bad")
+                     (equal (classify "120000" "a.aln") "bad") (equal (classify "160000" "a.aln") "bad")))
+         (who (and (identity-ok? o o tr (cat "t\n\n" tr))
+                   (not (identity-ok? o o "" (cat "t\n\n" tr "more text\n")))
+                   (not (identity-ok? o o (cat tr tr) (cat "t\n\n" tr tr)))
+                   (not (identity-ok? o o "" "t\n"))
+                   (not (identity-ok? "X <x@example.com>" o tr tr))
+                   (not (identity-ok? o "X <x@example.com>" tr tr))
+                   (not (identity-ok? o o tr (cat "t\n\n  Co-authored-by: Evil <e@example.com>\n\n" tr)))
+                   (not (identity-ok? o o tr (cat "t\n\n\tCo-authored-by : Evil <e@example.com>\n\n" tr)))
+                   (not (identity-ok? o o (cat tr "Co-Authored-By: X <x@example.com>\n")
+                                      (cat tr "Co-Authored-By: X <x@example.com>\n")))))
+         (tags (and (tag-header-ok? (list "object abc" "type commit" "tag v1" (cat "tagger " o " 1 +0000") "" "ok") nil nil)
+                    (not (tag-header-ok? (list "object abc" "type tag" "tag v2" (cat "tagger " o " 1 +0000") "") nil nil))
+                    (not (tag-header-ok? (list "object abc" "type commit" "tag v1" "tagger X <x@example.com> 1 +0000" "") nil nil))))
+         (text (and (private-line? (cat "id " hx "-" h4 "-" h4 "-" h4 "-" hx h4) nil)
+                    (private-line? (cat "docs/" hx "-" h4 "-" h4 "-" h4 "-" hx h4 ".md") nil)
+                    (private-line? (cat "docs/build01." "corp" ".example.md") nil)
+                    (private-line? (cat "docs/192.168" ".1.9.md") nil)
+                    (private-line? (cat "docs/foo-192.168" ".1.9.md") nil)
+                    (private-line? (cat "docs/192.168" ".1.9-bar.md") nil)
+                    (private-line? (cat "at 192.168" ".1.9.") nil) (private-line? (cat "at 172.20" ".0.1") nil)
+                    (private-line? (cat "https://wiki." "corp" ".example.com/x") nil)
+                    (private-line? (cat "token gh" "p_abc") nil) (private-line? "see Acme docs" '("acme"))
+                    (not (private-line? "docs/foo-10.0.2.15.md version 210.1.2.3 and 8.2.0.1" nil))
+                    (not (private-line? "https://github.com/alienlang/alien" '("acme")))))
+         (sexp (and (alien-sexp-ok? "#!/usr/bin/env alien-run\n;; comment\n(def f () -> i64 1)\n")
+                    (not (alien-sexp-ok? "int main() { return 0; }\n"))
+                    (not (alien-sexp-ok? "(def f ("))
+                    (not (alien-sexp-ok? "(def f \"unclosed)"))))
+         (lf600 (repeat-lines "a" "\n" 600 (strbuf-new 1200)))
+         (lf601 (repeat-lines "a" "\n" 601 (strbuf-new 1202)))
+         (cr600 (repeat-lines "a" "\r" 600 (strbuf-new 1200)))
+         (cr601 (repeat-lines "a" "\r" 601 (strbuf-new 1202)))
+         (cl600 (repeat-lines "a" "\r\n" 600 (strbuf-new 1800)))
+         (cl601 (repeat-lines "a" "\r\n" 601 (strbuf-new 1803)))
+         (gstat (and (equal (glue-stats "a\rb\rc" 0 5 0 0 0) '(3 1))
+                     (equal (glue-stats "ab\r\ncde\r\n" 0 9 0 0 0) '(2 3))
+                     (equal (glue-stats lf600 0 (len lf600) 0 0 0) '(600 1))
+                     (equal (glue-stats lf601 0 (len lf601) 0 0 0) '(601 1))
+                     (equal (glue-stats cr600 0 (len cr600) 0 0 0) '(600 1))
+                     (equal (glue-stats cr601 0 (len cr601) 0 0 0) '(601 1))
+                     (equal (glue-stats cl600 0 (len cl600) 0 0 0) '(600 1))
+                     (equal (glue-stats cl601 0 (len cl601) 0 0 0) '(601 1)))))
+    (if (and files who tags text sexp gstat) (progn (print "[PASS] self-test") 0) (fail "self-test"))))
+
+;; Dispatch on arguments. Wrong usage is a failure.
+(def xa-cli-main () -> i64 (!io !exec !fs-ro)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((equal args '("--self-test")) (self-test))
+      ((and (= (len args) 3) (equal (at args 0) "--pre-push")) (run-pre-push (at args 1) (at args 2)))
+      ((= (len args) 3) (check-range (at args 0) (at args 1) (at args 2)))
+      (t (fail "usage: check_pre_push.aln ALIEN_HOME BASE HEAD | --pre-push ALIEN_HOME REFS_FILE | --self-test")))))
