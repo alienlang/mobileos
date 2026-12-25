@@ -1,56 +1,213 @@
 # Set ALIEN_HOME to an Alien checkout built at the commit in ALIEN_REV.
 ALIEN_HOME ?= ../alien
-RUN = $(ALIEN_HOME)/build/alien-run --lib-dir $(ALIEN_HOME)/lib
 export GIT_NO_REPLACE_OBJECTS := 1
 
-# Check commits that are not on origin/main yet. With none, or before the first push, check the whole history.
+# Check commits that are not on refs/remotes/origin/main yet. With none, or before the first push, check the whole history.
 # Override BASE to verify an explicit push range; HEAD must match the checked-out commit.
-BASE ?= $(shell if git rev-parse -q --verify origin/main >/dev/null && \
-	test -n "$$(git rev-list origin/main..HEAD)"; then echo origin/main; else echo root; fi)
+BASE ?= $(shell if git show-ref --verify --quiet refs/remotes/origin/main && \
+	test -n "$$(git rev-list refs/remotes/origin/main..HEAD)"; then echo refs/remotes/origin/main; else echo root; fi)
 HEAD ?= HEAD
+PRE_PUSH_BASE ?= $(BASE)
+PRE_PUSH_BRANCH := $(shell git rev-parse --abbrev-ref HEAD 2>/dev/null)
+PRE_PUSH_REVIEW_FLAG ?= $(if $(filter main,$(PRE_PUSH_BRANCH)),,--skip-review-trailer)
+PRE_PUSH_FF_FLAG ?= $(if $(filter main,$(PRE_PUSH_BRANCH)),$(if $(filter root,$(PRE_PUSH_BASE)),,--require-ff),)
+INSTALL_HOOKS_REF ?= HEAD
 
-.PHONY: check check-clean check-toolchain check-sources test-gate install-hooks
+.PHONY: check check-pre-push check-clean check-toolchain check-sources test test-gate install-hooks
 
-check: check-clean check-toolchain check-sources
-	$(RUN) tools/check_pre_push.aln --self-test
-	$(RUN) tools/check_pre_push.aln $(ALIEN_HOME) $(BASE) $(HEAD)
+check: check-clean check-toolchain check-sources check-pre-push
 
-# Format and compile-check every committed .aln and .als file in HEAD from a fresh temporary index checkout
-# (POSIX /bin/sh and dash safe; immune to assume-unchanged edits, export-ignore and stale working-tree files).
+# Run the Pure-Alien fail-closed pre-push gate self-test and commit range check from an isolated temp copy
+# so sibling files under tools/scripts/ can never shadow stdlib modules (e.g. str.aln).
+check-pre-push: check-toolchain
+	@set -eu; \
+	ah="$$(cd "$(ALIEN_HOME)" && pwd -P)"; \
+	gdir="$$(mktemp -d)"; \
+	cleanup() { rm -rf -- "$$gdir"; }; \
+	on_sig() { cleanup; exit 130; }; \
+	trap 'cleanup' EXIT; \
+	trap 'on_sig' HUP INT TERM; \
+	git -c core.attributesFile=/dev/null show "$(HEAD):tools/scripts/check_pre_push.aln" > "$$gdir/check_pre_push.aln"; \
+	ALIEN_HOME="$$ah" "$$ah/build/alien-run" --lib-dir "$$ah/lib" "$$gdir/check_pre_push.aln" --self-test; \
+	ALIEN_HOME="$$ah" "$$ah/build/alien-run" --lib-dir "$$ah/lib" "$$gdir/check_pre_push.aln" \
+		--base "$(PRE_PUSH_BASE)" --head "$(HEAD)" --trusted-ref "$(HEAD)" $(PRE_PUSH_REVIEW_FLAG) $(PRE_PUSH_FF_FLAG)
+
+# Format and compile-check every committed .aln and .als file in HEAD by materializing raw blobs directly
+# via `git ls-tree` + `git cat-file blob` (POSIX /bin/sh and dash safe; zero checkout-index so local
+# .git/info/attributes smudge filters, assume-unchanged edits, export-ignore, and stale files cannot interfere).
 check-sources:
-	@set -e; \
-	ah="$$(cd "$(ALIEN_HOME)" && pwd)"; \
-	snap=$$(mktemp -d); idx=$$(mktemp); obj=$$(mktemp); \
-	trap 'rm -rf "$$snap" "$$idx" "$$obj"' EXIT; \
-	rm -f "$$idx"; \
-	GIT_INDEX_FILE="$$idx" git -c core.attributesFile=/dev/null read-tree "$(HEAD)"; \
-	GIT_INDEX_FILE="$$idx" git -c core.attributesFile=/dev/null checkout-index -a -f --prefix="$$snap/"; \
+	@set -eu; \
+	ah="$$(cd "$(ALIEN_HOME)" && pwd -P)"; \
+	snap=$$(mktemp -d); tree=$$(mktemp); obj=$$(mktemp); \
+	cleanup() { rm -rf -- "$$snap" "$$tree" "$$obj"; }; \
+	on_sig() { cleanup; exit 130; }; \
+	trap 'cleanup' EXIT; \
+	trap 'on_sig' HUP INT TERM; \
+	git -c core.attributesFile=/dev/null -c core.quotePath=true ls-tree -r "$(HEAD)" > "$$tree"; \
+	tab="$$(printf '\t')"; \
+	while IFS="$$tab" read -r meta path; do \
+		[ -n "$$meta" ] || continue; \
+		case "$$path" in \
+			/*|\"*|*\\*|..|../*|*/..|*/../*|.|./*|*/.|*/./*) \
+				echo "[FAIL] check-sources: unsafe or quoted committed path: $$path" >&2; exit 1 ;; \
+		esac; \
+		case "$$path" in \
+			*.aln|*.als) ;; \
+			*) continue ;; \
+		esac; \
+		set -- $$meta; \
+		if [ "$$#" -ne 3 ]; then \
+			echo "[FAIL] check-sources: malformed ls-tree row" >&2; exit 1; \
+		fi; \
+		mode="$$1"; otype="$$2"; oid="$$3"; \
+		if [ "$$otype" != "blob" ] || { [ "$$mode" != "100644" ] && [ "$$mode" != "100755" ]; }; then \
+			echo "[FAIL] check-sources: non-regular Alien source entry: $$path ($$mode $$otype)" >&2; exit 1; \
+		fi; \
+		mkdir -p -- "$$snap/$$(dirname -- "$$path")"; \
+		git -c core.attributesFile=/dev/null cat-file blob "$$oid" > "$$snap/$$path"; \
+	done < "$$tree"; \
 	(cd "$$snap" && \
 		find . -type f \( -name '*.aln' -o -name '*.als' \) -print0 | xargs -0 -r "$$ah/build/alien-fmt" --check && \
 		find . -type f -name '*.aln' -print0 | xargs -0 -r -n1 "$$ah/build/alien" --lib-dir "$$ah/lib" --lib-dir . --check-only --file && \
 		find . -type f -name '*.als' -print0 | xargs -0 -r sh -c 'set -e; ah="$$1"; obj="$$2"; shift 2; for f in "$$@"; do \
 			"$$ah/build/alien" --target aarch64-none --alien-s --file "$$f" --out-obj "$$obj"; done' _ "$$ah" "$$obj")
 
+# Run repository tests (currently the gate integration regression suite).
+test: test-gate
+
 # Run integration regressions for the hygiene gate in an isolated temporary clone.
 test-gate: check-toolchain
-	$(RUN) tools/test_check_pre_push.aln $(ALIEN_HOME)
+	@set -eu; \
+	ah="$$(cd "$(ALIEN_HOME)" && pwd -P)"; \
+	"$$ah/build/alien-run" --lib-dir "$$ah/lib" tools/test_check_pre_push.aln "$$ah"
 
-# Install a local Git pre-push hook that checks every actual pushed ref, tag and commit range.
-# Refuses symlinks and refuses to overwrite an existing unmanaged hook.
-install-hooks: check-toolchain
-	@set -e; h="$$(git rev-parse --git-path hooks/pre-push)"; ah="$$(cd "$(ALIEN_HOME)" && pwd)"; \
-	if [ -L "$$h" ]; then \
-		echo "[FAIL] refusing to write through symlink hook: $$h"; exit 1; \
+# Install immutable trusted pre-commit & pre-push hooks outside the working tree under
+# `<git-common-dir>/alien-trusted-hooks.d/v-*` from committed INSTALL_HOOKS_REF along with pinned
+# Alien binaries (`alien`, `alien-run`, `alien-fmt`, `alien-compiler`), `lib/`, pinned `ALIEN_REV`,
+# and the trusted `tools/scripts/check_pre_push.aln` snapshot (`0555`/`0444`).
+# Refuses uncommitted hook/gate/ALIEN_REV edits, symlinked hook directories or toolchain files; never prunes live snapshots.
+install-hooks:
+	@set -eu; \
+	DIRTY="$$(git -c core.hooksPath=/dev/null status --porcelain --untracked-files=all -- .githooks tools/scripts/check_pre_push.aln ALIEN_REV)"; \
+	if [ -n "$$DIRTY" ]; then \
+		echo "[FAIL] install-hooks: uncommitted changes in .githooks/, tools/scripts/check_pre_push.aln, or ALIEN_REV; commit them first" >&2; exit 1; \
 	fi; \
-	if [ -e "$$h" ] && ! grep -q '^# mobileos-managed-pre-push$$' "$$h"; then \
-		echo "[FAIL] refusing to overwrite unmanaged hook: $$h"; exit 1; \
+	REF="$$(git -c core.hooksPath=/dev/null rev-parse --verify --end-of-options "$(INSTALL_HOOKS_REF)^{commit}")"; \
+	PIN_REV="$$(git -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null show "$${REF}:ALIEN_REV" | tr -d '[:space:]')"; \
+	case "$$PIN_REV" in \
+		""|*[!0-9a-f]*) echo "[FAIL] install-hooks: invalid ALIEN_REV in $${REF}:ALIEN_REV" >&2; exit 1 ;; \
+	esac; \
+	if [ "$${#PIN_REV}" -ne 40 ]; then \
+		echo "[FAIL] install-hooks: invalid ALIEN_REV in $${REF}:ALIEN_REV" >&2; exit 1; \
 	fi; \
-	mkdir -p "$$(dirname "$$h")"; \
-	printf '#!/bin/sh\n# mobileos-managed-pre-push\nset -e\nt=$$(mktemp)\ntrap "rm -f \"$$t\"" EXIT\ncat > "$$t"\n' > "$$h"; \
-	printf 'ALIEN_HOME="$${ALIEN_HOME:-%s}"\n' "$$ah" >> "$$h"; \
-	printf 'make -s check-clean check-toolchain check-sources ALIEN_HOME="$$ALIEN_HOME"\n' >> "$$h"; \
-	printf '"$$ALIEN_HOME/build/alien-run" --lib-dir "$$ALIEN_HOME/lib" tools/check_pre_push.aln --pre-push "$$ALIEN_HOME" "$$t"\n' >> "$$h"; \
-	chmod +x "$$h"; echo "[OK] installed $$h"
+	CDIR_RAW="$$(git rev-parse --git-common-dir)"; \
+	if [ -L "$$CDIR_RAW" ]; then \
+		echo "[FAIL] install-hooks: refusing symlinked git common dir: $$CDIR_RAW" >&2; exit 1; \
+	fi; \
+	CDIR_L="$$(cd "$$CDIR_RAW" && pwd -L)"; \
+	CDIR="$$(cd "$$CDIR_RAW" && pwd -P)"; \
+	if [ "$$CDIR_L" != "$$CDIR" ]; then \
+		echo "[FAIL] install-hooks: refusing symlinked parent in git common dir: $$CDIR_L" >&2; exit 1; \
+	fi; \
+	if [ -L "$(ALIEN_HOME)" ] || [ ! -d "$(ALIEN_HOME)" ]; then \
+		echo "[FAIL] install-hooks: refusing missing or symlinked ALIEN_HOME: $(ALIEN_HOME)" >&2; exit 1; \
+	fi; \
+	AH_L="$$(cd "$(ALIEN_HOME)" && pwd -L)"; \
+	AH="$$(cd "$(ALIEN_HOME)" && pwd -P)"; \
+	if [ "$$AH_L" != "$$AH" ]; then \
+		echo "[FAIL] install-hooks: refusing symlinked parent in ALIEN_HOME: $$AH_L" >&2; exit 1; \
+	fi; \
+	if [ -L "$$AH/build" ] || [ -L "$$AH/lib" ] || [ ! -d "$$AH/lib" ]; then \
+		echo "[FAIL] install-hooks: refusing missing or symlinked build/ or lib/ under $$AH" >&2; exit 1; \
+	fi; \
+	for b in alien alien-run alien-fmt alien-compiler; do \
+		if [ -L "$$AH/build/$$b" ] || [ ! -f "$$AH/build/$$b" ] || [ ! -x "$$AH/build/$$b" ]; then \
+			echo "[FAIL] install-hooks: missing or symlinked binary $$AH/build/$$b" >&2; exit 1; \
+		fi; \
+	done; \
+	if [ -n "$$(find "$$AH/lib" -type l 2>/dev/null)" ]; then \
+		echo "[FAIL] install-hooks: refusing symlink inside $$AH/lib" >&2; exit 1; \
+	fi; \
+	if env -u GIT_DIR -u GIT_WORK_TREE git -C "$$AH" rev-parse --git-dir >/dev/null 2>&1; then \
+		AH_REV="$$(env -u GIT_DIR -u GIT_WORK_TREE git -C "$$AH" rev-parse --verify HEAD)"; \
+		if [ "$$AH_REV" != "$$PIN_REV" ]; then \
+			echo "[FAIL] install-hooks: $$AH is at $$AH_REV, expected $${REF}:ALIEN_REV ($$PIN_REV)" >&2; exit 1; \
+		fi; \
+		AH_ST="$$(env -u GIT_DIR -u GIT_WORK_TREE git -C "$$AH" status --porcelain --untracked-files=all)"; \
+		if [ -n "$$AH_ST" ]; then \
+			echo "[FAIL] install-hooks: $$AH has local changes" >&2; exit 1; \
+		fi; \
+	fi; \
+	VROOT="$$CDIR/alien-trusted-hooks.d"; \
+	if [ -L "$$VROOT" ]; then \
+		echo "[FAIL] install-hooks: refusing symlinked hooks directory: $$VROOT" >&2; exit 1; \
+	fi; \
+	CUR_HP="$$(git config --includes --get core.hooksPath 2>/dev/null || true)"; \
+	if [ -n "$$CUR_HP" ] && [ -L "$$CUR_HP" ]; then \
+		echo "[FAIL] install-hooks: refusing symlinked core.hooksPath: $$CUR_HP" >&2; exit 1; \
+	fi; \
+	if [ -L "$$CDIR/hooks" ] || [ -L "$$CDIR/hooks/pre-push" ] || [ -L "$$CDIR/hooks/pre-commit" ]; then \
+		echo "[FAIL] install-hooks: refusing symlinked hook path under $$CDIR/hooks" >&2; exit 1; \
+	fi; \
+	mkdir -p "$$VROOT"; \
+	if [ -L "$$VROOT" ] || [ -n "$$(find "$$VROOT" -type l 2>/dev/null)" ]; then \
+		echo "[FAIL] install-hooks: refusing symlink under hooks directory: $$VROOT" >&2; exit 1; \
+	fi; \
+	STAGE="$$(mktemp -d "$$VROOT/stage-XXXXXXXX")"; \
+	cleanup() { \
+		if [ -n "$${STAGE:-}" ] && [ -d "$$STAGE" ]; then \
+			chmod -R u+w "$$STAGE" 2>/dev/null || true; \
+			rm -rf "$$STAGE"; \
+			STAGE=""; \
+		fi; \
+	}; \
+	on_sig() { cleanup; exit 130; }; \
+	trap 'cleanup' EXIT; \
+	trap 'on_sig' HUP INT TERM; \
+	mkdir -p "$$STAGE/tools/scripts"; \
+	git -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null show "$${REF}:.githooks/pre-commit" > "$$STAGE/pre-commit"; \
+	git -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null show "$${REF}:.githooks/pre-push" > "$$STAGE/pre-push"; \
+	git -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null show "$${REF}:tools/scripts/check_pre_push.aln" > "$$STAGE/tools/scripts/check_pre_push.aln"; \
+	printf '%s\n' "$$PIN_REV" > "$$STAGE/ALIEN_REV"; \
+	for b in alien alien-run alien-fmt alien-compiler; do \
+		cp -f "$$AH/build/$$b" "$$STAGE/$$b"; \
+	done; \
+	cp -R -P "$$AH/lib" "$$STAGE/lib"; \
+	if [ -n "$$(find "$$STAGE" -type l 2>/dev/null)" ]; then \
+		echo "[FAIL] install-hooks: refusing symlink inside staged hook snapshot" >&2; exit 1; \
+	fi; \
+	chmod 0555 "$$STAGE/pre-commit" "$$STAGE/pre-push" "$$STAGE/alien-run" "$$STAGE/alien-fmt" "$$STAGE/alien" "$$STAGE/alien-compiler"; \
+	chmod 0444 "$$STAGE/ALIEN_REV"; \
+	find "$$STAGE/lib" "$$STAGE/tools" -type f -exec chmod 0444 {} +; \
+	PATH="/usr/bin:/bin" ALIEN_SCRIPT_NO_CACHE=1 ALIEN_TRUSTED_BIN_DIR="$$STAGE" ALIEN_TRUSTED_RUN="$$STAGE/alien-run" \
+		ALIEN_TRUSTED_FMT="$$STAGE/alien-fmt" ALIEN_TRUSTED_CLI="$$STAGE/alien" \
+		ALIEN_TRUSTED_COMPILER="$$STAGE/alien-compiler" \
+		"$$STAGE/alien-run" --lib-dir "$$STAGE/lib" "$$STAGE/tools/scripts/check_pre_push.aln" --self-test >/dev/null; \
+	find "$$STAGE/lib" "$$STAGE/tools" -depth -type d -exec chmod 0555 {} +; \
+	chmod 0555 "$$STAGE"; \
+	VDIR="$$(mktemp -d "$$VROOT/v-XXXXXXXX")"; \
+	rmdir "$$VDIR"; \
+	mv "$$STAGE" "$$VDIR"; \
+	STAGE=""; \
+	if [ "$$(git config --bool --get extensions.worktreeConfig 2>/dev/null || echo false)" = "true" ]; then \
+		CFG_ARG="--worktree"; \
+		SCOPE=" (worktree config)"; \
+	else \
+		CFG_ARG="--local"; \
+		SCOPE=""; \
+	fi; \
+	n=0; \
+	until git config "$$CFG_ARG" core.hooksPath "$$VDIR" 2>/dev/null; do \
+		n=$$((n + 1)); \
+		if [ "$$n" -ge 40 ]; then git config "$$CFG_ARG" core.hooksPath "$$VDIR"; fi; \
+		sleep 0.05; \
+	done; \
+	EFF="$$(git config --includes --get core.hooksPath 2>/dev/null || true)"; \
+	if [ "$$EFF" != "$$VDIR" ]; then \
+		echo "[FAIL] install-hooks: effective core.hooksPath ('$$EFF') does not match installed '$$VDIR'" >&2; \
+		exit 1; \
+	fi; \
+	echo "[OK] Installed and verified immutable trusted hooks + toolchain in $$VDIR$$SCOPE"
 
 # The gate runs from the working tree, so that tree must be readable, clean and match HEAD.
 check-clean:
@@ -60,12 +217,18 @@ check-clean:
 	test "$$h1" = "$$h2" || { echo "[FAIL] HEAD=$(HEAD) does not match the checked-out commit; check it out first"; exit 1; }
 
 # Refuse a toolchain that is not the pinned one or has local changes.
-# Clears GIT_DIR and GIT_WORK_TREE so linked worktrees and hooks still inspect ALIEN_HOME itself.
+# Resolves ALIEN_HOME to a canonical absolute path and clears GIT_DIR/GIT_WORK_TREE so linked worktrees inspect ALIEN_HOME itself.
 check-toolchain:
-	@test -x $(ALIEN_HOME)/build/alien-run || { echo "[FAIL] no built Alien toolchain at $(ALIEN_HOME)"; exit 1; }
-	@test -x $(ALIEN_HOME)/build/alien || { echo "[FAIL] no built alien CLI at $(ALIEN_HOME)"; exit 1; }
-	@set -e; rev=$$(env -u GIT_DIR -u GIT_WORK_TREE git -C $(ALIEN_HOME) rev-parse --verify HEAD); \
-	want=$$(cat ALIEN_REV); \
-	test "$$rev" = "$$want" || { echo "[FAIL] $(ALIEN_HOME) is not at ALIEN_REV"; exit 1; }
-	@set -e; st=$$(env -u GIT_DIR -u GIT_WORK_TREE git -C $(ALIEN_HOME) status --porcelain --untracked-files=all); \
-	test -z "$$st" || { echo "[FAIL] $(ALIEN_HOME) has local changes"; exit 1; }
+	@set -eu; \
+	test -d "$(ALIEN_HOME)" || { echo "[FAIL] ALIEN_HOME directory not found: $(ALIEN_HOME)"; exit 1; }; \
+	ah="$$(cd "$(ALIEN_HOME)" && pwd -P)"; \
+	test -x "$$ah/build/alien-run" || { echo "[FAIL] no built alien-run at $$ah"; exit 1; }; \
+	test -x "$$ah/build/alien-fmt" || { echo "[FAIL] no built alien-fmt at $$ah"; exit 1; }; \
+	test -x "$$ah/build/alien" || { echo "[FAIL] no built alien CLI at $$ah"; exit 1; }; \
+	test -x "$$ah/build/alien-compiler" || { echo "[FAIL] no built alien-compiler at $$ah"; exit 1; }; \
+	test -d "$$ah/lib" || { echo "[FAIL] no Alien stdlib lib/ at $$ah"; exit 1; }; \
+	rev=$$(env -u GIT_DIR -u GIT_WORK_TREE git -C "$$ah" rev-parse --verify HEAD); \
+	want=$$(tr -d '[:space:]' < ALIEN_REV); \
+	test "$$rev" = "$$want" || { echo "[FAIL] $$ah is not at ALIEN_REV"; exit 1; }; \
+	st=$$(env -u GIT_DIR -u GIT_WORK_TREE git -C "$$ah" status --porcelain --untracked-files=all); \
+	test -z "$$st" || { echo "[FAIL] $$ah has local changes"; exit 1; }

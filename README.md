@@ -33,7 +33,7 @@ make install-hooks ALIEN_HOME=/path/to/alien
 ```
 
 `make check` verifies the commits you have not pushed (or the whole history when nothing is ahead of `origin/main`).
-`make install-hooks` installs a Git `pre-push` hook that runs the gate against the actual refs and tags being pushed.
+`make install-hooks` installs immutable trusted Git `pre-commit` and `pre-push` hooks (with pinned Alien toolchain binaries) outside the working tree under `<git-common-dir>/alien-trusted-hooks.d/v-*`.
 Run `make test-gate ALIEN_HOME=/path/to/alien` to run the gate's integration regression suite.
 
 ## License
