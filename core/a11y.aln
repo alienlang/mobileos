@@ -1,0 +1,590 @@
+;;; Pure MobileOS accessibility projection, navigation, speech and consent intent preparation.
+;;; The compositor owns the tree, including all system roles and the prompt snapshot. It must
+;;; rebuild on presentation/viewport changes and never graft app nodes into the system dialog.
+;;; This module performs no I/O, authenticates no peer and cannot issue grants. The system
+;;; adapter authenticates the event source at ingress; authority still checks the action.
+
+(module core.a11y
+  (export
+    ROLE-ROOT ROLE-BUTTON ROLE-TEXT ROLE-HEADING ROLE-LIST-ITEM ROLE-TEXT-INPUT
+    ROLE-CONSENT-DIALOG ROLE-CONSENT-BUTTON ROLE-PIN-KEY
+    FLAG-FOCUSABLE FLAG-ENABLED FLAG-SELECTED FLAG-SENSITIVE-MASKED FLAG-CONSENT-ALLOW FLAG-CONSENT-DENY
+    A11Y-MAX-NODES A11Y-MAX-NODE-ID
+    a11y-consent-btn-w a11y-consent-btn-h
+    a11y-consent-deny-x a11y-consent-deny-y a11y-consent-allow-x a11y-consent-allow-y
+    A11yNode make-a11ynode a11ynode-id a11ynode-parent-id a11ynode-role a11ynode-label a11ynode-hint
+    a11ynode-x a11ynode-y a11ynode-w a11ynode-h a11ynode-flags a11ynode-action-id
+    A11yTree a11y-build-tree a11y-node-count a11y-focused-node a11y-focused-id
+    a11y-focus-next a11y-focus-prev a11y-focus-at-fp256 a11y-focus-by-id
+    a11y-announce-focused a11y-export-json a11y-state-digest
+    A11yActivation a11yactivation-req-id a11yactivation-button-id a11yactivation-present-gen
+    a11yactivation-content-digest a11yactivation-action-time-ms a11yactivation-event-seq
+    a11y-prepare-consent-activate)
+
+  (import core.amhal :as amhal)
+  (import core.authority :as auth)
+  (import json :as json)
+  (import json_scan :as js)
+
+  ;; Root of the semantic scene.
+  (def ROLE-ROOT () -> i64 0)
+  ;; Ordinary app or system button.
+  (def ROLE-BUTTON () -> i64 1)
+  ;; Readable static copy.
+  (def ROLE-TEXT () -> i64 2)
+  ;; Section title.
+  (def ROLE-HEADING () -> i64 3)
+  ;; Item in a semantic list.
+  (def ROLE-LIST-ITEM () -> i64 4)
+  ;; Editable text field.
+  (def ROLE-TEXT-INPUT () -> i64 5)
+  ;; System prompt that traps accessibility focus.
+  (def ROLE-CONSENT-DIALOG () -> i64 6)
+  ;; System decision control, not an ordinary app action.
+  (def ROLE-CONSENT-BUTTON () -> i64 7)
+  ;; Secure keypad control whose announcement never identifies the digit.
+  (def ROLE-PIN-KEY () -> i64 8)
+
+  ;; Include this node in screen reader navigation when enabled and visible.
+  (def FLAG-FOCUSABLE () -> i64 1)
+  ;; Node is enabled for focus and interaction.
+  (def FLAG-ENABLED () -> i64 2)
+  ;; Expose selection state for non-private nodes.
+  (def FLAG-SELECTED () -> i64 4)
+  ;; Mask this node and its descendants in speech and omit them from public diagnostics.
+  (def FLAG-SENSITIVE-MASKED () -> i64 8)
+  ;; This consent control maps to authority's ALLOW button.
+  (def FLAG-CONSENT-ALLOW () -> i64 16)
+  ;; This consent control maps to authority's DENY button.
+  (def FLAG-CONSENT-DENY () -> i64 32)
+
+  ;; Hard node budget, including the root and system prompt.
+  (def A11Y-MAX-NODES () -> i64 256)
+  ;; Maximum IEEE-754 double-exact positive integer (2^53 - 1) so JSON/JS ids never collide.
+  (def A11Y-MAX-NODE-ID () -> i64 9007199254740991)
+
+  ;; Maximum UTF-8 byte length kept for sanitized labels and hints.
+  (def- TEXT-MAX-BYTES () -> i64 256)
+  ;; Hard input scan cap so hostile control-byte prefixes stay bounded in time.
+  (def- TEXT-MAX-SCAN () -> i64 2048)
+
+  ;; Canonical system consent button width derived from the prompt card width (matches core/shell).
+  (def a11y-consent-btn-w ((gw i64)) -> i64 (/ (fx- gw 56) 2))
+  ;; Canonical system consent button height (matches core/shell).
+  (def a11y-consent-btn-h () -> i64 52)
+  ;; Canonical system DENY button X coordinate derived from PromptRequest geometry.
+  (def a11y-consent-deny-x ((pr auth/PromptRequest)) -> i64 (fx+ (auth/promptrequest-gx pr) 20))
+  ;; Canonical system DENY button Y coordinate derived from PromptRequest geometry.
+  (def a11y-consent-deny-y ((pr auth/PromptRequest)) -> i64
+    (fx- (fx+ (auth/promptrequest-gy pr) (auth/promptrequest-gh pr)) 74))
+  ;; Canonical system ALLOW button X coordinate derived from PromptRequest geometry.
+  (def a11y-consent-allow-x ((pr auth/PromptRequest)) -> i64
+    (fx+ (a11y-consent-deny-x pr) (fx+ (a11y-consent-btn-w (auth/promptrequest-gw pr)) 16)))
+  ;; Canonical system ALLOW button Y coordinate derived from PromptRequest geometry.
+  (def a11y-consent-allow-y ((pr auth/PromptRequest)) -> i64 (a11y-consent-deny-y pr))
+
+  ;; A semantic node with integer DIP bounds; only the root has parent id 0.
+  (struct A11yNode
+    (id i64) (parent-id i64) (role i64) (label str) (hint str)
+    (x i64) (y i64) (w i64) (h i64) (flags i64) (action-id i64))
+
+  ;; Cache ancestry at build time so scanning focus never walks parent chains.
+  (struct TreeEntry (node A11yNode) (in-dialog bool))
+
+  ;; System-owned binding for the live dialog rendered beside this tree.
+  (struct PromptBinding
+    (req-id i64) (present-gen i64) (content-digest str)
+    (app-id str) (cap-kind i64) (reason-quoted str)
+    (focus-epoch i64) (session-epoch i64)
+    (allow-x i64) (allow-y i64) (allow-w i64) (allow-h i64)
+    (deny-x i64) (deny-y i64) (deny-w i64) (deny-h i64))
+
+  ;; Immutable validated snapshot in scene order; -1 means no dialog/focus.
+  (struct A11yTree
+    (entries (vec TreeEntry)) (index (map i64 i64)) (dialog i64) (focus i64)
+    (viewport-w i64) (viewport-h i64) (binding (? PromptBinding)))
+
+  ;; Data only, not authentication evidence, a grant, or a decision receipt.
+  (struct A11yActivation
+    (req-id i64) (button-id i64) (present-gen i64) (content-digest str)
+    (action-time-ms i64) (event-seq i64))
+
+  ;; Return the smaller of two integers.
+  (def- min2 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Return the larger of two integers.
+  (def- max2 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Bound geometry so addition and conversion to AMHAL fp256 cannot overflow.
+  (def- coord? ((v i64)) -> bool (and (fx>= v -2147483648) (fx<= v 2147483647)))
+
+  ;; Flags are a closed mask so ignored bits cannot affect serialized state.
+  (def- flag? ((node A11yNode) (bit i64)) -> bool
+    (not (fx= (fxand (a11ynode-flags node) bit) 0)))
+
+  ;; Treat the PIN role as private even when the producer omits the mask bit.
+  (def- private-node? ((node A11yNode)) -> bool
+    (or (fx= (a11ynode-role node) (ROLE-PIN-KEY)) (flag? node (FLAG-SENSITIVE-MASKED))))
+
+  ;; Use constant copy, never a substring or hash of the private text.
+  (def- private-label ((node A11yNode)) -> str
+    (if (fx= (a11ynode-role node) (ROLE-PIN-KEY)) "PIN button" "masked"))
+
+  ;; True when b is an ASCII space or line/tab control converted to a single space.
+  (def- ascii-ws? ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+  ;; True when a valid 2-byte UTF-8 sequence is a C1 control (U+0080..U+009F) or ALM (U+061C).
+  (def- drop-utf8-2? ((b0 i64) (b1 i64)) -> bool
+    (or (and (fx= b0 194) (fx<= b1 159))
+        (and (fx= b0 216) (fx= b1 156))))
+
+  ;; True when a valid 3-byte UTF-8 sequence is a bidi mark, override, or isolate
+  ;; (U+200E..U+200F, U+202A..U+202E, U+2066..U+2069).
+  (def- drop-utf8-3? ((b0 i64) (b1 i64) (b2 i64)) -> bool
+    (and (fx= b0 226)
+         (or (and (fx= b1 128)
+                  (or (fx= b2 142) (fx= b2 143) (and (fx>= b2 170) (fx<= b2 174))))
+             (and (fx= b1 129) (fx>= b2 166) (fx<= b2 169)))))
+
+  ;; Push k validated UTF-8 bytes from raw starting at i onto sb.
+  (def- push-utf8! ((sb !strbuf) (raw str) (i i64) (k i64)) -> !strbuf
+    (if (fx<= k 0) sb (push-utf8! (strbuf-push-byte! sb (byte raw i)) raw (fx+ i 1) (fx- k 1))))
+
+  ;; Copy printable ASCII and valid non-bidi UTF-8 via upstream json_scan/utf8-len up to TEXT-MAX-BYTES.
+  ;; Collapses ASCII spaces and tab/CR/LF controls into single spaces so line breaks never glue words together.
+  (def- sanitize-utf8 ((raw str) (i i64) (end i64) (written i64) (prev-sp bool) (sb !strbuf)) -> str
+    (if (or (fx>= i end) (fx>= written (TEXT-MAX-BYTES)))
+      (strbuf-to-str sb)
+      (let ((b0 (byte raw i)))
+        (cond
+          ((ascii-ws? b0)
+           (if prev-sp
+             (sanitize-utf8 raw (fx+ i 1) end written t sb)
+             (sanitize-utf8 raw (fx+ i 1) end (fx+ written 1) t (strbuf-push-byte! sb 32))))
+          ((fx< b0 128)
+           (if (and (fx>= b0 33) (fx<= b0 126))
+             (sanitize-utf8 raw (fx+ i 1) end (fx+ written 1) nil (strbuf-push-byte! sb b0))
+             (sanitize-utf8 raw (fx+ i 1) end written prev-sp sb)))
+          (t
+           (let ((k (js/utf8-len raw i end)))
+             (cond
+               ((fx= k 0) (sanitize-utf8 raw (fx+ i 1) end written prev-sp sb))
+               ((and (fx= k 2) (drop-utf8-2? b0 (byte raw (fx+ i 1))))
+                (sanitize-utf8 raw (fx+ i 2) end written prev-sp sb))
+               ((and (fx= k 3) (drop-utf8-3? b0 (byte raw (fx+ i 1)) (byte raw (fx+ i 2))))
+                (sanitize-utf8 raw (fx+ i 3) end written prev-sp sb))
+               ((fx> (fx+ written k) (TEXT-MAX-BYTES)) (strbuf-to-str sb))
+               (t (sanitize-utf8 raw (fx+ i k) end (fx+ written k) nil (push-utf8! sb raw i k))))))))))
+
+  ;; Trim leading and trailing ASCII spaces without disturbing valid UTF-8.
+  (def- trim-spaces ((s str) (lo i64) (hi i64)) -> str
+    (cond
+      ((fx>= lo hi) "")
+      ((fx= (byte s lo) 32) (trim-spaces s (fx+ lo 1) hi))
+      ((fx= (byte s (fx- hi 1)) 32) (trim-spaces s lo (fx- hi 1)))
+      (t (sub s lo hi))))
+
+  ;; Sanitize text to valid printable ASCII and non-bidi UTF-8 with an explicit 256-byte cap.
+  (def- clean-text ((raw str)) -> str
+    (let* ((end (min2 (len raw) (TEXT-MAX-SCAN)))
+           (out (sanitize-utf8 raw 0 end 0 t (strbuf-new (min2 end (TEXT-MAX-BYTES))))))
+      (trim-spaces out 0 (len out))))
+
+  ;; Sanitize a label, falling back to "unlabeled" when a non-empty raw label cleans to empty.
+  (def- clean-label ((raw str)) -> str
+    (let ((cleaned (clean-text raw)))
+      (if (and (fx> (len raw) 0) (equal cleaned "")) "unlabeled" cleaned)))
+
+  ;; Drop private text at ingress, inherit masks, and replace caller text on consent controls with neutral copy.
+  (def- clean-node ((nd A11yNode) (parent-private bool)) -> A11yNode
+    (let* ((masked (or parent-private (private-node? nd)))
+           (role (a11ynode-role nd))
+           (cbtn (fx= role (ROLE-CONSENT-BUTTON)))
+           (cdlg (fx= role (ROLE-CONSENT-DIALOG)))
+           (lbl (cond (masked (private-label nd)) (cbtn "") (cdlg "Permission dialog")
+                      (t (clean-label (a11ynode-label nd)))))
+           (hnt (if (or masked cbtn cdlg) "" (clean-text (a11ynode-hint nd)))))
+      (make-A11yNode (a11ynode-id nd) (a11ynode-parent-id nd) role
+        lbl hnt (a11ynode-x nd) (a11ynode-y nd) (a11ynode-w nd) (a11ynode-h nd)
+        (if masked (fxor (a11ynode-flags nd) (FLAG-SENSITIVE-MASKED)) (a11ynode-flags nd))
+        (a11ynode-action-id nd))))
+
+  ;; Validate node-local fields, bounding ids to [1, 2^53 - 1] and action ids to [0, 2^53 - 1].
+  (def- valid-node? ((nd A11yNode)) -> bool
+    (and (fx>= (a11ynode-id nd) 1) (fx<= (a11ynode-id nd) (A11Y-MAX-NODE-ID))
+         (fx>= (a11ynode-role nd) (ROLE-ROOT)) (fx<= (a11ynode-role nd) (ROLE-PIN-KEY))
+         (fx>= (a11ynode-flags nd) 0) (fx<= (a11ynode-flags nd) 63)
+         (fx>= (a11ynode-action-id nd) 0) (fx<= (a11ynode-action-id nd) (A11Y-MAX-NODE-ID))
+         (coord? (a11ynode-x nd)) (coord? (a11ynode-y nd))
+         (coord? (a11ynode-w nd)) (fx>= (a11ynode-w nd) 0)
+         (coord? (a11ynode-h nd)) (fx>= (a11ynode-h nd) 0)))
+
+  ;; Check the canonical lowercase SHA-256 spelling expected by AMHAL.
+  (def- lower-hex? ((s str) (i i64)) -> bool
+    (if (fx>= i 64)
+      t
+      (let ((b (byte s i)))
+        (and (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102)))
+             (lower-hex? s (fx+ i 1))))))
+
+  ;; Validate that the snapshot refers to a live request rather than a closed ledger entry.
+  (def- live-prompt? ((pr auth/PromptRequest)) -> bool
+    (and (not (auth/promptrequest-consumed pr)) (not (auth/promptrequest-invalidated pr))))
+
+  ;; Derive the authority button from mutually exclusive flags and the node's action id.
+  (def- consent-button-id ((nd A11yNode)) -> i64
+    (let ((allow (flag? nd (FLAG-CONSENT-ALLOW))) (deny (flag? nd (FLAG-CONSENT-DENY)))
+          (action (a11ynode-action-id nd)))
+      (cond
+        ((and allow (not deny) (fx= action (auth/BTN-ALLOW))) (auth/BTN-ALLOW))
+        ((and deny (not allow) (fx= action (auth/BTN-DENY))) (auth/BTN-DENY))
+        (t (auth/BTN-NONE)))))
+
+  ;; Verify exact (x, y, w, h) equality against a system-owned rectangle.
+  (def- rect-eq? ((nd A11yNode) (x i64) (y i64) (w i64) (h i64)) -> bool
+    (and (fx= (a11ynode-x nd) x) (fx= (a11ynode-y nd) y)
+         (fx= (a11ynode-w nd) w) (fx= (a11ynode-h nd) h)))
+
+  ;; Verify a consent button's exact geometry matches its system rect in PromptBinding.
+  (def- binding-btn-rect-ok? ((nd A11yNode) (btn i64) (b PromptBinding)) -> bool
+    (cond
+      ((fx= btn (auth/BTN-ALLOW))
+       (rect-eq? nd (promptbinding-allow-x b) (promptbinding-allow-y b)
+         (promptbinding-allow-w b) (promptbinding-allow-h b)))
+      ((fx= btn (auth/BTN-DENY))
+       (rect-eq? nd (promptbinding-deny-x b) (promptbinding-deny-y b)
+         (promptbinding-deny-w b) (promptbinding-deny-h b)))
+      (t nil)))
+
+  ;; Verify a consent button's exact geometry directly against a live PromptRequest.
+  (def- prompt-btn-rect-ok? ((nd A11yNode) (btn i64) (pr auth/PromptRequest)) -> bool
+    (let ((bw (a11y-consent-btn-w (auth/promptrequest-gw pr))) (bh (a11y-consent-btn-h)))
+      (and (fx> bw 0) (fx>= (auth/promptrequest-gh pr) 74)
+           (cond
+             ((fx= btn (auth/BTN-ALLOW))
+              (rect-eq? nd (a11y-consent-allow-x pr) (a11y-consent-allow-y pr) bw bh))
+             ((fx= btn (auth/BTN-DENY))
+              (rect-eq? nd (a11y-consent-deny-x pr) (a11y-consent-deny-y pr) bw bh))
+             (t nil)))))
+
+  ;; Derive system-owned dialog copy from the PromptRequest's app, capability, and quoted reason.
+  (def- dialog-system-label ((b PromptBinding)) -> str
+    (let* ((app (clean-text (promptbinding-app-id b)))
+           (cap (clean-text (auth/cap-kind-name (promptbinding-cap-kind b))))
+           (reason (clean-text (promptbinding-reason-quoted b)))
+           (who (if (equal app "") "Unknown app" app)))
+      (if (equal reason "")
+        (cat who " requests " cap)
+        (cat who " requests " cap ": " reason))))
+
+  ;; Bind the rendered dialog to the live PromptRequest and derive canonical system button rects.
+  (def- bind-dialog ((nd A11yNode) (pr auth/PromptRequest)) -> (? PromptBinding)
+    (let* ((dig (auth/promptrequest-content-digest pr))
+           (bw (a11y-consent-btn-w (auth/promptrequest-gw pr)))
+           (bh (a11y-consent-btn-h)))
+      (if (and (live-prompt? pr) (fx> bw 0) (fx>= (auth/promptrequest-gh pr) 74)
+               (rect-eq? nd (auth/promptrequest-gx pr) (auth/promptrequest-gy pr)
+                 (auth/promptrequest-gw pr) (auth/promptrequest-gh pr))
+               (fx> (auth/promptrequest-req-id pr) 0) (fx> (auth/promptrequest-present-gen pr) 0)
+               (fx= (len dig) 64) (lower-hex? dig 0))
+        (make-PromptBinding (auth/promptrequest-req-id pr) (auth/promptrequest-present-gen pr) dig
+          (auth/promptrequest-app-id pr) (auth/promptrequest-cap-kind pr)
+          (auth/promptrequest-reason-quoted pr)
+          (auth/promptrequest-focus-epoch pr) (auth/promptrequest-session-epoch pr)
+          (a11y-consent-allow-x pr) (a11y-consent-allow-y pr) bw bh
+          (a11y-consent-deny-x pr) (a11y-consent-deny-y pr) bw bh)
+        nil)))
+
+  ;; Verify both enabled, focusable, unmasked consent buttons match system geometry/action and set system labels.
+  (def- bind-consent-entries ((entries (!vec TreeEntry)) (i i64) (dialog i64)
+                              (b PromptBinding) (allows i64) (denies i64)) -> (? (vec TreeEntry))
+    (if (fx>= i (len entries))
+      (if (and (fx= allows 1) (fx= denies 1)) entries nil)
+      (let* ((entry (at entries i)) (nd (treeentry-node entry)) (role (a11ynode-role nd)))
+        (cond
+          ((fx= i dialog)
+           (if (private-node? nd)
+             nil
+             (let ((upd (make-A11yNode (a11ynode-id nd) (a11ynode-parent-id nd) role
+                          (dialog-system-label b) ""
+                          (a11ynode-x nd) (a11ynode-y nd) (a11ynode-w nd) (a11ynode-h nd)
+                          (a11ynode-flags nd) (a11ynode-action-id nd))))
+               (bind-consent-entries (vec-set entries i (make-TreeEntry upd t))
+                 (fx+ i 1) dialog b allows denies))))
+          ((fx= role (ROLE-CONSENT-BUTTON))
+           (let ((btn (consent-button-id nd)))
+             (if (or (not (treeentry-in-dialog entry)) (not (binding-btn-rect-ok? nd btn b))
+                     (not (flag? nd (FLAG-FOCUSABLE))) (not (flag? nd (FLAG-ENABLED)))
+                     (private-node? nd)
+                     (and (fx= btn (auth/BTN-ALLOW)) (fx> allows 0))
+                     (and (fx= btn (auth/BTN-DENY)) (fx> denies 0)))
+               nil
+               (let ((upd (make-A11yNode (a11ynode-id nd) (a11ynode-parent-id nd) role
+                            (if (fx= btn (auth/BTN-ALLOW)) "Allow" "Deny") ""
+                            (a11ynode-x nd) (a11ynode-y nd) (a11ynode-w nd) (a11ynode-h nd)
+                            (a11ynode-flags nd) (a11ynode-action-id nd))))
+                 (bind-consent-entries (vec-set entries i (make-TreeEntry upd t))
+                   (fx+ i 1) dialog b
+                   (if (fx= btn (auth/BTN-ALLOW)) (fx+ allows 1) allows)
+                   (if (fx= btn (auth/BTN-DENY)) (fx+ denies 1) denies))))))
+          (t (bind-consent-entries entries (fx+ i 1) dialog b allows denies))))))
+
+  ;; Validate unique ids, root, and parent-before-child links; resolve ancestry in one pass.
+  (def- build-entries ((nodes (vec A11yNode)) (i i64) (index (map i64 i64))
+                       (entries (!vec TreeEntry)) (dialog i64) (vp-w i64) (vp-h i64)
+                       (prompt (? auth/PromptRequest))) -> (? A11yTree)
+    (if (fx= i (len nodes))
+      (cond
+        ((null prompt) (make-A11yTree entries index dialog -1 vp-w vp-h nil))
+        ((fx< dialog 0) nil)
+        (t
+         (let ((binding (bind-dialog (treeentry-node (at entries dialog)) prompt)))
+           (if (null binding)
+             nil
+             (let ((bound (bind-consent-entries entries 0 dialog binding 0 0)))
+               (if (null bound) nil (make-A11yTree bound index dialog -1 vp-w vp-h binding)))))))
+      (let* ((nd (at nodes i)) (id (a11ynode-id nd)) (pid (a11ynode-parent-id nd))
+             (root (fx= (a11ynode-role nd) (ROLE-ROOT)))
+             (modal (fx= (a11ynode-role nd) (ROLE-CONSENT-DIALOG))))
+        (if (or (not (valid-node? nd)) (has index id)
+                (if (fx= i 0) (or (not root) (not (fx= pid 0))) (or root (not (has index pid))))
+                (and modal (fx>= dialog 0)))
+          nil
+          (let* ((parent (if root nil (at entries (get index pid))))
+                 (in-dialog (or modal (and (not (null parent)) (treeentry-in-dialog parent))))
+                 (clean (clean-node nd (and (not (null parent)) (private-node? (treeentry-node parent)))))
+                 (entry (make-TreeEntry clean in-dialog)))
+            (build-entries nodes (fx+ i 1) (put index id i) (vec-set entries i entry)
+              (if modal i dialog) vp-w vp-h prompt))))))
+
+  ;; Build from compositor scene order (back to front, parents first), rejecting invalid or oversized trees.
+  ;; Closed (consumed or invalidated) prompts are treated identically to nil; live prompts bind strictly.
+  (def a11y-build-tree ((nodes (vec A11yNode)) (vp-w i64) (vp-h i64)
+                        (prompt (? auth/PromptRequest))) -> (? A11yTree)
+    (let ((n (len nodes))
+          (live-pr (if (and (not (null prompt)) (live-prompt? prompt)) prompt nil)))
+      (if (and (fx> n 0) (fx<= n (A11Y-MAX-NODES))
+               (fx> vp-w 0) (coord? vp-w) (fx> vp-h 0) (coord? vp-h))
+        (let* ((placeholder (make-TreeEntry (at nodes 0) nil))
+               ((entries !vec) (vec-make n placeholder)))
+          (build-entries nodes 0 (map) entries -1 vp-w vp-h live-pr))
+        nil)))
+
+  ;; Count all nodes, including structural and private nodes.
+  (def a11y-node-count ((tree A11yTree)) -> i64 (len (a11ytree-entries tree)))
+
+  ;; Check positive-area intersection between node nd and clip rectangle [x0, x1) x [y0, y1).
+  (def- rect-overlap? ((nd A11yNode) (x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> bool
+    (and (fx> (a11ynode-w nd) 0) (fx> (a11ynode-h nd) 0) (fx< x0 x1) (fx< y0 y1)
+         (fx< (a11ynode-x nd) x1) (fx< (a11ynode-y nd) y1)
+         (fx> (fx+ (a11ynode-x nd) (a11ynode-w nd)) x0)
+         (fx> (fx+ (a11ynode-y nd) (a11ynode-h nd)) y0)))
+
+  ;; Clip node visibility to the viewport, and also to the visible dialog rect when a modal is present.
+  (def- visible-in-scope? ((tree A11yTree) (nd A11yNode)) -> bool
+    (let ((dlg (a11ytree-dialog tree)))
+      (if (fx< dlg 0)
+        (rect-overlap? nd 0 0 (a11ytree-viewport-w tree) (a11ytree-viewport-h tree))
+        (let* ((m (treeentry-node (at (a11ytree-entries tree) dlg)))
+               (x0 (max2 0 (a11ynode-x m)))
+               (y0 (max2 0 (a11ynode-y m)))
+               (x1 (min2 (a11ytree-viewport-w tree) (fx+ (a11ynode-x m) (a11ynode-w m))))
+               (y1 (min2 (a11ytree-viewport-h tree) (fx+ (a11ynode-y m) (a11ynode-h m)))))
+          (and (fx> (a11ynode-w m) 0) (fx> (a11ynode-h m) 0)
+               (rect-overlap? nd x0 y0 x1 y1))))))
+
+  ;; All focus operations use the same modal, enabled, focusable and visible-bounds checks.
+  (def- focusable-at? ((tree A11yTree) (i i64)) -> bool
+    (let* ((entry (at (a11ytree-entries tree) i)) (nd (treeentry-node entry)))
+      (and (or (fx< (a11ytree-dialog tree) 0) (treeentry-in-dialog entry))
+           (flag? nd (FLAG-FOCUSABLE)) (flag? nd (FLAG-ENABLED)) (visible-in-scope? tree nd))))
+
+  ;; Internal focus lookup including private nodes for speech synthesis only.
+  (def- focused-node-raw ((tree A11yTree)) -> (? A11yNode)
+    (let ((i (a11ytree-focus tree)))
+      (if (and (fx>= i 0) (focusable-at? tree i)) (treeentry-node (at (a11ytree-entries tree) i)) nil)))
+
+  ;; Resolve the live public focused node, returning nil whenever focus is on a private node.
+  (def a11y-focused-node ((tree A11yTree)) -> (? A11yNode)
+    (let ((nd (focused-node-raw tree)))
+      (if (or (null nd) (private-node? nd)) nil nd)))
+
+  ;; Return the live public focus id, or 0 when unfocused or focused on a private node.
+  (def a11y-focused-id ((tree A11yTree)) -> i64
+    (let ((nd (a11y-focused-node tree))) (if (null nd) 0 (a11ynode-id nd))))
+
+  ;; Share the immutable tree storage when moving focus.
+  (def- with-focus ((tree A11yTree) (i i64)) -> A11yTree
+    (make-A11yTree (a11ytree-entries tree) (a11ytree-index tree) (a11ytree-dialog tree) i
+      (a11ytree-viewport-w tree) (a11ytree-viewport-h tree) (a11ytree-binding tree)))
+
+  ;; Scan one cycle at most in the requested direction.
+  (def- focus-cycle ((tree A11yTree) (i i64) (step i64) (remaining i64)) -> A11yTree
+    (if (fx<= remaining 0) (with-focus tree -1)
+      (let* ((n (a11y-node-count tree))
+             (slot (cond ((fx< i 0) (fx- n 1)) ((fx>= i n) 0) (t i))))
+        (if (focusable-at? tree slot) (with-focus tree slot)
+          (focus-cycle tree (fx+ slot step) step (fx- remaining 1))))))
+
+  ;; Move forward in scene order, wrapping inside the current focus scope.
+  (def a11y-focus-next ((tree A11yTree)) -> A11yTree
+    (focus-cycle tree (fx+ (a11ytree-focus tree) 1) 1 (a11y-node-count tree)))
+
+  ;; Move backward in scene order, starting at the last eligible node if unfocused.
+  (def a11y-focus-prev ((tree A11yTree)) -> A11yTree
+    (focus-cycle tree (fx- (a11ytree-focus tree) 1) -1 (a11y-node-count tree)))
+
+  ;; Focus an eligible id; unknown, disabled or out-of-scope ids leave focus unchanged.
+  (def a11y-focus-by-id ((tree A11yTree) (id i64)) -> A11yTree
+    (let ((index (a11ytree-index tree)))
+      (if (has index id)
+        (let ((i (get index id))) (if (focusable-at? tree i) (with-focus tree i) tree))
+        tree)))
+
+  ;; Compare fixed-point coordinates directly, using half-open bounds with no rounding.
+  (def- hit? ((nd A11yNode) (x i64) (y i64)) -> bool
+    (and (fx>= x (amhal/fp256-from-px (a11ynode-x nd)))
+         (fx>= y (amhal/fp256-from-px (a11ynode-y nd)))
+         (fx< x (amhal/fp256-from-px (fx+ (a11ynode-x nd) (a11ynode-w nd))))
+         (fx< y (amhal/fp256-from-px (fx+ (a11ynode-y nd) (a11ynode-h nd))))))
+
+  ;; Resolve overlap front to back so a child wins over its containing parent.
+  (def- focus-hit ((tree A11yTree) (x i64) (y i64) (i i64)) -> A11yTree
+    (cond
+      ((fx< i 0) tree)
+      ((and (focusable-at? tree i) (hit? (treeentry-node (at (a11ytree-entries tree) i)) x y))
+       (with-focus tree i))
+      (t (focus-hit tree x y (fx- i 1)))))
+
+  ;; Explore by touch in the live viewport (clipped to the modal dialog rect when present).
+  (def a11y-focus-at-fp256 ((tree A11yTree) (x i64) (y i64)) -> A11yTree
+    (let ((dlg (a11ytree-dialog tree)))
+      (if (and (fx>= x 0) (fx>= y 0)
+               (fx< x (amhal/fp256-from-px (a11ytree-viewport-w tree)))
+               (fx< y (amhal/fp256-from-px (a11ytree-viewport-h tree)))
+               (or (fx< dlg 0) (hit? (treeentry-node (at (a11ytree-entries tree) dlg)) x y)))
+        (focus-hit tree x y (fx- (a11y-node-count tree) 1))
+        tree)))
+
+  ;; Role words for speech and stable, readable JSON with explicit role matching and neutral fallback.
+  (def- role-name ((role i64)) -> str
+    (cond
+      ((fx= role (ROLE-ROOT)) "root")
+      ((fx= role (ROLE-BUTTON)) "button")
+      ((fx= role (ROLE-TEXT)) "text")
+      ((fx= role (ROLE-HEADING)) "heading")
+      ((fx= role (ROLE-LIST-ITEM)) "list item")
+      ((fx= role (ROLE-TEXT-INPUT)) "text input")
+      ((fx= role (ROLE-CONSENT-DIALOG)) "consent dialog")
+      ((fx= role (ROLE-CONSENT-BUTTON)) "consent button")
+      ((fx= role (ROLE-PIN-KEY)) "pin key")
+      (t "unknown")))
+
+  ;; Derive consent dialog speech strictly from the verified PromptBinding, or neutral system copy when unbound.
+  (def- announce-consent-dialog ((tree A11yTree)) -> str
+    (let ((binding (a11ytree-binding tree)))
+      (if (null binding)
+        "Permission dialog, consent dialog"
+        (cat (dialog-system-label binding) ", consent dialog"))))
+
+  ;; Derive consent button speech strictly from the verified system decision, never caller text.
+  (def- announce-consent-btn ((tree A11yTree) (nd A11yNode)) -> str
+    (let ((binding (a11ytree-binding tree)) (btn (consent-button-id nd)))
+      (cond
+        ((and (not (null binding)) (binding-btn-rect-ok? nd btn binding) (fx= btn (auth/BTN-ALLOW)))
+         "Allow, consent button")
+        ((and (not (null binding)) (binding-btn-rect-ok? nd btn binding) (fx= btn (auth/BTN-DENY)))
+         "Deny, consent button")
+        (t "consent button"))))
+
+  ;; Build one sanitized speech entry, or empty when unfocused. No spoken log is kept here.
+  ;; Adapters may speak the generic private utterance, but must not record private focus events.
+  (def a11y-announce-focused ((tree A11yTree)) -> str
+    (let ((nd (focused-node-raw tree)))
+      (cond
+        ((null nd) "")
+        ((private-node? nd) (private-label nd))
+        ((fx= (a11ynode-role nd) (ROLE-CONSENT-DIALOG)) (announce-consent-dialog tree))
+        ((fx= (a11ynode-role nd) (ROLE-CONSENT-BUTTON)) (announce-consent-btn tree nd))
+        (t (let ((label (a11ynode-label nd)) (hint (a11ynode-hint nd)))
+             (cat (if (equal label "") "" (cat label ", ")) (role-name (a11ynode-role nd))
+                  (if (flag? nd (FLAG-SELECTED)) ", selected" "")
+                  (if (equal hint "") "" (cat ". " hint))))))))
+
+  ;; Require full geometric containment; this is not proof of scanout or absence of occlusion.
+  (def- fully-within? ((nd A11yNode) (x i64) (y i64) (w i64) (h i64)) -> bool
+    (and (fx> (a11ynode-w nd) 0) (fx> (a11ynode-h nd) 0)
+         (fx>= (a11ynode-x nd) x) (fx>= (a11ynode-y nd) y)
+         (fx<= (fx+ (a11ynode-x nd) (a11ynode-w nd)) (fx+ x w))
+         (fx<= (fx+ (a11ynode-y nd) (a11ynode-h nd)) (fx+ y h))))
+
+  ;; Check that PromptBinding, live PromptRequest, and AuthorityState all agree on identity and epochs.
+  (def- binding-matches-state? ((b PromptBinding) (pr auth/PromptRequest) (st auth/AuthorityState)) -> bool
+    (and (live-prompt? pr)
+         (not (auth/authoritystate-locked st)) (not (auth/authoritystate-revocation-pending st))
+         (fx= (promptbinding-req-id b) (auth/promptrequest-req-id pr))
+         (fx= (promptbinding-present-gen b) (auth/promptrequest-present-gen pr))
+         (equal (promptbinding-content-digest b) (auth/promptrequest-content-digest pr))
+         (fx= (promptbinding-focus-epoch b) (auth/promptrequest-focus-epoch pr))
+         (fx= (promptbinding-session-epoch b) (auth/promptrequest-session-epoch pr))
+         (equal (promptbinding-app-id b) (auth/promptrequest-app-id pr))
+         (fx= (auth/promptrequest-focus-epoch pr) (auth/authoritystate-focus-epoch st))
+         (fx= (auth/promptrequest-session-epoch pr) (auth/authoritystate-session-epoch st))
+         (equal (auth/promptrequest-app-id pr) (auth/authoritystate-foreground-app st))))
+
+  ;; Resolve a system focus action against the current authority snapshot, never a caller trust bit.
+  ;; Only authenticated adapters may forward this intent with the original action time and event sequence.
+  (def a11y-prepare-consent-activate ((tree A11yTree) (state auth/AuthorityState)
+                                      (time-ms i64) (event-seq i64)) -> (? A11yActivation)
+    (let ((binding (a11ytree-binding tree)) (pr (auth/authoritystate-active-prompt state))
+          (nd (a11y-focused-node tree)))
+      (if (or (null binding) (null pr) (null nd)
+              (fx< time-ms 0) (fx< event-seq 0)
+              (not (binding-matches-state? binding pr state))
+              (not (fx= (a11ynode-role nd) (ROLE-CONSENT-BUTTON))) (private-node? nd))
+        nil
+        (let* ((btn (consent-button-id nd))
+               (modal (treeentry-node (at (a11ytree-entries tree) (a11ytree-dialog tree)))))
+          (if (and (not (fx= btn (auth/BTN-NONE))) (not (private-node? modal))
+                   (rect-eq? modal (auth/promptrequest-gx pr) (auth/promptrequest-gy pr)
+                     (auth/promptrequest-gw pr) (auth/promptrequest-gh pr))
+                   (binding-btn-rect-ok? nd btn binding) (prompt-btn-rect-ok? nd btn pr)
+                   (fully-within? modal 0 0 (a11ytree-viewport-w tree) (a11ytree-viewport-h tree))
+                   (fully-within? nd (a11ynode-x modal) (a11ynode-y modal) (a11ynode-w modal) (a11ynode-h modal)))
+            (make-A11yActivation (promptbinding-req-id binding) btn (promptbinding-present-gen binding)
+              (promptbinding-content-digest binding) time-ms event-seq)
+            nil)))))
+
+  ;; Serialize one public node to canonical JSON (private nodes are never serialized).
+  (def- node-json ((nd A11yNode)) -> str
+    (cat "{\"id\":" (str (a11ynode-id nd)) ",\"parentId\":" (str (a11ynode-parent-id nd))
+         ",\"role\":" (json/quote-str (role-name (a11ynode-role nd)))
+         ",\"label\":" (json/quote-str (a11ynode-label nd)) ",\"hint\":" (json/quote-str (a11ynode-hint nd))
+         ",\"bounds\":[" (str (a11ynode-x nd)) "," (str (a11ynode-y nd)) ","
+         (str (a11ynode-w nd)) "," (str (a11ynode-h nd)) "],\"flags\":" (str (a11ynode-flags nd))
+         ",\"actionId\":" (str (a11ynode-action-id nd)) "}"))
+
+  ;; Emit canonical public node order, omitting private nodes and their masked descendants completely.
+  (def- nodes-json ((entries (vec TreeEntry)) (i i64) (emitted i64) (sb !strbuf)) -> str
+    (if (fx>= i (len entries))
+      (strbuf-to-str (strbuf-push-str! sb "]}"))
+      (let ((nd (treeentry-node (at entries i))))
+        (if (private-node? nd)
+          (nodes-json entries (fx+ i 1) emitted sb)
+          (let (((out !strbuf) (if (fx= emitted 0) sb (strbuf-push-byte! sb 44))))
+            (nodes-json entries (fx+ i 1) (fx+ emitted 1) (strbuf-push-str! out (node-json nd))))))))
+
+  ;; Serialize a versioned, canonical public snapshot; private nodes and private focus are omitted.
+  (def a11y-export-json ((tree A11yTree)) -> str
+    (let* ((nd (a11y-focused-node tree)) (binding (a11ytree-binding tree))
+           (focus (if (null nd) "null" (str (a11ynode-id nd))))
+           (prompt (if (null binding) "null"
+                     (cat "[" (str (promptbinding-req-id binding)) "," (str (promptbinding-present-gen binding))
+                          "," (json/quote-str (promptbinding-content-digest binding)) "]")))
+           (prefix (cat "{\"version\":1,\"viewport\":[" (str (a11ytree-viewport-w tree)) ","
+                        (str (a11ytree-viewport-h tree)) "],\"focus\":" focus ",\"prompt\":" prompt ",\"nodes\":[")))
+      (nodes-json (a11ytree-entries tree) 0 0 (strbuf-push-str! (strbuf-new 256) prefix))))
+
+  ;; Hash only the sanitized public snapshot, never private nodes or speech history.
+  (def a11y-state-digest ((tree A11yTree)) -> str (amhal/sha256-hex (a11y-export-json tree))))
