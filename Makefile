@@ -88,6 +88,10 @@ build-web: check-toolchain
 		--wasm-no-eh --wasm-no-tail-call --wasm-strip --wasm-min-pages 64 \
 		--lib-dir "$$ah/lib" --lib-dir . \
 		--file hal/web/wasm_entry.aln --out-obj build/web/mobileos.wasm; \
+	"$$ah/build/alien" --target wasm32-unknown-unknown --lib -O2 \
+		--wasm-no-eh --wasm-no-tail-call --wasm-strip --wasm-min-pages 64 \
+		--lib-dir "$$ah/lib" --lib-dir . \
+		--file hal/web/wasm_ime_gestures.aln --out-obj build/web/ime_gestures.wasm; \
 	cp hal/web/index.html hal/web/style.css hal/web/app.mjs build/web/
 
 # Serve the built Backend W Wasm32 browser preview locally on PORT (default 8080).
@@ -110,6 +114,7 @@ test: check-toolchain build-web
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_p4_consent.aln; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_wasm_parity.aln; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_terminal.aln; \
+	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_ime_gestures.aln; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" tools/test_check_pre_push.aln "$$ah"
 
 # Run integration regressions for the hygiene gate in an isolated temporary clone.
