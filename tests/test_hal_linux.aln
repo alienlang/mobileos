@@ -1,0 +1,2146 @@
+#!/usr/bin/env alien-run
+;;; tests/test_hal_linux.aln -- Comprehensive deterministic verification suite for Backend B Linux HAL:
+;;;   - Linux UAPI golden byte vectors & every exported DRM/ALSA ioctl and PCM state constant
+;;;   - DRM/KMS mode negotiation, rotation guard, non-empty damage enforcement, double-buffered
+;;;     page-flip with modeset-isolated 64-bit cookies, atomic rollback, OP-RELEASED, and zeroing
+;;;   - evdev 24-byte struct input_event codec, overflow-free calibration, adapter-owned unique
+;;;     contact-ids, Protocol B mode-change slot/axis preservation, fail-closed slot/raw/batch
+;;;     guards, decoupled input timestamp floor, and session time-base rebasing (>49.7d uptime)
+;;;   - ALSA PCM asymmetric S16LE byte-order & wrap-around FIFO zeroing, non-drifting pacing,
+;;;     no duplicate same-timestamp silence periods, XRUN recovery, and revocation barriers
+;;;   - End-to-end Backend B HAL security regressions (CAP-MIC vs CAP-CAMERA, quarantined audio,
+;;;     tick-before-KEY_POWER, post-modeset Protocol B tap, obj-gen sync, a11y-activate, bounds)
+
+(import core.amhal :as amhal)
+(import core.authority :as auth)
+(import core.shell :as sh)
+(import hal.linux.drm_kms :as drm)
+(import hal.linux.evdev_input :as ev)
+(import hal.linux.alsa_pcm :as alsa)
+(import hal.linux.hal_linux :as hal)
+
+;; Print one test result line and return 0 on pass or 1 on failure.
+(def- check ((name str) (ok bool)) -> i64 !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") name))
+    (if ok 0 1)))
+
+;; Convert one lowercase hex ASCII digit into its 0..15 nibble value.
+(def- hex-nib ((c i64)) -> i64
+  (if (and (fx>= c 48) (fx<= c 57)) (fx- c 48) (fx- c 87)))
+
+;; Decode an even-length lowercase hex string into raw bytes for golden UAPI fixtures.
+(def- hex-bytes-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (fxor (fxshl (hex-nib (byte s i)) 4) (hex-nib (byte s (fx+ i 1))))))
+      (hex-bytes-loop s (fx+ i 2) n (strbuf-push-byte! sb b)))))
+
+;; Convert lowercase hex string h into raw bytes.
+(def- hex-to-bytes ((h str)) -> str
+  (hex-bytes-loop h 0 (len h) (strbuf-new (fxshr (len h) 1))))
+
+;; Helper: construct an EvdevEvent at monotonic millisecond timestamp ms.
+(def- mk-ev ((ms i64) (etype i64) (ecode i64) (val i64)) -> ev/EvdevEvent
+  (ev/make-EvdevEvent (/ ms 1000) (fx* (mod ms 1000) 1000) etype ecode val))
+
+;; Helper: map viewport dip (px, py) on 360x800 to raw 0..4095 touchscreen coordinates.
+(def- px-to-raw ((px i64) (vp i64)) -> i64
+  (/ (fx+ (fx* px 4095) (/ vp 2)) vp))
+
+;; Helper: build Protocol B touch tap (DOWN + SYN_REPORT + UP + SYN_REPORT) at viewport (px, py).
+(def- tap-events ((t-down i64) (t-up i64) (slot i64) (tid i64) (px i64) (py i64)) -> (list ev/EvdevEvent)
+  (let ((rx (px-to-raw px 360))
+        (ry (px-to-raw py 800)))
+    (list (mk-ev t-down (ev/EV-ABS) (ev/ABS-MT-SLOT) slot)
+          (mk-ev t-down (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) tid)
+          (mk-ev t-down (ev/EV-ABS) (ev/ABS-MT-POSITION-X) rx)
+          (mk-ev t-down (ev/EV-ABS) (ev/ABS-MT-POSITION-Y) ry)
+          (mk-ev t-down (ev/EV-SYN) (ev/SYN-REPORT) 0)
+          (mk-ev t-up (ev/EV-ABS) (ev/ABS-MT-SLOT) slot)
+          (mk-ev t-up (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) -1)
+          (mk-ev t-up (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+
+;; Helper: unlock demo PIN 1234 via raw 24-byte evdev records and open Notes app.
+(def- unlock-and-open-notes ((t0 i64)) -> hal/HalLinuxState
+  (let* ((h0 (hal/hal-linux-init))
+         (pin-raw (cat (ev/evdev-encode-event (mk-ev t0 (ev/EV-KEY) (ev/KEY-1) 1))
+                       (cat (ev/evdev-encode-event (mk-ev (+ t0 10) (ev/EV-KEY) (ev/KEY-2) 1))
+                            (cat (ev/evdev-encode-event (mk-ev (+ t0 20) (ev/EV-KEY) (ev/KEY-3) 1))
+                                 (ev/evdev-encode-event (mk-ev (+ t0 30) (ev/EV-KEY) (ev/KEY-4) 1))))))
+         (h1 (hal/hal-linux-feed-evdev-raw h0 pin-raw)))
+    (hal/hal-linux-feed-evdev h1 (tap-events (+ t0 100) (+ t0 120) 0 1 80 380))))
+
+;; Helper: request and commit a capability grant via tap ALLOW after dwell + heartbeat drain.
+(def- grant-cap-via-tap ((h hal/HalLinuxState) (cap i64) (t-req i64)) -> hal/HalLinuxState
+  (let* ((h1 (hal/hal-linux-request-consent h cap (auth/LIFE-WHILE-IN-USE) "Test grant" t-req))
+         (h2 (hal/hal-linux-tick-clock h1 (+ t-req 600)))
+         (h3 (hal/hal-linux-feed-evdev h2 (tap-events (+ t-req 650) (+ t-req 660) 0 9 250 500))))
+    (hal/hal-linux-poll-heartbeats h3)))
+
+;; Helper: build n repeated EvdevEvents for batch-cap testing.
+(def- repeat-ev ((ev0 ev/EvdevEvent) (n i64) (acc (list ev/EvdevEvent))) -> (list ev/EvdevEvent)
+  (if (fx<= n 0) acc (repeat-ev ev0 (fx- n 1) (cons ev0 acc))))
+
+;; Helper: build n repeated raw 24-byte evdev records into one string.
+(def- repeat-str ((chunk str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (repeat-str chunk (fx- n 1) (strbuf-push-str! sb chunk))))
+
+;; Helper: construct a 2x2 test RGBA8888 surface as a shared u8-vec.
+(def- make-test-rgba-2x2 () -> u8-vec
+  (let* (((src0 !u8-vec) (u8-vec-make 16 0))
+         ((src1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set src0 0 10) 1 20) 2 30) 3 255))
+         ((src2 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set src1 4 40) 5 50) 6 60) 7 128))
+         ((src3 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set src2 8 70) 9 80) 10 90) 11 255))
+         ((src4 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set src3 12 100) 13 110) 14 120) 15 0)))
+    src4))
+
+;; Helper: convert a partial damage rect (1,1,1,1) into a sentinel-filled scanout buffer.
+(def- make-partial-dmg-buf ((src u8-vec)) -> u8-vec
+  (let* (((part0 !u8-vec) (u8-vec-make 128 77))
+         ((part1 !u8-vec) (drm/rgba-convert-to-scanout! src part0 2 2 64 (drm/DRM-FORMAT-XRGB8888) 1 1 1 1)))
+    part1))
+
+;; Helper: return a shared uniform pixel fixture.
+(def- uniform-pixels ((n i64) (value i64)) -> u8-vec
+  (u8-vec-make n value))
+
+;; Helper: check that every frame in buf[start..end) has exact 4-byte pattern (b0,b1,b2,b3).
+(def- frames-match-4? ((buf u8-vec) (i i64) (end i64) (b0 i64) (b1 i64) (b2 i64) (b3 i64)) -> bool
+  (if (fx>= i end)
+    t
+    (let ((off (fxshl i 2)))
+      (if (and (= (u8-vec-ref buf off) b0)
+               (= (u8-vec-ref buf (fx+ off 1)) b1)
+               (= (u8-vec-ref buf (fx+ off 2)) b2)
+               (= (u8-vec-ref buf (fx+ off 3)) b3))
+        (frames-match-4? buf (fx+ i 1) end b0 b1 b2 b3)
+        nil))))
+
+;; Verify ALL exported Linux UAPI DRM/ALSA ioctl numbers, PCM states, and golden ABI byte vectors.
+(def- test-uapi-golden-abi () -> i64 !io
+  (let* ((drm-ioctls-ok
+           (and (= (drm/DRM-IOCTL-SET-CLIENT-CAP) 1074816013)
+                (= (drm/DRM-IOCTL-MODE-GETRESOURCES) 3225445536)
+                (= (drm/DRM-IOCTL-MODE-GETCRTC) 3228066977)
+                (= (drm/DRM-IOCTL-MODE-SETCRTC) 3228066978)
+                (= (drm/DRM-IOCTL-MODE-GETCONNECTOR) 3226494119)
+                (= (drm/DRM-IOCTL-MODE-ADDFB) 3223086254)
+                (= (drm/DRM-IOCTL-MODE-RMFB) 3221513391)
+                (= (drm/DRM-IOCTL-MODE-PAGE-FLIP) 3222824112)
+                (= (drm/DRM-IOCTL-MODE-CREATE-DUMB) 3223348402)
+                (= (drm/DRM-IOCTL-MODE-MAP-DUMB) 3222299827)
+                (= (drm/DRM-IOCTL-MODE-DESTROY-DUMB) 3221513396)
+                (= (drm/DRM-IOCTL-MODE-ADDFB2) 3228067000)
+                (= (drm/DRM-IOCTL-MODE-ATOMIC) 3224921276)
+                (= (drm/DRM-FORMAT-XRGB8888) 875713112)
+                (= (drm/DRM-FORMAT-BGRX8888) 875714626)))
+         (alsa-ioctls-ok
+           (and (= (alsa/SNDRV-PCM-IOCTL-PVERSION) 2147762432)
+                (= (alsa/SNDRV-PCM-IOCTL-INFO) 2166374657)
+                (= (alsa/SNDRV-PCM-IOCTL-HW-PARAMS) 3261088017)
+                (= (alsa/SNDRV-PCM-IOCTL-SW-PARAMS) 3230155027)
+                (= (alsa/SNDRV-PCM-IOCTL-STATUS) 2157461792)
+                (= (alsa/SNDRV-PCM-IOCTL-PREPARE) 16704)
+                (= (alsa/SNDRV-PCM-IOCTL-START) 16706)
+                (= (alsa/SNDRV-PCM-IOCTL-DROP) 16707)
+                (= (alsa/SNDRV-PCM-IOCTL-DRAIN) 16708)
+                (= (alsa/SNDRV-PCM-IOCTL-WRITEI-FRAMES) 1075331408)
+                (= (alsa/PCM-STATE-OPEN) 0) (= (alsa/PCM-STATE-SETUP) 1)
+                (= (alsa/PCM-STATE-PREPARED) 2) (= (alsa/PCM-STATE-RUNNING) 3)
+                (= (alsa/PCM-STATE-XRUN) 4) (= (alsa/PCM-STATE-DRAINING) 5)
+                (= (alsa/PCM-STATE-PAUSED) 6) (= (alsa/PCM-STATE-SUSPENDED) 7)
+                (= (alsa/PCM-STATE-DISCONNECTED) 8)))
+         ;; Full 64-bit high-byte-set cookie 0xFEDCBA9876543210
+         (cookie64 (u64-or (u64-shl (u64 4275878552) 32) (u64 1985229328)))
+         (cd-enc (amhal/bytes-hex-str (drm/drm-encode-create-dumb 360 800 32 5)))
+         (cd-reply (drm/drm-decode-create-dumb
+                     (hex-to-bytes "2003000068010000200000000500000044332211c00500000807060504030201")))
+         (md-enc (amhal/bytes-hex-str (drm/drm-encode-map-dumb 305419896)))
+         (pf-enc (amhal/bytes-hex-str (drm/drm-encode-page-flip 31 201 1 cookie64)))
+         (vb-ev (drm/make-DrmVblankEvent (drm/DRM-EVENT-FLIP-COMPLETE) cookie64 16909060 500123 77 31))
+         (vb-raw (drm/drm-encode-vblank-event vb-ev))
+         (vb-hex (amhal/bytes-hex-str vb-raw))
+         (vb-dec (drm/drm-decode-vblank-event vb-raw))
+         (vb-bad-usec (drm/drm-decode-vblank-event
+                        (drm/drm-encode-vblank-event
+                          (drm/make-DrmVblankEvent 2 cookie64 10 1000000 1 31))))
+         (ie-raw (ev/evdev-encode-event (ev/make-EvdevEvent 287454020 500123 3 57 -1)))
+         (ie-hex (amhal/bytes-hex-str ie-raw))
+         (ie-dec (ev/evdev-decode-event ie-raw 0))
+         (ie-bad-usec (ev/evdev-decode-event
+                        (ev/evdev-encode-event (ev/make-EvdevEvent 10 1000000 3 57 1)) 0))
+         (golden-ok
+           (and (equal cd-enc "2003000068010000200000000500000000000000000000000000000000000000")
+                (not (null cd-reply))
+                (= (drm/drmcreatedumbreply-width cd-reply) 360)
+                (= (drm/drmcreatedumbreply-height cd-reply) 800)
+                (= (drm/drmcreatedumbreply-bpp cd-reply) 32)
+                (= (drm/drmcreatedumbreply-flags cd-reply) 5)
+                (= (drm/drmcreatedumbreply-handle cd-reply) 287454020)
+                (= (drm/drmcreatedumbreply-pitch cd-reply) 1472)
+                (u64= (drm/drmcreatedumbreply-size cd-reply) (u64 72623859790382856))
+                (equal md-enc "78563412000000000000000000000000")
+                (equal pf-enc "1f000000c900000001000000000000001032547698badcfe")
+                (equal vb-hex "02000000200000001032547698badcfe040302019ba107004d0000001f000000")
+                (not (null vb-dec))
+                (u64= (drm/drmvblankevent-user-data vb-dec) cookie64)
+                (= (drm/drmvblankevent-sequence vb-dec) 77)
+                (= (drm/drmvblankevent-crtc-id vb-dec) 31)
+                (null vb-bad-usec)
+                (equal ie-hex "44332211000000009ba107000000000003003900ffffffff")
+                (not (null ie-dec))
+                (= (ev/evdevevent-tv-sec ie-dec) 287454020)
+                (= (ev/evdevevent-tv-usec ie-dec) 500123)
+                (= (ev/evdevevent-value ie-dec) -1)
+                (null ie-bad-usec))))
+    (+ (check "Linux UAPI DRM (13) and ALSA (10) ioctl numbers plus SNDRV_PCM_STATE_* enums"
+              (and drm-ioctls-ok alsa-ioctls-ok))
+       (check "Linux UAPI golden byte vectors (create-dumb, map-dumb, 64-bit page-flip/vblank, input_event)"
+              golden-ok))))
+
+;; Verify RGBA8888 -> XRGB8888/BGRX8888 aligned-stride pixel conversion and damage clipping.
+(def- test-drm-pixels () -> i64 !io
+  (let* ((src4 (make-test-rgba-2x2))
+         (pitch (drm/drm-align-pitch 2))
+         (xrgb (drm/rgba-to-xrgb8888-buf src4 2 2 pitch))
+         (bgrx (drm/rgba-to-bgrx8888-buf src4 2 2 pitch))
+         (xrgb-ok (and (= pitch 64) (= (u8-vec-len xrgb) 128)
+                       (= (u8-vec-ref xrgb 0) 30) (= (u8-vec-ref xrgb 1) 20)
+                       (= (u8-vec-ref xrgb 2) 10) (= (u8-vec-ref xrgb 3) 255)
+                       (= (u8-vec-ref xrgb 4) 60) (= (u8-vec-ref xrgb 5) 50)
+                       (= (u8-vec-ref xrgb 6) 40) (= (u8-vec-ref xrgb 7) 255)
+                       (= (u8-vec-ref xrgb 64) 90) (= (u8-vec-ref xrgb 65) 80)
+                       (= (u8-vec-ref xrgb 66) 70) (= (u8-vec-ref xrgb 67) 255)
+                       (= (u8-vec-ref xrgb 68) 120) (= (u8-vec-ref xrgb 69) 110)
+                       (= (u8-vec-ref xrgb 70) 100) (= (u8-vec-ref xrgb 71) 255)))
+         (bgrx-ok (and (= (u8-vec-len bgrx) 128)
+                       (= (u8-vec-ref bgrx 0) 255) (= (u8-vec-ref bgrx 1) 10)
+                       (= (u8-vec-ref bgrx 2) 20) (= (u8-vec-ref bgrx 3) 30)
+                       (= (u8-vec-ref bgrx 68) 255) (= (u8-vec-ref bgrx 69) 100)
+                       (= (u8-vec-ref bgrx 70) 110) (= (u8-vec-ref bgrx 71) 120)))
+         (part1 (make-partial-dmg-buf src4))
+         (dmg-ok (and (= (u8-vec-ref part1 0) 77) (= (u8-vec-ref part1 64) 77)
+                      (= (u8-vec-ref part1 68) 120) (= (u8-vec-ref part1 69) 110)
+                      (= (u8-vec-ref part1 70) 100) (= (u8-vec-ref part1 71) 255))))
+    (+ (check "DRM/KMS RGBA8888 -> XRGB8888 and BGRX8888 aligned-stride pixel conversion"
+              (and xrgb-ok bgrx-ok))
+       (check "DRM/KMS clipped damage-rect partial scanout conversion" dmg-ok))))
+
+;; Verify DRM/KMS mode negotiation, double-buffered page-flip state machine, VBLANK attestation, and zeroing.
+(def- test-drm-modes-and-pageflip () -> i64 !io
+  (let* ((bad-w (drm/drm-make-mode 5000 800 60000 1 0 (drm/DRM-FORMAT-XRGB8888)))
+         (bad-fmt (drm/drm-make-mode 360 800 60000 1 0 12345))
+         (bad-rot90 (drm/drm-make-mode 360 800 60000 1 90 (drm/DRM-FORMAT-XRGB8888)))
+         (bad-rot180 (drm/drm-make-mode 360 800 60000 1 180 (drm/DRM-FORMAT-XRGB8888)))
+         (bad-rot270 (drm/drm-make-mode 360 800 60000 1 270 (drm/DRM-FORMAT-XRGB8888)))
+         (m1 (drm/make-DrmMode 1080 2400 60000 3 0 (drm/DRM-FORMAT-XRGB8888) (drm/drm-align-pitch 1080)))
+         (m2 (drm/make-DrmMode 360 800 60000 1 0 (drm/DRM-FORMAT-XRGB8888) (drm/drm-align-pitch 360)))
+         (m-oob (drm/make-DrmMode 0 800 60000 1 0 (drm/DRM-FORMAT-XRGB8888) 0))
+         (picked (drm/drm-negotiate-mode (list m-oob m1 m2) 360 800 (drm/DRM-FORMAT-XRGB8888)))
+         (mode-ok (and (null bad-w) (null bad-fmt)
+                       (null bad-rot90) (null bad-rot180) (null bad-rot270)
+                       (not (null picked))
+                       (= (drm/drmmode-width picked) 360) (= (drm/drmmode-height picked) 800)))
+         (st0 (drm/drm-init-mock 4 4 60000 (drm/DRM-FORMAT-XRGB8888) 1 1))
+         (px (u8-vec-make 64 200))
+         (dig-a (amhal/sha256-hex "prompt-A"))
+         (dig-b (amhal/sha256-hex "prompt-B"))
+         (r-ep (drm/drm-submit-flip st0 px nil 99 1 0 dig-a))
+         (r-buf (drm/drm-submit-flip st0 (u8-vec-make 12 0) nil 1 1 0 dig-a))
+         (r-dig (drm/drm-submit-flip st0 px nil 1 1 0 "not-hex"))
+         (r1 (drm/drm-submit-flip st0 px nil 1 1 0 dig-a))
+         (st1 (drm/drmstepresult-state r1))
+         (r-bp (drm/drm-submit-flip st1 px nil 1 2 0 dig-a))
+         (v1 (drm/drm-complete-vblank st1 100 10))
+         (st2 (drm/drmstepresult-state v1))
+         (fr1 (amhal/amhal-decode-frame (drm/drmstepresult-wire-frame v1) 1 1))
+         (pr1 (if (amhal/decoderesult-ok fr1)
+                (amhal/amhal-decode-presented (amhal/amhalframe-payload (amhal/decoderesult-val fr1)))
+                fr1))
+         (v2 (drm/drm-mock-present-and-flip st2 px nil 1 2 0 dig-a 116 11))
+         (st3 (drm/drmstepresult-state v2))
+         (r3 (drm/drm-submit-flip st3 px nil 1 3 0 dig-b))
+         (unrelated (drm/drm-complete-event (drm/drmstepresult-state r3)
+                      (drm/drm-encode-vblank-event (drm/make-DrmVblankEvent 2 (u64 2) 0 133000 3 31)) 12))
+         (v3-bad-t (drm/drm-complete-vblank (drm/drmstepresult-state r3) 90 12))
+         (v3-bad-s (drm/drm-complete-vblank (drm/drmstepresult-state r3) 133 11))
+         (v3 (drm/drm-complete-vblank (drm/drmstepresult-state r3) 133 12))
+         (st4 (drm/drmstepresult-state v3))
+         (front-safe (drm/drm-retire-and-zero-slot st4 (drm/drmstate-front-slot st4)))
+         (st5 (drm/drm-retire-and-zero-slot front-safe (drm/drmstate-back-slot st4)))
+         (zbuf (drm/drm-back-buffer st5))
+         (flip-ok (and (= (drm/drmstepresult-code r-ep) (drm/DRM-ERR-EPOCH-MISMATCH))
+                       (= (drm/drmstepresult-code r-buf) (drm/DRM-ERR-BAD-BUFFER))
+                       (= (drm/drmstepresult-code r-dig) (drm/DRM-ERR-BAD-DIGEST))
+                       (drm/drmstepresult-ok r1)
+                       (= (drm/drmstepresult-code r-bp) (drm/DRM-ERR-FLIP-PENDING))
+                       (drm/drmstepresult-ok v1)
+                       (= (drm/drmstate-front-slot st2) 1) (= (drm/drmstate-back-slot st2) 0)
+                       (= (drm/drmstepresult-released-buf-id v1) 1)
+                       (amhal/decoderesult-ok fr1) (amhal/decoderesult-ok pr1)
+                       (equal (amhal/amhalpresented-content-digest (amhal/decoderesult-val pr1)) dig-a)
+                       (= (drm/drmstate-present-gen st3) (drm/drmstate-present-gen st2))
+                       (= (drm/drmstepresult-released-buf-id v2) 2)
+                       (not (drm/drmstepresult-ok unrelated))
+                       (drm/drmstate-flip-pending (drm/drmstepresult-state unrelated))
+                       (= (drm/drmstepresult-code v3-bad-t) (drm/DRM-ERR-NON-MONOTONIC))
+                       (= (drm/drmstepresult-code v3-bad-s) (drm/DRM-ERR-NON-MONOTONIC))
+                       (drm/drmstepresult-ok v3)
+                       (= (drm/drmstate-present-gen st4) (+ (drm/drmstate-present-gen st3) 1))
+                       (not (drm/dumbbuffer-zeroed (drm/drm-front-buffer front-safe)))
+                       (drm/dumbbuffer-zeroed zbuf)
+                       (alsa/alsa-buf-is-silent? (drm/dumbbuffer-pixels zbuf)))))
+    (+ (check "DRM/KMS mode validation (rejects rot 90/180/270) and negotiation" mode-ok)
+       (check "DRM/KMS double-buffered page-flip, backpressure, VBLANK attestation, and zeroing" flip-ok))))
+
+;; Verify Round 2 DRM hardening: empty damage rejection, modeset flip-cookie isolation,
+;; OP-RELEASED + unpresented on-scanout, and atomic drm-mock-present-and-flip rollback.
+(def- test-drm-hardening-regressions () -> i64 !io
+  (let* ((st0 (drm/drm-init-mock 4 4 60000 (drm/DRM-FORMAT-XRGB8888) 1 1))
+         (px (u8-vec-make 64 150))
+         (dig (amhal/sha256-hex "prompt-clip"))
+         ;; Item 8: fully clipped / empty damage MUST fail closed with DRM-ERR-EMPTY-DAMAGE
+         (d-oob (drm/drm-submit-flip st0 px (drm/make-DrmDamage 10 10 4 4) 1 1 1 dig))
+         (d-neg (drm/drm-submit-flip st0 px (drm/make-DrmDamage -10 -10 5 5) 1 1 1 dig))
+         (d-zero (drm/drm-submit-flip st0 px (drm/make-DrmDamage 0 0 0 4) 1 1 1 dig))
+         (dmg-reject-ok (and (not (drm/drmstepresult-ok d-oob))
+                             (= (drm/drmstepresult-code d-oob) (drm/DRM-ERR-EMPTY-DAMAGE))
+                             (not (drm/drmstate-flip-pending (drm/drmstepresult-state d-oob)))
+                             (= (drm/drmstepresult-code d-neg) (drm/DRM-ERR-EMPTY-DAMAGE))
+                             (= (drm/drmstepresult-code d-zero) (drm/DRM-ERR-EMPTY-DAMAGE))))
+         ;; Item 9 (GPT H4 + Opus L3): submit & complete flip 1, remember pre-modeset cookie
+         (pre-sub (drm/drm-submit-flip st0 px nil 1 1 0 dig))
+         (pre-cookie (drm/drmstate-pending-cookie (drm/drmstepresult-state pre-sub)))
+         (pre-done (drm/drm-complete-event (drm/drmstepresult-state pre-sub)
+                     (drm/drm-encode-vblank-event
+                       (drm/make-DrmVblankEvent 2 pre-cookie 0 100000 1 31)) 10))
+         (st-pre (drm/drmstepresult-state pre-done))
+         ;; Modeset replaces live front buffer -> emits OP-RELEASED, new buffers have on-scanout=nil
+         (m2 (drm/make-DrmMode 4 4 60000 1 0 (drm/DRM-FORMAT-XRGB8888) (drm/drm-align-pitch 4)))
+         (ms (drm/drm-set-mode st-pre m2))
+         (st-ms (drm/drmstepresult-state ms))
+         (rel-fr (amhal/amhal-decode-frame (drm/drmstepresult-wire-frame ms) 1 1))
+         ;; Post-modeset flip reusing frame-seq=1 gets a strictly new 64-bit cookie!
+         (post-sub (drm/drm-submit-flip st-ms px nil 2 1 0 dig))
+         (st-post-sub (drm/drmstepresult-state post-sub))
+         (post-cookie (drm/drmstate-pending-cookie st-post-sub))
+         ;; Stale pre-modeset completion (with old cookie OR raw 1) MUST be rejected!
+         (stale-old (drm/drm-complete-event st-post-sub
+                      (drm/drm-encode-vblank-event
+                        (drm/make-DrmVblankEvent 2 pre-cookie 0 200000 2 31)) 11))
+         (stale-raw (drm/drm-complete-event st-post-sub
+                      (drm/drm-encode-vblank-event
+                        (drm/make-DrmVblankEvent 2 (u64 1) 0 200000 2 31)) 11))
+         ;; Valid post-modeset cookie completes; released-buf-id=0 because unpresented slot0 wasn't on scanout
+         (post-ok (drm/drm-complete-event st-post-sub
+                    (drm/drm-encode-vblank-event
+                      (drm/make-DrmVblankEvent 2 post-cookie 0 200000 2 31)) 11))
+         (st-post (drm/drmstepresult-state post-ok))
+         ;; Item 9 (Gemini L2): atomic rollback on drm-mock-present-and-flip completion failure
+         (fail-mock (drm/drm-mock-present-and-flip st-post px nil 2 2 0 dig 50 12))
+         (after-fail (drm/drm-mock-present-and-flip (drm/drmstepresult-state fail-mock) px nil 2 2 0 dig 220 12))
+         (modeset-ok (and (drm/drmstepresult-ok ms)
+                          (= (drm/drmstepresult-released-buf-id ms) 2)
+                          (amhal/decoderesult-ok rel-fr)
+                          (= (amhal/amhalheader-opcode (amhal/amhalframe-header (amhal/decoderesult-val rel-fr)))
+                             (amhal/OP-RELEASED))
+                          (not (drm/dumbbuffer-on-scanout (drm/drmstate-slot0 st-ms)))
+                          (not (drm/dumbbuffer-on-scanout (drm/drmstate-slot1 st-ms)))
+                          (not (u64= pre-cookie post-cookie))
+                          (not (drm/drmstepresult-ok stale-old))
+                          (not (drm/drmstepresult-ok stale-raw))
+                          (drm/drmstepresult-ok post-ok)
+                          (= (drm/drmstepresult-released-buf-id post-ok) 0)
+                          (drm/dumbbuffer-on-scanout (drm/drm-front-buffer st-post))))
+         (rollback-ok (and (not (drm/drmstepresult-ok fail-mock))
+                           (= (drm/drmstepresult-code fail-mock) (drm/DRM-ERR-NON-MONOTONIC))
+                           (not (drm/drmstate-flip-pending (drm/drmstepresult-state fail-mock)))
+                           (drm/drmstepresult-ok after-fail)
+                           (= (drm/drmstepresult-released-buf-id after-fail)
+                              (drm/dumbbuffer-buf-id (drm/drm-front-buffer st-post))))))
+    (+ (+ (check "DRM/KMS rejects fully clipped / empty damage without attesting stale pixels" dmg-reject-ok)
+          (check "DRM/KMS modeset flip-cookie isolation, OP-RELEASED, and unpresented on-scanout" modeset-ok))
+       (check "DRM/KMS drm-mock-present-and-flip rolls back atomically on completion error" rollback-ok))))
+
+;; Ensure incremental damage preserves the pixels from the last displayed frame on alternating slots.
+(def- test-drm-incremental-frame () -> i64 !io
+  (let* ((st (drm/drm-init-mock 2 2 60000 (drm/DRM-FORMAT-XRGB8888) 1 1))
+         (p0 (make-test-rgba-2x2))
+         (p1 (uniform-pixels 16 9))
+         (first (drm/drm-mock-present-and-flip st p0 nil 1 1 0 "" 10 1))
+         (second (drm/drm-mock-present-and-flip (drm/drmstepresult-state first) p1
+                   (drm/make-DrmDamage 0 0 1 1) 1 2 0 "" 20 2))
+         (third (drm/drm-mock-present-and-flip (drm/drmstepresult-state second) p1
+                  (drm/make-DrmDamage 0 1 1 1) 1 3 0 "" 30 3))
+         (px (drm/dumbbuffer-pixels (drm/drm-front-buffer (drm/drmstepresult-state third)))))
+    (check "DRM/KMS alternating back slots preserve damage from the previous flip"
+      (and (drm/drmstepresult-ok third) (= (u8-vec-ref px 0) 9) (= (u8-vec-ref px 64) 9)
+           (= (u8-vec-ref px 4) 60) (= (u8-vec-ref px 68) 120)))))
+
+;; Verify evdev 24-byte input_event codec, overflow-free calibration edge cases, and EV_KEY decoding.
+(def- test-evdev-codec-calib-and-keys () -> i64 !io
+  (let* ((e0 (ev/make-EvdevEvent 42 500000 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) -1))
+         (raw0 (ev/evdev-encode-event e0))
+         (dec0 (ev/evdev-decode-event raw0 0))
+         (bad0 (ev/evdev-decode-event "truncated" 0))
+         (codec-ok (and (= (len raw0) 24) (not (null dec0))
+                        (= (ev/evdevevent-tv-sec dec0) 42) (= (ev/evdevevent-tv-usec dec0) 500000)
+                        (= (ev/evdevevent-value dec0) -1) (null bad0)))
+         (c-min (ev/evdev-scale-axis -100 0 4095 360 nil))
+         (c-max (ev/evdev-scale-axis 9999 0 4095 360 nil))
+         (c-deg (ev/evdev-scale-axis 50 100 100 360 nil))
+         (c-inv (ev/evdev-scale-axis 0 0 4095 360 t))
+         (c-32b (ev/evdev-scale-axis 1073741824 0 2147483648 1080 nil))
+         (c-50b (ev/evdev-scale-axis 562949953421312 0 1125899906842624 800 nil))
+         (cal-sw (ev/make-TouchCalibration 0 1000 0 2000 360 800 t nil t))
+         (sw-xy (ev/evdev-calibrate-xy cal-sw 0 1000))
+         (calib-ok (and (= c-min 0) (= c-max (amhal/fp256-from-px 360))
+                        (= c-deg 0) (= c-inv (amhal/fp256-from-px 360))
+                        (= c-32b (amhal/fp256-from-px 540)) (= c-50b (amhal/fp256-from-px 400))
+                        (= (at sw-xy 0) (amhal/fp256-from-px 180))
+                        (= (at sw-xy 1) (amhal/fp256-from-px 800))))
+         (es0 (ev/evdev-init (ev/evdev-default-calibration 360 800) 1 1 1 1))
+         (kr (ev/evdev-feed-batch es0
+               (list (mk-ev 100 (ev/EV-KEY) (ev/KEY-LEFTSHIFT) 1)
+                     (mk-ev 110 (ev/EV-KEY) (ev/KEY-A) 1)
+                     (mk-ev 115 (ev/EV-KEY) (ev/KEY-A) 0)
+                     (mk-ev 120 (ev/EV-KEY) (ev/KEY-LEFTSHIFT) 0)
+                     (mk-ev 130 (ev/EV-KEY) (ev/KEY-1) 1)
+                     (mk-ev 140 (ev/EV-KEY) (ev/KEY-ENTER) 1)
+                     (mk-ev 150 (ev/EV-KEY) (ev/KEY-POWER) 1))))
+         (wfs (ev/evdevstepresult-wire-frames kr))
+         (k0 (amhal/amhal-decode-key (amhal/amhalframe-payload (amhal/decoderesult-val
+                                       (amhal/amhal-decode-frame (at wfs 0) 1 1)))))
+         (k1 (amhal/amhal-decode-key (amhal/amhalframe-payload (amhal/decoderesult-val
+                                       (amhal/amhal-decode-frame (at wfs 1) 1 1)))))
+         (k2 (amhal/amhal-decode-key (amhal/amhalframe-payload (amhal/decoderesult-val
+                                       (amhal/amhal-decode-frame (at wfs 2) 1 1)))))
+         (key-ok (and (= (len wfs) 3) (ev/evdevstepresult-power-pressed kr)
+                      (= (amhal/amhalkey-key-code (amhal/decoderesult-val k0)) 65)
+                      (= (amhal/amhalkey-key-code (amhal/decoderesult-val k1)) 49)
+                      (= (amhal/amhalkey-key-code (amhal/decoderesult-val k2)) 13))))
+    (+ (+ (check "evdev 24-byte struct input_event codec and truncation guard" codec-ok)
+          (check "evdev overflow-free round-half-even calibration scaling" calib-ok))
+       (check "evdev EV_KEY shift/ASCII/Enter AMHAL-1 OP-KEY wire frames and KEY_POWER" key-ok))))
+
+;; Verify evdev Protocol B multi-finger tracking, tracking-ID replacement, SYN_DROPPED, and mode-epoch cancel.
+(def- test-evdev-protocol-b-and-dropped () -> i64 !io
+  (let* ((es0 (ev/evdev-init (ev/evdev-default-calibration 360 800) 1 1 1 1))
+         (r1 (ev/evdev-feed-batch es0
+               (list (mk-ev 100 (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                     (mk-ev 100 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 10)
+                     (mk-ev 100 (ev/EV-ABS) (ev/ABS-MT-POSITION-X) 2048)
+                     (mk-ev 100 (ev/EV-ABS) (ev/ABS-MT-POSITION-Y) 1024)
+                     (mk-ev 100 (ev/EV-ABS) (ev/ABS-MT-SLOT) 2)
+                     (mk-ev 100 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 20)
+                     (mk-ev 100 (ev/EV-ABS) (ev/ABS-MT-POSITION-X) 1024)
+                     (mk-ev 100 (ev/EV-ABS) (ev/ABS-MT-POSITION-Y) 3072)
+                     (mk-ev 100 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (t1 (ev/evdevstepresult-touch-events r1))
+         (r2 (ev/evdev-feed-batch (ev/evdevstepresult-state r1)
+               (list (mk-ev 120 (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                     (mk-ev 120 (ev/EV-ABS) (ev/ABS-MT-POSITION-X) 2500)
+                     (mk-ev 120 (ev/EV-ABS) (ev/ABS-MT-SLOT) 1)
+                     (mk-ev 120 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 30)
+                     (mk-ev 120 (ev/EV-ABS) (ev/ABS-MT-POSITION-X) 500)
+                     (mk-ev 120 (ev/EV-ABS) (ev/ABS-MT-POSITION-Y) 500)
+                     (mk-ev 120 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (t2 (ev/evdevstepresult-touch-events r2))
+         (r-drop (ev/evdev-feed-event (ev/evdevstepresult-state r2)
+                                      (mk-ev 140 (ev/EV-SYN) (ev/SYN-DROPPED) 0)))
+         (tdrop (ev/evdevstepresult-touch-events r-drop))
+         (r-ign (ev/evdev-feed-batch (ev/evdevstepresult-state r-drop)
+                  (list (mk-ev 150 (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                        (mk-ev 150 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 99)
+                        (mk-ev 150 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (r-rec (ev/evdev-feed-batch (ev/evdevstepresult-state r-ign)
+                  (tap-events 170 190 0 40 180 400)))
+         (trec (ev/evdevstepresult-touch-events r-rec))
+         (r-down (ev/evdev-feed-batch (ev/evdevstepresult-state r-rec)
+                   (list (mk-ev 200 (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                         (mk-ev 200 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 50)
+                         (mk-ev 200 (ev/EV-ABS) (ev/ABS-MT-POSITION-X) 1000)
+                         (mk-ev 200 (ev/EV-ABS) (ev/ABS-MT-POSITION-Y) 1000)
+                         (mk-ev 200 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (replacement (ev/evdev-feed-batch (ev/evdevstepresult-state r-down)
+                        (list (mk-ev 205 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 51)
+                              (mk-ev 205 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (replaced (ev/evdevstepresult-touch-events replacement))
+         (r-mep (ev/evdev-set-mode-epoch (ev/evdevstepresult-state replacement) 2 210))
+         (st-mep (ev/evdevstepresult-state r-mep))
+         (multi-ok (and (= (len t1) 2)
+                        (= (amhal/amhaltouch-contact-id (at t1 0)) 1)
+                        (= (amhal/amhaltouch-contact-id (at t1 1)) 2)
+                        (= (len t2) 2)
+                        (= (amhal/amhaltouch-contact-id (at t2 0)) 1)
+                        (= (amhal/amhaltouch-phase (at t2 0)) (amhal/TOUCH-MOVE))
+                        (= (amhal/amhaltouch-contact-id (at t2 1)) 3)
+                        (= (ev/evdev-active-slot-count (ev/evdevstepresult-state r2)) 3)))
+         (drop-ok (and (= (len tdrop) 3)
+                       (= (amhal/amhaltouch-phase (at tdrop 0)) (amhal/TOUCH-CANCEL))
+                       (= (amhal/amhaltouch-contact-id (at tdrop 0)) 1)
+                       (= (amhal/amhaltouch-contact-id (at tdrop 1)) 3)
+                       (= (amhal/amhaltouch-contact-id (at tdrop 2)) 2)
+                       (= (ev/evdevstate-current-slot (ev/evdevstepresult-state r-drop)) -1)
+                       (null (ev/evdevstepresult-touch-events r-ign))
+                       (= (len trec) 2) (= (amhal/amhaltouch-contact-id (at trec 0)) 4)
+                       (= (len replaced) 2)
+                       (= (amhal/amhaltouch-contact-id (at replaced 0)) 5)
+                       (= (amhal/amhaltouch-phase (at replaced 0)) (amhal/TOUCH-CANCEL))
+                       (= (amhal/amhaltouch-contact-id (at replaced 1)) 6)
+                       (= (amhal/amhaltouch-phase (at replaced 1)) (amhal/TOUCH-DOWN))
+                       (= (len (ev/evdevstepresult-touch-events r-mep)) 1)
+                       (= (ev/evdevstate-mode-epoch st-mep) 2)
+                       ;; Mode-epoch cancel MUST preserve current-slot=0 and cached raw-x=1000!
+                       (= (ev/evdevstate-current-slot st-mep) 0)
+                       (= (ev/mtslot-raw-x (at (ev/evdevstate-slots st-mep) 0)) 1000))))
+    (+ (check "evdev Protocol B multi-finger tracking with adapter-owned unique contact-ids" multi-ok)
+       (check "evdev SYN_DROPPED cancel/resync and mode-epoch cancel preserving slot & cached axes" drop-ok))))
+
+;; Verify same-report second-finger DOWN arrives before first-finger UP.
+(def- test-evdev-report-order () -> i64 !io
+  (let* ((st (ev/evdev-init (ev/evdev-default-calibration 360 800) 1 1 1 1))
+         (down (ev/evdev-feed-batch st
+                 (list (mk-ev 1 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 10)
+                       (mk-ev 1 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (next (ev/evdev-feed-batch (ev/evdevstepresult-state down)
+                 (list (mk-ev 2 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) -1)
+                       (mk-ev 2 (ev/EV-ABS) (ev/ABS-MT-SLOT) 1)
+                       (mk-ev 2 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 11)
+                       (mk-ev 2 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (events (ev/evdevstepresult-touch-events next)))
+    (check "evdev same-report second contact arrives before the first lifts"
+      (and (= (len events) 2) (= (amhal/amhaltouch-phase (car events)) (amhal/TOUCH-DOWN))
+           (= (amhal/amhaltouch-contact-id (car events)) 2)
+           (= (amhal/amhaltouch-phase (at events 1)) (amhal/TOUCH-UP))
+           (= (amhal/amhaltouch-contact-id (at events 1)) 1)))))
+
+;; Verify Round 2 evdev hardening: duplicate tracking-IDs, slot >= 16, malformed/oversized batches,
+;; genuine timestamp regression, and >49.7 day uptime rebasing + session u32 exhaustion.
+(def- test-evdev-hardening-regressions () -> i64 !io
+  (let* ((es0 (ev/evdev-init (ev/evdev-default-calibration 360 800) 1 1 1 1))
+         ;; Item 6: duplicate ABS_MT_TRACKING_ID=42 across slots 0 and 1 -> distinct contact-ids!
+         (dup (ev/evdev-feed-batch es0
+                (list (mk-ev 100 (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                      (mk-ev 100 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 42)
+                      (mk-ev 100 (ev/EV-ABS) (ev/ABS-MT-POSITION-X) 2000)
+                      (mk-ev 100 (ev/EV-ABS) (ev/ABS-MT-POSITION-Y) 2000)
+                      (mk-ev 100 (ev/EV-ABS) (ev/ABS-MT-SLOT) 1)
+                      (mk-ev 100 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 42)
+                      (mk-ev 100 (ev/EV-ABS) (ev/ABS-MT-POSITION-X) 2100)
+                      (mk-ev 100 (ev/EV-ABS) (ev/ABS-MT-POSITION-Y) 2100)
+                      (mk-ev 100 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (dup-t (ev/evdevstepresult-touch-events dup))
+         (dup-ok (and (= (len dup-t) 2)
+                      (not (= (amhal/amhaltouch-contact-id (at dup-t 0))
+                              (amhal/amhaltouch-contact-id (at dup-t 1))))))
+         ;; Item 5: slot 16 and slot -1 MUST fail closed like SYN_DROPPED (cancelling active slots)
+         (s16 (ev/evdev-feed-event (ev/evdevstepresult-state dup)
+                                   (mk-ev 110 (ev/EV-ABS) (ev/ABS-MT-SLOT) 16)))
+         (sneg (ev/evdev-feed-event (ev/evdevstepresult-state dup)
+                                    (mk-ev 110 (ev/EV-ABS) (ev/ABS-MT-SLOT) -1)))
+         (slot-oob-ok (and (= (len (ev/evdevstepresult-touch-events s16)) 2)
+                           (= (amhal/amhaltouch-phase (at (ev/evdevstepresult-touch-events s16) 0))
+                              (amhal/TOUCH-CANCEL))
+                           (ev/evdevstate-in-dropped-recovery (ev/evdevstepresult-state s16))
+                           (= (ev/evdevstate-dropped-count (ev/evdevstepresult-state s16)) 1)
+                           (= (len (ev/evdevstepresult-touch-events sneg)) 2)
+                           (ev/evdevstate-in-dropped-recovery (ev/evdevstepresult-state sneg))))
+         ;; Item 5 & 11: empty raw is idle; malformed/non-24B/oversized raw and 257-event typed batch fail closed
+         (empty-r (ev/evdev-feed-raw-bytes (ev/evdevstepresult-state dup) ""))
+         (bad-align (ev/evdev-feed-raw-bytes (ev/evdevstepresult-state dup) "not-24-bytes"))
+         (bad-usec (ev/evdev-feed-raw-bytes (ev/evdevstepresult-state dup)
+                     (ev/evdev-encode-event (ev/make-EvdevEvent 1 1000000 1 2 1))))
+         (big-raw (ev/evdev-feed-raw-bytes (ev/evdevstepresult-state dup)
+                    (repeat-str (ev/evdev-encode-event (mk-ev 120 0 0 0)) 257 (strbuf-new 6168))))
+         (big-typed (ev/evdev-feed-batch (ev/evdevstepresult-state dup)
+                      (repeat-ev (mk-ev 120 0 0 0) 257 nil)))
+         ;; Item 3: genuine stream timestamp regression fails closed (cancels active contacts)
+         (reg-t (ev/evdev-feed-event (ev/evdevstepresult-state dup) (mk-ev 90 1 2 1)))
+         (fail-closed-ok (and (= (ev/evdevstate-dropped-count (ev/evdevstepresult-state empty-r)) 0)
+                              (not (ev/evdevstate-in-dropped-recovery (ev/evdevstepresult-state empty-r)))
+                              (= (len (ev/evdevstepresult-touch-events bad-align)) 2)
+                              (= (ev/evdevstate-dropped-count (ev/evdevstepresult-state bad-align)) 1)
+                              (= (len (ev/evdevstepresult-touch-events bad-usec)) 2)
+                              (= (len (ev/evdevstepresult-touch-events big-raw)) 2)
+                              (= (len (ev/evdevstepresult-touch-events big-typed)) 2)
+                              (= (len (ev/evdevstepresult-touch-events reg-t)) 2)
+                              (ev/evdevstate-in-dropped-recovery (ev/evdevstepresult-state reg-t))))
+         ;; Item 7 / Round 3 M1: unbased 60d (5184000s) fails closed; explicit time-base succeeds; +4294968s exhausts!
+         (u60-unbased (ev/evdev-feed-event es0 (ev/make-EvdevEvent 5184000 0 (ev/EV-SYN) (ev/SYN-REPORT) 0)))
+         (es-b60 (ev/evdev-set-time-base es0 5184000000))
+         (u60 (ev/evdev-feed-event es-b60 (ev/make-EvdevEvent 5184000 0 (ev/EV-KEY) (ev/KEY-POWER) 1)))
+         (u60-exh (ev/evdev-feed-event (ev/evdevstepresult-state u60)
+                                       (ev/make-EvdevEvent 9478968 0 (ev/EV-SYN) (ev/SYN-REPORT) 0)))
+         (rebase-ok (and (ev/evdevstepresult-time-exhausted u60-unbased)
+                         (= (ev/evdevstate-time-base-ms (ev/evdevstepresult-state u60-unbased)) 0)
+                         (ev/evdevstepresult-power-pressed u60)
+                         (not (ev/evdevstepresult-time-exhausted u60))
+                         (= (ev/evdevstate-time-base-ms (ev/evdevstepresult-state u60)) 5184000000)
+                         (ev/evdevstepresult-time-exhausted u60-exh)
+                         (ev/evdevstepresult-power-pressed u60-exh))))
+    (+ (+ (check "evdev duplicate ABS_MT_TRACKING_ID=42 allocates distinct contact-ids across slots" dup-ok)
+          (check "evdev out-of-range ABS_MT_SLOT (16, -1) fails closed like SYN_DROPPED" slot-oob-ok))
+       (+ (check "evdev empty raw idle; malformed/oversized raw, >256 typed batch & regressed time fail closed"
+                 fail-closed-ok)
+          (check "evdev explicit 60d time-base rebases cleanly; unbased 60d & u32 exhaustion fail closed"
+                 rebase-ok)))))
+
+;; Verify ALSA PCM asymmetric S16LE byte-order, wrap-around FIFO zeroing, XRUN, and revocation barrier.
+(def- test-alsa-pcm-and-revocation () -> i64 !io
+  (let* ((a0 (alsa/alsa-init-default 1 1))
+         ;; Asymmetric S16LE samples with 4 distinct bytes:
+         ;; A: L=0x1234 (4660 -> [0x34,0x12]), R=0xBABB (-17733 -> [0xBB,0xBA])
+         ;; B: L=0x5678 (22136 -> [0x78,0x56]), R=0xEDCB (-4661 -> [0xCB,0xED])
+         (tone-a (alsa/alsa-encode-s16le-stereo 4660 -17733 480))
+         (tone-b (alsa/alsa-encode-s16le-stereo 22136 -4661 480))
+         (tone-part (alsa/alsa-encode-s16le-stereo 4660 -17733 260))
+         (w-ungr (alsa/alsa-write-frames a0 tone-a))
+         (a1 (alsa/alsastepresult-state (alsa/alsa-attach-grant a0 7 1 2)))
+         (w-align (alsa/alsa-write-frames a1 (u8-vec-make 3 1)))
+         (w-full (alsa/alsa-write-frames a1 (alsa/alsa-encode-s16le-stereo 100 100 2000)))
+         ;; Write 260 A + 480 B + 480 A + 480 B = 1700 frames, tick 480 (read-pos=480),
+         ;; then write 480 B straddling ring boundary [1700..1920) + [0..260)!
+         (s1 (alsa/alsastepresult-state (alsa/alsa-write-frames a1 tone-part)))
+         (s2 (alsa/alsastepresult-state (alsa/alsa-write-frames s1 tone-b)))
+         (s3 (alsa/alsastepresult-state (alsa/alsa-write-frames s2 tone-a)))
+         (s4 (alsa/alsastepresult-state (alsa/alsa-write-frames s3 tone-b)))
+         (t1 (alsa/alsa-tick-period s4 10))
+         (out1 (alsa/alsastepresult-out-period t1))
+         (ring1 (alsa/alsapcmstate-ring (alsa/alsastepresult-state t1)))
+         (s5 (alsa/alsastepresult-state (alsa/alsa-write-frames (alsa/alsastepresult-state t1) tone-b)))
+         (t2 (alsa/alsa-tick-period s5 20))
+         (t3 (alsa/alsa-tick-period (alsa/alsastepresult-state t2) 30))
+         (t4 (alsa/alsa-tick-period (alsa/alsastepresult-state t3) 40))
+         ;; Period 4 reads frames [1440..1920) (260 B + 220 B), then tick 5 hits XRUN (260 tail frames)
+         (t-xrun (alsa/alsa-tick-period (alsa/alsastepresult-state t4) 50))
+         (a-xrun (alsa/alsastepresult-state t-xrun))
+         (rec (alsa/alsa-recover-xrun a-xrun))
+         (a-play (alsa/alsastepresult-state (alsa/alsa-write-frames (alsa/alsastepresult-state rec) tone-a)))
+         (rev (alsa/alsa-handle-revocation-barrier a-play 5 100 33))
+         (a-rev (alsa/alsastepresult-state rev))
+         (w-after (alsa/alsa-write-frames a-rev tone-a))
+         (t-after (alsa/alsa-tick-period a-rev 110))
+         (fr (amhal/amhal-decode-frame (alsa/alsastepresult-wire-frame rev) 1 1))
+         (ack (amhal/amhal-decode-revoke-ack (amhal/amhalframe-payload (amhal/decoderesult-val fr))))
+         (pcm-ok (and (= (alsa/alsastepresult-code w-ungr) (alsa/ALSA-ERR-NOT-GRANTED))
+                      (= (alsa/alsastepresult-code w-align) (alsa/ALSA-ERR-BAD-ALIGNMENT))
+                      (= (alsa/alsastepresult-code w-full) (alsa/ALSA-ERR-RING-FULL))
+                      ;; FIFO order: out1 = 260 frames of A then 220 frames of B
+                      (frames-match-4? out1 0 260 52 18 187 186)
+                      (frames-match-4? out1 260 480 120 86 203 237)
+                      ;; Consumed ring frames [0..480) MUST be zeroed after tick 1!
+                      (frames-match-4? ring1 0 480 0 0 0 0)
+                      ;; Wrapped tail in XRUN: first 260 frames of B then 220 silent zero frames
+                      (= (alsa/alsastepresult-code t-xrun) (alsa/ALSA-ERR-XRUN))
+                      (frames-match-4? (alsa/alsastepresult-out-period t-xrun) 0 260 120 86 203 237)
+                      (frames-match-4? (alsa/alsastepresult-out-period t-xrun) 260 480 0 0 0 0)
+                      (alsa/alsastepresult-ok rec)
+                      (= (alsa/alsapcmstate-state a-play) (alsa/PCM-STATE-RUNNING))))
+         (rev-ok (and (alsa/alsastepresult-ok rev)
+                      (= (alsa/alsapcmstate-state a-rev) (alsa/PCM-STATE-DISCONNECTED))
+                      (alsa/alsapcmstate-muted a-rev) (not (alsa/alsapcmstate-cap-active a-rev))
+                      (alsa/alsa-buf-is-silent? (alsa/alsapcmstate-ring a-rev))
+                      (alsa/alsa-buf-is-silent? (alsa/alsastepresult-out-period t-after))
+                      (= (alsa/alsastepresult-code w-after) (alsa/ALSA-ERR-REVOKED))
+                      (amhal/decoderesult-ok ack)
+                      (= (amhal/amhalrevokeack-service-id (amhal/decoderesult-val ack)) (auth/SVC-AUDIO)))))
+    (+ (check "ALSA PCM asymmetric S16LE byte order, wrap-around FIFO, consumed-ring zeroing, and XRUN" pcm-ok)
+       (check "ALSA PCM revocation barrier immediately mutes, zeroes ring, disconnects, and emits ack" rev-ok))))
+
+;; Verify Round 2 ALSA pacing hardening: no duplicate same-timestamp silence, zero late-tick drift,
+;; multi-period catch-up, and multi-period overflow XRUN.
+(def- test-alsa-hardening-regressions () -> i64 !io
+  (let* ((a0 (alsa/alsastepresult-state (alsa/alsa-attach-grant (alsa/alsa-init-default 1 1) 1 1 1)))
+         ;; Item 10 (GPT M4): duplicate same-timestamp tick in PREPARED yields 1920B then 0B!
+         (p1 (alsa/alsa-tick-period a0 10))
+         (p2 (alsa/alsa-tick-period (alsa/alsastepresult-state p1) 10))
+         (dup-prep-ok (and (= (u8-vec-len (alsa/alsastepresult-out-period p1)) 1920)
+                           (alsa/alsa-buf-is-silent? (alsa/alsastepresult-out-period p1))
+                           (= (u8-vec-len (alsa/alsastepresult-out-period p2)) 0)))
+         ;; Item 10 (Opus M3): late ticks at 23, 30, 42, 50 after last-tick=10 MUST NOT drift!
+         (tone (alsa/alsa-encode-s16le-stereo 1000 -1000 480))
+         (w1 (alsa/alsastepresult-state (alsa/alsa-write-frames (alsa/alsastepresult-state p2) tone)))
+         (w2 (alsa/alsastepresult-state (alsa/alsa-write-frames w1 tone)))
+         (w3 (alsa/alsastepresult-state (alsa/alsa-write-frames w2 tone)))
+         (w4 (alsa/alsastepresult-state (alsa/alsa-write-frames w3 tone)))
+         (lt1 (alsa/alsa-tick-period w4 23))
+         (lt2 (alsa/alsa-tick-period (alsa/alsastepresult-state lt1) 30))
+         (lt3 (alsa/alsa-tick-period (alsa/alsastepresult-state lt2) 42))
+         (lt4 (alsa/alsa-tick-period (alsa/alsastepresult-state lt3) 50))
+         (no-drift-ok (and (alsa/alsastepresult-ok lt1) (= (alsa/alsastepresult-frames-transferred lt1) 480)
+                           (= (alsa/alsapcmstate-last-tick-ms (alsa/alsastepresult-state lt1)) 20)
+                           (alsa/alsastepresult-ok lt2) (= (alsa/alsastepresult-frames-transferred lt2) 480)
+                           (alsa/alsastepresult-ok lt3) (= (alsa/alsastepresult-frames-transferred lt3) 480)
+                           (alsa/alsastepresult-ok lt4) (= (alsa/alsastepresult-frames-transferred lt4) 480)
+                           (= (alsa/alsapcmstate-last-tick-ms (alsa/alsastepresult-state lt4)) 50)))
+         ;; Multi-period catch-up at t=75 (2 periods elapsed): 2 ticks catch up, 3rd tick returns 0B
+         (c1 (alsa/alsastepresult-state (alsa/alsa-write-frames (alsa/alsastepresult-state lt4) tone)))
+         (c2 (alsa/alsastepresult-state (alsa/alsa-write-frames c1 tone)))
+         (cu1 (alsa/alsa-tick-period c2 75))
+         (cu2 (alsa/alsa-tick-period (alsa/alsastepresult-state cu1) 75))
+         (cu3 (alsa/alsa-tick-period (alsa/alsastepresult-state cu2) 75))
+         ;; Multi-period ring overflow (>4 periods = 40ms elapsed) -> immediate XRUN, then dup tick at XRUN=0B
+         (o1 (alsa/alsastepresult-state (alsa/alsa-write-frames (alsa/alsastepresult-state cu3) tone)))
+         (ovf (alsa/alsa-tick-period o1 200))
+         (xdup (alsa/alsa-tick-period (alsa/alsastepresult-state ovf) 200))
+         (catchup-ok (and (= (alsa/alsastepresult-frames-transferred cu1) 480)
+                          (= (alsa/alsastepresult-frames-transferred cu2) 480)
+                          (= (u8-vec-len (alsa/alsastepresult-out-period cu3)) 0)
+                          (= (alsa/alsastepresult-code ovf) (alsa/ALSA-ERR-XRUN))
+                          (= (alsa/alsapcmstate-state (alsa/alsastepresult-state ovf)) (alsa/PCM-STATE-XRUN))
+                          (= (u8-vec-len (alsa/alsastepresult-out-period xdup)) 0))))
+    (+ (+ (check "ALSA PCM never duplicates silence periods for the same timestamp in PREPARED" dup-prep-ok)
+          (check "ALSA PCM advances last-tick-ms by period-ms (zero late-tick pacing drift)" no-drift-ok))
+       (check "ALSA PCM bounded multi-period catch-up, ring-overflow XRUN, and no dup XRUN silence"
+              catchup-ok))))
+
+;; Verify end-to-end Backend B HAL wire round-trips: unlock -> Notes -> prompt -> heartbeat ->
+;; ALSA playback -> KEY_POWER lock & revocation ack -> SYN_DROPPED -> quarantine.
+(def- test-hal-linux-end-to-end () -> i64 !io
+  (let* ((h2 (unlock-and-open-notes 100))
+         (h3 (hal/hal-linux-request-consent h2 (auth/CAP-MIC) (auth/LIFE-WHILE-IN-USE) "Voice note" 300))
+         (pr3 (auth/authoritystate-active-prompt (sh/shellstate-auth (hal/hallinuxstate-shell h3))))
+         (pgen3 (if (null pr3) 0 (auth/promptrequest-present-gen pr3)))
+         (h4 (hal/hal-linux-tick-clock h3 900))
+         (pr4 (auth/authoritystate-active-prompt (sh/shellstate-auth (hal/hallinuxstate-shell h4))))
+         (pres-ok (and (= (sh/shellstate-view (hal/hallinuxstate-shell h2)) (sh/VIEW-NOTES))
+                       (not (null pr3)) (auth/promptrequest-presented pr3)
+                       (not (null pr4)) (= (auth/promptrequest-present-gen pr4) pgen3)))
+         (h5a (hal/hal-linux-set-source-pending h4 (amhal/SRC-A11Y) 1))
+         (h5 (hal/hal-linux-feed-evdev h5a (tap-events 950 960 0 2 250 500)))
+         (h6 (hal/hal-linux-poll-heartbeats (hal/hal-linux-set-source-pending h5 (amhal/SRC-A11Y) 0)))
+         (grant-ok (and (> (hal/hallinuxstate-heartbeat-stalled-skips h5) 0)
+                        (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell h5))) 0)
+                        (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell h6))) 1)
+                        (auth/auth-has-grant? (sh/shellstate-auth (hal/hallinuxstate-shell h6))
+                                              "app.notes" (auth/CAP-MIC))))
+         (ledger (sh/shellstate-auth (hal/hallinuxstate-shell h6)))
+         (gid (auth/capgrant-grant-id (car (auth/authoritystate-grants ledger))))
+         (h7a (hal/hal-linux-alsa-attach-grant h6 gid (auth/authoritystate-session-epoch ledger)
+                                               (auth/authoritystate-focus-epoch ledger)))
+         (h7 (hal/hal-linux-alsa-write h7a (alsa/alsa-encode-s16le-stereo 9000 -9000 480)))
+         ;; Exercise hal-linux-alsa-tick playing live audio!
+         (tp (hal/hal-linux-alsa-tick h7 1000))
+         (h7b (hal/linuxpcmperiod-state tp))
+         (h8 (hal/hal-linux-feed-evdev h7b (list (mk-ev 1100 (ev/EV-KEY) (ev/KEY-POWER) 1))))
+         (tp-rev (hal/hal-linux-alsa-tick h8 1120))
+         (rev-ok (and (= (alsa/alsapcmstate-state (hal/hallinuxstate-alsa h7)) (alsa/PCM-STATE-RUNNING))
+                      (not (alsa/alsa-buf-is-silent? (alsa/alsastepresult-out-period (hal/linuxpcmperiod-result tp))))
+                      (auth/authoritystate-locked (sh/shellstate-auth (hal/hallinuxstate-shell h8)))
+                      (not (auth/authoritystate-revocation-pending (sh/shellstate-auth (hal/hallinuxstate-shell h8))))
+                      (= (alsa/alsapcmstate-state (hal/hallinuxstate-alsa h8)) (alsa/PCM-STATE-DISCONNECTED))
+                      (alsa/alsa-buf-is-silent? (alsa/alsastepresult-out-period (hal/linuxpcmperiod-result tp-rev)))
+                      (> (hal/hallinuxstate-revoke-acks-sent h8) 0))))
+    (+ (+ (check "HAL Linux E2E raw evdev PIN unlock, Protocol B nav, and DRM/KMS prompt attestation" pres-ok)
+          (check "HAL Linux E2E stalled heartbeat fails closed and commits CAP-MIC on drain" grant-ok))
+       (check "HAL Linux E2E hal-linux-alsa-tick plays audio and KEY_POWER silences/disconnects" rev-ok))))
+
+;; Verify Items 1, 2, 3, 6, 12(OR & ack accounting): CAP-CAMERA rejected, quarantined SVC-AUDIO rejected,
+;; tick-before-KEY_POWER locks shell, duplicate tracking-ID cancels consent, and lock-now bitmask OR.
+(def- test-hal-audio-and-clock-regressions () -> i64 !io
+  (let* ((h0 (unlock-and-open-notes 100))
+         ;; Item 1 (GPT H1): grant CAP-CAMERA -> valid grant-id MUST be rejected by ALSA attach AND write!
+         (h-cam (grant-cap-via-tap h0 (auth/CAP-CAMERA) 300))
+         (lc (sh/shellstate-auth (hal/hallinuxstate-shell h-cam)))
+         (cam-gid (auth/capgrant-grant-id (car (auth/authoritystate-grants lc))))
+         (cam-sep (auth/authoritystate-session-epoch lc))
+         (cam-fep (auth/authoritystate-focus-epoch lc))
+         (cam-att (hal/hal-linux-alsa-attach-grant h-cam cam-gid cam-sep cam-fep))
+         ;; Force-attach camera grant into raw AlsaPcmState to prove write & tick gating also reject it!
+         (forged-al (alsa/alsastepresult-state
+                      (alsa/alsa-attach-grant (hal/hallinuxstate-alsa h-cam) cam-gid cam-sep cam-fep)))
+         (h-cam-forged (hal/make-HalLinuxState
+                         (hal/hallinuxstate-shell h-cam) (hal/hallinuxstate-drm h-cam)
+                         (hal/hallinuxstate-evdev h-cam) forged-al
+                         (hal/hallinuxstate-session-gen h-cam) (hal/hallinuxstate-obj-gen h-cam)
+                         (hal/hallinuxstate-next-seq h-cam) (hal/hallinuxstate-clock-ms h-cam)
+                         (hal/hallinuxstate-mode-epoch h-cam) (hal/hallinuxstate-queue-depths h-cam)
+                         (hal/hallinuxstate-hw-watermark h-cam) (hal/hallinuxstate-service-timeout-mask h-cam)
+                         (hal/hallinuxstate-wire-log h-cam) (hal/hallinuxstate-last-rgba-hash h-cam)
+                         (hal/hallinuxstate-cmd-drain-count h-cam)
+                         (hal/hallinuxstate-heartbeat-replies-sent h-cam)
+                         (hal/hallinuxstate-heartbeat-stalled-skips h-cam)
+                         (hal/hallinuxstate-revoke-acks-sent h-cam)
+                         (hal/hallinuxstate-quarantines-sent h-cam)
+                         (hal/hallinuxstate-time-base-ms h-cam)))
+         (cam-wr (hal/hal-linux-alsa-write h-cam-forged (alsa/alsa-encode-s16le-stereo 5000 -5000 480)))
+         (cam-ok (and (auth/auth-has-grant? lc "app.notes" (auth/CAP-CAMERA))
+                      (not (alsa/alsapcmstate-cap-active (hal/hallinuxstate-alsa cam-att)))
+                      (= (alsa/alsapcmstate-avail-frames (hal/hallinuxstate-alsa cam-wr)) 0)
+                      (alsa/alsa-buf-is-silent? (alsa/alsapcmstate-ring (hal/hallinuxstate-alsa cam-wr)))))
+         ;; Item 2 (GPT M3 + Gemini M2): quarantine SVC-AUDIO, unlock -> CAP-MIC blocked (AUTH-ERR-QUARANTINED)
+         ;; and ALSA attach stays refused while SVC-AUDIO is quarantined.
+         (hq1 (hal/hal-linux-lock-now (hal/hal-linux-set-service-timeout-mask h-cam 4) 4))
+         (hq2 (hal/hal-linux-feed-evdev hq1
+                (list (mk-ev 1100 (ev/EV-KEY) (ev/KEY-1) 1) (mk-ev 1110 (ev/EV-KEY) (ev/KEY-2) 1)
+                      (mk-ev 1120 (ev/EV-KEY) (ev/KEY-3) 1) (mk-ev 1130 (ev/EV-KEY) (ev/KEY-4) 1))))
+         (hq3 (hal/hal-linux-tick-clock (hal/hal-linux-feed-evdev hq2 (tap-events 1200 1220 0 5 80 380)) 2500))
+         (hq4-sr (sh/shell-step (hal/hallinuxstate-shell hq3)
+                   (sh/ev-consent-request (auth/CAP-MIC) (auth/LIFE-WHILE-IN-USE) "Quarantined" 2500 999)))
+         (hq4 (hal/hal-linux-request-consent hq3 (auth/CAP-MIC) (auth/LIFE-WHILE-IN-USE) "Quarantined" 2500))
+         (lq (sh/shellstate-auth (hal/hallinuxstate-shell hq4)))
+         (q-att (hal/hal-linux-alsa-attach-grant hq4 1 (auth/authoritystate-session-epoch lq)
+                                                 (auth/authoritystate-focus-epoch lq)))
+         (quar-audio-ok (and (= (sh/shellstate-last-auth-code (sh/stepresult-state hq4-sr))
+                                (auth/AUTH-ERR-QUARANTINED))
+                             (not (sh/shell-prompt-open? (hal/hallinuxstate-shell hq4)))
+                             (not (null (auth/authoritystate-quarantined-services lq)))
+                             (not (auth/auth-has-grant? lq "app.notes" (auth/CAP-MIC)))
+                             (not (alsa/alsapcmstate-cap-active (hal/hallinuxstate-alsa q-att)))))
+         ;; Item 3 (Opus H1): clock tick at 1000 then KEY_POWER at 999 MUST lock shell!
+         (ht1 (hal/hal-linux-tick-clock h0 1000))
+         (ht2 (hal/hal-linux-feed-evdev ht1 (list (mk-ev 999 (ev/EV-KEY) (ev/KEY-POWER) 1))))
+         (tick-pwr-ok (auth/authoritystate-locked (sh/shellstate-auth (hal/hallinuxstate-shell ht2))))
+         ;; Item 6 (Gemini M3) E2E: slot 0 tid=42 + slot 1 tid=42 during open prompt -> 0 grants!
+         (hd1 (hal/hal-linux-tick-clock (hal/hal-linux-request-consent h0 (auth/CAP-MIC) 2 "Dup" 300) 900))
+         (hd2 (hal/hal-linux-feed-evdev hd1
+                (list (mk-ev 950 (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                      (mk-ev 950 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 42)
+                      (mk-ev 950 (ev/EV-ABS) (ev/ABS-MT-POSITION-X) (px-to-raw 250 360))
+                      (mk-ev 950 (ev/EV-ABS) (ev/ABS-MT-POSITION-Y) (px-to-raw 500 800))
+                      (mk-ev 950 (ev/EV-ABS) (ev/ABS-MT-SLOT) 1)
+                      (mk-ev 950 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 42)
+                      (mk-ev 950 (ev/EV-ABS) (ev/ABS-MT-POSITION-X) (px-to-raw 250 360))
+                      (mk-ev 950 (ev/EV-ABS) (ev/ABS-MT-POSITION-Y) (px-to-raw 500 800))
+                      (mk-ev 950 (ev/EV-SYN) (ev/SYN-REPORT) 0)
+                      (mk-ev 960 (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                      (mk-ev 960 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) -1)
+                      (mk-ev 960 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (dup-e2e-ok (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell hd2))) 0))
+         ;; Item 12 (GPT L1): hal-linux-lock-now with extra-svc-mask=4 while ALSA active MUST OR (not XOR!)
+         (hm (grant-cap-via-tap h0 (auth/CAP-MIC) 300))
+         (lm (sh/shellstate-auth (hal/hallinuxstate-shell hm)))
+         (hm-att (hal/hal-linux-alsa-attach-grant hm (auth/capgrant-grant-id (car (auth/authoritystate-grants lm)))
+                   (auth/authoritystate-session-epoch lm) (auth/authoritystate-focus-epoch lm)))
+         (hm-lk (hal/hal-linux-lock-now hm-att 4))
+         (or-ok (and (= (alsa/alsapcmstate-state (hal/hallinuxstate-alsa hm-lk)) (alsa/PCM-STATE-DISCONNECTED))
+                     (not (auth/authoritystate-revocation-pending (sh/shellstate-auth (hal/hallinuxstate-shell hm-lk)))))))
+    (+ (+ (check "HAL Linux rejects CAP-CAMERA grant on ALSA attach and effect commit/write" cam-ok)
+          (check "HAL Linux rejects fresh CAP-MIC attach when SVC-AUDIO is quarantined" quar-audio-ok))
+       (+ (check "HAL Linux tick at 1000 then KEY_POWER at 999 locks shell (decoupled evdev floor)" tick-pwr-ok)
+          (check "HAL Linux E2E duplicate tid=42 gives 0 grants and lock-now ORs SVC-AUDIO mask"
+                 (and dup-e2e-ok or-ok))))))
+
+;; Verify Items 4, 5, 7, 9(obj-gen), 12(req-pgen, ack-count): post-modeset Protocol B tap omitting
+;; ABS_MT_SLOT & X, post-SYN_DROPPED resync, a11y-activate, and out-of-range u32 bounds.
+(def- test-hal-modeset-a11y-and-bounds-regressions () -> i64 !io
+  (let* ((h0 (hal/hal-linux-init))
+         ;; Unlock PIN 1234 and tap at (x=80, y=380) to cache current-slot=0 and raw-x for Notes tile
+         (h-notes (unlock-and-open-notes 100))
+         ;; Tap Home (back/lock? Use mode-change on Home directly after caching raw-x=80!)
+         (pin-raw (cat (ev/evdev-encode-event (mk-ev 100 (ev/EV-KEY) (ev/KEY-1) 1))
+                       (cat (ev/evdev-encode-event (mk-ev 110 (ev/EV-KEY) (ev/KEY-2) 1))
+                            (cat (ev/evdev-encode-event (mk-ev 120 (ev/EV-KEY) (ev/KEY-3) 1))
+                                 (ev/evdev-encode-event (mk-ev 130 (ev/EV-KEY) (ev/KEY-4) 1))))))
+         (h-home (hal/hal-linux-feed-evdev-raw h0 pin-raw))
+         ;; Touch down+up at x=80, y=10 (status strip, stays on Home) to cache slot 0 & raw-x(80)
+         (h-cache (hal/hal-linux-feed-evdev h-home (tap-events 150 160 0 1 80 10)))
+         ;; Perform hal-linux-mode-change -> advances obj-gen across HAL/DRM/evdev/ALSA, preserves slot & X!
+         (m-same (drm/make-DrmMode 360 800 60000 1 0 (drm/DRM-FORMAT-XRGB8888) (drm/drm-align-pitch 360)))
+         (h-mc (hal/hal-linux-mode-change h-cache m-same 200))
+         ;; Standard Protocol B single-finger tap OMITTING ABS_MT_SLOT 0 and unchanged ABS_MT_POSITION_X!
+         (h-tap (hal/hal-linux-feed-evdev h-mc
+                  (list (mk-ev 250 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 7)
+                        (mk-ev 250 (ev/EV-ABS) (ev/ABS-MT-POSITION-Y) (px-to-raw 380 800))
+                        (mk-ev 250 (ev/EV-SYN) (ev/SYN-REPORT) 0)
+                        (mk-ev 270 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) -1)
+                        (mk-ev 270 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         ;; Post-SYN_DROPPED resync helper restores slot 0 and cached raw-x/y cleanly!
+         (h-drop (hal/hal-linux-feed-evdev h-mc
+                   (list (mk-ev 300 (ev/EV-SYN) (ev/SYN-DROPPED) 0)
+                         (mk-ev 310 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (h-resync (hal/hal-linux-resync-evdev-slot h-drop 0 (px-to-raw 80 360) (px-to-raw 380 800)))
+         (h-rtap (hal/hal-linux-feed-evdev h-resync
+                   (list (mk-ev 350 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 8)
+                         (mk-ev 350 (ev/EV-SYN) (ev/SYN-REPORT) 0)
+                         (mk-ev 370 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) -1)
+                         (mk-ev 370 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (modeset-tap-ok (and (= (hal/hallinuxstate-obj-gen h-mc) 2)
+                              (= (drm/drmstate-obj-gen (hal/hallinuxstate-drm h-mc)) 2)
+                              (= (ev/evdevstate-obj-gen (hal/hallinuxstate-evdev h-mc)) 2)
+                              (= (alsa/alsapcmstate-obj-gen (hal/hallinuxstate-alsa h-mc)) 2)
+                              (= (sh/shellstate-view (hal/hallinuxstate-shell h-tap)) (sh/VIEW-NOTES))
+                              (= (sh/shellstate-view (hal/hallinuxstate-shell h-rtap)) (sh/VIEW-NOTES))))
+         ;; Item 7: now-ms=5000000000 on consent-request, a11y-activate, and alsa-tick fail closed!
+         (h-b1 (hal/hal-linux-request-consent h-notes (auth/CAP-MIC) 2 "OOB" 5000000000))
+         (h-b2 (hal/hal-linux-a11y-activate h-b1 1 2 1 (drm/drm-zero-digest) 5000000000))
+         (t-oob (hal/hal-linux-alsa-tick h-b2 5000000000))
+         ;; Subsequent tick & KEY_POWER STILL work!
+         (h-b3 (hal/hal-linux-tick-clock h-b2 500))
+         (h-b4 (hal/hal-linux-feed-evdev h-b3 (list (mk-ev 510 (ev/EV-KEY) (ev/KEY-POWER) 1))))
+         (bounds-ok (and (= (hal/hallinuxstate-clock-ms h-b1) (hal/hallinuxstate-clock-ms h-notes))
+                         (= (hal/hallinuxstate-next-seq h-b1) (hal/hallinuxstate-next-seq h-notes))
+                         (= (hal/hallinuxstate-clock-ms h-b2) (hal/hallinuxstate-clock-ms h-notes))
+                         (not (alsa/alsastepresult-ok (hal/linuxpcmperiod-result t-oob)))
+                         (= (hal/hallinuxstate-clock-ms h-b3) 500)
+                         (auth/authoritystate-locked (sh/shellstate-auth (hal/hallinuxstate-shell h-b4)))))
+         ;; Exercise hal-linux-a11y-activate happy path + Item 12 req-pgen mismatch + Item 5 raw fail-closed
+         (ha1 (hal/hal-linux-request-consent h-tap (auth/CAP-MIC) 2 "A11y" 400))
+         ;; Mismatched req-pgen=99 MUST be rejected without advancing vblank-count!
+         (ha-bad-pgen (hal/hal-linux-present-now ha1 99))
+         (ha2 (hal/hal-linux-tick-clock ha1 1000))
+         (pr (auth/authoritystate-active-prompt (sh/shellstate-auth (hal/hallinuxstate-shell ha2))))
+         (ha3 (if (null pr)
+                ha2
+                (hal/hal-linux-a11y-activate ha2 (auth/promptrequest-req-id pr) (auth/BTN-ALLOW)
+                  (auth/promptrequest-present-gen pr) (auth/promptrequest-content-digest pr) 1050)))
+         (ha4 (hal/hal-linux-poll-heartbeats ha3))
+         ;; Post-modeset lock + ALSA OP-REVOKE-ACK MUST work cleanly with obj-gen=2!
+         (la (sh/shellstate-auth (hal/hallinuxstate-shell ha4)))
+         (ha5 (hal/hal-linux-alsa-attach-grant ha4 (auth/capgrant-grant-id (car (auth/authoritystate-grants la)))
+                (auth/authoritystate-session-epoch la) (auth/authoritystate-focus-epoch la)))
+         (ha6 (hal/hal-linux-lock-now ha5 0))
+         ;; Item 5 E2E: malformed raw evdev and slot 16 during open prompt fence & cancel prompt; empty raw does not!
+         (hp-open (hal/hal-linux-request-consent h-notes (auth/CAP-MIC) 2 "Raw" 300))
+         (hp-idle (hal/hal-linux-feed-evdev-raw hp-open ""))
+         (hp-mal (hal/hal-linux-feed-evdev-raw hp-idle "bad"))
+         (hp-s16 (hal/hal-linux-feed-evdev hp-idle
+                   (list (mk-ev 950 (ev/EV-ABS) (ev/ABS-MT-SLOT) 16)
+                         (mk-ev 950 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 7)
+                         (mk-ev 950 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         ;; Item 7 E2E: 60-day kernel uptime (tv_sec=5184000) KEY_POWER through HAL locks shell!
+         (h-u60 (hal/hal-linux-feed-evdev (hal/hal-linux-set-evdev-time-base h-notes 5184000000)
+                  (list (ev/make-EvdevEvent 5184001 0 (ev/EV-KEY) (ev/KEY-POWER) 1))))
+         (a11y-ok (and (= (drm/drmstate-vblank-count (hal/hallinuxstate-drm ha-bad-pgen))
+                          (drm/drmstate-vblank-count (hal/hallinuxstate-drm ha1)))
+                       (auth/auth-has-grant? la "app.notes" (auth/CAP-MIC))
+                       (not (auth/authoritystate-revocation-pending (sh/shellstate-auth (hal/hallinuxstate-shell ha6))))
+                       (= (alsa/alsapcmstate-state (hal/hallinuxstate-alsa ha6)) (alsa/PCM-STATE-DISCONNECTED))
+                       (sh/shell-prompt-open? (hal/hallinuxstate-shell hp-idle))
+                       (not (sh/shell-prompt-open? (hal/hallinuxstate-shell hp-mal)))
+                       (not (sh/shell-prompt-open? (hal/hallinuxstate-shell hp-s16)))
+                       (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell hp-s16))) 0)
+                       (auth/authoritystate-locked (sh/shellstate-auth (hal/hallinuxstate-shell h-u60))))))
+    (+ (+ (check "HAL Linux post-modeset Protocol B tap (omitting SLOT & X), obj-gen sync, and SYN_DROPPED resync"
+                 modeset-tap-ok)
+          (check "HAL Linux rejects now-ms=5000000000 on consent/a11y/alsa-tick without corrupting clock or KEY_POWER"
+                 bounds-ok))
+       (check "HAL Linux a11y-activate grant, post-modeset ALSA revoke ack, req-pgen guard & raw fail-closed"
+              a11y-ok))))
+
+;; Reject future completeness claims, retain no raw PIN/touch frames, and guard failed ALSA revoke ack count.
+(def- test-loopback-completeness-and-privacy () -> i64 !io
+  (let* ((h (hal/hal-linux-init))
+         (partial (hal/hal-linux-feed-evdev h (list (mk-ev 10 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 20))))
+         (query (sh/make-ShellCmd (sh/CMD-QUERY-IDLE-HEARTBEAT) 1 10 0 8 (list (amhal/SRC-INPUT))))
+         (blocked (hal/hal-linux-drain-cmds partial (list query)))
+         (future (hal/hal-linux-drain-cmds h
+                   (list (sh/make-ShellCmd (sh/CMD-QUERY-IDLE-HEARTBEAT) 1 100 10 1 (list (amhal/SRC-DISPLAY))))))
+         (key (hal/hal-linux-feed-evdev h (list (mk-ev 10 (ev/EV-KEY) (ev/KEY-1) 1))))
+         ;; Item 12 (Gemini L3): if ALSA already revoked at barrier-gen=5, failed revoke must NOT bump acks-sent
+         (al-rev (alsa/alsastepresult-state
+                   (alsa/alsa-handle-revocation-barrier (hal/hallinuxstate-alsa h) 5 10 1)))
+         (h-pre (hal/make-HalLinuxState
+                  (hal/hallinuxstate-shell h) (hal/hallinuxstate-drm h) (hal/hallinuxstate-evdev h) al-rev
+                  1 1 10 10 1 (hal/hallinuxstate-queue-depths h) (hal/hallinuxstate-hw-watermark h)
+                  0 nil 0 0 0 0 0 0 0))
+         (h-fail-ack (hal/hal-linux-lock-now h-pre 4)))
+    (+ (+ (check "HAL Linux heartbeat refuses partial packets and future frontiers"
+            (and (> (hal/hal-linux-source-pending partial (amhal/SRC-INPUT)) 0)
+                 (= (hal/hallinuxstate-heartbeat-replies-sent blocked) 0)
+                 (= (hal/hallinuxstate-heartbeat-replies-sent future) 0)))
+          (check "HAL Linux PIN key is consumed but never retained in the diagnostic log"
+            (and (equal (sh/shellstate-pin-buf (hal/hallinuxstate-shell key)) "1")
+                 (only-non-input? (hal/hallinuxstate-wire-log key)))))
+       (check "HAL Linux revoke-acks-sent does not increment when alsa-handle-revocation-barrier fails"
+         (= (hal/hallinuxstate-revoke-acks-sent h-fail-ack) 0)))))
+
+;; Check the diagnostic log for input bytes without printing any frame.
+(def- only-non-input? ((frames (list str))) -> bool
+  (or (null frames)
+      (and (not (= (amhal/le-read-u16 (car frames) 0) (amhal/PORT-INPUT)))
+           (only-non-input? (cdr frames)))))
+
+;; Helper: build a 16-entry EVIOCGMTSLOTS tracking-ID snapshot with slot 0 = s0 and slots 1..15 = -1.
+(def- make-tid-snapshot-16 ((s0 i64)) -> (list i64)
+  (list s0 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1))
+
+;; Helper: clone HalLinuxState with replaced next-seq and alsa for boundary & mutation tests.
+(def- hal-with-seq-alsa ((h hal/HalLinuxState) (nseq i64) (al alsa/AlsaPcmState)) -> hal/HalLinuxState
+  (hal/make-HalLinuxState
+    (hal/hallinuxstate-shell h) (hal/hallinuxstate-drm h) (hal/hallinuxstate-evdev h) al
+    (hal/hallinuxstate-session-gen h) (hal/hallinuxstate-obj-gen h)
+    nseq (hal/hallinuxstate-clock-ms h) (hal/hallinuxstate-mode-epoch h)
+    (hal/hallinuxstate-queue-depths h) (hal/hallinuxstate-hw-watermark h)
+    (hal/hallinuxstate-service-timeout-mask h) (hal/hallinuxstate-wire-log h)
+    (hal/hallinuxstate-last-rgba-hash h) (hal/hallinuxstate-cmd-drain-count h)
+    (hal/hallinuxstate-heartbeat-replies-sent h) (hal/hallinuxstate-heartbeat-stalled-skips h)
+    (hal/hallinuxstate-revoke-acks-sent h) (hal/hallinuxstate-quarantines-sent h)
+    (hal/hallinuxstate-time-base-ms h)))
+
+;; Helper: find and decode the most recent OP-LOCK-NOW frame's service-mask from wire-log, or -1.
+(def- find-lock-now-mask ((frames (list str)) (sgen i64) (ogen i64)) -> i64
+  (if (null frames)
+    -1
+    (let ((fr (amhal/amhal-decode-frame (car frames) sgen ogen)))
+      (if (and (amhal/decoderesult-ok fr)
+               (= (amhal/amhalheader-opcode (amhal/amhalframe-header (amhal/decoderesult-val fr)))
+                  (amhal/OP-LOCK-NOW)))
+        (let ((lk (amhal/amhal-decode-lock-now (amhal/amhalframe-payload (amhal/decoderesult-val fr)))))
+          (if (amhal/decoderesult-ok lk)
+            (amhal/amhallocknow-svc-mask (amhal/decoderesult-val lk))
+            -1))
+        (find-lock-now-mask (cdr frames) sgen ogen)))))
+
+;; Round 3 Fixes #1, #2, #5, #6: mode-change timestamp floor, immediate non-stalled consent scanout flip,
+;; ALSA idle sync before PREPARED -> RUNNING write, and same-packet recycled tracking-ID CANCEL+DOWN.
+(def- test-round3-floor-scanout-alsa-tid () -> i64 !io
+  (let* ((h0 (unlock-and-open-notes 100))
+         (m-same (drm/make-DrmMode 360 800 60000 1 0 (drm/DRM-FORMAT-XRGB8888) (drm/drm-align-pitch 360)))
+         ;; Fix #1 (Opus H1): hold finger 0 at t=250, mode-change at t=500 -> floor stays 250!
+         ;; KEY_POWER at t=499 (mode-change-ms - 1) MUST lock, and lift at t=499 clears held-cancelled!
+         (h-down (hal/hal-linux-feed-evdev h0
+                   (list (mk-ev 250 (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                         (mk-ev 250 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 11)
+                         (mk-ev 250 (ev/EV-ABS) (ev/ABS-MT-POSITION-X) (px-to-raw 100 360))
+                         (mk-ev 250 (ev/EV-ABS) (ev/ABS-MT-POSITION-Y) (px-to-raw 200 800))
+                         (mk-ev 250 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (h-mc (hal/hal-linux-mode-change h-down m-same 500))
+         (h-mc-pwr (hal/hal-linux-feed-evdev h-mc (list (mk-ev 499 (ev/EV-KEY) (ev/KEY-POWER) 1))))
+         (h-mc-lift (hal/hal-linux-feed-evdev h-mc
+                      (list (mk-ev 499 (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                            (mk-ev 499 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) -1)
+                            (mk-ev 499 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (floor-ok (and (= (ev/evdevstate-last-time-ms (hal/hallinuxstate-evdev h-mc)) 250)
+                        (auth/authoritystate-locked (sh/shellstate-auth (hal/hallinuxstate-shell h-mc-pwr)))
+                        (not (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev h-mc-lift)))
+                        (= (ev/evdevstate-dropped-count (hal/hallinuxstate-evdev h-mc-lift)) 0)))
+         ;; Fix #2 (Gemini M1): non-stalled tap ALLOW, tap DENY, and a11y-activate MUST immediately
+         ;; update last-rgba-hash and clear drmstate-last-prompt-digest (without poll-heartbeats!).
+         (hp-a (hal/hal-linux-tick-clock (hal/hal-linux-request-consent h0 (auth/CAP-MIC) 2 "TapA" 300) 900))
+         (hash-open-a (hal/hallinuxstate-last-rgba-hash hp-a))
+         (dig-open-a (drm/drmstate-last-prompt-digest (hal/hallinuxstate-drm hp-a)))
+         (hp-a-done (hal/hal-linux-feed-evdev hp-a (tap-events 950 960 0 3 250 500)))
+         (hp-d (hal/hal-linux-tick-clock (hal/hal-linux-request-consent h0 (auth/CAP-MIC) 2 "TapD" 300) 900))
+         (hp-d-done (hal/hal-linux-feed-evdev hp-d (tap-events 950 960 0 4 100 500)))
+         (hp-ac (hal/hal-linux-tick-clock (hal/hal-linux-request-consent h0 (auth/CAP-MIC) 2 "A11yD" 300) 900))
+         (pr-ac (auth/authoritystate-active-prompt (sh/shellstate-auth (hal/hallinuxstate-shell hp-ac))))
+         (hp-ac-done (if (null pr-ac)
+                       hp-ac
+                       (hal/hal-linux-a11y-activate hp-ac (auth/promptrequest-req-id pr-ac) (auth/BTN-ALLOW)
+                         (auth/promptrequest-present-gen pr-ac) (auth/promptrequest-content-digest pr-ac) 950)))
+         (scanout-ok (and (not (equal dig-open-a (drm/drm-zero-digest)))
+                          (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell hp-a-done))) 1)
+                          (not (= (hal/hallinuxstate-last-rgba-hash hp-a-done) hash-open-a))
+                          (equal (drm/drmstate-last-prompt-digest (hal/hallinuxstate-drm hp-a-done))
+                                 (drm/drm-zero-digest))
+                          (not (sh/shell-prompt-open? (hal/hallinuxstate-shell hp-d-done)))
+                          (equal (drm/drmstate-last-prompt-digest (hal/hallinuxstate-drm hp-d-done))
+                                 (drm/drm-zero-digest))
+                          (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell hp-ac-done))) 1)
+                          (not (= (hal/hallinuxstate-last-rgba-hash hp-ac-done)
+                                  (hal/hallinuxstate-last-rgba-hash hp-ac)))
+                          (equal (drm/drmstate-last-prompt-digest (hal/hallinuxstate-drm hp-ac-done))
+                                 (drm/drm-zero-digest))))
+         ;; Fix #5 (Opus M3 + Gemini L1): attach -> 100ms idle tick -> write -> 10ms tick plays 480 frames (0 XRUN)!
+         (la (sh/shellstate-auth (hal/hallinuxstate-shell hp-a-done)))
+         (h-att (hal/hal-linux-alsa-attach-grant hp-a-done (auth/capgrant-grant-id (car (auth/authoritystate-grants la)))
+                  (auth/authoritystate-session-epoch la) (auth/authoritystate-focus-epoch la)))
+         (h-idle100 (hal/hal-linux-tick-clock h-att 1060))
+         (h-wr (hal/hal-linux-alsa-write h-idle100 (alsa/alsa-encode-s16le-stereo 7000 -7000 480)))
+         (tp10 (hal/hal-linux-alsa-tick h-wr 1070))
+         (ar10 (hal/linuxpcmperiod-result tp10))
+         ;; Also test XRUN -> recover -> 100ms idle -> write -> 10ms tick plays 480 frames with no new XRUN!
+         (tp-xr (hal/hal-linux-alsa-tick (hal/linuxpcmperiod-state tp10) 1150))
+         (al-rec (alsa/alsastepresult-state (alsa/alsa-recover-xrun (hal/hallinuxstate-alsa (hal/linuxpcmperiod-state tp-xr)))))
+         (h-rec (hal/hal-linux-tick-clock
+                  (hal-with-seq-alsa (hal/linuxpcmperiod-state tp-xr)
+                                     (hal/hallinuxstate-next-seq (hal/linuxpcmperiod-state tp-xr)) al-rec)
+                  1260))
+         (h-rec-wr (hal/hal-linux-alsa-write h-rec (alsa/alsa-encode-s16le-stereo 4000 -4000 480)))
+         (tp-rec (hal/hal-linux-alsa-tick h-rec-wr 1270))
+         (alsa-idle-ok (and (alsa/alsastepresult-ok ar10)
+                            (= (alsa/alsastepresult-frames-transferred ar10) 480)
+                            (= (alsa/alsapcmstate-xrun-count (hal/hallinuxstate-alsa (hal/linuxpcmperiod-state tp10))) 0)
+                            (not (alsa/alsa-buf-is-silent? (alsa/alsastepresult-out-period ar10)))
+                            (alsa/alsastepresult-ok (hal/linuxpcmperiod-result tp-rec))
+                            (= (alsa/alsastepresult-frames-transferred (hal/linuxpcmperiod-result tp-rec)) 480)
+                            (= (alsa/alsapcmstate-xrun-count (hal/hallinuxstate-alsa (hal/linuxpcmperiod-state tp-rec))) 1)))
+         ;; Fix #6 (Opus L3 + Gemini L2): same-packet lift (-1) + recycled tracking-ID (<same>) -> CANCEL + DOWN!
+         (es0 (ev/evdev-init (ev/evdev-default-calibration 360 800) 1 1 1 1))
+         (er1 (ev/evdev-feed-batch es0
+                (list (mk-ev 100 (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                      (mk-ev 100 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 55)
+                      (mk-ev 100 (ev/EV-ABS) (ev/ABS-MT-POSITION-X) 1000)
+                      (mk-ev 100 (ev/EV-ABS) (ev/ABS-MT-POSITION-Y) 1000)
+                      (mk-ev 100 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (er2 (ev/evdev-feed-batch (ev/evdevstepresult-state er1)
+                (list (mk-ev 110 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) -1)
+                      (mk-ev 110 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 55)
+                      (mk-ev 110 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (t-rec (ev/evdevstepresult-touch-events er2))
+         (tid-ok (and (= (len t-rec) 2)
+                      (= (amhal/amhaltouch-phase (at t-rec 0)) (amhal/TOUCH-CANCEL))
+                      (= (amhal/amhaltouch-contact-id (at t-rec 0)) 1)
+                      (= (amhal/amhaltouch-phase (at t-rec 1)) (amhal/TOUCH-DOWN))
+                      (= (amhal/amhaltouch-contact-id (at t-rec 1)) 2))))
+    (+ (+ (check "R3-1 mode-change preserves evdev floor so KEY_POWER & lift at t-1 succeed" floor-ok)
+          (check "R3-2 non-stalled tap ALLOW/DENY & a11y immediately flip DRM & clear prompt digest" scanout-ok))
+       (+ (check "R3-5 ALSA syncs idle clock before PREPARED->RUNNING write (attach & XRUN recovery)" alsa-idle-ok)
+          (check "R3-6 same-packet lift + recycled tracking-ID emits TOUCH-CANCEL + TOUCH-DOWN" tid-ok)))))
+
+;; Round 3 Fix #3: unified monotonic session clock base at 25.5d, 48.6d, and 60d across evdev + DRM + ticks.
+(def- test-round3-unified-clock () -> i64 !io
+  (let* ((h0 (hal/hal-linux-init))
+         ;; 25.5 days = 2203200s = 2203200000ms (> 24.9d i32 max, < u32 max)
+         ;; 48.6 days = 4199040s = 4199040000ms (< u32 max)
+         ;; 60.0 days = 5184000s = 5184000000ms (> u32 max)
+         (h25 (hal/hal-linux-tick-clock h0 2203200000))
+         (h25-ev (hal/hal-linux-feed-evdev h25
+                   (list (ev/make-EvdevEvent 2203200 500000 (ev/EV-KEY) (ev/KEY-1) 1))))
+         (h48 (hal/hal-linux-tick-clock h25-ev 4199040000))
+         (h48-ev (hal/hal-linux-feed-evdev h48
+                   (list (ev/make-EvdevEvent 4199040 500000 (ev/EV-KEY) (ev/KEY-2) 1))))
+         (d0 (drm/drm-init-mock 4 4 60000 (drm/DRM-FORMAT-XRGB8888) 1 1))
+         (px (u8-vec-make 64 42))
+         (ds1 (drm/drm-submit-flip d0 px nil 1 1 0 ""))
+         (dc1 (drm/drm-handle-flip-event (drm/drmstepresult-state ds1)
+                (drm/drm-encode-vblank-event
+                  (drm/make-DrmVblankEvent 2 (drm/drmstate-pending-cookie (drm/drmstepresult-state ds1))
+                                           2203200 500000 1 31)) 10))
+         (ds2 (drm/drm-submit-flip (drm/drmstepresult-state dc1) px nil 1 2 0 ""))
+         (dc2 (drm/drm-handle-flip-event (drm/drmstepresult-state ds2)
+                (drm/drm-encode-vblank-event
+                  (drm/make-DrmVblankEvent 2 (drm/drmstate-pending-cookie (drm/drmstepresult-state ds2))
+                                           4199040 500000 2 31)) 11))
+         ;; Unbased 60d MUST fail closed across tick, evdev, AND DRM!
+         (h60-tick-bad (hal/hal-linux-tick-clock h48-ev 5184000000))
+         (ds3 (drm/drm-submit-flip (drm/drmstepresult-state dc2) px nil 1 3 0 ""))
+         (dc60-bad (drm/drm-handle-flip-event (drm/drmstepresult-state ds3)
+                     (drm/drm-encode-vblank-event
+                       (drm/make-DrmVblankEvent 2 (drm/drmstate-pending-cookie (drm/drmstepresult-state ds3))
+                                                5184000 0 3 31)) 12))
+         ;; Shared explicit hal-linux-set-time-base at 60d (5184000000 ms) unifies tick + evdev + DRM!
+         (hb0 (hal/hal-linux-set-time-base h0 5184000000))
+         (hb1 (hal/hal-linux-tick-clock hb0 5184001000))
+         (hb2 (hal/hal-linux-feed-evdev hb1
+                (list (ev/make-EvdevEvent 5184001 500000 (ev/EV-KEY) (ev/KEY-1) 1))))
+         (db0 (drm/drm-set-time-base d0 5184000000))
+         (dbs1 (drm/drm-submit-flip db0 px nil 1 1 0 ""))
+         (dbc1 (drm/drm-handle-flip-event (drm/drmstepresult-state dbs1)
+                 (drm/drm-encode-vblank-event
+                   (drm/make-DrmVblankEvent 2 (drm/drmstate-pending-cookie (drm/drmstepresult-state dbs1))
+                                            5184001 500000 1 31)) 10))
+         (u25-48-ok (and (= (hal/hallinuxstate-clock-ms h25-ev) 2203200500)
+                         (= (ev/evdevstate-last-time-ms (hal/hallinuxstate-evdev h25-ev)) 2203200500)
+                         (= (ev/evdevstate-time-base-ms (hal/hallinuxstate-evdev h25-ev)) 0)
+                         (= (hal/hallinuxstate-clock-ms h48-ev) 4199040500)
+                         (= (ev/evdevstate-last-time-ms (hal/hallinuxstate-evdev h48-ev)) 4199040500)
+                         (drm/drmstepresult-ok dc1)
+                         (= (drm/drmstate-last-vblank-ms (drm/drmstepresult-state dc1)) 2203200500)
+                         (drm/drmstepresult-ok dc2)
+                         (= (drm/drmstate-last-vblank-ms (drm/drmstepresult-state dc2)) 4199040500)))
+         (u60-ok (and (= (hal/hallinuxstate-clock-ms h60-tick-bad) 4199040500)
+                      (not (drm/drmstepresult-ok dc60-bad))
+                      (= (drm/drmstepresult-code dc60-bad) (drm/DRM-ERR-NON-MONOTONIC))
+                      (= (hal/hallinuxstate-time-base-ms hb0) 5184000000)
+                      (= (drm/drmstate-time-base-ms (hal/hallinuxstate-drm hb0)) 5184000000)
+                      (= (ev/evdevstate-time-base-ms (hal/hallinuxstate-evdev hb0)) 5184000000)
+                      (= (hal/hallinuxstate-clock-ms hb1) 1000)
+                      (= (hal/hallinuxstate-clock-ms hb2) 1500)
+                      (= (ev/evdevstate-last-time-ms (hal/hallinuxstate-evdev hb2)) 1500)
+                      (drm/drmstepresult-ok dbc1)
+                      (= (drm/drmstate-last-vblank-ms (drm/drmstepresult-state dbc1)) 1500))))
+    (+ (check "R3-3 unified clock at 25.5d and 48.6d matches across evdev, DRM, and ticks (no auto-rebase)" u25-48-ok)
+       (check "R3-3 unbased 60d fails closed across ticks/DRM; explicit shared hal-linux-set-time-base succeeds" u60-ok))))
+
+;; Round 3 Fix #4: finger held across mode-change, SYN_DROPPED, and slot-16 blocks consent until lift/resync.
+(def- test-round3-held-contact-consent-block () -> i64 !io
+  (let* ((h0 (unlock-and-open-notes 100))
+         (m-same (drm/make-DrmMode 360 800 60000 1 0 (drm/DRM-FORMAT-XRGB8888) (drm/drm-align-pitch 360)))
+         ;; Case A: finger 1 held on slot 0 across mode-change -> tap ALLOW with finger 2 yields 0 grants -> lift -> 1 grant
+         (a1 (hal/hal-linux-feed-evdev h0
+               (list (mk-ev 250 (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                     (mk-ev 250 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 10)
+                     (mk-ev 250 (ev/EV-ABS) (ev/ABS-MT-POSITION-X) (px-to-raw 50 360))
+                     (mk-ev 250 (ev/EV-ABS) (ev/ABS-MT-POSITION-Y) (px-to-raw 100 800))
+                     (mk-ev 250 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (a2 (hal/hal-linux-mode-change a1 m-same 300))
+         (a3 (hal/hal-linux-tick-clock (hal/hal-linux-request-consent a2 (auth/CAP-MIC) 2 "MC-Held" 400) 1000))
+         (a4 (hal/hal-linux-feed-evdev a3 (tap-events 1050 1060 1 20 250 500)))
+         (a5 (hal/hal-linux-feed-evdev a4
+               (list (mk-ev 1100 (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                     (mk-ev 1100 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) -1)
+                     (mk-ev 1100 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (a6 (hal/hal-linux-tick-clock
+               (hal/hal-linux-request-consent (hal/hal-linux-tick-clock a5 2500) (auth/CAP-MIC) 2 "MC-Clear" 2500)
+               3100))
+         (a7 (hal/hal-linux-feed-evdev a6 (tap-events 3150 3160 1 21 250 500)))
+         (mc-ok (and (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev a2))
+                     (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell a4))) 0)
+                     (not (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev a5)))
+                     (sh/shell-prompt-open? (hal/hallinuxstate-shell a6))
+                     (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell a7))) 1)))
+         ;; Case B: finger 1 held across SYN_DROPPED -> 0 grants; snapshot showing slot 0 held -> still 0;
+         ;; lift slot 0 -> 1 grant!
+         (b1 (hal/hal-linux-feed-evdev a1
+               (list (mk-ev 300 (ev/EV-SYN) (ev/SYN-DROPPED) 0)
+                     (mk-ev 310 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (b2 (hal/hal-linux-tick-clock (hal/hal-linux-request-consent b1 (auth/CAP-MIC) 2 "Drop1" 400) 1000))
+         (b3 (hal/hal-linux-feed-evdev b2 (tap-events 1050 1060 1 30 250 500)))
+         (b4 (hal/hal-linux-resync-evdev-snapshot b3 0 (make-tid-snapshot-16 10)))
+         (b5 (hal/hal-linux-tick-clock
+               (hal/hal-linux-request-consent (hal/hal-linux-tick-clock b4 2500) (auth/CAP-MIC) 2 "Drop2" 2500)
+               3100))
+         (b6 (hal/hal-linux-feed-evdev b5 (tap-events 3150 3160 1 31 250 500)))
+         (b7 (hal/hal-linux-feed-evdev b6
+               (list (mk-ev 3200 (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                     (mk-ev 3200 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) -1)
+                     (mk-ev 3200 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (b8 (hal/hal-linux-tick-clock
+               (hal/hal-linux-request-consent (hal/hal-linux-tick-clock b7 7500) (auth/CAP-MIC) 2 "Drop3" 7500)
+               8100))
+         (b9 (hal/hal-linux-feed-evdev b8 (tap-events 8150 8160 1 32 250 500)))
+         (drop-ok (and (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev b1))
+                       (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell b3))) 0)
+                       (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev b4))
+                       (sh/shell-prompt-open? (hal/hallinuxstate-shell b5))
+                       (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell b6))) 0)
+                       (not (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev b7)))
+                       (sh/shell-prompt-open? (hal/hallinuxstate-shell b8))
+                       (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell b9))) 1)))
+         ;; Case C: finger 1 on overflow slot 16 -> 0 grants even after slot 16 lifts until clean snapshot!
+         (c1 (hal/hal-linux-feed-evdev h0
+               (list (mk-ev 300 (ev/EV-ABS) (ev/ABS-MT-SLOT) 16)
+                     (mk-ev 300 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 77)
+                     (mk-ev 300 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (c2 (hal/hal-linux-tick-clock (hal/hal-linux-request-consent c1 (auth/CAP-MIC) 2 "Ovf1" 400) 1000))
+         (c3 (hal/hal-linux-feed-evdev c2 (tap-events 1050 1060 1 40 250 500)))
+         (c4 (hal/hal-linux-feed-evdev c3
+               (list (mk-ev 1100 (ev/EV-ABS) (ev/ABS-MT-SLOT) 16)
+                     (mk-ev 1100 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) -1)
+                     (mk-ev 1100 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (c4s (hal/hal-linux-resync-evdev-snapshot c4 16
+                (list -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1)))
+         (c5 (hal/hal-linux-tick-clock
+               (hal/hal-linux-request-consent (hal/hal-linux-tick-clock c4s 2500) (auth/CAP-MIC) 2 "Ovf2" 2500)
+               3100))
+         (c6 (hal/hal-linux-feed-evdev c5 (tap-events 3150 3160 1 41 250 500)))
+         (ovf-ok (and (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev c1))
+                      (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell c3))) 0)
+                      (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev c4))
+                      (not (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev c4s)))
+                      (= (ev/evdevstate-current-slot (hal/hallinuxstate-evdev c4s)) 16)
+                      (sh/shell-prompt-open? (hal/hallinuxstate-shell c5))
+                      (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell c6))) 1))))
+    (+ (+ (check "R3-4 finger held across mode-change blocks consent until tracking-id = -1" mc-ok)
+          (check "R3-4 SYN_DROPPED blocks consent until explicit snapshot + held finger lift" drop-ok))
+       (check "R3-4 overflow slot 16 stays fail-closed until clean snapshot (even with slot=16)" ovf-ok))))
+
+;; Round 3 Fix #7: KEY_POWER wins over timestamp regression, SYN_DROPPED recovery, malformed trailing reads,
+;; oversized batches, reserved final u32 seq 0xFFFFFFFF, and ticks past the u32 time limit.
+(def- test-round3-power-priority-and-seq-reserve () -> i64 !io
+  (let* ((h0 (unlock-and-open-notes 100))
+         ;; 1. KEY_POWER on genuine timestamp regression (t=50 < last-time-ms=220) MUST lock!
+         (p-reg (hal/hal-linux-feed-evdev h0 (list (mk-ev 50 (ev/EV-KEY) (ev/KEY-POWER) 1))))
+         ;; 2. KEY_POWER during post-SYN_DROPPED recovery (before SYN_REPORT!) MUST lock!
+         (p-drop (hal/hal-linux-feed-evdev h0
+                   (list (mk-ev 300 (ev/EV-SYN) (ev/SYN-DROPPED) 0)
+                         (mk-ev 305 (ev/EV-KEY) (ev/KEY-POWER) 1))))
+         ;; 3. KEY_POWER followed by malformed trailing bytes or bad-usec record MUST lock!
+         (pwr-raw (ev/evdev-encode-event (mk-ev 310 (ev/EV-KEY) (ev/KEY-POWER) 1)))
+         (p-trunc (hal/hal-linux-feed-evdev-raw h0 (cat pwr-raw "trailing")))
+         (p-badrec (hal/hal-linux-feed-evdev-raw h0
+                     (cat pwr-raw (ev/evdev-encode-event (ev/make-EvdevEvent 1 1000000 0 0 0)))))
+         ;; 4. KEY_POWER inside oversized 257-event typed batch MUST lock!
+         (p-big (hal/hal-linux-feed-evdev h0
+                  (cons (mk-ev 320 (ev/EV-KEY) (ev/KEY-POWER) 1)
+                        (repeat-ev (mk-ev 320 0 0 0) 256 nil))))
+         (pwr-wins-ok (and (auth/authoritystate-locked (sh/shellstate-auth (hal/hallinuxstate-shell p-reg)))
+                           (auth/authoritystate-locked (sh/shellstate-auth (hal/hallinuxstate-shell p-drop)))
+                           (auth/authoritystate-locked (sh/shellstate-auth (hal/hallinuxstate-shell p-trunc)))
+                           (auth/authoritystate-locked (sh/shellstate-auth (hal/hallinuxstate-shell p-badrec)))
+                           (auth/authoritystate-locked (sh/shellstate-auth (hal/hallinuxstate-shell p-big)))))
+         ;; 5. Reserve 0xFFFFFFFF (4294967295) exclusively for KEY_POWER / hal-linux-lock-now!
+         (hm (grant-cap-via-tap h0 (auth/CAP-MIC) 300))
+         (lm (sh/shellstate-auth (hal/hallinuxstate-shell hm)))
+         (hm-att (hal/hal-linux-alsa-attach-grant hm (auth/capgrant-grant-id (car (auth/authoritystate-grants lm)))
+                   (auth/authoritystate-session-epoch lm) (auth/authoritystate-focus-epoch lm)))
+         (h-fe (hal-with-seq-alsa hm-att 4294967294 (hal/hallinuxstate-alsa hm-att)))
+         ;; Tick at 0xFFFFFFFE consumes 0xFFFFFFFE -> stops at 0xFFFFFFFF (CMD-PRESENT does not steal 0xFFFFFFFF!)
+         (h-ff (hal/hal-linux-tick-clock h-fe 2000))
+         ;; Second tick & consent request at 0xFFFFFFFF are rejected, keeping next-seq = 0xFFFFFFFF!
+         (h-ff-tick (hal/hal-linux-tick-clock h-ff 2100))
+         (h-ff-req (hal/hal-linux-request-consent h-ff-tick (auth/CAP-MIC) 2 "NoSteal" 2100))
+         ;; KEY_POWER and hal-linux-lock-now at 0xFFFFFFFF BOTH lock AND disconnect ALSA!
+         (h-ff-pwr (hal/hal-linux-feed-evdev h-ff-req (list (mk-ev 2200 (ev/EV-KEY) (ev/KEY-POWER) 1))))
+         (h-ff-lk (hal/hal-linux-lock-now h-ff-req 0))
+         ;; 6. Tick past u32 time limit leaves KEY_POWER / hal-linux-lock-now able to lock!
+         (h-toob (hal/hal-linux-tick-clock h0 5000000000))
+         (h-toob-lk (hal/hal-linux-lock-now h-toob 0))
+         (seq-res-ok (and (= (hal/hallinuxstate-next-seq h-ff) 4294967295)
+                          (= (hal/hallinuxstate-next-seq h-ff-tick) 4294967295)
+                          (= (hal/hallinuxstate-next-seq h-ff-req) 4294967295)
+                          (auth/authoritystate-locked (sh/shellstate-auth (hal/hallinuxstate-shell h-ff-pwr)))
+                          (= (alsa/alsapcmstate-state (hal/hallinuxstate-alsa h-ff-pwr))
+                             (alsa/PCM-STATE-DISCONNECTED))
+                          (auth/authoritystate-locked (sh/shellstate-auth (hal/hallinuxstate-shell h-ff-lk)))
+                          (= (alsa/alsapcmstate-state (hal/hallinuxstate-alsa h-ff-lk))
+                             (alsa/PCM-STATE-DISCONNECTED))
+                          (auth/authoritystate-locked (sh/shellstate-auth (hal/hallinuxstate-shell h-toob-lk))))))
+    (+ (check "R3-7 KEY_POWER wins over regression, SYN_DROPPED, malformed trailing read & oversized batch"
+              pwr-wins-ok)
+       (check "R3-7 0xFFFFFFFF reserved for KEY_POWER/lock-now (revokes ALSA) & u32 time overflow allows lock"
+              seq-res-ok))))
+
+;; Round 3 Fix #8: isolate and kill all 6 surviving Round 2 mutants.
+(def- test-round3-mutant-killers () -> i64 !io
+  (let* ((h0 (unlock-and-open-notes 100))
+         ;; Mutant 1: fxor vs fxxor on SVC-AUDIO in hal-linux-lock-now (inspect OP-LOCK-NOW wire frame mask!)
+         (forged-al (alsa/alsastepresult-state (alsa/alsa-attach-grant (hal/hallinuxstate-alsa h0) 1 1 1)))
+         (h-al (hal-with-seq-alsa h0 (hal/hallinuxstate-next-seq h0) forged-al))
+         (lk-4 (hal/hal-linux-lock-now h-al 4))
+         (lk-1 (hal/hal-linux-lock-now h-al 1))
+         (m-or-ok (and (= (find-lock-now-mask (hal/hallinuxstate-wire-log lk-4) 1 1) 4)
+                       (= (find-lock-now-mask (hal/hallinuxstate-wire-log lk-1) 1 1) 5)
+                       (= (alsa/alsapcmstate-state (hal/hallinuxstate-alsa lk-4)) (alsa/PCM-STATE-DISCONNECTED))
+                       (= (alsa/alsapcmstate-state (hal/hallinuxstate-alsa lk-1)) (alsa/PCM-STATE-DISCONNECTED))))
+         ;; Mutant 2: hal-linux-alsa-tick live-grant mute gate (non-silent ring, revoked/stale grant -> muted silence!)
+         (al-run (alsa/alsastepresult-state
+                   (alsa/alsa-write-frames forged-al (alsa/alsa-encode-s16le-stereo 9000 -9000 480))))
+         (h-stale-al (hal-with-seq-alsa h0 (hal/hallinuxstate-next-seq h0) al-run))
+         (tp-mute (hal/hal-linux-alsa-tick h-stale-al 300))
+         (m-mute-ok (and (alsa/alsapcmstate-muted (hal/hallinuxstate-alsa (hal/linuxpcmperiod-state tp-mute)))
+                         (= (alsa/alsastepresult-frames-transferred (hal/linuxpcmperiod-result tp-mute)) 0)
+                         (alsa/alsa-buf-is-silent?
+                           (alsa/alsastepresult-out-period (hal/linuxpcmperiod-result tp-mute)))))
+         ;; Mutant 3: HAL 256-event cap (256 succeeds, 257 fails closed & fences open prompt!)
+         (hp (hal/hal-linux-request-consent h0 (auth/CAP-MIC) 2 "Cap256" 300))
+         (h-256 (hal/hal-linux-feed-evdev hp (repeat-ev (mk-ev 350 0 0 0) 256 nil)))
+         (h-257 (hal/hal-linux-feed-evdev hp (repeat-ev (mk-ev 350 0 0 0) 257 nil)))
+         (m-cap-ok (and (sh/shell-prompt-open? (hal/hallinuxstate-shell h-256))
+                        (= (ev/evdevstate-dropped-count (hal/hallinuxstate-evdev h-256)) 0)
+                        (not (sh/shell-prompt-open? (hal/hallinuxstate-shell h-257)))
+                        (= (ev/evdevstate-dropped-count (hal/hallinuxstate-evdev h-257)) 1)))
+         ;; Mutant 4: hal-linux-tick-clock exact u32 boundary (4294967295 ok, 4294967296 fails closed!)
+         (h-u32-bad (hal/hal-linux-tick-clock h0 4294967296))
+         (h-u32-ok (hal/hal-linux-tick-clock h0 4294967295))
+         (m-tick-ok (and (= (hal/hallinuxstate-clock-ms h-u32-bad) (hal/hallinuxstate-clock-ms h0))
+                         (= (hal/hallinuxstate-next-seq h-u32-bad) (hal/hallinuxstate-next-seq h0))
+                         (= (hal/hallinuxstate-clock-ms h-u32-ok) 4294967295)))
+         ;; Mutant 5: evdev seq-exhaustion flag (seq=10 -> exhausted=nil; seq=4294967263 -> exhausted=t, power=t!)
+         (es-lo (ev/evdev-init (ev/evdev-default-calibration 360 800) 1 10 1 1))
+         (es-hi (ev/evdev-init (ev/evdev-default-calibration 360 800) 1 4294967263 1 1))
+         (fc-lo (ev/evdev-fail-closed es-lo))
+         (fc-hi (ev/evdev-fail-closed es-hi))
+         (m-seq-ok (and (not (ev/evdevstepresult-time-exhausted fc-lo))
+                        (not (ev/evdevstepresult-power-pressed fc-lo))
+                        (ev/evdevstepresult-time-exhausted fc-hi)
+                        (ev/evdevstepresult-power-pressed fc-hi)))
+         ;; Mutant 6: DRM CRTC mismatch (exact valid cookie/type/epoch, wrong crtc-id=32 -> rejected!)
+         (d0 (drm/drm-init-mock 4 4 60000 (drm/DRM-FORMAT-XRGB8888) 1 1))
+         (ds (drm/drm-submit-flip d0 (u8-vec-make 64 99) nil 1 1 0 ""))
+         (st-sub (drm/drmstepresult-state ds))
+         (bad-crtc (drm/drm-complete-event st-sub
+                     (drm/drm-encode-vblank-event
+                       (drm/make-DrmVblankEvent (drm/DRM-EVENT-FLIP-COMPLETE)
+                                                (drm/drmstate-pending-cookie st-sub) 0 50000 1 32)) 10))
+         (m-crtc-ok (and (not (drm/drmstepresult-ok bad-crtc))
+                         (= (drm/drmstepresult-code bad-crtc) (drm/DRM-ERR-NO-FLIP-PENDING))
+                         (drm/drmstate-flip-pending (drm/drmstepresult-state bad-crtc)))))
+    (+ (+ (check "R3-8 mutant killer: lock-now SVC-AUDIO bit-or (mask 4->4, mask 1->5) & ALSA live-grant mute"
+                 (and m-or-ok m-mute-ok))
+          (check "R3-8 mutant killer: HAL 256-event cap (256 ok, 257 fail-closed) & tick exact u32 bound"
+                 (and m-cap-ok m-tick-ok)))
+       (check "R3-8 mutant killer: evdev seq-exhaustion flag (10 vs 4294967263) & DRM CRTC mismatch"
+              (and m-seq-ok m-crtc-ok)))))
+
+;; Round 4 [Opus M1]: never leak AuthorityState.down-contacts across hidden-block?, SYN_DROPPED, or resync.
+(def- test-round4-m1-down-contacts () -> i64 !io
+  (let* ((h0 (unlock-and-open-notes 100))
+         (m-same (drm/make-DrmMode 360 800 60000 1 0 (drm/DRM-FORMAT-XRGB8888) (drm/drm-align-pitch 360)))
+         ;; Exact M1 repro: palm down on slot 0 -> mode change -> tap Notes Export (150, 420) on slot 1
+         ;; -> lift slot 1 -> lift palm -> hidden=nil, down-contacts=0, fresh ALLOW tap yields 1 grant!
+         (p1 (hal/hal-linux-feed-evdev h0
+               (list (mk-ev 250 (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                     (mk-ev 250 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 10)
+                     (mk-ev 250 (ev/EV-ABS) (ev/ABS-MT-POSITION-X) (px-to-raw 40 360))
+                     (mk-ev 250 (ev/EV-ABS) (ev/ABS-MT-POSITION-Y) (px-to-raw 80 800))
+                     (mk-ev 250 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (p2 (hal/hal-linux-mode-change p1 m-same 300))
+         (p3 (hal/hal-linux-feed-evdev p2
+               (list (mk-ev 350 (ev/EV-ABS) (ev/ABS-MT-SLOT) 1)
+                     (mk-ev 350 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 20)
+                     (mk-ev 350 (ev/EV-ABS) (ev/ABS-MT-POSITION-X) (px-to-raw 150 360))
+                     (mk-ev 350 (ev/EV-ABS) (ev/ABS-MT-POSITION-Y) (px-to-raw 420 800))
+                     (mk-ev 350 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (p4 (hal/hal-linux-feed-evdev p3
+               (list (mk-ev 370 (ev/EV-ABS) (ev/ABS-MT-SLOT) 1)
+                     (mk-ev 370 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) -1)
+                     (mk-ev 370 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (p5 (hal/hal-linux-feed-evdev p4
+               (list (mk-ev 400 (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                     (mk-ev 400 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) -1)
+                     (mk-ev 400 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (p6 (hal/hal-linux-tick-clock
+               (hal/hal-linux-request-consent (hal/hal-linux-tick-clock p5 2500) (auth/CAP-MIC) 2 "Fresh" 2500)
+               3100))
+         (p7 (hal/hal-linux-feed-evdev p6 (tap-events 3150 3160 0 21 250 500)))
+         (repro-ok (and (sh/shell-prompt-open? (hal/hallinuxstate-shell p3))
+                        (= (len (auth/authoritystate-down-contacts (sh/shellstate-auth (hal/hallinuxstate-shell p3)))) 1)
+                        (= (len (auth/authoritystate-down-contacts (sh/shellstate-auth (hal/hallinuxstate-shell p4)))) 0)
+                        (not (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev p5)))
+                        (= (len (auth/authoritystate-down-contacts (sh/shellstate-auth (hal/hallinuxstate-shell p5)))) 0)
+                        (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell p7))) 1)))
+         ;; Live slot MOVES while prompt open & hidden palm exists -> TOUCH-CANCEL clears down-contacts!
+         (mv1 (hal/hal-linux-feed-evdev p3
+                (list (mk-ev 365 (ev/EV-ABS) (ev/ABS-MT-SLOT) 1)
+                      (mk-ev 365 (ev/EV-ABS) (ev/ABS-MT-POSITION-X) (px-to-raw 160 360))
+                      (mk-ev 365 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         ;; SYN_DROPPED while prompt open & hidden palm exists -> synthesized TOUCH-CANCEL clears down-contacts!
+         (sd1 (hal/hal-linux-feed-evdev p3
+                (list (mk-ev 365 (ev/EV-SYN) (ev/SYN-DROPPED) 0)
+                      (mk-ev 375 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         ;; Resync snapshot with live slot: direct evdev-resync-tracking-ids refuses; HAL emits TOUCH-CANCEL!
+         (ls1 (hal/hal-linux-feed-evdev h0
+                (list (mk-ev 260 (ev/EV-ABS) (ev/ABS-MT-SLOT) 1)
+                      (mk-ev 260 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 50)
+                      (mk-ev 260 (ev/EV-ABS) (ev/ABS-MT-POSITION-X) (px-to-raw 40 360))
+                      (mk-ev 260 (ev/EV-ABS) (ev/ABS-MT-POSITION-Y) (px-to-raw 80 800))
+                      (mk-ev 260 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (dir-ref (ev/evdev-resync-tracking-ids (hal/hallinuxstate-evdev ls1) 0 (make-tid-snapshot-16 -1)))
+         (ls2 (hal/hal-linux-resync-evdev-snapshot ls1 0 (make-tid-snapshot-16 -1)))
+         (ls3 (hal/hal-linux-tick-clock (hal/hal-linux-request-consent ls2 (auth/CAP-MIC) 2 "PostResync" 400) 1000))
+         (ls4 (hal/hal-linux-feed-evdev ls3 (tap-events 1050 1060 0 51 250 500)))
+         (extra-ok (and (= (len (auth/authoritystate-down-contacts (sh/shellstate-auth (hal/hallinuxstate-shell mv1)))) 0)
+                        (= (len (auth/authoritystate-down-contacts (sh/shellstate-auth (hal/hallinuxstate-shell sd1)))) 0)
+                        (= (ev/evdev-active-slot-count dir-ref) 1)
+                        (= (ev/evdev-active-slot-count (hal/hallinuxstate-evdev ls2)) 0)
+                        (= (len (auth/authoritystate-down-contacts (sh/shellstate-auth (hal/hallinuxstate-shell ls2)))) 0)
+                        (not (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev ls2)))
+                        (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell ls4))) 1))))
+    (+ (check "R4-M1 palm -> mode-change -> Export tap -> lift both -> hidden=nil, down-contacts=0, ALLOW=1"
+              repro-ok)
+       (check "R4-M1 hidden-block MOVE, SYN_DROPPED, and live-slot resync snapshot keep down-contacts 0-leak"
+              extra-ok))))
+
+;; Round 4 [Opus M2 + L2]: fail-closed overflow-slot tracking (16+17, 16+3, lift+repress) & >256 batch lock.
+(def- test-round4-m2-overflow-and-l2-batch () -> i64 !io
+  (let* ((h0 (unlock-and-open-notes 100))
+         ;; 1. Slots 16 + 17 down in one packet -> 16 lifts -> hidden=t -> ALLOW tap yields 0 grants!
+         (a1 (hal/hal-linux-feed-evdev h0
+               (list (mk-ev 300 (ev/EV-ABS) (ev/ABS-MT-SLOT) 16)
+                     (mk-ev 300 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 77)
+                     (mk-ev 300 (ev/EV-ABS) (ev/ABS-MT-SLOT) 17)
+                     (mk-ev 300 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 78)
+                     (mk-ev 300 (ev/EV-SYN) (ev/SYN-REPORT) 0)
+                     (mk-ev 320 (ev/EV-ABS) (ev/ABS-MT-SLOT) 16)
+                     (mk-ev 320 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) -1)
+                     (mk-ev 320 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (a2 (hal/hal-linux-tick-clock (hal/hal-linux-request-consent a1 (auth/CAP-MIC) 2 "O1617" 400) 1000))
+         (a3 (hal/hal-linux-feed-evdev a2 (tap-events 1050 1060 0 11 250 500)))
+         ;; 2. Slots 16 + 3 down in one packet -> 16 lifts -> hidden=t -> ALLOW tap yields 0 grants!
+         (b1 (hal/hal-linux-feed-evdev h0
+               (list (mk-ev 300 (ev/EV-ABS) (ev/ABS-MT-SLOT) 16)
+                     (mk-ev 300 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 77)
+                     (mk-ev 300 (ev/EV-ABS) (ev/ABS-MT-SLOT) 3)
+                     (mk-ev 300 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 78)
+                     (mk-ev 300 (ev/EV-ABS) (ev/ABS-MT-POSITION-X) (px-to-raw 50 360))
+                     (mk-ev 300 (ev/EV-ABS) (ev/ABS-MT-POSITION-Y) (px-to-raw 50 800))
+                     (mk-ev 300 (ev/EV-SYN) (ev/SYN-REPORT) 0)
+                     (mk-ev 320 (ev/EV-ABS) (ev/ABS-MT-SLOT) 16)
+                     (mk-ev 320 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) -1)
+                     (mk-ev 320 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (b2 (hal/hal-linux-tick-clock (hal/hal-linux-request-consent b1 (auth/CAP-MIC) 2 "O163" 400) 1000))
+         (b3 (hal/hal-linux-feed-evdev b2 (tap-events 1050 1060 0 12 250 500)))
+         ;; 3. Slot 16 lifts then re-presses with only ABS_MT_TRACKING_ID (no resent ABS_MT_SLOT)!
+         (c1 (hal/hal-linux-feed-evdev h0
+               (list (mk-ev 300 (ev/EV-ABS) (ev/ABS-MT-SLOT) 16)
+                     (mk-ev 300 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 77)
+                     (mk-ev 300 (ev/EV-SYN) (ev/SYN-REPORT) 0)
+                     (mk-ev 320 (ev/EV-ABS) (ev/ABS-MT-SLOT) 16)
+                     (mk-ev 320 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) -1)
+                     (mk-ev 320 (ev/EV-SYN) (ev/SYN-REPORT) 0)
+                     (mk-ev 340 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 79)
+                     (mk-ev 340 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (c2 (hal/hal-linux-tick-clock (hal/hal-linux-request-consent c1 (auth/CAP-MIC) 2 "ORepress" 400) 1000))
+         (c3 (hal/hal-linux-feed-evdev c2 (tap-events 1050 1060 0 13 250 500)))
+         ;; Clean 17-entry snapshot with kernel current-slot=16 preserves current-slot=16 and clears hidden!
+         (c4 (hal/hal-linux-resync-evdev-snapshot c3 16
+               (list -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1)))
+         (c5 (hal/hal-linux-tick-clock
+               (hal/hal-linux-request-consent (hal/hal-linux-tick-clock c4 2500) (auth/CAP-MIC) 2 "OClean" 2500)
+               3100))
+         (c6 (hal/hal-linux-feed-evdev c5 (tap-events 3150 3160 0 14 250 500)))
+         ;; 4. Opus L2: oversized >256 typed & raw batches lock fail-closed even without KEY_POWER in first 256!
+         (l2-256 (hal/hal-linux-feed-evdev h0 (repeat-ev (mk-ev 350 0 0 0) 256 nil)))
+         (l2-257 (hal/hal-linux-feed-evdev h0 (repeat-ev (mk-ev 350 0 0 0) 257 nil)))
+         (l2-raw (hal/hal-linux-feed-evdev-raw h0
+                   (repeat-str (ev/evdev-encode-event (mk-ev 350 0 0 0)) 257 (strbuf-new 6168))))
+         (ovf-ok (and (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev a1))
+                      (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell a3))) 0)
+                      (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev b1))
+                      (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell b3))) 0)
+                      (= (ev/evdevstate-current-slot (hal/hallinuxstate-evdev c1)) 16)
+                      (not (null (ev/evdevstate-overflow-slots (hal/hallinuxstate-evdev c1))))
+                      (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev c1))
+                      (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell c3))) 0)
+                      (= (ev/evdevstate-current-slot (hal/hallinuxstate-evdev c4)) 16)
+                      (not (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev c4)))
+                      (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell c6))) 1)))
+         (l2-ok (and (not (auth/authoritystate-locked (sh/shellstate-auth (hal/hallinuxstate-shell l2-256))))
+                     (auth/authoritystate-locked (sh/shellstate-auth (hal/hallinuxstate-shell l2-257)))
+                     (auth/authoritystate-locked (sh/shellstate-auth (hal/hallinuxstate-shell l2-raw))))))
+    (+ (check "R4-M2 fail-closed overflow slots (16+17, 16+3, lift+repress) & >=16 snapshot resync" ovf-ok)
+       (check "R4-L2 oversized (>256) typed & raw evdev batches lock fail-closed (256 stays unlocked)" l2-ok))))
+
+;; Round 4 [Opus L4]: kill all 8 surviving behavior-changing mutants in isolation.
+(def- test-round4-l4-mutant-killers () -> i64 !io
+  (let* ((h0 (unlock-and-open-notes 100))
+         (m-same (drm/make-DrmMode 360 800 60000 1 0 (drm/DRM-FORMAT-XRGB8888) (drm/drm-align-pitch 360)))
+         ;; L4-1: resync-required inside evdev-hidden-contacts? (ZERO held fingers, ZERO overflow slots!)
+         (d1 (hal/hal-linux-feed-evdev h0
+               (list (mk-ev 300 (ev/EV-SYN) (ev/SYN-DROPPED) 0)
+                     (mk-ev 310 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (d2 (hal/hal-linux-tick-clock (hal/hal-linux-request-consent d1 (auth/CAP-MIC) 2 "DropZero" 400) 1000))
+         (d3 (hal/hal-linux-feed-evdev d2 (tap-events 1050 1060 0 60 250 500)))
+         (d4 (hal/hal-linux-resync-evdev-snapshot d3 0 (make-tid-snapshot-16 -1)))
+         (d5 (hal/hal-linux-tick-clock
+               (hal/hal-linux-request-consent (hal/hal-linux-tick-clock d4 2500) (auth/CAP-MIC) 2 "DropZeroOk" 2500)
+               3100))
+         (d6 (hal/hal-linux-feed-evdev d5 (tap-events 3150 3160 0 61 250 500)))
+         (resync-mut-ok (and (ev/evdevstate-resync-required (hal/hallinuxstate-evdev d1))
+                             (null (ev/evdevstate-overflow-slots (hal/hallinuxstate-evdev d1)))
+                             (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev d1))
+                             (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell d3))) 0)
+                             (not (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev d4)))
+                             (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell d6))) 1)))
+         ;; L4-2 (4 mutants): shared time-base-ms (60d = 5184000000ms) rebasing in ALL FOUR HAL paths:
+         ;; hal-linux-request-consent, hal-linux-a11y-activate, hal-linux-alsa-tick, hal-linux-mode-change!
+         (tb0 (hal/hal-linux-set-time-base h0 5184000000))
+         (tb-req (hal/hal-linux-request-consent tb0 (auth/CAP-MIC) (auth/LIFE-WHILE-IN-USE)
+                   "Rebase60d" 5184000300))
+         (tb-tk (hal/hal-linux-tick-clock tb-req 5184000900))
+         (tb-pr (auth/authoritystate-active-prompt (sh/shellstate-auth (hal/hallinuxstate-shell tb-tk))))
+         (tb-a11y (if (null tb-pr)
+                    tb-tk
+                    (hal/hal-linux-a11y-activate tb-tk (auth/promptrequest-req-id tb-pr) (auth/BTN-ALLOW)
+                      (auth/promptrequest-present-gen tb-pr) (auth/promptrequest-content-digest tb-pr)
+                      5184000950)))
+         (tb-auth (sh/shellstate-auth (hal/hallinuxstate-shell tb-a11y)))
+         (tb-gid (if (null (auth/authoritystate-grants tb-auth))
+                   0
+                   (auth/capgrant-grant-id (car (auth/authoritystate-grants tb-auth)))))
+         (tb-att (hal/hal-linux-alsa-attach-grant tb-a11y tb-gid
+                   (auth/authoritystate-session-epoch tb-auth) (auth/authoritystate-focus-epoch tb-auth)))
+         (tb-wr (hal/hal-linux-alsa-write tb-att (alsa/alsa-encode-s16le-stereo 5000 -5000 480)))
+         (tb-al (hal/hal-linux-alsa-tick tb-wr 5184000960))
+         (tb-mc (hal/hal-linux-mode-change (hal/linuxpcmperiod-state tb-al) m-same 5184001100))
+         (rebase-4-ok (and (sh/shell-prompt-open? (hal/hallinuxstate-shell tb-req))
+                           (= (hal/hallinuxstate-clock-ms tb-req) 300)
+                           (= (auth/auth-active-grant-count tb-auth) 1)
+                           (= (hal/hallinuxstate-clock-ms tb-a11y) 950)
+                           (alsa/alsastepresult-ok (hal/linuxpcmperiod-result tb-al))
+                           (= (alsa/alsastepresult-frames-transferred (hal/linuxpcmperiod-result tb-al)) 480)
+                           (not (alsa/alsa-buf-is-silent?
+                                  (alsa/alsastepresult-out-period (hal/linuxpcmperiod-result tb-al))))
+                           (= (alsa/alsapcmstate-last-tick-ms (hal/hallinuxstate-alsa (hal/linuxpcmperiod-state tb-al)))
+                              960)
+                           (= (hal/hallinuxstate-mode-epoch tb-mc) 2)
+                           (= (hal/hallinuxstate-obj-gen tb-mc) 2)
+                           (= (hal/hallinuxstate-clock-ms tb-mc) 1100)))
+         ;; L4-3 (2 mutants): snapshot rejects <16 entries (15) & keeps hidden=t when overflow IDs non-empty!
+         (s-short (hal/hal-linux-resync-evdev-snapshot d1 0
+                    (list -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1)))
+         (s-badtid (hal/hal-linux-resync-evdev-snapshot d1 0 (make-tid-snapshot-16 -2)))
+         (s-ovf (hal/hal-linux-resync-evdev-snapshot d1 0
+                  (list -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 77)))
+         (s-ovf-p (hal/hal-linux-tick-clock (hal/hal-linux-request-consent s-ovf (auth/CAP-MIC) 2 "SnapOvf" 400) 1000))
+         (s-ovf-t (hal/hal-linux-feed-evdev s-ovf-p (tap-events 1050 1060 0 62 250 500)))
+         (snap-mut-ok (and (ev/evdevstate-resync-required (hal/hallinuxstate-evdev s-short))
+                           (= (ev/evdevstate-current-slot (hal/hallinuxstate-evdev s-short)) -1)
+                           (ev/evdevstate-resync-required (hal/hallinuxstate-evdev s-badtid))
+                           (not (null (ev/evdevstate-overflow-slots (hal/hallinuxstate-evdev s-ovf))))
+                           (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev s-ovf))
+                           (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell s-ovf-t))) 0)))
+         ;; L4-4: alsa-sync-clock MUST NOT move last-tick-ms on an already PCM-STATE-RUNNING stream!
+         (al0 (alsa/alsastepresult-state (alsa/alsa-attach-grant (alsa/alsa-init-default 1 1) 1 1 1)))
+         (al-t100 (alsa/alsa-sync-clock al0 100))
+         (al-run (alsa/alsastepresult-state
+                   (alsa/alsa-write-frames al-t100 (alsa/alsa-encode-s16le-stereo 3000 -3000 480))))
+         (al-synced (alsa/alsa-sync-clock al-run 500))
+         ;; Also via HAL: RUNNING stream + 100ms clock tick + hal-linux-alsa-write MUST NOT hide XRUN!
+         (hm (grant-cap-via-tap h0 (auth/CAP-MIC) 300))
+         (lm (sh/shellstate-auth (hal/hallinuxstate-shell hm)))
+         (hm-att (hal/hal-linux-alsa-attach-grant hm (auth/capgrant-grant-id (car (auth/authoritystate-grants lm)))
+                   (auth/authoritystate-session-epoch lm) (auth/authoritystate-focus-epoch lm)))
+         (hm-w1 (hal/hal-linux-alsa-write hm-att (alsa/alsa-encode-s16le-stereo 3000 -3000 480)))
+         (run-t0 (alsa/alsapcmstate-last-tick-ms (hal/hallinuxstate-alsa hm-w1)))
+         (hm-tk (hal/hal-linux-tick-clock hm-w1 (+ run-t0 100)))
+         (hm-w2 (hal/hal-linux-alsa-write hm-tk (alsa/alsa-encode-s16le-stereo 3000 -3000 480)))
+         (hm-xrun (hal/hal-linux-alsa-tick hm-w2 (+ run-t0 100)))
+         (sync-mut-ok (and (= (alsa/alsapcmstate-state al-run) (alsa/PCM-STATE-RUNNING))
+                           (= (alsa/alsapcmstate-last-tick-ms al-synced) 100)
+                           (= (alsa/alsapcmstate-last-tick-ms (hal/hallinuxstate-alsa hm-w2)) run-t0)
+                           (= (alsa/alsastepresult-code (hal/linuxpcmperiod-result hm-xrun))
+                              (alsa/ALSA-ERR-XRUN)))))
+    (+ (+ (check "R4-L4 mutant killer: resync-required in evdev-hidden-contacts? (0 held fingers)"
+                 resync-mut-ok)
+          (check "R4-L4 mutant killers (x4): 60d time-base-ms rebasing in consent, a11y, alsa-tick & mode-change"
+                 rebase-4-ok))
+       (+ (check "R4-L4 mutant killers (x2): snapshot rejects <16 entries & keeps hidden=t on overflow IDs"
+                 snap-mut-ok)
+          (check "R4-L4 mutant killer: alsa-sync-clock does not move last-tick-ms on PCM-STATE-RUNNING stream"
+                 sync-mut-ok)))))
+
+;; Round 5 [Opus R4 M1 + L2 + L1]: selected-slot & snapshot coverage, held fingers across lock,
+;; and mutant killers for invalid-snapshot live contacts and direct oversized evdev calls.
+(def- test-round5-opus-r4-fixes () -> i64 !io
+  (let* ((h0 (unlock-and-open-notes 100))
+         (snap17-clean (list -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1))
+         ;; M1 Variant A: 17-entry clean snapshot with selected=16 -> slot 16 re-presses with ONLY
+         ;; TRACKING_ID -> slot 0 taps ALLOW -> 0 grants!
+         (a0 (hal/hal-linux-feed-evdev h0
+               (list (mk-ev 300 (ev/EV-ABS) (ev/ABS-MT-SLOT) 16)
+                     (mk-ev 300 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 70)
+                     (mk-ev 300 (ev/EV-SYN) (ev/SYN-REPORT) 0)
+                     (mk-ev 310 (ev/EV-ABS) (ev/ABS-MT-SLOT) 16)
+                     (mk-ev 310 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) -1)
+                     (mk-ev 310 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (a1 (hal/hal-linux-resync-evdev-snapshot a0 16 snap17-clean))
+         (a2 (hal/hal-linux-feed-evdev a1
+               (list (mk-ev 330 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 71)
+                     (mk-ev 330 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (a3 (hal/hal-linux-tick-clock (hal/hal-linux-request-consent a2 (auth/CAP-MIC) 2 "M1A" 400) 1000))
+         (a4 (hal/hal-linux-feed-evdev a3 (tap-events 1050 1060 0 80 250 500)))
+         ;; M1 Variant B & B2: slot 16 held -> 16-entry truncated snapshot with selected=16 OR selected=0 rejected!
+         (b0 (hal/hal-linux-feed-evdev h0
+               (list (mk-ev 300 (ev/EV-ABS) (ev/ABS-MT-SLOT) 16)
+                     (mk-ev 300 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 72)
+                     (mk-ev 300 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (b1 (hal/hal-linux-resync-evdev-snapshot b0 16 (make-tid-snapshot-16 -1)))
+         (b2 (hal/hal-linux-tick-clock (hal/hal-linux-request-consent b1 (auth/CAP-MIC) 2 "M1B" 400) 1000))
+         (b3 (hal/hal-linux-feed-evdev b2 (tap-events 1050 1060 0 81 250 500)))
+         (b2-1 (hal/hal-linux-resync-evdev-snapshot b0 0 (make-tid-snapshot-16 -1)))
+         (b2-2 (hal/hal-linux-tick-clock (hal/hal-linux-request-consent b2-1 (auth/CAP-MIC) 2 "M1B2" 400) 1000))
+         (b2-3 (hal/hal-linux-feed-evdev b2-2 (tap-events 1050 1060 0 82 250 500)))
+         ;; M1 Variant C: snapshot with selected=-1 rejected!
+         (c0 (hal/hal-linux-feed-evdev h0
+               (list (mk-ev 300 (ev/EV-SYN) (ev/SYN-DROPPED) 0)
+                     (mk-ev 310 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (c1 (hal/hal-linux-resync-evdev-snapshot c0 -1 (make-tid-snapshot-16 -1)))
+         (c2 (hal/hal-linux-tick-clock (hal/hal-linux-request-consent c1 (auth/CAP-MIC) 2 "M1C" 400) 1000))
+         (c3 (hal/hal-linux-feed-evdev c2 (tap-events 1050 1060 0 83 250 500)))
+         (m1-ok (and (= (ev/evdevstate-current-slot (hal/hallinuxstate-evdev a1)) 16)
+                     (not (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev a1)))
+                     (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev a2))
+                     (not (null (ev/evdevstate-overflow-slots (hal/hallinuxstate-evdev a2))))
+                     (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell a4))) 0)
+                     (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev b1))
+                     (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell b3))) 0)
+                     (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev b2-1))
+                     (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell b2-3))) 0)
+                     (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev c1))
+                     (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell c3))) 0)))
+         ;; L2: Finger held on slot 0 across KEY_POWER (and direct hal-linux-lock-now) -> PIN unlock
+         ;; -> second finger taps ALLOW -> 0 grants until first finger physically lifts!
+         (f-down (hal/hal-linux-feed-evdev h0
+                   (list (mk-ev 250 (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                         (mk-ev 250 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 90)
+                         (mk-ev 250 (ev/EV-ABS) (ev/ABS-MT-POSITION-X) (px-to-raw 40 360))
+                         (mk-ev 250 (ev/EV-ABS) (ev/ABS-MT-POSITION-Y) (px-to-raw 80 800))
+                         (mk-ev 250 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (pin-400 (list (mk-ev 400 (ev/EV-KEY) (ev/KEY-1) 1) (mk-ev 410 (ev/EV-KEY) (ev/KEY-2) 1)
+                        (mk-ev 420 (ev/EV-KEY) (ev/KEY-3) 1) (mk-ev 430 (ev/EV-KEY) (ev/KEY-4) 1)))
+         (kp1 (hal/hal-linux-feed-evdev f-down (list (mk-ev 300 (ev/EV-KEY) (ev/KEY-POWER) 1))))
+         (kp2 (hal/hal-linux-feed-evdev (hal/hal-linux-feed-evdev kp1 pin-400)
+                (tap-events 500 520 1 91 80 380)))
+         (kp3 (hal/hal-linux-tick-clock (hal/hal-linux-request-consent kp2 (auth/CAP-MIC) 2 "KP-Held" 600) 1200))
+         (kp4 (hal/hal-linux-feed-evdev kp3 (tap-events 1250 1260 1 92 250 500)))
+         (kp5 (hal/hal-linux-feed-evdev kp4
+                (list (mk-ev 1300 (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                      (mk-ev 1300 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) -1)
+                      (mk-ev 1300 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (kp6 (hal/hal-linux-tick-clock
+                (hal/hal-linux-request-consent (hal/hal-linux-tick-clock kp5 2800) (auth/CAP-MIC) 2 "KP-Clear" 2800)
+                3400))
+         (kp7 (hal/hal-linux-feed-evdev kp6 (tap-events 3450 3460 1 93 250 500)))
+         (lk1 (hal/hal-linux-lock-now f-down 0))
+         (lk2 (hal/hal-linux-feed-evdev (hal/hal-linux-feed-evdev lk1 pin-400)
+                (tap-events 500 520 1 94 80 380)))
+         (lk3 (hal/hal-linux-tick-clock (hal/hal-linux-request-consent lk2 (auth/CAP-MIC) 2 "LK-Held" 600) 1200))
+         (lk4 (hal/hal-linux-feed-evdev lk3 (tap-events 1250 1260 1 95 250 500)))
+         (lk5 (hal/hal-linux-feed-evdev lk4
+                (list (mk-ev 1300 (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                      (mk-ev 1300 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) -1)
+                      (mk-ev 1300 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (lk6 (hal/hal-linux-tick-clock
+                (hal/hal-linux-request-consent (hal/hal-linux-tick-clock lk5 2800) (auth/CAP-MIC) 2 "LK-Clear" 2800)
+                3400))
+         (lk7 (hal/hal-linux-feed-evdev lk6 (tap-events 3450 3460 1 96 250 500)))
+         (l2-ok (and (auth/authoritystate-locked (sh/shellstate-auth (hal/hallinuxstate-shell kp1)))
+                     (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev kp1))
+                     (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell kp4))) 0)
+                     (not (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev kp5)))
+                     (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell kp7))) 1)
+                     (auth/authoritystate-locked (sh/shellstate-auth (hal/hallinuxstate-shell lk1)))
+                     (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev lk1))
+                     (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell lk4))) 0)
+                     (not (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev lk5)))
+                     (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell lk7))) 1)))
+         ;; L1: Kill all 4 surviving new-code mutants!
+         ;; 1) Invalid snapshot passed to hal-linux-resync-evdev-snapshot MUST NOT cancel live contacts!
+         (inv-short (hal/hal-linux-resync-evdev-snapshot f-down 0
+                      (list -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1)))
+         (inv-neg (hal/hal-linux-resync-evdev-snapshot f-down -1 (make-tid-snapshot-16 -1)))
+         (inv-tid (hal/hal-linux-resync-evdev-snapshot f-down 0 (make-tid-snapshot-16 -2)))
+         (inv-seq (hal/hal-linux-resync-evdev-snapshot
+                    (hal-with-seq-alsa f-down 4294967295 (hal/hallinuxstate-alsa f-down))
+                    0 (make-tid-snapshot-16 -1)))
+         (l1-snap-ok (and (= (ev/evdev-active-slot-count (hal/hallinuxstate-evdev inv-short)) 1)
+                          (= (len (auth/authoritystate-down-contacts (sh/shellstate-auth (hal/hallinuxstate-shell inv-short)))) 1)
+                          (not (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev inv-short)))
+                          (= (ev/evdev-active-slot-count (hal/hallinuxstate-evdev inv-neg)) 1)
+                          (= (len (auth/authoritystate-down-contacts (sh/shellstate-auth (hal/hallinuxstate-shell inv-neg)))) 1)
+                          (= (ev/evdev-active-slot-count (hal/hallinuxstate-evdev inv-tid)) 1)
+                          (= (ev/evdev-active-slot-count (hal/hallinuxstate-evdev inv-seq)) 1)
+                          (= (len (auth/authoritystate-down-contacts (sh/shellstate-auth (hal/hallinuxstate-shell inv-seq)))) 1)))
+         ;; 2) Direct evdev-feed-batch & evdev-feed-raw-bytes on oversized (>256 / >6144B) assert power-pressed = t!
+         (es0 (ev/evdev-init (ev/evdev-default-calibration 360 800) 1 1 1 1))
+         (syn-raw (ev/evdev-encode-event (mk-ev 100 0 0 0)))
+         (pwr-raw (ev/evdev-encode-event (mk-ev 100 (ev/EV-KEY) (ev/KEY-POWER) 1)))
+         (fb-256 (ev/evdev-feed-batch es0 (repeat-ev (mk-ev 100 0 0 0) 256 nil)))
+         (fb-257 (ev/evdev-feed-batch es0 (repeat-ev (mk-ev 100 0 0 0) 257 nil)))
+         (fr-256 (ev/evdev-feed-raw-bytes es0 (repeat-str syn-raw 256 (strbuf-new 6144))))
+         (fr-257 (ev/evdev-feed-raw-bytes es0 (repeat-str syn-raw 257 (strbuf-new 6168))))
+         (fr-6145 (ev/evdev-feed-raw-bytes es0 (cat (repeat-str syn-raw 256 (strbuf-new 6144)) "x")))
+         (fr-bad (ev/evdev-feed-raw-bytes es0 "bad"))
+         (fr-bad-pwr (ev/evdev-feed-raw-bytes es0 (cat pwr-raw "bad")))
+         (l1-ovf-ok (and (not (ev/evdevstepresult-power-pressed fb-256))
+                         (= (ev/evdevstate-dropped-count (ev/evdevstepresult-state fb-256)) 0)
+                         (ev/evdevstepresult-power-pressed fb-257)
+                         (= (ev/evdevstate-dropped-count (ev/evdevstepresult-state fb-257)) 1)
+                         (not (ev/evdevstepresult-power-pressed fr-256))
+                         (= (ev/evdevstate-dropped-count (ev/evdevstepresult-state fr-256)) 0)
+                         (ev/evdevstepresult-power-pressed fr-257)
+                         (= (ev/evdevstate-dropped-count (ev/evdevstepresult-state fr-257)) 1)
+                         (ev/evdevstepresult-power-pressed fr-6145)
+                         (not (ev/evdevstepresult-power-pressed fr-bad))
+                         (ev/evdevstepresult-power-pressed fr-bad-pwr))))
+    (+ (+ (check "R5-M1 selected-slot preserved (>=16 re-press blocked) & snapshot coverage (A, B, B2, C)" m1-ok)
+          (check "R5-L2 finger held across KEY_POWER & hal-linux-lock-now blocks ALLOW until physical lift" l2-ok))
+       (check "R5-L1 mutant killers: invalid snapshot preserves live contact & oversized evdev forces power=t"
+              (and l1-snap-ok l1-ovf-ok)))))
+
+;; Helper: build a list containing n copies of integer value v for snapshot length boundary tests.
+(def- repeat-i64 ((v i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (repeat-i64 v (fx- n 1) (cons v acc))))
+
+;; Round 6 [Gemini R5 M1 + L1, Opus R5 L1]: held contacts across UI Lock & lockscreen->unlock transitions,
+;; hal-linux-lock-now seq hygiene, and snapshot boundary tests (selected=16, ovf tail, 65-entry cap).
+(def- test-round6-lock-transitions-and-bounds () -> i64 !io
+  (let* ((h0 (unlock-and-open-notes 100))
+         (pin-400 (list (mk-ev 400 (ev/EV-KEY) (ev/KEY-1) 1) (mk-ev 410 (ev/EV-KEY) (ev/KEY-2) 1)
+                        (mk-ev 420 (ev/EV-KEY) (ev/KEY-3) 1) (mk-ev 430 (ev/EV-KEY) (ev/KEY-4) 1)))
+         ;; M1 (a): Finger 0 rests on slot 0 -> Finger 1 taps UI Lock button (bottom nav 250,760)
+         ;; -> PIN unlock -> open Notes -> request consent -> dwell -> tap ALLOW with Finger 1
+         ;; -> 0 grants until Finger 0 physically lifts -> then 1 grant!
+         (f0-down (hal/hal-linux-feed-evdev h0
+                    (list (mk-ev 250 (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                          (mk-ev 250 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 101)
+                          (mk-ev 250 (ev/EV-ABS) (ev/ABS-MT-POSITION-X) (px-to-raw 40 360))
+                          (mk-ev 250 (ev/EV-ABS) (ev/ABS-MT-POSITION-Y) (px-to-raw 80 800))
+                          (mk-ev 250 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (ui1 (hal/hal-linux-feed-evdev f0-down (tap-events 300 320 1 102 250 760)))
+         (ui2 (hal/hal-linux-feed-evdev (hal/hal-linux-feed-evdev ui1 pin-400)
+                (tap-events 500 520 1 103 80 380)))
+         (ui3 (hal/hal-linux-tick-clock (hal/hal-linux-request-consent ui2 (auth/CAP-MIC) 2 "UI-Lock-Held" 600) 1200))
+         (ui4 (hal/hal-linux-feed-evdev ui3 (tap-events 1250 1260 1 104 250 500)))
+         (ui5 (hal/hal-linux-feed-evdev ui4
+                (list (mk-ev 1300 (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                      (mk-ev 1300 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) -1)
+                      (mk-ev 1300 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (ui6 (hal/hal-linux-tick-clock
+                (hal/hal-linux-request-consent (hal/hal-linux-tick-clock ui5 2800) (auth/CAP-MIC) 2 "UI-Lock-Clear" 2800)
+                3400))
+         (ui7 (hal/hal-linux-feed-evdev ui6 (tap-events 3450 3460 1 105 250 500)))
+         (m1a-ok (and (auth/authoritystate-locked (sh/shellstate-auth (hal/hallinuxstate-shell ui1)))
+                      (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev ui1))
+                      (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell ui4))) 0)
+                      (not (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev ui5)))
+                      (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell ui7))) 1)))
+         ;; M1 (b): Finger 0 rests on slot 0 on lockscreen -> PIN unlock -> open Notes -> request consent
+         ;; -> dwell -> tap ALLOW with Finger 1 -> 0 grants until Finger 0 physically lifts -> then 1 grant!
+         (ls0 (hal/hal-linux-feed-evdev (hal/hal-linux-init)
+                (list (mk-ev 100 (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                      (mk-ev 100 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 110)
+                      (mk-ev 100 (ev/EV-ABS) (ev/ABS-MT-POSITION-X) (px-to-raw 40 360))
+                      (mk-ev 100 (ev/EV-ABS) (ev/ABS-MT-POSITION-Y) (px-to-raw 80 800))
+                      (mk-ev 100 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (ls1 (hal/hal-linux-feed-evdev ls0 pin-400))
+         (ls2 (hal/hal-linux-feed-evdev ls1 (tap-events 500 520 1 111 80 380)))
+         (ls3 (hal/hal-linux-tick-clock (hal/hal-linux-request-consent ls2 (auth/CAP-MIC) 2 "LS-Held" 600) 1200))
+         (ls4 (hal/hal-linux-feed-evdev ls3 (tap-events 1250 1260 1 112 250 500)))
+         (ls5 (hal/hal-linux-feed-evdev ls4
+                (list (mk-ev 1300 (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                      (mk-ev 1300 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) -1)
+                      (mk-ev 1300 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (ls6 (hal/hal-linux-tick-clock
+                (hal/hal-linux-request-consent (hal/hal-linux-tick-clock ls5 2800) (auth/CAP-MIC) 2 "LS-Clear" 2800)
+                3400))
+         (ls7 (hal/hal-linux-feed-evdev ls6 (tap-events 3450 3460 1 113 250 500)))
+         (m1b-ok (and (not (auth/authoritystate-locked (sh/shellstate-auth (hal/hallinuxstate-shell ls1))))
+                      (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev ls1))
+                      (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell ls4))) 0)
+                      (not (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev ls5)))
+                      (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell ls7))) 1)))
+         ;; Gemini R5 L1: hal-linux-lock-now uses evdev-cancel-to-held (does not bump evdevstate-next-seq).
+         (ev-seq-before (ev/evdevstate-next-seq (hal/hallinuxstate-evdev f0-down)))
+         (lk-now (hal/hal-linux-lock-now f0-down 0))
+         (l1-seq-ok (and (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev lk-now))
+                         (= (ev/evdevstate-next-seq (hal/hallinuxstate-evdev lk-now)) ev-seq-before)))
+         ;; Opus R5 L1 (1): No overflow slots, 16-entry snapshot, selected=16 -> rejected!
+         (drop0 (hal/hal-linux-feed-evdev h0
+                  (list (mk-ev 300 (ev/EV-SYN) (ev/SYN-DROPPED) 0)
+                        (mk-ev 310 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (b-sel16 (hal/hal-linux-resync-evdev-snapshot drop0 16 (make-tid-snapshot-16 -1)))
+         ;; Opus R5 L1 (2): Press slot 17, then slot 16 -> overflow-slots = (16 17) -> 17-entry snapshot rejected!
+         (ovf17-16 (hal/hal-linux-feed-evdev h0
+                     (list (mk-ev 300 (ev/EV-ABS) (ev/ABS-MT-SLOT) 17)
+                           (mk-ev 300 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 120)
+                           (mk-ev 300 (ev/EV-SYN) (ev/SYN-REPORT) 0)
+                           (mk-ev 310 (ev/EV-ABS) (ev/ABS-MT-SLOT) 16)
+                           (mk-ev 310 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 121)
+                           (mk-ev 310 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (b-ovf17 (hal/hal-linux-resync-evdev-snapshot ovf17-16 0 (repeat-i64 -1 17 nil)))
+         ;; Opus R5 L1 (3): 65-entry snapshot rejected (while 64-entry snapshot succeeds)!
+         (b-65 (hal/hal-linux-resync-evdev-snapshot drop0 0 (repeat-i64 -1 65 nil)))
+         (b-64 (hal/hal-linux-resync-evdev-snapshot drop0 0 (repeat-i64 -1 64 nil)))
+         (ovf-list (ev/evdevstate-overflow-slots (hal/hallinuxstate-evdev ovf17-16)))
+         (bounds-ok (and (null (ev/evdevstate-overflow-slots (hal/hallinuxstate-evdev drop0)))
+                         (not (ev/evdev-resync-snapshot-valid? (hal/hallinuxstate-evdev drop0) 16
+                                (make-tid-snapshot-16 -1)))
+                         (ev/evdevstate-resync-required (hal/hallinuxstate-evdev b-sel16))
+                         (= (ev/evdevstate-current-slot (hal/hallinuxstate-evdev b-sel16)) -1)
+                         (= (len ovf-list) 2)
+                         (= (car ovf-list) 16)
+                         (not (ev/evdev-resync-snapshot-valid? (hal/hallinuxstate-evdev ovf17-16) 0
+                                (repeat-i64 -1 17 nil)))
+                         (ev/evdevstate-resync-required (hal/hallinuxstate-evdev b-ovf17))
+                         (= (len (ev/evdevstate-overflow-slots (hal/hallinuxstate-evdev b-ovf17))) 2)
+                         (not (ev/evdev-resync-snapshot-valid? (hal/hallinuxstate-evdev drop0) 0
+                                (repeat-i64 -1 65 nil)))
+                         (ev/evdevstate-resync-required (hal/hallinuxstate-evdev b-65))
+                         (not (ev/evdevstate-resync-required (hal/hallinuxstate-evdev b-64))))))
+    (+ (+ (check "R6-M1a UI Lock button with finger resting on slot 0 blocks ALLOW until physical lift" m1a-ok)
+          (check "R6-M1b finger resting on lockscreen across PIN unlock blocks ALLOW until physical lift" m1b-ok))
+       (+ (check "R6-L1 hal-linux-lock-now uses evdev-cancel-to-held without advancing evdevstate-next-seq"
+                 l1-seq-ok)
+          (check "R6-Opus-L1 snapshot bounds: selected=16 (0 ovf), ovf-covered? tail (17 then 16), 65-entry cap"
+                 bounds-ok)))))
+
+;; Round 7 [GPT R6 M1 & M2]: fence queued OP-TOUCH frames across lock transitions in the same
+;; SYN_REPORT batch, and preserve pending lifts in evdev-cancel-to-held without phantom held contacts.
+(def- test-round7-report-boundary-fixes () -> i64 !io
+  (let* (;; M1 (unlock): PIN 1,2,3 entered -> Touch 0 presses digit 4 (82,444) AND Touch 1 presses DOWN
+         ;; in the SAME SYN_REPORT -> unlock occurs -> Touch 1's queued DOWN is fenced (down-contacts == nil)
+         ;; -> both fingers lift -> down-contacts == nil AND hidden == nil -> valid ALLOW tap yields 1 grant!
+         (u0 (hal/hal-linux-feed-evdev (hal/hal-linux-init)
+               (list (mk-ev 100 (ev/EV-KEY) (ev/KEY-1) 1)
+                     (mk-ev 110 (ev/EV-KEY) (ev/KEY-2) 1)
+                     (mk-ev 120 (ev/EV-KEY) (ev/KEY-3) 1))))
+         (u1 (hal/hal-linux-feed-evdev u0
+               (list (mk-ev 200 (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                     (mk-ev 200 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 201)
+                     (mk-ev 200 (ev/EV-ABS) (ev/ABS-MT-POSITION-X) (px-to-raw 82 360))
+                     (mk-ev 200 (ev/EV-ABS) (ev/ABS-MT-POSITION-Y) (px-to-raw 444 800))
+                     (mk-ev 200 (ev/EV-ABS) (ev/ABS-MT-SLOT) 1)
+                     (mk-ev 200 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 202)
+                     (mk-ev 200 (ev/EV-ABS) (ev/ABS-MT-POSITION-X) (px-to-raw 200 360))
+                     (mk-ev 200 (ev/EV-ABS) (ev/ABS-MT-POSITION-Y) (px-to-raw 400 800))
+                     (mk-ev 200 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (u2 (hal/hal-linux-feed-evdev u1
+               (list (mk-ev 250 (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                     (mk-ev 250 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) -1)
+                     (mk-ev 250 (ev/EV-ABS) (ev/ABS-MT-SLOT) 1)
+                     (mk-ev 250 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) -1)
+                     (mk-ev 250 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (u3 (hal/hal-linux-feed-evdev u2 (tap-events 300 320 0 203 80 380)))
+         (u4 (hal/hal-linux-tick-clock
+               (hal/hal-linux-request-consent u3 (auth/CAP-MIC) 2 "R7-M1-Unlock" 400) 1000))
+         (u5 (hal/hal-linux-feed-evdev u4 (tap-events 1050 1060 0 204 250 500)))
+         (m1-unlock-ok
+           (and (auth/authoritystate-locked (sh/shellstate-auth (hal/hallinuxstate-shell u0)))
+                (not (auth/authoritystate-locked (sh/shellstate-auth (hal/hallinuxstate-shell u1))))
+                (null (auth/authoritystate-down-contacts (sh/shellstate-auth (hal/hallinuxstate-shell u1))))
+                (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev u1))
+                (null (auth/authoritystate-down-contacts (sh/shellstate-auth (hal/hallinuxstate-shell u2))))
+                (not (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev u2)))
+                (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell u5))) 1)))
+         ;; M1 (lock): Unlocked in Notes -> Touch 0 presses UI Lock (250,760) AND Touch 1 presses PIN digit 1
+         ;; (82,360) in SAME SYN_REPORT -> lock occurs -> Touch 1 fenced (pin-buf == "", pin-owned == nil)
+         ;; -> both fingers lift -> hidden == nil.
+         (lk0 (unlock-and-open-notes 100))
+         (lk1 (hal/hal-linux-feed-evdev lk0
+                (list (mk-ev 300 (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                      (mk-ev 300 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 205)
+                      (mk-ev 300 (ev/EV-ABS) (ev/ABS-MT-POSITION-X) (px-to-raw 250 360))
+                      (mk-ev 300 (ev/EV-ABS) (ev/ABS-MT-POSITION-Y) (px-to-raw 760 800))
+                      (mk-ev 300 (ev/EV-ABS) (ev/ABS-MT-SLOT) 1)
+                      (mk-ev 300 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 206)
+                      (mk-ev 300 (ev/EV-ABS) (ev/ABS-MT-POSITION-X) (px-to-raw 82 360))
+                      (mk-ev 300 (ev/EV-ABS) (ev/ABS-MT-POSITION-Y) (px-to-raw 360 800))
+                      (mk-ev 300 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (lk2 (hal/hal-linux-feed-evdev lk1
+                (list (mk-ev 350 (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                      (mk-ev 350 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) -1)
+                      (mk-ev 350 (ev/EV-ABS) (ev/ABS-MT-SLOT) 1)
+                      (mk-ev 350 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) -1)
+                      (mk-ev 350 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (m1-lock-ok
+           (and (auth/authoritystate-locked (sh/shellstate-auth (hal/hallinuxstate-shell lk1)))
+                (equal (sh/shellstate-pin-buf (hal/hallinuxstate-shell lk1)) "")
+                (null (sh/shellstate-pin-owned-contacts (hal/hallinuxstate-shell lk1)))
+                (null (auth/authoritystate-down-contacts (sh/shellstate-auth (hal/hallinuxstate-shell lk1))))
+                (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev lk1))
+                (not (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev lk2)))))
+         ;; M2: Finger 0 down -> Finger 0 lifts (ABS_MT_TRACKING_ID = -1) BEFORE final PIN key
+         ;; -> final PIN key unlocks -> SYN_REPORT arrives after -> hidden == nil -> ALLOW yields 1 grant!
+         (p0 (hal/hal-linux-feed-evdev (hal/hal-linux-init)
+               (list (mk-ev 100 (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                     (mk-ev 100 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 210)
+                     (mk-ev 100 (ev/EV-ABS) (ev/ABS-MT-POSITION-X) (px-to-raw 40 360))
+                     (mk-ev 100 (ev/EV-ABS) (ev/ABS-MT-POSITION-Y) (px-to-raw 80 800))
+                     (mk-ev 100 (ev/EV-SYN) (ev/SYN-REPORT) 0)
+                     (mk-ev 150 (ev/EV-KEY) (ev/KEY-1) 1)
+                     (mk-ev 160 (ev/EV-KEY) (ev/KEY-2) 1)
+                     (mk-ev 170 (ev/EV-KEY) (ev/KEY-3) 1)
+                     (mk-ev 180 (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                     (mk-ev 180 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) -1)
+                     (mk-ev 190 (ev/EV-KEY) (ev/KEY-4) 1)
+                     (mk-ev 200 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (p1 (hal/hal-linux-feed-evdev p0 (tap-events 300 320 0 211 80 380)))
+         (p2 (hal/hal-linux-tick-clock
+               (hal/hal-linux-request-consent p1 (auth/CAP-MIC) 2 "R7-M2-PendingLift" 400) 1000))
+         (p3 (hal/hal-linux-feed-evdev p2 (tap-events 1050 1060 0 212 250 500)))
+         ;; M2b: Held-cancelled finger lifts (tracking-id = -2 pending) BEFORE final PIN key -> unlock -> SYN_REPORT
+         ;; -> hidden == nil -> ALLOW yields 1 grant!
+         (q0 (hal/hal-linux-feed-evdev (unlock-and-open-notes 100)
+               (list (mk-ev 250 (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                     (mk-ev 250 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 213)
+                     (mk-ev 250 (ev/EV-ABS) (ev/ABS-MT-POSITION-X) (px-to-raw 40 360))
+                     (mk-ev 250 (ev/EV-ABS) (ev/ABS-MT-POSITION-Y) (px-to-raw 80 800))
+                     (mk-ev 250 (ev/EV-SYN) (ev/SYN-REPORT) 0)
+                     (mk-ev 300 (ev/EV-KEY) (ev/KEY-POWER) 1)
+                     (mk-ev 350 (ev/EV-KEY) (ev/KEY-1) 1)
+                     (mk-ev 360 (ev/EV-KEY) (ev/KEY-2) 1)
+                     (mk-ev 370 (ev/EV-KEY) (ev/KEY-3) 1)
+                     (mk-ev 380 (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                     (mk-ev 380 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) -1)
+                     (mk-ev 390 (ev/EV-KEY) (ev/KEY-4) 1)
+                     (mk-ev 400 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (q1 (hal/hal-linux-feed-evdev q0 (tap-events 500 520 0 214 80 380)))
+         (q2 (hal/hal-linux-tick-clock
+               (hal/hal-linux-request-consent q1 (auth/CAP-MIC) 2 "R7-M2-HeldPendingLift" 600) 1200))
+         (q3 (hal/hal-linux-feed-evdev q2 (tap-events 1250 1260 0 215 250 500)))
+         (m2-ok
+           (and (not (auth/authoritystate-locked (sh/shellstate-auth (hal/hallinuxstate-shell p0))))
+                (not (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev p0)))
+                (null (auth/authoritystate-down-contacts (sh/shellstate-auth (hal/hallinuxstate-shell p0))))
+                (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell p3))) 1)
+                (not (auth/authoritystate-locked (sh/shellstate-auth (hal/hallinuxstate-shell q0))))
+                (not (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev q0)))
+                (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell q3))) 1))))
+    (+ (+ (check "R7-M1a same-SYN_REPORT PIN-unlock + Touch-1 DOWN fences Touch-1 (down-contacts=nil, ALLOW=1)"
+                 m1-unlock-ok)
+          (check "R7-M1b same-SYN_REPORT UI-Lock + Touch-1 DOWN fences Touch-1 (pin-buf empty, hidden clears)"
+                 m1-lock-ok))
+       (check "R7-M2 evdev-cancel-to-held preserves pending lift before PIN unlock (hidden=nil, ALLOW=1)"
+              m2-ok))))
+
+;; Round 8 [GPT-6.2-Sol delta review 3M/1L]:
+;;   - M1: gate hal-linux-a11y-activate on evdev active and held-cancelled physical contacts
+;;   - M2: complete lock-frame scanout flip even when next-seq is near/at 0xFFFFFFFF with down contacts
+;;   - M3: keep revocation barrier pending when timed-out ALSA teardown fails
+;;   - L1: enforce 0 < query-id <= U56-MAX before encoding, dispatching, counting, or logging heartbeats
+(def- test-round8-gpt-delta-fixes () -> i64 !io
+  (let* ((h0 (unlock-and-open-notes 100))
+         (pin-400 (list (mk-ev 400 (ev/EV-KEY) (ev/KEY-1) 1) (mk-ev 410 (ev/EV-KEY) (ev/KEY-2) 1)
+                        (mk-ev 420 (ev/EV-KEY) (ev/KEY-3) 1) (mk-ev 430 (ev/EV-KEY) (ev/KEY-4) 1)))
+         ;; [M1] Lock-transition held-finger loopback probe:
+         ;; finger 0 down -> KEY_POWER locks (down-contacts cleared, evdev held-cancelled=t)
+         ;; -> PIN unlock -> open Notes -> request consent -> dwell -> a11y ALLOW REFUSED
+         ;; -> lift finger 0 -> a11y ALLOW SUCCEEDS!
+         (f0-down (hal/hal-linux-feed-evdev h0
+                    (list (mk-ev 250 (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                          (mk-ev 250 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 301)
+                          (mk-ev 250 (ev/EV-ABS) (ev/ABS-MT-POSITION-X) (px-to-raw 40 360))
+                          (mk-ev 250 (ev/EV-ABS) (ev/ABS-MT-POSITION-Y) (px-to-raw 80 800))
+                          (mk-ev 250 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (m1-lk (hal/hal-linux-feed-evdev f0-down (list (mk-ev 300 (ev/EV-KEY) (ev/KEY-POWER) 1))))
+         (m1-un (hal/hal-linux-feed-evdev (hal/hal-linux-feed-evdev m1-lk pin-400)
+                  (tap-events 500 520 1 302 80 380)))
+         (m1-pr-st (hal/hal-linux-tick-clock
+                     (hal/hal-linux-request-consent m1-un (auth/CAP-MIC) 2 "M1-Held-A11y" 600) 1200))
+         (m1-pr (auth/authoritystate-active-prompt (sh/shellstate-auth (hal/hallinuxstate-shell m1-pr-st))))
+         (m1-refused (if (null m1-pr)
+                       m1-pr-st
+                       (hal/hal-linux-a11y-activate m1-pr-st (auth/promptrequest-req-id m1-pr)
+                         (auth/BTN-ALLOW) (auth/promptrequest-present-gen m1-pr)
+                         (auth/promptrequest-content-digest m1-pr) 1250)))
+         (m1-lift (hal/hal-linux-feed-evdev m1-refused
+                    (list (mk-ev 1300 (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                          (mk-ev 1300 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) -1)
+                          (mk-ev 1300 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (m1-ok-st (if (null m1-pr)
+                     m1-lift
+                     (hal/hal-linux-a11y-activate m1-lift (auth/promptrequest-req-id m1-pr)
+                       (auth/BTN-ALLOW) (auth/promptrequest-present-gen m1-pr)
+                       (auth/promptrequest-content-digest m1-pr) 1350)))
+         ;; Also test active (unflushed, non-hidden) evdev contact blocking a11y ALLOW!
+         (m1b-st (hal/hal-linux-tick-clock
+                   (hal/hal-linux-request-consent h0 (auth/CAP-MIC) 2 "M1-Active-A11y" 300) 900))
+         (m1b-pr (auth/authoritystate-active-prompt (sh/shellstate-auth (hal/hallinuxstate-shell m1b-st))))
+         (m1b-act (hal/hal-linux-feed-evdev m1b-st
+                    (list (mk-ev 920 (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                          (mk-ev 920 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 310))))
+         (m1b-ref (if (null m1b-pr)
+                    m1b-act
+                    (hal/hal-linux-a11y-activate m1b-act (auth/promptrequest-req-id m1b-pr)
+                      (auth/BTN-ALLOW) (auth/promptrequest-present-gen m1b-pr)
+                      (auth/promptrequest-content-digest m1b-pr) 950)))
+         (m1b-up (hal/hal-linux-feed-evdev m1b-ref
+                   (list (mk-ev 970 (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                         (mk-ev 970 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) -1)
+                         (mk-ev 970 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (m1b-ok (if (null m1b-pr)
+                   m1b-up
+                   (hal/hal-linux-a11y-activate m1b-up (auth/promptrequest-req-id m1b-pr)
+                     (auth/BTN-ALLOW) (auth/promptrequest-present-gen m1b-pr)
+                     (auth/promptrequest-content-digest m1b-pr) 980)))
+         (m1-pass (and (not (null m1-pr))
+                       (null (auth/authoritystate-down-contacts (sh/shellstate-auth (hal/hallinuxstate-shell m1-pr-st))))
+                       (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev m1-pr-st))
+                       (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell m1-refused))) 0)
+                       (= (hal/hallinuxstate-next-seq m1-refused) (hal/hallinuxstate-next-seq m1-pr-st))
+                       (null (auth/authoritystate-pending-decision (sh/shellstate-auth (hal/hallinuxstate-shell m1-refused))))
+                       (not (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev m1-lift)))
+                       (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell m1-ok-st))) 1)
+                       (auth/auth-has-grant? (sh/shellstate-auth (hal/hallinuxstate-shell m1-ok-st))
+                                             "app.notes" (auth/CAP-MIC))
+                       (not (null m1b-pr))
+                       (not (ev/evdev-hidden-contacts? (hal/hallinuxstate-evdev m1b-act)))
+                       (= (ev/evdev-active-slot-count (hal/hallinuxstate-evdev m1b-act)) 1)
+                       (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell m1b-ref))) 0)
+                       (= (hal/hallinuxstate-next-seq m1b-ref) (hal/hallinuxstate-next-seq m1b-act))
+                       (= (auth/auth-active-grant-count (sh/shellstate-auth (hal/hallinuxstate-shell m1b-ok))) 1)))
+         ;; [M2] next-seq = 0xFFFFFFFD (4294967293) with a down contact -> lock completes lock-frame flip (delta == 1)!
+         (m2-flips0 (drm/drmstate-flip-count (hal/hallinuxstate-drm f0-down)))
+         (m2-fd (hal-with-seq-alsa f0-down 4294967293 (hal/hallinuxstate-alsa f0-down)))
+         (m2-lk (hal/hal-linux-lock-now m2-fd 0))
+         (m2-flips1 (drm/drmstate-flip-count (hal/hallinuxstate-drm m2-lk)))
+         ;; Also test next-seq = 0xFFFFFFFD with down contact + active ALSA grant (revocation + lock flip!)
+         (m2-al (grant-cap-via-tap h0 (auth/CAP-MIC) 300))
+         (m2-al-l (sh/shellstate-auth (hal/hallinuxstate-shell m2-al)))
+         (m2-al-att (hal/hal-linux-alsa-attach-grant m2-al
+                      (auth/capgrant-grant-id (car (auth/authoritystate-grants m2-al-l)))
+                      (auth/authoritystate-session-epoch m2-al-l)
+                      (auth/authoritystate-focus-epoch m2-al-l)))
+         (m2-al-down (hal/hal-linux-feed-evdev m2-al-att
+                       (list (mk-ev 1100 (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                             (mk-ev 1100 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 320)
+                             (mk-ev 1100 (ev/EV-ABS) (ev/ABS-MT-POSITION-X) (px-to-raw 40 360))
+                             (mk-ev 1100 (ev/EV-ABS) (ev/ABS-MT-POSITION-Y) (px-to-raw 80 800))
+                             (mk-ev 1100 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+         (m2-al-flips0 (drm/drmstate-flip-count (hal/hallinuxstate-drm m2-al-down)))
+         (m2-al-fd (hal-with-seq-alsa m2-al-down 4294967293 (hal/hallinuxstate-alsa m2-al-down)))
+         (m2-al-lk (hal/hal-linux-lock-now m2-al-fd 0))
+         (m2-al-flips1 (drm/drmstate-flip-count (hal/hallinuxstate-drm m2-al-lk)))
+         (m2-pass (and (= (len (auth/authoritystate-down-contacts (sh/shellstate-auth (hal/hallinuxstate-shell f0-down)))) 1)
+                       (auth/authoritystate-locked (sh/shellstate-auth (hal/hallinuxstate-shell m2-lk)))
+                       (= (- m2-flips1 m2-flips0) 1)
+                       (not (auth/auth-scanout-needs-lock-latch? (sh/shellstate-auth (hal/hallinuxstate-shell m2-lk))))
+                       (auth/authoritystate-locked (sh/shellstate-auth (hal/hallinuxstate-shell m2-al-lk)))
+                       (= (- m2-al-flips1 m2-al-flips0) 1)
+                       (not (auth/auth-scanout-needs-lock-latch? (sh/shellstate-auth (hal/hallinuxstate-shell m2-al-lk))))
+                       (= (alsa/alsapcmstate-state (hal/hallinuxstate-alsa m2-al-lk))
+                          (alsa/PCM-STATE-DISCONNECTED))))
+         ;; [M3] Timeout path with stale-barrier ALSA disconnect keeps revocation-pending = t & quarantine active!
+         (m3-al-stale (alsa/alsastepresult-state
+                        (alsa/alsa-handle-revocation-barrier (hal/hallinuxstate-alsa h0) 5 10 1)))
+         (m3-pre (hal/hal-linux-set-service-timeout-mask
+                   (hal-with-seq-alsa h0 (hal/hallinuxstate-next-seq h0) m3-al-stale) 4))
+         (m3-fail (hal/hal-linux-lock-now m3-pre 4))
+         (m3-fail-a (sh/shellstate-auth (hal/hallinuxstate-shell m3-fail)))
+         (m3-ok-pre (hal/hal-linux-set-service-timeout-mask h0 4))
+         (m3-ok (hal/hal-linux-lock-now m3-ok-pre 4))
+         (m3-ok-a (sh/shellstate-auth (hal/hallinuxstate-shell m3-ok)))
+         (m3-pass (and (auth/authoritystate-revocation-pending m3-fail-a)
+                       (not (null (auth/authoritystate-pending-services m3-fail-a)))
+                       (= (car (auth/authoritystate-pending-services m3-fail-a)) (auth/SVC-AUDIO))
+                       (not (null (auth/authoritystate-quarantined-services m3-fail-a)))
+                       (= (car (auth/authoritystate-quarantined-services m3-fail-a)) (auth/SVC-AUDIO))
+                       (= (hal/hallinuxstate-quarantines-sent m3-fail) 1)
+                       (= (hal/hallinuxstate-revoke-acks-sent m3-fail) 0)
+                       (not (auth/authoritystate-revocation-pending m3-ok-a))
+                       (not (null (auth/authoritystate-quarantined-services m3-ok-a)))
+                       (= (car (auth/authoritystate-quarantined-services m3-ok-a)) (auth/SVC-AUDIO))))
+         ;; [L1] Heartbeat query-id bounds: 0 rejected, -1 rejected, 2^56 - 1 accepted, 2^56 rejected!
+         (l1-base (hal/hal-linux-tick-clock (hal/hal-linux-init) 100))
+         (l1-wlen0 (len (hal/hallinuxstate-wire-log l1-base)))
+         (l1-seq0 (hal/hallinuxstate-next-seq l1-base))
+         (l1-q0 (hal/hal-linux-drain-cmds l1-base
+                  (list (sh/make-ShellCmd (sh/CMD-QUERY-IDLE-HEARTBEAT) 0 100 1 0 (list (amhal/SRC-DISPLAY))))))
+         (l1-qneg (hal/hal-linux-drain-cmds l1-base
+                    (list (sh/make-ShellCmd (sh/CMD-QUERY-IDLE-HEARTBEAT) -1 100 1 0 (list (amhal/SRC-DISPLAY))))))
+         (l1-qmax (hal/hal-linux-drain-cmds l1-base
+                    (list (sh/make-ShellCmd (sh/CMD-QUERY-IDLE-HEARTBEAT)
+                            (amhal/U56-MAX) 100 1 0 (list (amhal/SRC-DISPLAY))))))
+         (l1-qmax-fr (if (null (hal/hallinuxstate-wire-log l1-qmax))
+                       (amhal/make-DecodeResult nil 1 "" nil)
+                       (amhal/amhal-decode-frame (car (hal/hallinuxstate-wire-log l1-qmax)) 1 1)))
+         (l1-qmax-hb (if (amhal/decoderesult-ok l1-qmax-fr)
+                       (amhal/amhal-decode-heartbeat
+                         (amhal/amhalframe-payload (amhal/decoderesult-val l1-qmax-fr)))
+                       l1-qmax-fr))
+         (l1-qovf (hal/hal-linux-drain-cmds l1-base
+                    (list (sh/make-ShellCmd (sh/CMD-QUERY-IDLE-HEARTBEAT)
+                            (+ (amhal/U56-MAX) 1) 100 1 0 (list (amhal/SRC-DISPLAY))))))
+         (l1-pass (and (= (hal/hallinuxstate-heartbeat-replies-sent l1-q0) 0)
+                       (= (len (hal/hallinuxstate-wire-log l1-q0)) l1-wlen0)
+                       (= (hal/hallinuxstate-next-seq l1-q0) l1-seq0)
+                       (= (hal/hallinuxstate-heartbeat-replies-sent l1-qneg) 0)
+                       (= (len (hal/hallinuxstate-wire-log l1-qneg)) l1-wlen0)
+                       (= (hal/hallinuxstate-heartbeat-replies-sent l1-qmax) 1)
+                       (= (len (hal/hallinuxstate-wire-log l1-qmax)) (+ l1-wlen0 1))
+                       (= (hal/hallinuxstate-next-seq l1-qmax) (+ l1-seq0 1))
+                       (amhal/decoderesult-ok l1-qmax-hb)
+                       (= (amhal/amhalheartbeat-query-id (amhal/decoderesult-val l1-qmax-hb)) (amhal/U56-MAX))
+                       (= (hal/hallinuxstate-heartbeat-replies-sent l1-qovf) 0)
+                       (= (len (hal/hallinuxstate-wire-log l1-qovf)) l1-wlen0)
+                       (= (hal/hallinuxstate-next-seq l1-qovf) l1-seq0))))
+    (+ (+ (check "R8-M1 hal-linux-a11y-activate refuses held/active evdev contacts and succeeds after lift"
+                 m1-pass)
+          (check "R8-M2 lock-frame scanout completes flip (delta=1) at next-seq=0xFFFFFFFD with down contact"
+                 m2-pass))
+       (+ (check "R8-M3 timeout path keeps revocation barrier pending when ALSA teardown fails"
+                 m3-pass)
+          (check "R8-L1 heartbeat query-id bounds (0 & 2^56 rejected, 2^56-1 accepted and decoded)"
+                 l1-pass)))))
+
+;; Run all Backend B Linux HAL verification suites; exit 0 iff every check passes.
+(def xa-cli-main () -> i64 !io
+  (let* ((b1 (+ (+ (+ (test-uapi-golden-abi) (test-drm-pixels))
+                   (+ (test-drm-modes-and-pageflip) (test-drm-hardening-regressions)))
+                (+ (+ (+ (test-drm-incremental-frame) (test-evdev-codec-calib-and-keys))
+                      (+ (test-evdev-protocol-b-and-dropped) (test-evdev-report-order)))
+                   (+ (+ (test-evdev-hardening-regressions) (test-alsa-pcm-and-revocation))
+                      (+ (+ (test-alsa-hardening-regressions) (test-hal-linux-end-to-end))
+                         (+ (test-hal-audio-and-clock-regressions)
+                            (+ (test-hal-modeset-a11y-and-bounds-regressions)
+                               (test-loopback-completeness-and-privacy))))))))
+         (b2 (+ (+ (+ (test-round3-floor-scanout-alsa-tid) (test-round3-unified-clock))
+                   (+ (test-round3-held-contact-consent-block)
+                      (+ (test-round3-power-priority-and-seq-reserve)
+                         (test-round3-mutant-killers))))
+                (+ (+ (test-round4-m1-down-contacts)
+                      (test-round4-m2-overflow-and-l2-batch))
+                   (+ (+ (test-round4-l4-mutant-killers)
+                         (test-round5-opus-r4-fixes))
+                      (+ (+ (test-round6-lock-transitions-and-bounds)
+                            (test-round7-report-boundary-fixes))
+                         (test-round8-gpt-delta-fixes))))))
+         (bad (+ b1 b2)))
+    (if (= bad 0) (progn (print "[PASS] test_hal_linux") 0) 1)))

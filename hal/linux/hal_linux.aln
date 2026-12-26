@@ -1,0 +1,1021 @@
+;;; hal/linux/hal_linux.aln -- Unified Backend B Linux HAL facade.
+;;; Wires DRM/KMS scanout (hal.linux.drm_kms), evdev multi-touch/key input
+;;; (hal.linux.evdev_input), and ALSA PCM audio (hal.linux.alsa_pcm) into canonical
+;;; AMHAL-1 wire frames (core.amhal) driving core.shell in a trusted, serialized loopback.
+;;; A native device owner must prove fd drainage, flip completion, and PCM drop before
+;;; advancing watermarks or acknowledging service revocation.
+
+(module hal.linux.hal_linux
+  (export
+    HalLinuxState make-hallinuxstate hallinuxstate-p
+    hallinuxstate-shell hallinuxstate-drm hallinuxstate-evdev hallinuxstate-alsa
+    hallinuxstate-session-gen hallinuxstate-obj-gen hallinuxstate-next-seq
+    hallinuxstate-clock-ms hallinuxstate-mode-epoch
+    hallinuxstate-queue-depths hallinuxstate-hw-watermark
+    hallinuxstate-service-timeout-mask
+    hallinuxstate-wire-log hallinuxstate-last-rgba-hash
+    hallinuxstate-cmd-drain-count hallinuxstate-heartbeat-replies-sent
+    hallinuxstate-heartbeat-stalled-skips hallinuxstate-revoke-acks-sent
+    hallinuxstate-quarantines-sent hallinuxstate-time-base-ms
+    hal-linux-init hal-linux-init-custom
+    hal-linux-set-source-pending hal-linux-set-service-timeout-mask
+    hal-linux-source-pending
+    hal-linux-present-now hal-linux-drain-cmds hal-linux-poll-heartbeats
+    hal-linux-feed-evdev hal-linux-feed-evdev-raw
+    hal-linux-restore-evdev-slot hal-linux-resync-evdev-slot hal-linux-resync-evdev-snapshot
+    hal-linux-set-time-base hal-linux-set-evdev-time-base
+    hal-linux-tick-clock hal-linux-a11y-activate hal-linux-request-consent
+    hal-linux-lock-now hal-linux-mode-change
+    hal-linux-alsa-attach-grant hal-linux-alsa-write hal-linux-alsa-tick
+    LinuxPcmPeriod linuxpcmperiod-state linuxpcmperiod-result)
+
+  (import core.amhal :as amhal)
+  (import core.authority :as auth)
+  (import core.raster :as r)
+  (import core.shell :as sh)
+  (import hal.linux.drm_kms :as drm)
+  (import hal.linux.evdev_input :as ev)
+  (import hal.linux.alsa_pcm :as alsa)
+
+  ;; Complete Backend B Linux HAL state binding pure mobile shell to DRM/KMS, evdev, and ALSA.
+  (struct HalLinuxState
+    (shell sh/ShellState)
+    (drm drm/DrmState)
+    (evdev ev/EvdevState)
+    (alsa alsa/AlsaPcmState)
+    (session-gen i64)
+    (obj-gen i64)
+    (next-seq i64)
+    (clock-ms i64)
+    (mode-epoch i64)
+    (queue-depths (vec i64))
+    (hw-watermark amhal/WatermarkState)
+    (service-timeout-mask i64)
+    (wire-log (list str))
+    (last-rgba-hash i64)
+    (cmd-drain-count i64)
+    (heartbeat-replies-sent i64)
+    (heartbeat-stalled-skips i64)
+    (revoke-acks-sent i64)
+    (quarantines-sent i64)
+    (time-base-ms i64))
+
+  ;; Pair a paced PCM period with the next HAL state, so the sink can play the returned bytes.
+  (struct LinuxPcmPeriod
+    (state HalLinuxState)
+    (result alsa/AlsaStepResult))
+
+  ;; Return the maximum of two i64 values.
+  (def- maxi ((a i64) (b i64)) -> i64
+    (if (fx> a b) a b))
+
+  ;; Bitwise inclusive OR of two fixnums (in Alien, fxor is bitwise OR; fxxor is bitwise XOR).
+  (def- bit-or ((a i64) (b i64)) -> i64
+    (fxor a b))
+
+  ;; True when millisecond timestamp t lies within the canonical unsigned 32-bit AMHAL-1 wire range.
+  (def- u32-time-valid? ((t i64)) -> bool
+    (and (fx>= t 0) (fx<= t 4294967295)))
+
+  ;; Rebase a raw monotonic millisecond timestamp against the shared session time-base-ms.
+  (def- rebase-ms ((st HalLinuxState) (raw-ms i64)) -> i64
+    (fx- raw-ms (hallinuxstate-time-base-ms st)))
+
+  ;; True when trusted event sequence number s lies within 1..0xFFFFFFFF (including reserved lock seq).
+  (def- u32-seq-valid? ((s i64)) -> bool
+    (and (fx>= s 1) (fx<= s 4294967295)))
+
+  ;; True when s lies within 1..0xFFFFFFFE, reserving 0xFFFFFFFF exclusively for KEY_POWER / lock-now.
+  (def- u32-normal-seq-valid? ((s i64)) -> bool
+    (and (fx>= s 1) (fx<= s 4294967294)))
+
+  ;; True when heartbeat query-id lies strictly within 1..U56-MAX (72057594037927935).
+  (def- valid-query-id? ((qid i64)) -> bool
+    (and (fx> qid 0) (fx<= qid (amhal/U56-MAX))))
+
+  ;; Keep the first k entries of a bounded string list in order.
+  (def- take-str ((xs (list str)) (k i64) (acc (list str))) -> (list str)
+    (if (or (null xs) (fx<= k 0))
+      (reverse acc)
+      (take-str (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+  ;; Append a canonical AMHAL-1 wire frame onto the bounded diagnostic wire log (max 64 frames).
+  (def- log-wire ((xs (list str)) (wf str)) -> (list str)
+    (cond
+      ((fx= (len wf) 0) xs)
+      ((fx>= (len xs) 64) (cons wf (take-str xs 63 nil)))
+      (t (cons wf xs))))
+
+  ;; Rebuild HalLinuxState with updated core fields and explicit obj-gen while preserving counters/config.
+  (def- st-core-gen ((st HalLinuxState) (shell sh/ShellState) (drm-st drm/DrmState)
+                     (ev-st ev/EvdevState) (al-st alsa/AlsaPcmState) (ogen i64)
+                     (nseq i64) (cms i64) (mep i64) (wm amhal/WatermarkState)
+                     (wlog (list str)) (rhash i64)) -> HalLinuxState
+    (make-HalLinuxState
+      shell drm-st ev-st al-st
+      (hallinuxstate-session-gen st) ogen
+      nseq cms mep (hallinuxstate-queue-depths st) wm
+      (hallinuxstate-service-timeout-mask st) wlog rhash
+      (hallinuxstate-cmd-drain-count st) (hallinuxstate-heartbeat-replies-sent st)
+      (hallinuxstate-heartbeat-stalled-skips st) (hallinuxstate-revoke-acks-sent st)
+      (hallinuxstate-quarantines-sent st) (hallinuxstate-time-base-ms st)))
+
+  ;; Rebuild HalLinuxState with updated core fields while preserving obj-gen, counters, and config.
+  (def- st-core ((st HalLinuxState) (shell sh/ShellState) (drm-st drm/DrmState)
+                 (ev-st ev/EvdevState) (al-st alsa/AlsaPcmState)
+                 (nseq i64) (cms i64) (mep i64) (wm amhal/WatermarkState)
+                 (wlog (list str)) (rhash i64)) -> HalLinuxState
+    (st-core-gen st shell drm-st ev-st al-st (hallinuxstate-obj-gen st)
+                 nseq cms mep wm wlog rhash))
+
+  ;; Retain the calibrated axes while adopting the active logical viewport dimensions.
+  (def- resize-calibration ((c ev/TouchCalibration) (w i64) (h i64)) -> ev/TouchCalibration
+    (ev/make-TouchCalibration (ev/touchcalibration-raw-min-x c) (ev/touchcalibration-raw-max-x c)
+      (ev/touchcalibration-raw-min-y c) (ev/touchcalibration-raw-max-y c) w h
+      (ev/touchcalibration-swap-xy c) (ev/touchcalibration-invert-x c) (ev/touchcalibration-invert-y c)))
+
+  ;; Initialize the loopback with the same viewport dimensions across display, shell and input.
+  (def hal-linux-init-custom ((vp-w i64) (vp-h i64) (pixel-format i64)
+                              (calib ev/TouchCalibration) (session-gen i64)
+                              (obj-gen i64)) -> HalLinuxState
+    (let* ((drm0 (drm/drm-init-mock vp-w vp-h 60000 pixel-format session-gen obj-gen))
+           (mode (drm/drmstate-mode drm0))
+           (w (drm/drmmode-width mode))
+           (h (drm/drmmode-height mode))
+           (sh0 (sh/shell-init-with-pin-viewport "1234" "mobileos-m1a-preview-salt-v1" w h))
+           (ev0 (ev/evdev-init (resize-calibration calib w h) 1 1 session-gen obj-gen))
+           (al0 (alsa/alsa-init-default session-gen obj-gen))
+           (st0 (make-HalLinuxState
+                  sh0 drm0 ev0 al0 session-gen obj-gen 1 0 1
+                  (vec 0 0 0 0 0) (amhal/wm-init) 0 nil 0 0 0 0 0 0 0)))
+      (hal-linux-drain-cmds st0 (sh/shell-initial-cmds sh0))))
+
+  ;; Initialize Backend B HAL with default 360x800 XRGB8888 display, 0..4095 evdev touch, and 48kHz ALSA.
+  (def hal-linux-init () -> HalLinuxState
+    (hal-linux-init-custom 360 800 (drm/DRM-FORMAT-XRGB8888)
+                           (ev/evdev-default-calibration 360 800) 1 1))
+
+  ;; Report owner-queue depth in the serialized loopback. Negative/unknown is not idle.
+  (def hal-linux-set-source-pending ((st HalLinuxState) (src i64) (depth i64)) -> HalLinuxState
+    (if (or (fx< src 0) (fx>= src (amhal/SRC-COUNT)))
+      st
+      (let ((d (cond ((fx< depth 0) 1) ((fx> depth 65535) 65535) (t depth))))
+        (make-HalLinuxState
+          (hallinuxstate-shell st) (hallinuxstate-drm st) (hallinuxstate-evdev st)
+          (hallinuxstate-alsa st) (hallinuxstate-session-gen st) (hallinuxstate-obj-gen st)
+          (hallinuxstate-next-seq st) (hallinuxstate-clock-ms st) (hallinuxstate-mode-epoch st)
+          (vec-set (hallinuxstate-queue-depths st) src d) (hallinuxstate-hw-watermark st)
+          (hallinuxstate-service-timeout-mask st) (hallinuxstate-wire-log st)
+          (hallinuxstate-last-rgba-hash st) (hallinuxstate-cmd-drain-count st)
+          (hallinuxstate-heartbeat-replies-sent st) (hallinuxstate-heartbeat-stalled-skips st)
+          (hallinuxstate-revoke-acks-sent st) (hallinuxstate-quarantines-sent st)
+          (hallinuxstate-time-base-ms st)))))
+
+  ;; Return the current pending queue depth for trusted source src (or -1 if out of bounds).
+  (def hal-linux-source-pending ((st HalLinuxState) (src i64)) -> i64
+    (if (or (fx< src 0) (fx>= src (amhal/SRC-COUNT)))
+      -1
+      (fx+ (at (hallinuxstate-queue-depths st) src)
+           (if (or (and (fx= src (amhal/SRC-DISPLAY)) (drm/drmstate-flip-pending (hallinuxstate-drm st)))
+                   (and (fx= src (amhal/SRC-INPUT)) (ev/evdev-packet-pending? (hallinuxstate-evdev st))))
+             1 0))))
+
+  ;; Configure bitmask of services simulated as timing out on revocation (bit 0=store, 1=net, 2=audio).
+  (def hal-linux-set-service-timeout-mask ((st HalLinuxState) (mask i64)) -> HalLinuxState
+    (make-HalLinuxState
+      (hallinuxstate-shell st) (hallinuxstate-drm st) (hallinuxstate-evdev st)
+      (hallinuxstate-alsa st) (hallinuxstate-session-gen st) (hallinuxstate-obj-gen st)
+      (hallinuxstate-next-seq st) (hallinuxstate-clock-ms st) (hallinuxstate-mode-epoch st)
+      (hallinuxstate-queue-depths st) (hallinuxstate-hw-watermark st)
+      (fxand mask 7) (hallinuxstate-wire-log st)
+      (hallinuxstate-last-rgba-hash st) (hallinuxstate-cmd-drain-count st)
+      (hallinuxstate-heartbeat-replies-sent st) (hallinuxstate-heartbeat-stalled-skips st)
+      (hallinuxstate-revoke-acks-sent st) (hallinuxstate-quarantines-sent st)
+      (hallinuxstate-time-base-ms st)))
+
+  ;; Extract the active open consent prompt's 64-byte SHA-256 content-digest, or zero digest if none open.
+  (def- active-prompt-digest ((sh-st sh/ShellState)) -> str
+    (let ((pr (auth/authoritystate-active-prompt (sh/shellstate-auth sh-st))))
+      (cond
+        ((null pr) (drm/drm-zero-digest))
+        ((or (auth/promptrequest-consumed pr) (auth/promptrequest-invalidated pr))
+         (drm/drm-zero-digest))
+        (t (auth/promptrequest-content-digest pr)))))
+
+  ;; Extract the active open consent prompt's present-gen, or 0 when no prompt is open.
+  (def- active-prompt-gen ((sh-st sh/ShellState)) -> i64
+    (let ((pr (auth/authoritystate-active-prompt (sh/shellstate-auth sh-st))))
+      (cond
+        ((null pr) 0)
+        ((or (auth/promptrequest-consumed pr) (auth/promptrequest-invalidated pr)) 0)
+        (t (auth/promptrequest-present-gen pr)))))
+
+  ;; Render the pure mobile shell, flip DRM/KMS dumb buffers, complete VBLANK, and deliver OP-PRESENTED.
+  ;; Rejects negative or mismatched requested prompt generations and out-of-range u32 timestamps/sequences.
+  (def hal-linux-present-now ((st HalLinuxState) (req-pgen i64)) -> HalLinuxState
+    (let* ((sh0 (hallinuxstate-shell st))
+           (drm0 (hallinuxstate-drm st))
+           (pgen (active-prompt-gen sh0))
+           (vtime (maxi (hallinuxstate-clock-ms st) (drm/drmstate-last-vblank-ms drm0)))
+           (seq0 (maxi (hallinuxstate-next-seq st) (fx+ (drm/drmstate-last-event-seq drm0) 1))))
+      (if (or (fx< req-pgen 0)
+              (and (fx> req-pgen 0) (not (fx= req-pgen pgen)))
+              (not (u32-time-valid? vtime))
+              (not (u32-normal-seq-valid? seq0)))
+        st
+        (let* ((m (drm/drmstate-mode drm0))
+               (vw (drm/drmmode-width m))
+               (vh (drm/drmmode-height m))
+               (surf (sh/shell-render sh0 vw vh))
+               (px (r/surface-pixels surf))
+               (rhash (amhal/rgba-fnv1a-56 px))
+               (pdig (active-prompt-digest sh0))
+               (dr (drm/drm-mock-present-and-flip drm0 px nil (hallinuxstate-mode-epoch st)
+                                                  seq0 pgen pdig vtime seq0)))
+          (if (not (drm/drmstepresult-ok dr))
+            st
+            (let* ((wf (drm/drmstepresult-wire-frame dr))
+                   (sr (sh/shell-step-presented sh0 pgen pdig vtime seq0 vtime))
+                   (sh1 (sh/stepresult-state sr))
+                   (wm1 (amhal/wm-observe (hallinuxstate-hw-watermark st) (amhal/SRC-DISPLAY) vtime seq0))
+                   (wlog1 (log-wire (hallinuxstate-wire-log st) wf)))
+              (st-core st sh1 (drm/drmstepresult-state dr) (hallinuxstate-evdev st)
+                       (hallinuxstate-alsa st) (fx+ seq0 1) vtime (hallinuxstate-mode-epoch st)
+                       wm1 wlog1 rhash)))))))
+
+  ;; Render and flip DRM/KMS for a ScanoutAuthority lock-frame (1) or neutral-frame (2) latch,
+  ;; then attest the completed VBLANK through shell-step-presented-frame.
+  ;; Lock-frame latches may consume the reserved final u32 sequence (0xFFFFFFFF) so lock scanout
+  ;; always completes even when next-seq is near or at 0xFFFFFFFF.
+  (def- present-frame-latch ((st HalLinuxState) (frame-kind i64) (arg0 i64) (arg1 i64)) -> HalLinuxState
+    (let* ((sh0 (hallinuxstate-shell st))
+           (drm0 (hallinuxstate-drm st))
+           (is-lock? (fx= frame-kind (auth/FRAME-LOCK)))
+           (vtime (maxi (hallinuxstate-clock-ms st) (drm/drmstate-last-vblank-ms drm0)))
+           (raw-seq (maxi (hallinuxstate-next-seq st) (fx+ (drm/drmstate-last-event-seq drm0) 1)))
+           (seq0 (if (and is-lock? (fx> raw-seq 4294967295)) 4294967295 raw-seq))
+           (next-seq (if (fx> raw-seq 4294967295) raw-seq (fx+ seq0 1)))
+           (seq-ok? (if is-lock?
+                      (and (u32-seq-valid? seq0)
+                           (fx> seq0 (drm/drmstate-last-event-seq drm0)))
+                      (u32-normal-seq-valid? seq0))))
+      (if (or (not (u32-time-valid? vtime)) (not seq-ok?))
+        st
+        (let* ((m (drm/drmstate-mode drm0))
+               (vw (drm/drmmode-width m))
+               (vh (drm/drmmode-height m))
+               (surf (sh/shell-render sh0 vw vh))
+               (px (r/surface-pixels surf))
+               (rhash (amhal/rgba-fnv1a-56 px))
+               (dr (drm/drm-mock-present-and-flip drm0 px nil (hallinuxstate-mode-epoch st)
+                                                  seq0 0 (drm/drm-zero-digest) vtime seq0)))
+          (if (not (drm/drmstepresult-ok dr))
+            st
+            (let* ((wf (drm/drmstepresult-wire-frame dr))
+                   (sr (sh/shell-step-presented-frame sh0 frame-kind arg0 arg1 vtime seq0 vtime))
+                   (sh1 (sh/stepresult-state sr))
+                   (wm1 (amhal/wm-observe (hallinuxstate-hw-watermark st) (amhal/SRC-DISPLAY) vtime seq0))
+                   (wlog1 (log-wire (hallinuxstate-wire-log st) wf)))
+              (st-core st sh1 (drm/drmstepresult-state dr) (hallinuxstate-evdev st)
+                       (hallinuxstate-alsa st) next-seq vtime (hallinuxstate-mode-epoch st)
+                       wm1 wlog1 rhash)))))))
+
+  ;; An empty loopback queue can confirm the current delivered frontier, never a future pair.
+  ;; A live owner must replace this with an ordered drain barrier.
+  ;; Rejects out-of-range query-id (<= 0 or > U56-MAX) before encoding, dispatching, or logging.
+  (def- reply-idle-sources ((st HalLinuxState) (srcs (list i64)) (query-id i64)
+                            (target-t i64) (target-seq i64)) -> HalLinuxState
+    (if (or (null srcs) (not (valid-query-id? query-id)))
+      st
+      (let* ((src (car srcs))
+             (qdepth (hal-linux-source-pending st src)))
+        (cond
+          ((or (fx< src 0) (fx>= src (amhal/SRC-COUNT)))
+           (reply-idle-sources st (cdr srcs) query-id target-t target-seq))
+          ((or (not (fx= qdepth 0)) (fx> target-t (hallinuxstate-clock-ms st))
+               (fx>= target-seq (hallinuxstate-next-seq st))
+               (not (u32-time-valid? target-t)) (fx< target-seq 0)
+               (not (u32-time-valid? (hallinuxstate-clock-ms st)))
+               (not (u32-normal-seq-valid? (hallinuxstate-next-seq st))))
+           (let ((st1 (make-HalLinuxState
+                        (hallinuxstate-shell st) (hallinuxstate-drm st) (hallinuxstate-evdev st)
+                        (hallinuxstate-alsa st) (hallinuxstate-session-gen st) (hallinuxstate-obj-gen st)
+                        (hallinuxstate-next-seq st) (hallinuxstate-clock-ms st) (hallinuxstate-mode-epoch st)
+                        (hallinuxstate-queue-depths st) (hallinuxstate-hw-watermark st)
+                        (hallinuxstate-service-timeout-mask st) (hallinuxstate-wire-log st)
+                        (hallinuxstate-last-rgba-hash st) (hallinuxstate-cmd-drain-count st)
+                        (hallinuxstate-heartbeat-replies-sent st)
+                        (fx+ (hallinuxstate-heartbeat-stalled-skips st) 1)
+                        (hallinuxstate-revoke-acks-sent st) (hallinuxstate-quarantines-sent st)
+                        (hallinuxstate-time-base-ms st))))
+             (reply-idle-sources st1 (cdr srcs) query-id target-t target-seq)))
+          (t
+           (let* ((was-open? (sh/shell-prompt-open? (hallinuxstate-shell st)))
+                  (had-pd? (not (null (auth/authoritystate-pending-decision
+                                        (sh/shellstate-auth (hallinuxstate-shell st))))))
+                  (hb-t (hallinuxstate-clock-ms st))
+                  (hb-s (fx- (hallinuxstate-next-seq st) 1))
+                  (hb (amhal/make-AmhalHeartbeat src query-id hb-t hb-s))
+                  (wf (amhal/amhal-encode-frame
+                        (amhal/PORT-AUTHORITY) (amhal/OP-SOURCE-HEARTBEAT)
+                        (hallinuxstate-next-seq st)
+                        (hallinuxstate-session-gen st) (hallinuxstate-obj-gen st)
+                        (amhal/amhal-encode-heartbeat hb)))
+                  (sr (sh/shell-step-heartbeat (hallinuxstate-shell st) src query-id hb-t hb-s hb-t))
+                  (sh1 (sh/stepresult-state sr))
+                  (closed? (or (and was-open? (not (sh/shell-prompt-open? sh1)))
+                               (and had-pd? (null (auth/authoritystate-pending-decision
+                                                    (sh/shellstate-auth sh1))))))
+                  (wm1 (amhal/wm-heartbeat (hallinuxstate-hw-watermark st) src hb-t hb-s))
+                  (st1 (make-HalLinuxState
+                         sh1 (hallinuxstate-drm st) (hallinuxstate-evdev st) (hallinuxstate-alsa st)
+                         (hallinuxstate-session-gen st) (hallinuxstate-obj-gen st)
+                         (maxi (fx+ (hallinuxstate-next-seq st) 1) (fx+ hb-s 1))
+                         (maxi (hallinuxstate-clock-ms st) hb-t)
+                         (hallinuxstate-mode-epoch st)
+                         (hallinuxstate-queue-depths st) wm1
+                         (hallinuxstate-service-timeout-mask st)
+                         (log-wire (hallinuxstate-wire-log st) wf)
+                         (hallinuxstate-last-rgba-hash st)
+                         (hallinuxstate-cmd-drain-count st)
+                         (fx+ (hallinuxstate-heartbeat-replies-sent st) 1)
+                         (hallinuxstate-heartbeat-stalled-skips st)
+                         (hallinuxstate-revoke-acks-sent st)
+                         (hallinuxstate-quarantines-sent st)
+                         (hallinuxstate-time-base-ms st)))
+                  (st2 (if closed? (hal-linux-present-now st1 0) st1)))
+             (reply-idle-sources st2 (cdr srcs) query-id target-t target-seq)))))))
+
+  ;; True when service id sid (1=store, 2=net, 3=audio) is flagged as timed out in mask.
+  (def- svc-timed-out? ((mask i64) (sid i64)) -> bool
+    (and (fx>= sid 1) (fx<= sid 3)
+         (not (fx= (fxand mask (fxshl 1 (fx- sid 1))) 0))))
+
+  ;; Check service membership against an authority service list (pending or quarantined).
+  (def- pending-service? ((sid i64) (xs (list i64))) -> bool
+    (and (not (null xs)) (or (fx= sid (car xs)) (pending-service? sid (cdr xs)))))
+
+  ;; Stop the mock PCM service before its ack; store/net and timeout handling are loopback simulations.
+  ;; Increments revoke-acks-sent only when alsa-handle-revocation-barrier returns ok=t, and still runs
+  ;; on the reserved final u32 sequence (0xFFFFFFFF) after a final lock-now.
+  (def- revoke-services-loop ((st HalLinuxState) (svcs (list i64)) (bgen i64)) -> HalLinuxState
+    (if (null svcs)
+      st
+      (let* ((sid (car svcs))
+             (tmask (hallinuxstate-service-timeout-mask st))
+             (seq0 (hallinuxstate-next-seq st))
+             (eff-seq (if (fx> seq0 4294967295) 4294967295 seq0))
+             (next-seq (if (fx> seq0 4294967295) seq0 (fx+ seq0 1)))
+             (tms (hallinuxstate-clock-ms st)))
+        (cond
+          ((or (fx< seq0 1) (not (u32-time-valid? tms))
+               (not (fx= bgen (auth/authoritystate-barrier-gen (sh/shellstate-auth (hallinuxstate-shell st)))))
+               (not (pending-service? sid (auth/authoritystate-pending-services
+                                            (sh/shellstate-auth (hallinuxstate-shell st))))))
+           (revoke-services-loop st (cdr svcs) bgen))
+          ((svc-timed-out? tmask sid)
+           (let* ((sr0 (sh/shell-step-quarantine-timeout (hallinuxstate-shell st) sid bgen tms eff-seq tms))
+                  (sh-q (sh/stepresult-state sr0))
+                  (audio? (fx= sid (auth/SVC-AUDIO)))
+                  (ar (if audio?
+                        (alsa/alsa-handle-revocation-barrier (hallinuxstate-alsa st) bgen tms eff-seq)
+                        (alsa/make-AlsaStepResult t (alsa/ALSA-OK) (hallinuxstate-alsa st)
+                                                  (u8-vec-make 0 0) 0 nil "")))
+                  (teardown-ok? (or (not audio?) (alsa/alsastepresult-ok ar)))
+                  (al1 (if audio? (alsa/alsastepresult-state ar) (hallinuxstate-alsa st)))
+                  (sh1 (if teardown-ok?
+                         (sh/stepresult-state
+                           (sh/shell-step-service-teardown sh-q sid bgen tms eff-seq tms))
+                         sh-q))
+                  (st1 (make-HalLinuxState
+                         sh1 (hallinuxstate-drm st) (hallinuxstate-evdev st) al1
+                         (hallinuxstate-session-gen st) (hallinuxstate-obj-gen st)
+                         next-seq tms (hallinuxstate-mode-epoch st)
+                         (hallinuxstate-queue-depths st) (hallinuxstate-hw-watermark st)
+                         tmask (hallinuxstate-wire-log st) (hallinuxstate-last-rgba-hash st)
+                         (hallinuxstate-cmd-drain-count st)
+                         (hallinuxstate-heartbeat-replies-sent st)
+                         (hallinuxstate-heartbeat-stalled-skips st)
+                         (hallinuxstate-revoke-acks-sent st)
+                         (fx+ (hallinuxstate-quarantines-sent st) 1)
+                         (hallinuxstate-time-base-ms st))))
+             (revoke-services-loop st1 (cdr svcs) bgen)))
+          ((fx= sid (auth/SVC-AUDIO))
+           (let ((ar (alsa/alsa-handle-revocation-barrier (hallinuxstate-alsa st) bgen tms eff-seq)))
+             (if (not (alsa/alsastepresult-ok ar))
+               (revoke-services-loop st (cdr svcs) bgen)
+               (let* ((wf (alsa/alsastepresult-wire-frame ar))
+                      (sr (sh/shell-step-revoke-ack (hallinuxstate-shell st) sid bgen tms eff-seq tms))
+                      (st1 (make-HalLinuxState
+                             (sh/stepresult-state sr) (hallinuxstate-drm st) (hallinuxstate-evdev st)
+                             (alsa/alsastepresult-state ar)
+                             (hallinuxstate-session-gen st) (hallinuxstate-obj-gen st)
+                             next-seq tms (hallinuxstate-mode-epoch st)
+                             (hallinuxstate-queue-depths st) (hallinuxstate-hw-watermark st)
+                             tmask (log-wire (hallinuxstate-wire-log st) wf)
+                             (hallinuxstate-last-rgba-hash st)
+                             (hallinuxstate-cmd-drain-count st)
+                             (hallinuxstate-heartbeat-replies-sent st)
+                             (hallinuxstate-heartbeat-stalled-skips st)
+                             (fx+ (hallinuxstate-revoke-acks-sent st) 1)
+                             (hallinuxstate-quarantines-sent st)
+                             (hallinuxstate-time-base-ms st))))
+                 (revoke-services-loop st1 (cdr svcs) bgen)))))
+          (t
+           (let* ((ack (amhal/make-AmhalRevokeAck sid bgen tms eff-seq))
+                  (wf (amhal/amhal-encode-frame
+                        (amhal/PORT-AUTHORITY) (amhal/OP-REVOKE-ACK) eff-seq
+                        (hallinuxstate-session-gen st) (hallinuxstate-obj-gen st)
+                        (amhal/amhal-encode-revoke-ack ack)))
+                  (sr (sh/shell-step-revoke-ack (hallinuxstate-shell st) sid bgen tms eff-seq tms))
+                  (st1 (make-HalLinuxState
+                         (sh/stepresult-state sr) (hallinuxstate-drm st) (hallinuxstate-evdev st)
+                         (hallinuxstate-alsa st)
+                         (hallinuxstate-session-gen st) (hallinuxstate-obj-gen st)
+                         next-seq tms (hallinuxstate-mode-epoch st)
+                         (hallinuxstate-queue-depths st) (hallinuxstate-hw-watermark st)
+                         tmask (log-wire (hallinuxstate-wire-log st) wf)
+                         (hallinuxstate-last-rgba-hash st)
+                         (hallinuxstate-cmd-drain-count st)
+                         (hallinuxstate-heartbeat-replies-sent st)
+                         (hallinuxstate-heartbeat-stalled-skips st)
+                         (fx+ (hallinuxstate-revoke-acks-sent st) 1)
+                         (hallinuxstate-quarantines-sent st)
+                         (hallinuxstate-time-base-ms st))))
+             (revoke-services-loop st1 (cdr svcs) bgen)))))))
+
+  ;; Increment cmd-drain-count on HalLinuxState after handling one ShellCmd.
+  (def- bump-drain-count ((st HalLinuxState)) -> HalLinuxState
+    (make-HalLinuxState
+      (hallinuxstate-shell st) (hallinuxstate-drm st) (hallinuxstate-evdev st)
+      (hallinuxstate-alsa st) (hallinuxstate-session-gen st) (hallinuxstate-obj-gen st)
+      (hallinuxstate-next-seq st) (hallinuxstate-clock-ms st) (hallinuxstate-mode-epoch st)
+      (hallinuxstate-queue-depths st) (hallinuxstate-hw-watermark st)
+      (hallinuxstate-service-timeout-mask st) (hallinuxstate-wire-log st)
+      (hallinuxstate-last-rgba-hash st) (fx+ (hallinuxstate-cmd-drain-count st) 1)
+      (hallinuxstate-heartbeat-replies-sent st) (hallinuxstate-heartbeat-stalled-skips st)
+      (hallinuxstate-revoke-acks-sent st) (hallinuxstate-quarantines-sent st)
+      (hallinuxstate-time-base-ms st)))
+
+  ;; Execute every outgoing ShellCmd emitted by shell-step: CMD-PRESENT, CMD-PRESENT-LOCK,
+  ;; CMD-PRESENT-NEUTRAL, CMD-QUERY-IDLE-HEARTBEAT, and CMD-REVOKE-SERVICES.
+  (def hal-linux-drain-cmds ((st HalLinuxState) (cmds (list sh/ShellCmd))) -> HalLinuxState
+    (if (null cmds)
+      st
+      (let* ((cmd (car cmds))
+             (k (sh/shellcmd-kind cmd))
+             (st1 (cond
+                    ((fx= k (sh/CMD-PRESENT))
+                     (hal-linux-present-now st (sh/shellcmd-a cmd)))
+                    ((fx= k (sh/CMD-PRESENT-LOCK))
+                     (present-frame-latch st (auth/FRAME-LOCK)
+                                          (sh/shellcmd-a cmd) (sh/shellcmd-b cmd)))
+                    ((fx= k (sh/CMD-PRESENT-NEUTRAL))
+                     (present-frame-latch st (auth/FRAME-NEUTRAL)
+                                          (sh/shellcmd-a cmd) (sh/shellcmd-b cmd)))
+                    ((fx= k (sh/CMD-QUERY-IDLE-HEARTBEAT))
+                     (reply-idle-sources st (sh/shellcmd-list cmd)
+                                         (sh/shellcmd-a cmd) (sh/shellcmd-b cmd)
+                                         (sh/shellcmd-c cmd)))
+                    ((fx= k (sh/CMD-REVOKE-SERVICES))
+                     (revoke-services-loop st (sh/shellcmd-list cmd) (sh/shellcmd-a cmd)))
+                    (t st))))
+        (hal-linux-drain-cmds (bump-drain-count st1) (cdr cmds)))))
+
+  ;; Re-poll idle sources for any held PendingDecision after previously stalled queues drain.
+  ;; Rejects out-of-range query-id (<= 0 or > U56-MAX) before dispatching or logging replies.
+  (def hal-linux-poll-heartbeats ((st HalLinuxState)) -> HalLinuxState
+    (let* ((a (sh/shellstate-auth (hallinuxstate-shell st)))
+           (pd (auth/authoritystate-pending-decision a)))
+      (if (or (null pd) (not (valid-query-id? (auth/pendingdecision-query-id pd))))
+        st
+        (let* ((qid (auth/pendingdecision-query-id pd))
+               (t-tgt (auth/pendingdecision-action-time-ms pd))
+               (s-tgt (auth/pendingdecision-action-seq pd))
+               (miss (amhal/wm-missing-sources (auth/authoritystate-watermark a) t-tgt s-tgt))
+               (st1 (reply-idle-sources st miss qid t-tgt s-tgt)))
+          (if (equal (drm/drmstate-last-prompt-digest (hallinuxstate-drm st1))
+                     (active-prompt-digest (hallinuxstate-shell st1)))
+            st1
+            (hal-linux-present-now st1 0))))))
+
+  ;; Deliver TOUCH-CANCEL into shell for any contacts still in AuthorityState.down-contacts after
+  ;; evdev converts live slots to held-cancelled across a lock/unlock transition (never touches evdev seq).
+  (def- cancel-shell-down-contacts ((st HalLinuxState) (downs (list auth/ActiveContact))) -> HalLinuxState
+    (if (null downs)
+      st
+      (let* ((ac (car downs))
+             (cid (auth/activecontact-contact-id ac))
+             (sh0 (hallinuxstate-shell st))
+             (inp-m (amhal/wm-source-mark (auth/authoritystate-watermark (sh/shellstate-auth sh0))
+                                          (amhal/SRC-INPUT)))
+             (tms (maxi (maxi (hallinuxstate-clock-ms st) (auth/activecontact-down-time-ms ac))
+                        (amhal/sourcemark-time-ms inp-m)))
+             (seq0 (maxi (hallinuxstate-next-seq st) (fx+ (amhal/sourcemark-event-seq inp-m) 1))))
+        (if (or (not (u32-normal-seq-valid? seq0)) (not (u32-time-valid? tms)))
+          st
+          (let* ((sr (sh/shell-step sh0 (sh/ev-touch cid 0 0 (amhal/TOUCH-CANCEL) tms seq0
+                                                     (sh/shellstate-mode-epoch sh0))))
+                 (wm1 (amhal/wm-observe (hallinuxstate-hw-watermark st) (amhal/SRC-INPUT) tms seq0))
+                 (st1 (st-core st (sh/stepresult-state sr) (hallinuxstate-drm st)
+                               (hallinuxstate-evdev st) (hallinuxstate-alsa st)
+                               (fx+ seq0 1) tms (hallinuxstate-mode-epoch st)
+                               wm1 (hallinuxstate-wire-log st)
+                               (hallinuxstate-last-rgba-hash st))))
+            (cancel-shell-down-contacts st1 (cdr downs)))))))
+
+  ;; Deliver a locally generated frame; never retain raw key or touch bytes in the wire log,
+  ;; and convert live evdev touch slots to held-cancelled on every AuthorityState.locked transition.
+  (def- hal-linux-feed-wire ((st HalLinuxState) (wire-frame str)) -> HalLinuxState
+    (let* ((sh0 (hallinuxstate-shell st))
+           (was-locked? (auth/authoritystate-locked (sh/shellstate-auth sh0)))
+           (sr (sh/shell-step-wire sh0 wire-frame
+                                   (hallinuxstate-session-gen st)
+                                   (hallinuxstate-obj-gen st)))
+           (sh1 (sh/stepresult-state sr))
+           (is-locked? (auth/authoritystate-locked (sh/shellstate-auth sh1)))
+           (ev1 (if (not (equal was-locked? is-locked?))
+                  (ev/evdev-cancel-to-held (hallinuxstate-evdev st))
+                  (hallinuxstate-evdev st)))
+           (st1 (st-core st sh1 (hallinuxstate-drm st)
+                         ev1 (hallinuxstate-alsa st)
+                         (hallinuxstate-next-seq st) (hallinuxstate-clock-ms st)
+                         (hallinuxstate-mode-epoch st) (hallinuxstate-hw-watermark st)
+                         (if (fx= (amhal/le-read-u16 wire-frame 0) (amhal/PORT-INPUT))
+                           (hallinuxstate-wire-log st)
+                           (log-wire (hallinuxstate-wire-log st) wire-frame))
+                         (hallinuxstate-last-rgba-hash st)))
+           (st2 (hal-linux-drain-cmds st1 (sh/stepresult-commands sr))))
+      (if (not (equal was-locked? is-locked?))
+        (cancel-shell-down-contacts
+          st2 (auth/authoritystate-down-contacts (sh/shellstate-auth (hallinuxstate-shell st2))))
+        st2)))
+
+  ;; Synchronize evdev's next-seq forward with the shared ordering stream while keeping
+  ;; evdev's own monotonic input-stream timestamp floor decoupled from the shared HAL clock.
+  (def- sync-evdev-seq ((es ev/EvdevState) (nseq i64)) -> ev/EvdevState
+    (ev/make-EvdevState
+      (ev/evdevstate-calib es) (ev/evdevstate-slots es) (ev/evdevstate-current-slot es)
+      (ev/evdevstate-mode-epoch es)
+      (maxi (ev/evdevstate-next-seq es) nseq)
+      (ev/evdevstate-last-time-ms es)
+      (ev/evdevstate-next-contact-id es) (ev/evdevstate-time-base-ms es)
+      (ev/evdevstate-shift-left es) (ev/evdevstate-shift-right es)
+      (ev/evdevstate-in-dropped-recovery es) (ev/evdevstate-dropped-count es)
+      (ev/evdevstate-power-key-count es)
+      (ev/evdevstate-session-gen es) (ev/evdevstate-obj-gen es)
+      (ev/evdevstate-resync-required es) (ev/evdevstate-overflow-slots es)
+      (ev/evdevstate-overflow-lift-slot es)))
+
+  ;; Return t when wire-frame wf is an AMHAL-1 PORT-INPUT OP-TOUCH frame.
+  (def- touch-wire-frame? ((wf str)) -> bool
+    (and (fx>= (len wf) 4)
+         (fx= (amhal/le-read-u16 wf 0) (amhal/PORT-INPUT))
+         (fx= (amhal/le-read-u16 wf 2) (amhal/OP-TOUCH))))
+
+  ;; Drop any remaining OP-TOUCH frames from a SYN_REPORT batch after a lock transition.
+  (def- drop-touch-wire-frames ((wfs (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null wfs) (reverse acc))
+      ((touch-wire-frame? (car wfs)) (drop-touch-wire-frames (cdr wfs) acc))
+      (t (drop-touch-wire-frames (cdr wfs) (cons (car wfs) acc)))))
+
+  ;; Keep pending packet frames visible to completeness checks until dispatch is complete;
+  ;; fence/drop any trailing queued OP-TOUCH frames from the same SYN_REPORT batch whenever
+  ;; AuthorityState.locked transitions so they cannot leak into the newly-transitioned shell state.
+  (def- feed-wire-list ((st HalLinuxState) (wfs (list str))) -> HalLinuxState
+    (if (null wfs)
+      st
+      (let* ((src (amhal/SRC-INPUT))
+             (depth (at (hallinuxstate-queue-depths st) src))
+             (was-locked? (auth/authoritystate-locked (sh/shellstate-auth (hallinuxstate-shell st))))
+             (busy (if (null (cdr wfs)) st (hal-linux-set-source-pending st src (fx+ depth 1))))
+             (next (hal-linux-feed-wire busy (car wfs)))
+             (is-locked? (auth/authoritystate-locked (sh/shellstate-auth (hallinuxstate-shell next))))
+             (rest (if (equal was-locked? is-locked?)
+                     (cdr wfs)
+                     (drop-touch-wire-frames (cdr wfs) nil))))
+        (feed-wire-list (hal-linux-set-source-pending next src depth) rest))))
+
+  ;; Cancel pending consent even if the drop had no live contact to cancel.
+  (def- fence-input-loss ((st HalLinuxState)) -> HalLinuxState
+    (let ((seq (hallinuxstate-next-seq st)))
+      (if (not (u32-normal-seq-valid? seq))
+        st
+        (let ((sr (sh/shell-step (hallinuxstate-shell st)
+                    (sh/ev-mode-change (hallinuxstate-mode-epoch st) 0 0 (hallinuxstate-clock-ms st) seq))))
+          (st-core st (sh/stepresult-state sr) (hallinuxstate-drm st) (hallinuxstate-evdev st)
+            (hallinuxstate-alsa st) (fx+ seq 1) (hallinuxstate-clock-ms st) (hallinuxstate-mode-epoch st)
+            (hallinuxstate-hw-watermark st) (hallinuxstate-wire-log st) (hallinuxstate-last-rgba-hash st))))))
+
+  ;; Fail closed on evdev decode error or oversized batch: cancel active contacts, fence consent,
+  ;; and still honor any KEY_POWER press recovered from the read.
+  (def- fail-closed-evdev ((st HalLinuxState) (lock? bool)) -> HalLinuxState
+    (let* ((es (sync-evdev-seq (hallinuxstate-evdev st) (hallinuxstate-next-seq st)))
+           (er (ev/evdev-fail-closed es))
+           (es1 (ev/evdevstepresult-state er))
+           (nseq (maxi (hallinuxstate-next-seq st) (ev/evdevstate-next-seq es1)))
+           (ev-tms (ev/evdevstate-last-time-ms es1))
+           (wm1 (if (null (ev/evdevstepresult-wire-frames er))
+                  (hallinuxstate-hw-watermark st)
+                  (amhal/wm-observe (hallinuxstate-hw-watermark st) (amhal/SRC-INPUT) ev-tms (fx- nseq 1))))
+           (st1 (st-core st (hallinuxstate-shell st) (hallinuxstate-drm st) es1
+                         (hallinuxstate-alsa st) nseq (hallinuxstate-clock-ms st)
+                         (hallinuxstate-mode-epoch st) wm1
+                         (hallinuxstate-wire-log st) (hallinuxstate-last-rgba-hash st)))
+           (st2 (feed-wire-list st1 (ev/evdevstepresult-wire-frames er))))
+      (if (or lock? (ev/evdevstepresult-time-exhausted er))
+        (hal-linux-lock-now st2 0)
+        (hal-linux-present-now (fence-input-loss st2) 0))))
+
+  ;; Convert TOUCH-UP and TOUCH-CANCEL events into canonical TOUCH-CANCEL wire frames,
+  ;; suppressing TOUCH-DOWN and TOUCH-MOVE so AuthorityState.down-contacts never leaks.
+  (def- filter-cancel-wfs ((evs (list amhal/AmhalTouch)) (sgen i64) (ogen i64)
+                           (acc (list str))) -> (list str)
+    (if (null evs)
+      (reverse acc)
+      (let* ((tev (car evs))
+             (ph (amhal/amhaltouch-phase tev)))
+        (if (or (fx= ph (amhal/TOUCH-UP)) (fx= ph (amhal/TOUCH-CANCEL)))
+          (let* ((ctev (if (fx= ph (amhal/TOUCH-CANCEL))
+                         tev
+                         (amhal/make-AmhalTouch
+                           (amhal/amhaltouch-event-seq tev)
+                           (amhal/amhaltouch-contact-id tev)
+                           (amhal/amhaltouch-x-fp256 tev)
+                           (amhal/amhaltouch-y-fp256 tev)
+                           (amhal/TOUCH-CANCEL)
+                           (amhal/amhaltouch-time-ms tev)
+                           (amhal/amhaltouch-mode-epoch tev))))
+                 (wf (amhal/amhal-encode-frame
+                       (amhal/PORT-INPUT) (amhal/OP-TOUCH) (amhal/amhaltouch-event-seq ctev)
+                       sgen ogen (amhal/amhal-encode-touch ctev))))
+            (filter-cancel-wfs (cdr evs) sgen ogen (cons wf acc)))
+          (filter-cancel-wfs (cdr evs) sgen ogen acc)))))
+
+  ;; Append reversed list rxs onto the front of ys.
+  (def- append-str-rev ((rxs (list str)) (ys (list str))) -> (list str)
+    (if (null rxs) ys (append-str-rev (cdr rxs) (cons (car rxs) ys))))
+
+  ;; Concatenate string lists xs and ys preserving order.
+  (def- append-str ((xs (list str)) (ys (list str))) -> (list str)
+    (append-str-rev (reverse xs) ys))
+
+  ;; Return the AMHAL-1 header sequence number of the last wire frame in xs, or 0 if empty.
+  (def- last-wire-seq ((xs (list str))) -> i64
+    (cond
+      ((null xs) 0)
+      ((null (cdr xs)) (amhal/le-read-u32 (car xs) 4))
+      (t (last-wire-seq (cdr xs)))))
+
+  ;; Consume a single evdev record in the same ordering stream as shell effects.
+  ;; When hidden/overflow/unresynced contacts exist while a prompt is open, suppresses ONLY
+  ;; TOUCH-DOWN/TOUCH-MOVE while delivering TOUCH-CANCEL (and TOUCH-UP converted to TOUCH-CANCEL)
+  ;; plus cancelling any remaining live slots so down-contacts never leaks.
+  (def- feed-evdev-one ((st HalLinuxState) (event ev/EvdevEvent)) -> HalLinuxState
+    (let* ((es0 (hallinuxstate-evdev st))
+           (es (sync-evdev-seq es0 (hallinuxstate-next-seq st)))
+           (er (ev/evdev-feed-event es event))
+           (es1 (ev/evdevstepresult-state er))
+           (ev-tms (ev/evdevstate-last-time-ms es1))
+           (cms (maxi (hallinuxstate-clock-ms st) ev-tms))
+           (hidden-block? (and (sh/shell-prompt-open? (hallinuxstate-shell st))
+                               (not (null (ev/evdevstepresult-touch-events er)))
+                               (or (ev/evdev-hidden-contacts? es0)
+                                   (ev/evdev-hidden-contacts? es1))))
+           (er-canc (if hidden-block?
+                      (filter-cancel-wfs (ev/evdevstepresult-touch-events er)
+                                         (hallinuxstate-session-gen st)
+                                         (hallinuxstate-obj-gen st) nil)
+                      nil))
+           (cr (if hidden-block? (ev/evdev-cancel-live-to-held es1) er))
+           (es-eff (if hidden-block? (ev/evdevstepresult-state cr) es1))
+           (nseq (maxi (hallinuxstate-next-seq st) (ev/evdevstate-next-seq es-eff)))
+           (out-wfs (if hidden-block?
+                      (append-str er-canc (ev/evdevstepresult-wire-frames cr))
+                      (ev/evdevstepresult-wire-frames er)))
+           (lseq (last-wire-seq out-wfs))
+           (wm1 (if (fx<= lseq 0)
+                  (hallinuxstate-hw-watermark st)
+                  (amhal/wm-observe (hallinuxstate-hw-watermark st) (amhal/SRC-INPUT) ev-tms lseq)))
+           (st1 (st-core st (hallinuxstate-shell st) (hallinuxstate-drm st) es-eff
+                         (hallinuxstate-alsa st) nseq cms (hallinuxstate-mode-epoch st)
+                         wm1 (hallinuxstate-wire-log st) (hallinuxstate-last-rgba-hash st)))
+           (st2 (feed-wire-list st1 out-wfs)))
+      (cond
+        ((or (ev/evdevstepresult-power-pressed er) (ev/evdevstepresult-time-exhausted er))
+         (hal-linux-lock-now st2 0))
+        ((or hidden-block? (fx> (ev/evdevstate-dropped-count es-eff) (ev/evdevstate-dropped-count es0)))
+         (hal-linux-present-now (fence-input-loss st2) 0))
+        (t st2))))
+
+  ;; Feed a validated bounded list of EvdevEvents one record at a time keeping pending depth visible.
+  (def- feed-evdev-loop ((st HalLinuxState) (evs (list ev/EvdevEvent))) -> HalLinuxState
+    (if (null evs)
+      st
+      (let* ((src (amhal/SRC-INPUT))
+             (depth (at (hallinuxstate-queue-depths st) src))
+             (busy (if (null (cdr evs)) st (hal-linux-set-source-pending st src (fx+ depth 1))))
+             (next (feed-evdev-one busy (car evs))))
+        (feed-evdev-loop (hal-linux-set-source-pending next src depth) (cdr evs)))))
+
+  ;; Feed a bounded batch (<= 256 events) of typed evdev records; locks fail-closed on oversized batches
+  ;; because a KEY_POWER press may lie past the 256-event bound.
+  (def hal-linux-feed-evdev ((st HalLinuxState) (evs (list ev/EvdevEvent))) -> HalLinuxState
+    (if (ev/evdev-batch-too-large? evs)
+      (fail-closed-evdev st t)
+      (feed-evdev-loop st evs)))
+
+  ;; Feed a bounded, whole read of Linux LP64 input_event records through the loopback HAL.
+  ;; Empty reads are idle; oversized reads (> 256 records) lock fail-closed, and malformed reads
+  ;; fail closed while preserving KEY_POWER lock priority.
+  (def hal-linux-feed-evdev-raw ((st HalLinuxState) (raw str)) -> HalLinuxState
+    (let ((dr (ev/evdev-decode-batch-checked raw)))
+      (if (not (ev/evdevdecoderesult-ok dr))
+        (fail-closed-evdev st (or (fx> (len raw) 6144) (ev/evdev-raw-has-power? raw)))
+        (hal-linux-feed-evdev st (ev/evdevdecoderesult-events dr)))))
+
+  ;; Restore the kernel selected slot after SYN_DROPPED recovery (wrapping evdev-restore-selected-slot).
+  (def hal-linux-restore-evdev-slot ((st HalLinuxState) (slot i64)) -> HalLinuxState
+    (let ((es1 (ev/evdev-restore-selected-slot (hallinuxstate-evdev st) slot)))
+      (st-core st (hallinuxstate-shell st) (hallinuxstate-drm st) es1
+               (hallinuxstate-alsa st) (hallinuxstate-next-seq st) (hallinuxstate-clock-ms st)
+               (hallinuxstate-mode-epoch st) (hallinuxstate-hw-watermark st)
+               (hallinuxstate-wire-log st) (hallinuxstate-last-rgba-hash st))))
+
+  ;; Post-SYN_DROPPED resync helper restoring kernel selected slot and cached raw (x, y) axis snapshot.
+  (def hal-linux-resync-evdev-slot ((st HalLinuxState) (slot i64) (raw-x i64) (raw-y i64)) -> HalLinuxState
+    (let* ((es1 (ev/evdev-restore-selected-slot (hallinuxstate-evdev st) slot))
+           (es2 (ev/evdev-restore-slot-axes es1 slot raw-x raw-y)))
+      (st-core st (hallinuxstate-shell st) (hallinuxstate-drm st) es2
+               (hallinuxstate-alsa st) (hallinuxstate-next-seq st) (hallinuxstate-clock-ms st)
+               (hallinuxstate-mode-epoch st) (hallinuxstate-hw-watermark st)
+               (hallinuxstate-wire-log st) (hallinuxstate-last-rgba-hash st))))
+
+  ;; Post-SYN_DROPPED explicit slot-tracking-ID snapshot resync clearing resync-required when 0 overflow
+  ;; IDs remain; cancels any live slots into the shell first so AuthorityState.down-contacts never leaks.
+  (def hal-linux-resync-evdev-snapshot ((st HalLinuxState) (selected-slot i64)
+                                        (slot-tids (list i64))) -> HalLinuxState
+    (let ((es0 (hallinuxstate-evdev st)))
+      (if (not (ev/evdev-resync-snapshot-valid? es0 selected-slot slot-tids))
+        st
+        (let* ((live-cnt (ev/evdev-active-slot-count es0))
+               (es-sync (sync-evdev-seq es0 (hallinuxstate-next-seq st))))
+          (if (and (fx> live-cnt 0)
+                   (fx> (fx+ (ev/evdevstate-next-seq es-sync) live-cnt) 4294967295))
+            st
+            (let* ((st-canc
+                     (if (fx= live-cnt 0)
+                       st
+                       (let* ((cr (ev/evdev-cancel-live-to-held es-sync))
+                              (es-c (ev/evdevstepresult-state cr))
+                              (wfs (ev/evdevstepresult-wire-frames cr))
+                              (nseq (maxi (hallinuxstate-next-seq st) (ev/evdevstate-next-seq es-c)))
+                              (lseq (last-wire-seq wfs))
+                              (wm1 (if (fx<= lseq 0)
+                                     (hallinuxstate-hw-watermark st)
+                                     (amhal/wm-observe (hallinuxstate-hw-watermark st) (amhal/SRC-INPUT)
+                                                       (ev/evdevstate-last-time-ms es-c) lseq)))
+                              (st1 (st-core st (hallinuxstate-shell st) (hallinuxstate-drm st) es-c
+                                            (hallinuxstate-alsa st) nseq (hallinuxstate-clock-ms st)
+                                            (hallinuxstate-mode-epoch st) wm1
+                                            (hallinuxstate-wire-log st) (hallinuxstate-last-rgba-hash st))))
+                         (feed-wire-list st1 wfs))))
+                   (es1 (ev/evdev-resync-tracking-ids (hallinuxstate-evdev st-canc) selected-slot slot-tids)))
+              (st-core st-canc (hallinuxstate-shell st-canc) (hallinuxstate-drm st-canc) es1
+                       (hallinuxstate-alsa st-canc) (hallinuxstate-next-seq st-canc)
+                       (hallinuxstate-clock-ms st-canc) (hallinuxstate-mode-epoch st-canc)
+                       (hallinuxstate-hw-watermark st-canc) (hallinuxstate-wire-log st-canc)
+                       (hallinuxstate-last-rgba-hash st-canc))))))))
+
+  ;; Explicitly set the shared kernel CLOCK_MONOTONIC session time base (ms) across evdev, DRM, and ticks.
+  (def hal-linux-set-time-base ((st HalLinuxState) (base-ms i64)) -> HalLinuxState
+    (if (or (fx< base-ms 0) (fx> base-ms 1000000000000000000))
+      st
+      (let ((drm1 (drm/drm-set-time-base (hallinuxstate-drm st) base-ms))
+            (es1 (ev/evdev-set-time-base (hallinuxstate-evdev st) base-ms)))
+        (make-HalLinuxState
+          (hallinuxstate-shell st) drm1 es1 (hallinuxstate-alsa st)
+          (hallinuxstate-session-gen st) (hallinuxstate-obj-gen st)
+          (hallinuxstate-next-seq st) (hallinuxstate-clock-ms st) (hallinuxstate-mode-epoch st)
+          (hallinuxstate-queue-depths st) (hallinuxstate-hw-watermark st)
+          (hallinuxstate-service-timeout-mask st) (hallinuxstate-wire-log st)
+          (hallinuxstate-last-rgba-hash st) (hallinuxstate-cmd-drain-count st)
+          (hallinuxstate-heartbeat-replies-sent st) (hallinuxstate-heartbeat-stalled-skips st)
+          (hallinuxstate-revoke-acks-sent st) (hallinuxstate-quarantines-sent st)
+          base-ms))))
+
+  ;; Compatibility wrapper updating the shared session time base uniformly across HAL, DRM, and evdev.
+  (def hal-linux-set-evdev-time-base ((st HalLinuxState) (base-ms i64)) -> HalLinuxState
+    (hal-linux-set-time-base st base-ms))
+
+  ;; Advance the shell clock only using the shared session time base; stops at 0xFFFFFFFE so 0xFFFFFFFF stays
+  ;; reserved for KEY_POWER / hal-linux-lock-now, and fails closed past u32 time without stranding lock.
+  (def hal-linux-tick-clock ((st HalLinuxState) (now-ms i64)) -> HalLinuxState
+    (let ((rel-ms (rebase-ms st now-ms)))
+      (if (or (not (u32-time-valid? rel-ms))
+              (fx< rel-ms (hallinuxstate-clock-ms st))
+              (not (u32-normal-seq-valid? (hallinuxstate-next-seq st))))
+        st
+        (let* ((tms rel-ms)
+               (seq0 (hallinuxstate-next-seq st))
+               (ct (amhal/make-AmhalClockTick seq0 tms))
+               (wf (amhal/amhal-encode-frame
+                     (amhal/PORT-CLOCK) (amhal/OP-CLOCK-TICK) seq0
+                     (hallinuxstate-session-gen st) (hallinuxstate-obj-gen st)
+                     (amhal/amhal-encode-clock-tick ct)))
+               (sr (sh/shell-step-host-tick (hallinuxstate-shell st) tms seq0))
+               (st1 (st-core st (sh/stepresult-state sr) (hallinuxstate-drm st)
+                             (hallinuxstate-evdev st) (hallinuxstate-alsa st) (fx+ seq0 1) tms
+                             (hallinuxstate-mode-epoch st) (hallinuxstate-hw-watermark st)
+                             (log-wire (hallinuxstate-wire-log st) wf)
+                             (hallinuxstate-last-rgba-hash st))))
+          (hal-linux-drain-cmds st1 (sh/stepresult-commands sr))))))
+
+  ;; Deliver a system-authenticated accessible-activate event at action-time-ms and drain emitted cmds.
+  ;; Rebases against shared time-base-ms and fails closed on out-of-range u32 timestamps, reserved
+  ;; lock seq, or any physically active, held-cancelled, overflow, unresynced, or pending evdev touch.
+  (def hal-linux-a11y-activate ((st HalLinuxState) (req-id i64) (btn i64)
+                                (present-gen i64) (content-digest str)
+                                (action-time-ms i64)) -> HalLinuxState
+    (let ((rel-ms (rebase-ms st action-time-ms))
+          (es (hallinuxstate-evdev st)))
+      (if (or (not (u32-time-valid? rel-ms))
+              (not (u32-normal-seq-valid? (hallinuxstate-next-seq st)))
+              (fx> (ev/evdev-active-slot-count es) 0)
+              (ev/evdev-hidden-contacts? es)
+              (ev/evdev-packet-pending? es))
+        st
+        (let* ((tms rel-ms)
+               (seq0 (hallinuxstate-next-seq st))
+               (sr (sh/shell-step-a11y (hallinuxstate-shell st) req-id btn present-gen
+                                       content-digest tms seq0 tms))
+               (wm1 (amhal/wm-observe (hallinuxstate-hw-watermark st) (amhal/SRC-A11Y) tms seq0))
+               (st1 (st-core st (sh/stepresult-state sr) (hallinuxstate-drm st)
+                             (hallinuxstate-evdev st) (hallinuxstate-alsa st)
+                             (fx+ seq0 1) (maxi tms (hallinuxstate-clock-ms st))
+                             (hallinuxstate-mode-epoch st) wm1
+                             (hallinuxstate-wire-log st) (hallinuxstate-last-rgba-hash st))))
+          (hal-linux-drain-cmds st1 (sh/stepresult-commands sr))))))
+
+  ;; Issue an explicit foreground capability consent request and drain the resulting DRM presentation.
+  ;; Rebases against shared time-base-ms and fails closed on out-of-range u32 timestamps or reserved lock seq.
+  (def hal-linux-request-consent ((st HalLinuxState) (cap-kind i64) (lifetime i64)
+                                  (reason str) (now-ms i64)) -> HalLinuxState
+    (let ((rel-ms (rebase-ms st now-ms)))
+      (if (or (not (u32-time-valid? rel-ms))
+              (not (u32-normal-seq-valid? (hallinuxstate-next-seq st))))
+        st
+        (let* ((tms (maxi rel-ms (hallinuxstate-clock-ms st)))
+               (seq0 (hallinuxstate-next-seq st))
+               (sr (sh/shell-step (hallinuxstate-shell st)
+                                  (sh/ev-consent-request cap-kind lifetime reason tms seq0)))
+               (st1 (st-core st (sh/stepresult-state sr) (hallinuxstate-drm st)
+                             (hallinuxstate-evdev st) (hallinuxstate-alsa st)
+                             (fx+ seq0 1) tms (hallinuxstate-mode-epoch st)
+                             (hallinuxstate-hw-watermark st) (hallinuxstate-wire-log st)
+                             (hallinuxstate-last-rgba-hash st))))
+          (hal-linux-drain-cmds st1 (sh/stepresult-commands sr))))))
+
+  ;; Trigger immediate screen lock via OP-LOCK-NOW, convert live touch slots to held-cancelled markers,
+  ;; include SVC-AUDIO if ALSA holds an active grant, and allow consuming final reserved seq 0xFFFFFFFF.
+  (def hal-linux-lock-now ((st HalLinuxState) (extra-svc-mask i64)) -> HalLinuxState
+    (let ((seq0 (hallinuxstate-next-seq st))
+          (tms (hallinuxstate-clock-ms st)))
+      (if (or (not (u32-seq-valid? seq0)) (not (u32-time-valid? tms)))
+        st
+        (let* ((al-active? (alsa/alsapcmstate-cap-active (hallinuxstate-alsa st)))
+               (eff-mask (fxand (if al-active? (bit-or extra-svc-mask 4) extra-svc-mask) 7))
+               (es1 (ev/evdev-cancel-to-held (hallinuxstate-evdev st)))
+               (lk (amhal/make-AmhalLockNow eff-mask tms seq0))
+               (wf (amhal/amhal-encode-frame
+                     (amhal/PORT-AUTHORITY) (amhal/OP-LOCK-NOW) seq0
+                     (hallinuxstate-session-gen st) (hallinuxstate-obj-gen st)
+                     (amhal/amhal-encode-lock-now lk)))
+               (sr (sh/shell-step (hallinuxstate-shell st) (sh/ev-lock-now eff-mask tms seq0)))
+               (sh1 (sh/stepresult-state sr))
+               (st1 (st-core st sh1 (hallinuxstate-drm st)
+                             es1 (hallinuxstate-alsa st)
+                             (fx+ seq0 1) tms (hallinuxstate-mode-epoch st)
+                             (hallinuxstate-hw-watermark st)
+                             (log-wire (hallinuxstate-wire-log st) wf)
+                             (hallinuxstate-last-rgba-hash st)))
+               (st2 (hal-linux-drain-cmds st1 (sh/stepresult-commands sr))))
+          (cancel-shell-down-contacts
+            st2 (auth/authoritystate-down-contacts (sh/shellstate-auth (hallinuxstate-shell st2))))))))
+
+  ;; Perform a coordinated KMS + evdev + shell mode change advancing mode-epoch and obj-gen,
+  ;; cancelling active touches while preserving kernel current-slot, cached raw axes, evdev floor, and held markers.
+  (def hal-linux-mode-change ((st HalLinuxState) (new-mode drm/DrmMode) (now-ms i64)) -> HalLinuxState
+    (let ((rel-ms (rebase-ms st now-ms)))
+      (if (or (not (u32-time-valid? rel-ms))
+              (fx< (hallinuxstate-next-seq st) 1)
+              (fx> (hallinuxstate-next-seq st) 4294967277))
+        st
+        (let ((dr (drm/drm-set-mode (hallinuxstate-drm st) new-mode)))
+          (if (not (drm/drmstepresult-ok dr))
+            st
+            (let* ((drm1 (drm/drmstepresult-state dr))
+                   (new-ep (drm/drmstate-mode-epoch drm1))
+                   (new-ogen (drm/drmstate-obj-gen drm1))
+                   (tms (maxi rel-ms (hallinuxstate-clock-ms st)))
+                   (es0 (sync-evdev-seq (hallinuxstate-evdev st) (hallinuxstate-next-seq st)))
+                   (cancel-tms (maxi tms (ev/evdevstate-last-time-ms es0)))
+                   (er (ev/evdev-set-mode-epoch es0 new-ep cancel-tms))
+                   (cancelled (ev/evdevstepresult-state er))
+                   (wlog0 (log-wire (hallinuxstate-wire-log st) (drm/drmstepresult-wire-frame dr)))
+                   (nseq1 (maxi (hallinuxstate-next-seq st) (ev/evdevstate-next-seq cancelled)))
+                   (st1 (st-core st (hallinuxstate-shell st) drm1 cancelled (hallinuxstate-alsa st)
+                                 nseq1 tms new-ep (hallinuxstate-hw-watermark st)
+                                 wlog0 (hallinuxstate-last-rgba-hash st)))
+                   (st2 (feed-wire-list st1 (ev/evdevstepresult-wire-frames er)))
+                   (es-fin (hallinuxstate-evdev st2))
+                   (es-new (ev/make-EvdevState
+                             (resize-calibration (ev/evdevstate-calib es-fin)
+                                                 (drm/drmmode-width new-mode) (drm/drmmode-height new-mode))
+                             (ev/evdevstate-slots es-fin) (ev/evdevstate-current-slot es-fin)
+                             new-ep (ev/evdevstate-next-seq es-fin) (ev/evdevstate-last-time-ms es-fin)
+                             (ev/evdevstate-next-contact-id es-fin) (ev/evdevstate-time-base-ms es-fin)
+                             (ev/evdevstate-shift-left es-fin) (ev/evdevstate-shift-right es-fin)
+                             (ev/evdevstate-in-dropped-recovery es-fin) (ev/evdevstate-dropped-count es-fin)
+                             (ev/evdevstate-power-key-count es-fin) (hallinuxstate-session-gen st) new-ogen
+                             (ev/evdevstate-resync-required es-fin) (ev/evdevstate-overflow-slots es-fin)
+                             (ev/evdevstate-overflow-lift-slot es-fin)))
+                   (al-new (alsa/alsa-set-obj-gen (hallinuxstate-alsa st2) new-ogen))
+                   (seq-m (hallinuxstate-next-seq st2))
+                   (sr (sh/shell-step (hallinuxstate-shell st2)
+                                      (sh/ev-mode-change new-ep (drm/drmmode-width new-mode)
+                                                         (drm/drmmode-height new-mode) tms seq-m)))
+                   (wm1 (amhal/wm-observe (hallinuxstate-hw-watermark st2) (amhal/SRC-MODE) tms seq-m))
+                   (st3 (st-core-gen st2 (sh/stepresult-state sr) (hallinuxstate-drm st2)
+                                     es-new al-new new-ogen
+                                     (fx+ seq-m 1) tms new-ep wm1 (hallinuxstate-wire-log st2)
+                                     (hallinuxstate-last-rgba-hash st2))))
+              (hal-linux-drain-cmds st3 (sh/stepresult-commands sr))))))))
+
+  ;; Find the exact active CAP-MIC audio grant (never CAP-CAMERA) whose epochs and app match.
+  (def- audio-grant? ((gs (list auth/CapGrant)) (gid i64) (session i64) (focus i64) (app str)) -> bool
+    (and (not (null gs))
+         (let ((g (car gs)))
+           (or (and (fx= (auth/capgrant-grant-id g) gid) (auth/capgrant-active g)
+                    (equal (auth/capgrant-app-id g) app)
+                    (fx= (auth/capgrant-session-epoch g) session) (fx= (auth/capgrant-focus-epoch g) focus)
+                    (fx= (auth/capgrant-cap-kind g) (auth/CAP-MIC)))
+               (audio-grant? (cdr gs) gid session focus app)))))
+
+  ;; Gate attach and effect commit on the current authority ledger, rejecting quarantined SVC-AUDIO.
+  (def- live-audio-grant? ((st HalLinuxState) (gid i64) (session i64) (focus i64)) -> bool
+    (let ((a (sh/shellstate-auth (hallinuxstate-shell st))))
+      (and (not (auth/authoritystate-locked a)) (not (auth/authoritystate-revocation-pending a))
+           (not (pending-service? (auth/SVC-AUDIO) (auth/authoritystate-quarantined-services a)))
+           (fx= session (auth/authoritystate-session-epoch a)) (fx= focus (auth/authoritystate-focus-epoch a))
+           (audio-grant? (auth/authoritystate-grants a) gid session focus (auth/authoritystate-foreground-app a)))))
+
+  ;; Check the grant recorded at stream attachment against the current foreground epochs.
+  (def- live-audio-stream? ((st HalLinuxState)) -> bool
+    (let ((a (hallinuxstate-alsa st)))
+      (and (alsa/alsapcmstate-cap-active a)
+           (live-audio-grant? st (alsa/alsapcmstate-cap-grant-id a)
+                             (alsa/alsapcmstate-cap-session-epoch a) (alsa/alsapcmstate-cap-focus-epoch a)))))
+
+  ;; Attach only a live CAP-MIC authority grant for the current foreground app when SVC-AUDIO is healthy.
+  ;; Anchors the idle PCM pacing clock to the current HAL clock so freshly attached streams do not XRUN.
+  (def hal-linux-alsa-attach-grant ((st HalLinuxState) (grant-id i64)
+                                    (session-epoch i64) (focus-epoch i64)) -> HalLinuxState
+    (if (not (live-audio-grant? st grant-id session-epoch focus-epoch))
+      st
+      (let* ((ar (alsa/alsa-attach-grant (hallinuxstate-alsa st) grant-id session-epoch focus-epoch))
+             (al1 (alsa/alsa-sync-clock (alsa/alsastepresult-state ar) (hallinuxstate-clock-ms st))))
+        (st-core st (hallinuxstate-shell st) (hallinuxstate-drm st) (hallinuxstate-evdev st)
+                 al1 (hallinuxstate-next-seq st) (hallinuxstate-clock-ms st)
+                 (hallinuxstate-mode-epoch st) (hallinuxstate-hw-watermark st)
+                 (hallinuxstate-wire-log st) (hallinuxstate-last-rgba-hash st)))))
+
+  ;; Sync idle PCM pacing clock before writing stereo S16_LE PCM bytes into the ALSA ring buffer,
+  ;; preventing spurious XRUN after waiting >40 ms between attach (or XRUN recovery) and first write.
+  (def hal-linux-alsa-write ((st HalLinuxState) (pcm-bytes u8-vec)) -> HalLinuxState
+    (if (not (live-audio-stream? st))
+      st
+      (let* ((al0 (alsa/alsa-sync-clock (hallinuxstate-alsa st) (hallinuxstate-clock-ms st)))
+             (ar (alsa/alsa-write-frames al0 pcm-bytes)))
+        (st-core st (hallinuxstate-shell st) (hallinuxstate-drm st) (hallinuxstate-evdev st)
+                 (alsa/alsastepresult-state ar) (hallinuxstate-next-seq st) (hallinuxstate-clock-ms st)
+                 (hallinuxstate-mode-epoch st) (hallinuxstate-hw-watermark st)
+                 (hallinuxstate-wire-log st) (hallinuxstate-last-rgba-hash st)))))
+
+  ;; Pace the PCM sink independently of shell clock events using the shared session time base.
+  ;; Fails closed on out-of-range u32 timestamps without mutating state.
+  (def hal-linux-alsa-tick ((st HalLinuxState) (now-ms i64)) -> LinuxPcmPeriod
+    (let ((rel-ms (rebase-ms st now-ms)))
+      (if (not (u32-time-valid? rel-ms))
+        (make-LinuxPcmPeriod
+          st (alsa/make-AlsaStepResult nil (alsa/ALSA-ERR-BAD-PARAMS) (hallinuxstate-alsa st)
+                                       (u8-vec-make 0 0) 0 nil ""))
+        (let* ((stream (hallinuxstate-alsa st))
+               (gated (if (live-audio-stream? st) stream (alsa/alsa-set-mute stream t)))
+               (ar (alsa/alsa-tick-period gated rel-ms)))
+          (make-LinuxPcmPeriod
+            (st-core st (hallinuxstate-shell st) (hallinuxstate-drm st) (hallinuxstate-evdev st)
+                     (alsa/alsastepresult-state ar) (hallinuxstate-next-seq st) (hallinuxstate-clock-ms st)
+                     (hallinuxstate-mode-epoch st) (hallinuxstate-hw-watermark st)
+                     (hallinuxstate-wire-log st) (hallinuxstate-last-rgba-hash st)) ar))))))
