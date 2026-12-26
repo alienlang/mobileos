@@ -1,0 +1,1315 @@
+#!/usr/bin/env alien-run
+;;; tests/test_keychain.aln -- Comprehensive unit, cryptographic, adversarial, authority-binding,
+;;; anti-rollback, lifecycle, mutant-killer, and 64x64 native-vs-Wasm32 parity suite for core/keychain.aln.
+;;;
+;;; Covers:
+;;;   - Honest security capability report (`keychain-cap-report` incl. GC-heap intermediate disclosure)
+;;;   - Independent RFC 2898 PBKDF2-HMAC-SHA256 (1000 vs 1 rounds), RFC 5869 HKDF, RFC 8452 GCM-SIV KAT
+;;;   - Independent per-slot wipe probes (VMK, session-MAC, per-app DEK) on lock, unregister, rotate, PIN change
+;;;   - Already-unlocked unlock rejection, backwards-clock lock rejection, session-epoch rules
+;;;   - Constant-time PIN/root backoff (5s->30s->120s->300s), regressive-clock defense, boot-epoch rebase
+;;;   - `core/authority` binding: lock-immediate, revocation barrier, quarantine, locked-authority unregister,
+;;;     `vault-id` cross-vault ticket isolation, and atomic `LIFE-ONCE` consumption in `keychain-export-app`
+;;;   - AES-256-GCM-SIV round-trips (0B..4096B), tamper/tag/nonce rejection, anti-rollback version floors
+;;;   - Exact committed ciphertext verification in `keychain-open-entry` (blocks forked same-version substitution)
+;;;   - 5,000 `keychain-open-session` loop without close (zero SecretSlot crash!) + `keychain-close-session`
+;;;   - `keychain-change-pin` wrong `old-pin` throttling/lockout/wipe + monotonic `nonce-counter` preservation
+;;;   - Quotas (64 apps, 64 secrets/app, 4096B), `KC-ERR-TOMBSTONE-FULL` at 256 + rotation reset
+;;;   - 257-uninstall global floor, `keychain-min-next-gen`, and rejection of extreme `install-gen = 2^55`
+;;;   - Audit-hash permutation invariance + sensitivity to ciphertext, floors, revoked-gens, and `vault-id`
+;;;   - Native x86-64 vs zero-import Wasm32 -O2 parity INCLUDING full-capacity 64x64 = 4,096 entries
+
+(import result :as res)
+(import crypto :as c)
+(import crypto_safe :as cs)
+(import os.consent_state :as csa)
+(import sh :as shcmd)
+(import str :as s)
+(import core.authority :as auth)
+(import core.keychain :as kc)
+
+;; Test fixture software root secret (32 bytes, synthetic deterministic test vector).
+(def- TEST-HW-ROOT () -> str "AM-HW-ROOT-KEY-0123456789ABCDEF!")
+
+;; Alternate 32-byte root secret for wrong-root rejection tests.
+(def- ALT-HW-ROOT () -> str "AM-HW-ROOT-KEY-0123456789ABCDE?!")
+
+;; Test fixture explicit vault salt (24 bytes, synthetic deterministic test vector).
+(def- TEST-SALT () -> str "AM-VAULT-SALT-9876543210")
+
+;; Alternate 24-byte salt for PIN change rotation tests.
+(def- ALT-SALT () -> str "AM-VAULT-SALT-0123456789")
+
+;; Test fixture user PIN (6 bytes, within 4..64 bounds).
+(def- TEST-PIN () -> str "246810")
+
+;; Alternate user PIN for PIN change tests.
+(def- NEW-PIN () -> str "975310")
+
+;; Minimum KDF rounds used for deterministic tests (matches KC-MIN-KDF-ROUNDS = 1000).
+(def- TEST-ROUNDS () -> i64 1000)
+
+;; Print one test result line and return 0 on pass or 1 on failure.
+(def- check ((name str) (ok bool)) -> i64 !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") name))
+    (if ok 0 1)))
+
+;; Encode an unsigned 32-bit integer as 4-byte little-endian string.
+(def- u32-le ((v i64)) -> str
+  (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) (fxand v 4294967295))))
+
+;; Encode a non-negative 64-bit integer as 8-byte little-endian string.
+(def- u64-le ((v i64)) -> str
+  (let* (((sb !strbuf) (strbuf-new 8))
+         ((sb !strbuf) (strbuf-push-u32! sb (fxand v 4294967295)))
+         ((sb !strbuf) (strbuf-push-u32! sb (fxand (fxshr v 32) 4294967295))))
+    (strbuf-to-str sb)))
+
+;; Unwrap a hex-encoded literal string (aborts only on malformed test constant).
+(def- hx ((h str)) -> str
+  (match (c/hex-decode h)
+    ((res/Ok v) v)
+    ((res/Err _) "")))
+
+;; Unwrap a successful KcSessionResult (caller asserts KC-OK before calling).
+(def- unwrap-session ((r kc/KcSessionResult)) -> kc/AppSession
+  (let ((s (kc/kcsessionresult-session r)))
+    (if (null s) (error "test_keychain: expected live AppSession") s)))
+
+;; Attest lock-frame presentation so auth-verify-pin accepts PIN input on origin/main.
+(def- attest-lock-auth ((a auth/AuthorityState) (tms i64) (sq i64)) -> auth/AuthorityState
+  (let ((sa (auth/authoritystate-scanout a)))
+    (auth/auth-on-lock-frame-presented a (csa/scanoutauthority-fence-gen sa)
+                                       (csa/scanoutauthority-scanout-gen sa) tms sq)))
+
+;; Attest neutral-frame presentation after PIN unlock so consent & focus flows are live.
+(def- attest-neutral-auth ((a auth/AuthorityState) (tms i64) (sq i64)) -> auth/AuthorityState
+  (let ((sa (auth/authoritystate-scanout a)))
+    (auth/auth-on-neutral-frame-presented a (csa/scanoutauthority-handoff-token sa)
+                                          (csa/scanoutauthority-scanout-gen sa) tms sq)))
+
+;; Build an unlocked AuthorityState focused on fg-app with explicit salt.
+(def- make-unlocked-auth ((fg-app str) (salt str)) -> auth/AuthorityState
+  (let* ((a0 (attest-lock-auth (auth/auth-init-with-salt "1234" salt) 50 1))
+         (a1 (auth/authresult-state (auth/auth-verify-pin a0 "1234" 100)))
+         (a2 (attest-neutral-auth a1 105 2)))
+    (auth/auth-focus-change a2 fg-app 110 3)))
+
+;; Grant a live CAP-STORAGE-EXPORT capability with explicit lifetime via full Section 4.2 flow.
+(def- grant-storage-export-life ((a0 auth/AuthorityState) (app-id str) (life i64)
+                                 (t0 i64) (sq0 i64)) -> auth/AuthorityState
+  (let* ((a1 (auth/auth-focus-change a0 app-id t0 sq0))
+         (a2 (auth/auth-record-user-gesture (auth/auth-advance-trusted-ms a1 (fx+ t0 10)) (fx+ t0 10)))
+         (req (auth/auth-request-consent (auth/auth-advance-trusted-ms a2 (fx+ t0 20))
+                                         app-id (auth/CAP-STORAGE-EXPORT)
+                                         life "Export vault"
+                                         (fx+ t0 20) (fx+ sq0 1) 10 100 300 200))
+         (a3 (auth/authresult-state req))
+         (pr (auth/authoritystate-active-prompt a3))
+         (a4 (if (null pr)
+               a3
+               (auth/auth-on-presented (auth/auth-advance-trusted-ms a3 (fx+ t0 30))
+                                       (auth/promptrequest-present-gen pr)
+                                       (auth/promptrequest-content-digest pr)
+                                       (fx+ t0 30) (fx+ sq0 2) 360 800)))
+         (t-act (fx+ t0 600))
+         (a5 (auth/authresult-state
+               (auth/auth-touch-down (auth/auth-advance-trusted-ms a4 t-act) 1 (auth/BTN-ALLOW) t-act (fx+ sq0 3))))
+         (a6 (auth/authresult-state
+               (auth/auth-touch-up (auth/auth-advance-trusted-ms a5 (fx+ t-act 10))
+                                   1 (auth/BTN-ALLOW) (fx+ t-act 10) (fx+ sq0 4))))
+         (t-hb (fx+ t-act 20))
+         (sq-hb (fx+ sq0 5))
+         (pd (auth/authoritystate-pending-decision a6))
+         (qid (if (null pd) 0 (auth/pendingdecision-query-id pd)))
+         (a7 (auth/authresult-state (auth/auth-on-source-heartbeat a6 0 qid t-hb sq-hb t-hb)))
+         (a8 (auth/authresult-state (auth/auth-on-source-heartbeat a7 1 qid t-hb sq-hb t-hb)))
+         (a9 (auth/authresult-state (auth/auth-on-source-heartbeat a8 2 qid t-hb sq-hb t-hb)))
+         (a10 (auth/authresult-state (auth/auth-on-source-heartbeat a9 3 qid t-hb sq-hb t-hb))))
+    (auth/authresult-state (auth/auth-on-source-heartbeat a10 4 qid t-hb sq-hb t-hb))))
+
+;; Grant a live CAP-STORAGE-EXPORT (LIFE-WHILE-IN-USE) capability to app-id.
+(def- grant-storage-export ((a0 auth/AuthorityState) (app-id str)
+                            (t0 i64) (sq0 i64)) -> auth/AuthorityState
+  (grant-storage-export-life a0 app-id (auth/LIFE-WHILE-IN-USE) t0 sq0))
+
+;; Build an unlocked vault initialized with test fixtures at clock t0.
+(def- make-unlocked-vault ((a auth/AuthorityState) (t0 i64)) -> kc/KeychainState
+  (let* ((r0 (kc/keychain-init (TEST-HW-ROOT) (TEST-PIN) (TEST-SALT) (TEST-ROUNDS) t0))
+         (r1 (kc/keychain-unlock (kc/kcstateresult-state r0) a (TEST-HW-ROOT) (TEST-PIN) t0)))
+    (kc/kcstateresult-state r1)))
+
+;; Flip a single bit (XOR 1) at byte offset idx of byte string s.
+(def- flip-byte-at ((s str) (idx i64)) -> str
+  (let* ((n (len s))
+         (b (fxxor (byte s idx) 1)))
+    (cat (sub s 0 idx) (bytes-byte b) (sub s (fx+ idx 1) n))))
+
+;; Repeat a single byte b exactly n times into a byte string.
+(def- repeat-byte-loop ((b i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (repeat-byte-loop b (fx- n 1) (strbuf-push-byte! sb b))))
+
+;; Build a deterministic byte string of length n filled with byte b.
+(def- repeat-byte ((b i64) (n i64)) -> str
+  (repeat-byte-loop b n (strbuf-new n)))
+
+;; Build a 256-byte binary payload containing every byte value 0..255.
+(def- all-bytes-256-loop ((i i64) (sb !strbuf)) -> str
+  (if (fx>= i 256)
+    (strbuf-to-str sb)
+    (all-bytes-256-loop (fx+ i 1) (strbuf-push-byte! sb i))))
+
+;; Return a 256-byte binary string covering bytes 0x00 through 0xFF.
+(def- all-bytes-256 () -> str
+  (all-bytes-256-loop 0 (strbuf-new 256)))
+
+;; Register apps "app.q0" .. "app.q{n-1}" into st, returning (final-state . code).
+(def- register-many-apps ((st kc/KeychainState) (a auth/AuthorityState)
+                          (i i64) (n i64)) -> (pair kc/KeychainState i64)
+  (if (fx>= i n)
+    (cons st (kc/KC-OK))
+    (let ((r (kc/keychain-register-app st a (cat "app.q" (str i)) 1)))
+      (if (not (fx= (kc/kcstateresult-code r) (kc/KC-OK)))
+        (cons (kc/kcstateresult-state r) (kc/kcstateresult-code r))
+        (register-many-apps (kc/kcstateresult-state r) a (fx+ i 1) n)))))
+
+;; Put secrets "k0" .. "k{n-1}" for app-id into st, returning (final-state . code).
+(def- put-many-secrets ((st kc/KeychainState) (a auth/AuthorityState) (sess kc/AppSession)
+                        (app-id str) (i i64) (n i64)) -> (pair kc/KeychainState i64)
+  (if (fx>= i n)
+    (cons st (kc/KC-OK))
+    (let ((r (kc/keychain-put st a app-id sess app-id (cat "k" (str i)) (cat "val-" (str i)))))
+      (if (not (fx= (kc/kcstateresult-code r) (kc/KC-OK)))
+        (cons (kc/kcstateresult-state r) (kc/kcstateresult-code r))
+        (put-many-secrets (kc/kcstateresult-state r) a sess app-id (fx+ i 1) n)))))
+
+;; Put and immediately delete keys "t{i}" .. "t{n-1}" to populate n per-app tombstones.
+(def- fill-tombstones ((st kc/KeychainState) (a auth/AuthorityState) (sess kc/AppSession)
+                       (app-id str) (i i64) (n i64)) -> (pair kc/KeychainState i64)
+  (if (fx>= i n)
+    (cons st (kc/KC-OK))
+    (let* ((kn (cat "t" (str i)))
+           (rp (kc/keychain-put st a app-id sess app-id kn "x")))
+      (if (not (fx= (kc/kcstateresult-code rp) (kc/KC-OK)))
+        (cons (kc/kcstateresult-state rp) (kc/kcstateresult-code rp))
+        (let ((rd (kc/keychain-delete (kc/kcstateresult-state rp) a app-id sess app-id kn)))
+          (if (not (fx= (kc/kcstateresult-code rd) (kc/KC-OK)))
+            (cons (kc/kcstateresult-state rd) (kc/kcstateresult-code rd))
+            (fill-tombstones (kc/kcstateresult-state rd) a sess app-id (fx+ i 1) n)))))))
+
+;; Register and immediately unregister n distinct gen-1 apps ("app.u{i}").
+(def- uninstall-many-apps ((st kc/KeychainState) (a auth/AuthorityState)
+                           (i i64) (n i64)) -> (pair kc/KeychainState i64)
+  (if (fx>= i n)
+    (cons st (kc/KC-OK))
+    (let* ((aid (cat "app.u" (str i)))
+           (rr (kc/keychain-register-app st a aid 1)))
+      (if (not (fx= (kc/kcstateresult-code rr) (kc/KC-OK)))
+        (cons (kc/kcstateresult-state rr) (kc/kcstateresult-code rr))
+        (let ((ru (kc/keychain-unregister-app (kc/kcstateresult-state rr) a aid)))
+          (if (not (fx= (kc/kcstateresult-code ru) (kc/KC-OK)))
+            (cons (kc/kcstateresult-state ru) (kc/kcstateresult-code ru))
+            (uninstall-many-apps (kc/kcstateresult-state ru) a (fx+ i 1) n)))))))
+
+;; Open n sessions in a tight loop WITHOUT closing, returning (last-session . ok-count).
+(def- open-sessions-loop ((st kc/KeychainState) (a auth/AuthorityState) (app-id str)
+                          (i i64) (n i64) (ok-cnt i64)
+                          (last (? kc/AppSession))) -> (pair (? kc/AppSession) i64)
+  (if (fx>= i n)
+    (cons last ok-cnt)
+    (let ((sr (kc/keychain-open-session st a app-id)))
+      (if (fx= (kc/kcsessionresult-code sr) (kc/KC-OK))
+        (open-sessions-loop st a app-id (fx+ i 1) n (fx+ ok-cnt 1) (kc/kcsessionresult-session sr))
+        (open-sessions-loop st a app-id (fx+ i 1) n ok-cnt last)))))
+
+;; Fill 64 apps x 64 secrets = 4,096 entries into a single vault (O(1) per-app writes, zero slot leak).
+(def- fill-64x64-app ((st kc/KeychainState) (a auth/AuthorityState) (app-idx i64)
+                      (max-apps i64) (max-sec i64)) -> (pair kc/KeychainState auth/AuthorityState)
+  (if (fx>= app-idx max-apps)
+    (cons st a)
+    (let* ((aid (cat "app.c" (str app-idx)))
+           (a1 (auth/auth-focus-change a aid (fx+ 1000 (fx* app-idx 10)) (fx+ 10 app-idx)))
+           (r-reg (kc/keychain-register-app st a1 aid 1))
+           (st1 (kc/kcstateresult-state r-reg))
+           (sr (kc/keychain-open-session st1 a1 aid))
+           (sess (unwrap-session sr))
+           (r-put (put-many-secrets st1 a1 sess aid 0 max-sec)))
+      (fill-64x64-app (car r-put) a1 (fx+ app-idx 1) max-apps max-sec))))
+
+;; Check 01-02: cap report (incl. GC intermediate disclosure), init bounds, and RFC 2898/5869/8452 KAT.
+(def- test-cap-report-and-kat () -> i64 !io
+  (let* ((rep (kc/keychain-cap-report))
+         (a (grant-storage-export (make-unlocked-auth "app.notes" "auth-salt-kat") "app.notes" 200 5))
+         (bad-vid0 (kc/keychain-init-with-id "" (TEST-HW-ROOT) (TEST-PIN) (TEST-SALT) (TEST-ROUNDS) 1000 1))
+         (bad-vidw (kc/keychain-init-with-id "bad vault" (TEST-HW-ROOT) (TEST-PIN) (TEST-SALT) (TEST-ROUNDS) 1000 1))
+         (bad-root-s (kc/keychain-init "short-root" (TEST-PIN) (TEST-SALT) (TEST-ROUNDS) 1000))
+         (bad-root-l (kc/keychain-init (repeat-byte 65 1025) (TEST-PIN) (TEST-SALT) (TEST-ROUNDS) 1000))
+         (bad-salt-s (kc/keychain-init (TEST-HW-ROOT) (TEST-PIN) "short-salt-15!!" (TEST-ROUNDS) 1000))
+         (bad-salt-l (kc/keychain-init (TEST-HW-ROOT) (TEST-PIN) (repeat-byte 66 257) (TEST-ROUNDS) 1000))
+         (bad-pin-s (kc/keychain-init (TEST-HW-ROOT) "123" (TEST-SALT) (TEST-ROUNDS) 1000))
+         (bad-pin-l (kc/keychain-init (TEST-HW-ROOT) (repeat-byte 49 65) (TEST-SALT) (TEST-ROUNDS) 1000))
+         (bad-rnd-l (kc/keychain-init (TEST-HW-ROOT) (TEST-PIN) (TEST-SALT) 999 1000))
+         (bad-rnd-h (kc/keychain-init (TEST-HW-ROOT) (TEST-PIN) (TEST-SALT) 1000001 1000))
+         (bad-clk-n (kc/keychain-init (TEST-HW-ROOT) (TEST-PIN) (TEST-SALT) (TEST-ROUNDS) -1))
+         (bad-clk-h (kc/keychain-init (TEST-HW-ROOT) (TEST-PIN) (TEST-SALT) (TEST-ROUNDS)
+                                      (fx+ (kc/KC-MAX-CLOCK-MS) 1)))
+         (bad-ns0 (kc/keychain-init-with-nonce-start (TEST-HW-ROOT) (TEST-PIN) (TEST-SALT)
+                                                     (TEST-ROUNDS) 1000 0))
+         (r0 (kc/keychain-init (TEST-HW-ROOT) (TEST-PIN) (TEST-SALT) (TEST-ROUNDS) 1000))
+         (s0 (kc/kcstateresult-state r0))
+         (c1-ok (and (equal (kc/keychainguarantees-aead-alg rep) "AES-256-GCM-SIV")
+                     (kc/keychainguarantees-slot-backed-keys rep)
+                     (not (kc/keychainguarantees-hardware-tee-backed rep))
+                     (kc/keychainguarantees-nonce-misuse-resistant rep)
+                     (not (kc/keychainguarantees-external-rollback-protected rep))
+                     (kc/keychainguarantees-transient-gc-intermediates-present rep)
+                     (s/contains (kc/keychainguarantees-notes rep) "transient GC-heap")
+                     (kc/keychainguarantees-pure-caps-none rep)
+                     (= (kc/kcstateresult-code bad-vid0) (kc/KC-ERR-BAD-PARAMS))
+                     (= (kc/kcstateresult-code bad-vidw) (kc/KC-ERR-BAD-PARAMS))
+                     (= (kc/kcstateresult-code bad-root-s) (kc/KC-ERR-BAD-PARAMS))
+                     (= (kc/kcstateresult-code bad-root-l) (kc/KC-ERR-BAD-PARAMS))
+                     (= (kc/kcstateresult-code bad-salt-s) (kc/KC-ERR-BAD-PARAMS))
+                     (= (kc/kcstateresult-code bad-salt-l) (kc/KC-ERR-BAD-PARAMS))
+                     (= (kc/kcstateresult-code bad-pin-s) (kc/KC-ERR-BAD-PARAMS))
+                     (= (kc/kcstateresult-code bad-pin-l) (kc/KC-ERR-BAD-PARAMS))
+                     (= (kc/kcstateresult-code bad-rnd-l) (kc/KC-ERR-BAD-PARAMS))
+                     (= (kc/kcstateresult-code bad-rnd-h) (kc/KC-ERR-BAD-PARAMS))
+                     (= (kc/kcstateresult-code bad-clk-n) (kc/KC-ERR-BAD-PARAMS))
+                     (= (kc/kcstateresult-code bad-clk-h) (kc/KC-ERR-BAD-PARAMS))
+                     (= (kc/kcstateresult-code bad-ns0) (kc/KC-ERR-BAD-PARAMS))
+                     (= (kc/kcstateresult-code r0) (kc/KC-OK))
+                     (kc/keychainstate-locked s0)
+                     (not (kc/keychainstate-vmk-live? s0))))
+         (kat-ver-1000 "5f5230912631399929fe4603fe286a74e4879df19518bfb31368479651f322b1")
+         (kat-vmk-1000 "5ac88f6c240070ca612dac19f539c03346c32a2e74bcab30dc3260f19376d6ce")
+         (kat-ver-1 "c17ff394046d64004d7e9232d6477835cc567743902d1e1fb1fa5f28dd26f77d")
+         (actual-ver-hex (c/hex-encode (kc/keychainstate-pin-verifier s0)))
+         (rfc-key-res (cs/gcm-siv256-slot-key
+                        (hx "0100000000000000000000000000000000000000000000000000000000000000")))
+         (rfc-ok (match rfc-key-res
+                   ((res/Err _) nil)
+                   ((res/Ok rk)
+                    (let* ((sealed (cs/gcm-siv256-slot-seal rk (hx "030000000000000000000000")
+                                                            (hx "01") (hx "0200000000000000")))
+                           (_w (cs/gcm-siv256-slot-key-wipe! rk)))
+                      (match sealed
+                        ((res/Ok ct) (equal (c/hex-encode ct)
+                                            "1de22967237a813291213f267e3b452f02d01ae33e4ec854"))
+                        ((res/Err _) nil))))))
+         (u1 (kc/kcstateresult-state (kc/keychain-unlock s0 a (TEST-HW-ROOT) (TEST-PIN) 1000)))
+         (u2 (kc/kcstateresult-state (kc/keychain-register-app u1 a "app.notes" 1)))
+         (sess (unwrap-session (kc/keychain-open-session u2 a "app.notes")))
+         (u3 (kc/kcstateresult-state (kc/keychain-put u2 a "app.notes" sess "app.notes" "k" "kat-msg")))
+         (ex (kc/keychain-export-app u3 a "app.notes" sess "app.notes"))
+         (ent (car (kc/kcexportresult-entries ex)))
+         (vid (kc/KC-DEFAULT-VAULT-ID))
+         (indep-ct
+           (match (cs/gcm-siv256-slot-key (hx kat-vmk-1000))
+             ((res/Err _) "")
+             ((res/Ok vs)
+              (let* ((dom (cat "AM-KC-V3:DEK|" (u32-le (len vid)) vid
+                               (u32-le (len (TEST-SALT))) (TEST-SALT)
+                               (u32-le (len "app.notes")) "app.notes" (u64-le 1)))
+                     (aad (cat "AM-KC-AAD-V2|" (u32-le (len "app.notes")) "app.notes" (u64-le 1)
+                               (u32-le (len "k")) "k" (u64-le 1)))
+                     (res-ct (match (cs/gcm-siv256-slot-key-derive vs dom)
+                               ((res/Err _) "")
+                               ((res/Ok dk)
+                                (let* ((out (match (cs/gcm-siv256-slot-seal
+                                                     dk (kc/secretentry-nonce ent) aad "kat-msg")
+                                              ((res/Ok ct) ct)
+                                              ((res/Err _) "")))
+                                       (_wd (cs/gcm-siv256-slot-key-wipe! dk)))
+                                  out))))
+                     (_wv (cs/gcm-siv256-slot-key-wipe! vs)))
+                res-ct))))
+         (_lk (kc/keychain-lock u3 1100))
+         (c2-ok (and (equal actual-ver-hex kat-ver-1000)
+                     (not (equal actual-ver-hex kat-ver-1))
+                     (not (equal actual-ver-hex kat-vmk-1000))
+                     rfc-ok
+                     (fx> (len indep-ct) 0)
+                     (c/ct-eq indep-ct (kc/secretentry-ciphertext ent)))))
+    (+ (check "01 honest cap-report (incl. GC intermediates) and strict init bounds" c1-ok)
+       (check "02 independent RFC 2898 PBKDF2-1000 + RFC 5869 HKDF + RFC 8452 AES-256-GCM-SIV KAT match" c2-ok))))
+
+;; Check 03-04: independent VMK/MAC/DEK slot wipes on lock, retained pre-lock refusal, epoch & clock rules.
+(def- test-slot-wipe-and-lifecycle () -> i64 !io
+  (let* ((a (grant-storage-export (make-unlocked-auth "app.notes" "auth-salt-03") "app.notes" 200 5))
+         (s0 (kc/kcstateresult-state
+               (kc/keychain-init (TEST-HW-ROOT) (TEST-PIN) (TEST-SALT) (TEST-ROUNDS) 1000)))
+         (s1 (kc/kcstateresult-state (kc/keychain-unlock s0 a (TEST-HW-ROOT) (TEST-PIN) 1000)))
+         (s2a (kc/kcstateresult-state (kc/keychain-register-app s1 a "app.notes" 1)))
+         (s2 (kc/kcstateresult-state (kc/keychain-register-app s2a a "app.calc" 1)))
+         (sess1 (unwrap-session (kc/keychain-open-session s2 a "app.notes")))
+         (s3 (kc/kcstateresult-state (kc/keychain-put s2 a "app.notes" sess1 "app.notes" "api" "secret-1")))
+         (entry1 (car (kc/kcexportresult-entries (kc/keychain-export-app s3 a "app.notes" sess1 "app.notes"))))
+         ;; Verify each slot probe independently live BEFORE lock:
+         (live-vmk-pre (kc/keychainstate-vmk-slot-live? s3))
+         (live-mac-pre (kc/keychainstate-sess-mac-slot-live? s3))
+         (live-da-pre (kc/keychain-app-dek-slot-live? s3 "app.notes"))
+         (live-db-pre (kc/keychain-app-dek-slot-live? s3 "app.calc"))
+         (live-sess-pre (kc/appsession-live? s3 sess1))
+         ;; Already-unlocked unlock rejection BEFORE locking:
+         (u-dup-ok (kc/keychain-unlock s3 a (TEST-HW-ROOT) (TEST-PIN) 1050))
+         (u-dup-bad (kc/keychain-unlock s3 a (TEST-HW-ROOT) "wrong-pin" 1060))
+         (still-get (kc/keychain-get s3 a "app.notes" sess1 "app.notes" "api"))
+         ;; Lock s3 -> wipes VMK, session-MAC, and ALL per-app DEK slots IN PLACE!
+         (ep-before (kc/keychainstate-session-epoch s3))
+         (lk-res (kc/keychain-lock s3 1200))
+         (s-lk (kc/kcstateresult-state lk-res))
+         (ep-after-lk (kc/keychainstate-session-epoch s-lk))
+         (lk-again (kc/keychain-lock s-lk 1250))
+         (s-lk2 (kc/kcstateresult-state lk-again))
+         (lk-back (kc/keychain-lock s-lk2 1199))
+         ;; Independent slot wipe assertions on RETAINED pre-lock state s3:
+         (vmk-wiped (not (kc/keychainstate-vmk-slot-live? s3)))
+         (mac-wiped (not (kc/keychainstate-sess-mac-slot-live? s3)))
+         (da-wiped (not (kc/keychain-app-dek-slot-live? s3 "app.notes")))
+         (db-wiped (not (kc/keychain-app-dek-slot-live? s3 "app.calc")))
+         (sess-dead-old (not (kc/appsession-live? s3 sess1)))
+         (sess-dead-new (not (kc/appsession-live? s-lk sess1)))
+         (pre-get (kc/keychain-get s3 a "app.notes" sess1 "app.notes" "api"))
+         (pre-put (kc/keychain-put s3 a "app.notes" sess1 "app.notes" "k2" "v2"))
+         (pre-opn (kc/keychain-open-entry s3 a "app.notes" sess1 "app.notes" "api" entry1))
+         (pre-exp (kc/keychain-export-app s3 a "app.notes" sess1 "app.notes"))
+         (lk-get (kc/keychain-get s-lk a "app.notes" sess1 "app.notes" "api"))
+         ;; Re-unlock: stale pre-lock sess1 rejected; fresh sess2 decrypts; backwards lock on unlocked wipes!
+         (s4 (kc/kcstateresult-state (kc/keychain-unlock s-lk2 a (TEST-HW-ROOT) (TEST-PIN) 1500)))
+         (stale-get (kc/keychain-get s4 a "app.notes" sess1 "app.notes" "api"))
+         (sess2 (unwrap-session (kc/keychain-open-session s4 a "app.notes")))
+         (fresh-get (kc/keychain-get s4 a "app.notes" sess2 "app.notes" "api"))
+         (lk-back-u (kc/keychain-lock s4 1400))
+         (s4-lk (kc/kcstateresult-state lk-back-u))
+         (c3-ok (and (= (kc/kcstateresult-code lk-res) (kc/KC-OK))
+                     live-vmk-pre live-mac-pre live-da-pre live-db-pre live-sess-pre
+                     vmk-wiped mac-wiped da-wiped db-wiped sess-dead-old sess-dead-new
+                     (not (kc/keychainstate-vmk-live? s-lk))
+                     (= (kc/kcgetresult-code pre-get) (kc/KC-ERR-LOCKED))
+                     (= (kc/kcstateresult-code pre-put) (kc/KC-ERR-LOCKED))
+                     (= (kc/kcgetresult-code pre-opn) (kc/KC-ERR-LOCKED))
+                     (= (kc/kcexportresult-code pre-exp) (kc/KC-ERR-LOCKED))
+                     (= (kc/kcgetresult-code lk-get) (kc/KC-ERR-LOCKED))
+                     (= (kc/kcgetresult-code stale-get) (kc/KC-ERR-ACCESS-DENIED))
+                     (= (kc/kcgetresult-code fresh-get) (kc/KC-OK))
+                     (equal (kc/kcgetresult-value fresh-get) "secret-1")))
+         (c4-ok (and (= (kc/kcstateresult-code u-dup-ok) (kc/KC-ERR-ALREADY-UNLOCKED))
+                     (= (kc/kcstateresult-code u-dup-bad) (kc/KC-ERR-ALREADY-UNLOCKED))
+                     (= (kc/kcgetresult-code still-get) (kc/KC-OK))
+                     (= ep-after-lk (fx+ ep-before 1))
+                     (= (kc/keychainstate-session-epoch s-lk2) ep-after-lk)
+                     (= (kc/kcstateresult-code lk-back) (kc/KC-ERR-CLOCK-REGRESSION))
+                     (= (kc/keychainstate-last-clock-ms (kc/kcstateresult-state lk-back)) 1250)
+                     (= (kc/kcstateresult-code lk-back-u) (kc/KC-ERR-CLOCK-REGRESSION))
+                     (kc/keychainstate-locked s4-lk)
+                     (not (kc/keychainstate-vmk-slot-live? s4))
+                     (not (kc/keychainstate-sess-mac-slot-live? s4))
+                     (not (kc/keychain-app-dek-slot-live? s4 "app.notes"))
+                     (= (kc/keychainstate-last-clock-ms s4-lk) 1500))))
+    (+ (check "03 independent VMK/MAC/DEK slot wipe on lock invalidates retained pre-lock states & sessions" c3-ok)
+       (check "04 already-unlocked unlock rejection, backwards-clock fail-closed lock, and epoch rules" c4-ok))))
+
+;; Check 05-06: constant-time wrong PIN/root backoff (5s->30s->120s->300s), regressive clock, boot rebase.
+(def- test-backoff-and-boot-rebase () -> i64 !io
+  (let* ((a (make-unlocked-auth "app.boot" "auth-salt-05"))
+         (s0 (kc/kcstateresult-state
+               (kc/keychain-init (TEST-HW-ROOT) (TEST-PIN) (TEST-SALT) (TEST-ROUNDS) 1000)))
+         (f1 (kc/keychain-unlock s0 a (ALT-HW-ROOT) (TEST-PIN) 1000))
+         (s1 (kc/kcstateresult-state f1))
+         (blk1 (kc/keychain-unlock s1 a (TEST-HW-ROOT) (TEST-PIN) 5999))
+         (s1b (kc/kcstateresult-state blk1))
+         (reg1 (kc/keychain-unlock s1b a (TEST-HW-ROOT) (TEST-PIN) 5000))
+         (reg2 (kc/keychain-unlock s1b a (TEST-HW-ROOT) (TEST-PIN) -1))
+         (f2 (kc/keychain-unlock (kc/kcstateresult-state reg1) a (TEST-HW-ROOT) "wrong-2" 6000))
+         (s2 (kc/kcstateresult-state f2))
+         (blk2 (kc/keychain-unlock s2 a (TEST-HW-ROOT) (TEST-PIN) 35999))
+         (f3 (kc/keychain-unlock (kc/kcstateresult-state blk2) a (TEST-HW-ROOT) "wrong-3" 36000))
+         (s3 (kc/kcstateresult-state f3))
+         (blk3 (kc/keychain-unlock s3 a (TEST-HW-ROOT) (TEST-PIN) 155999))
+         (f4 (kc/keychain-unlock (kc/kcstateresult-state blk3) a (TEST-HW-ROOT) "wrong-4" 156000))
+         (s4 (kc/kcstateresult-state f4))
+         (blk4 (kc/keychain-unlock s4 a (TEST-HW-ROOT) (TEST-PIN) 455999))
+         (u-ok (kc/keychain-unlock (kc/kcstateresult-state blk4) a (TEST-HW-ROOT) (TEST-PIN) 456000))
+         (su (kc/kcstateresult-state u-ok))
+         (c5-ok (and (= (kc/kcstateresult-code f1) (kc/KC-ERR-WRONG-PIN))
+                     (not (kc/keychainstate-vmk-live? s1))
+                     (= (kc/kcstateresult-code blk1) (kc/KC-ERR-LOCKED-OUT))
+                     (= (kc/kcstateresult-code reg1) (kc/KC-ERR-CLOCK-REGRESSION))
+                     (= (kc/kcstateresult-code reg2) (kc/KC-ERR-BAD-PARAMS))
+                     (= (kc/keychainstate-lockout-until-ms s2) 36000)
+                     (= (kc/kcstateresult-code blk2) (kc/KC-ERR-LOCKED-OUT))
+                     (= (kc/keychainstate-lockout-until-ms s3) 156000)
+                     (= (kc/kcstateresult-code blk3) (kc/KC-ERR-LOCKED-OUT))
+                     (= (kc/keychainstate-lockout-until-ms s4) 456000)
+                     (= (kc/kcstateresult-code blk4) (kc/KC-ERR-LOCKED-OUT))
+                     (= (kc/kcstateresult-code u-ok) (kc/KC-OK))
+                     (kc/keychainstate-vmk-live? su)
+                     (= (kc/keychainstate-failed-attempts su) 0)))
+         (day10 864000000)
+         (b0 (kc/kcstateresult-state (kc/keychain-lock su day10)))
+         (b1 (kc/kcstateresult-state (kc/keychain-unlock b0 a (TEST-HW-ROOT) "bad-1" day10)))
+         (b2 (kc/kcstateresult-state (kc/keychain-unlock b1 a (TEST-HW-ROOT) "bad-2" (fx+ day10 5000))))
+         (b3 (kc/kcstateresult-state (kc/keychain-unlock b2 a (TEST-HW-ROOT) "bad-3" (fx+ day10 35000))))
+         (b4 (kc/kcstateresult-state (kc/keychain-unlock b3 a (TEST-HW-ROOT) "bad-4" (fx+ day10 155000))))
+         (b4-50 (kc/kcstateresult-state
+                  (kc/keychain-unlock b4 a (TEST-HW-ROOT) (TEST-PIN) (fx+ day10 205000))))
+         (r-boot (kc/keychain-on-boot b4-50 0))
+         (sb (kc/kcstateresult-state r-boot))
+         (b-early (kc/keychain-unlock sb a (TEST-HW-ROOT) (TEST-PIN) 249999))
+         (b-exact (kc/keychain-unlock (kc/kcstateresult-state b-early) a (TEST-HW-ROOT) (TEST-PIN) 250000))
+         (sb-u (kc/kcstateresult-state b-exact))
+         (sb-u1 (kc/kcstateresult-state (kc/keychain-register-app sb-u a "app.boot" 1)))
+         (sb-sess (unwrap-session (kc/keychain-open-session sb-u1 a "app.boot")))
+         (r-boot2 (kc/keychain-on-boot sb-u1 0))
+         (sb2 (kc/kcstateresult-state r-boot2))
+         (c6-ok (and (= (kc/kcstateresult-code r-boot) (kc/KC-OK))
+                     (= (kc/keychainstate-boot-epoch sb) 2)
+                     (= (kc/keychainstate-last-clock-ms sb) 0)
+                     (= (kc/keychainstate-lockout-until-ms sb) 250000)
+                     (= (kc/keychainstate-failed-attempts sb) 4)
+                     (= (kc/kcstateresult-code b-early) (kc/KC-ERR-LOCKED-OUT))
+                     (= (kc/kcstateresult-code b-exact) (kc/KC-OK))
+                     (= (kc/kcstateresult-code r-boot2) (kc/KC-OK))
+                     (= (kc/keychainstate-boot-epoch sb2) 3)
+                     (not (kc/appsession-live? sb-u1 sb-sess))
+                     (not (kc/appsession-live? sb2 sb-sess))
+                     (not (kc/keychainstate-vmk-slot-live? sb-u1))
+                     (not (kc/keychainstate-sess-mac-slot-live? sb-u1))
+                     (not (kc/keychain-app-dek-slot-live? sb-u1 "app.boot"))
+                     (kc/keychainstate-locked sb2))))
+    (+ (check "05 constant-time PIN/root backoff (5s->30s->120s->300s) and regressive-clock defense" c5-ok)
+       (check "06 boot-epoch rebase carries forward 250s lockout and wipes all slots & live sessions" c6-ok))))
+
+;; Check 07-09: authority binding, locked-auth unregister, vault-id isolation, and LIFE-ONCE export.
+(def- test-authority-and-vault-binding () -> i64 !io
+  (let* ((a0 (make-unlocked-auth "app.notes" "auth-salt-07"))
+         (st0 (make-unlocked-vault a0 1000))
+         (st1 (kc/kcstateresult-state (kc/keychain-register-app st0 a0 "app.notes" 1)))
+         (sess (unwrap-session (kc/keychain-open-session st1 a0 "app.notes")))
+         (st2 (kc/kcstateresult-state (kc/keychain-put st1 a0 "app.notes" sess "app.notes" "k" "v1")))
+         ;; 07: auth-lock-immediate invalidates ops INCLUDING unregister-app (Gemini L1)!
+         (a-lk (auth/auth-lock-immediate a0 nil 1500))
+         (lk-get (kc/keychain-get st2 a-lk "app.notes" sess "app.notes" "k"))
+         (lk-put (kc/keychain-put st2 a-lk "app.notes" sess "app.notes" "k2" "v2"))
+         (lk-del (kc/keychain-delete st2 a-lk "app.notes" sess "app.notes" "k"))
+         (lk-ses (kc/keychain-open-session st2 a-lk "app.notes"))
+         (lk-rot (kc/keychain-rotate-app-gen st2 a-lk "app.notes" 2))
+         (lk-unr (kc/keychain-unregister-app st2 a-lk "app.notes"))
+         (a-lk-p (attest-lock-auth a-lk 1950 9))
+         (a-re0 (auth/authresult-state (auth/auth-verify-pin a-lk-p "1234" 2000)))
+         (a-re1 (attest-neutral-auth a-re0 2005 10))
+         (a-re (auth/auth-focus-change a-re1 "app.notes" 2010 11))
+         (stale-au-get (kc/keychain-get st2 a-re "app.notes" sess "app.notes" "k"))
+         (a-forged (make-unlocked-auth "app.notes" "forged-different-salt"))
+         (forged-get (kc/keychain-get st2 a-forged "app.notes" sess "app.notes" "k"))
+         ;; 08: barrier, quarantine, peer mismatch, WHILE-IN-USE export, AND vault-id cross-vault rejection!
+         (sess-re (unwrap-session (kc/keychain-open-session st2 a-re "app.notes")))
+         (exp-no-grant (kc/keychain-export-app st2 a-re "app.notes" sess-re "app.notes"))
+         (a-gr (grant-storage-export a-re "app.notes" 2100 20))
+         (exp-with-grant (kc/keychain-export-app st2 a-gr "app.notes" sess-re "app.notes"))
+         (a-pend (auth/auth-focus-change a-gr "app.calc" 3000 30))
+         (pend-get (kc/keychain-get st2 a-pend "app.notes" sess-re "app.notes" "k"))
+         (pend-rot (kc/keychain-rotate-app-gen st2 a-pend "app.notes" 2))
+         (pend-unr (kc/keychain-unregister-app st2 a-pend "app.notes"))
+         (a-bg (auth/auth-ack-revoke a-pend (auth/SVC-STORE) (auth/authoritystate-barrier-gen a-pend)))
+         (bg-get (kc/keychain-get st2 a-bg "app.notes" sess-re "app.notes" "k"))
+         (mis-get (kc/keychain-get st2 a-bg "app.calc" sess-re "app.notes" "k"))
+         (a-q0 (auth/authresult-state
+                 (auth/auth-quarantine-service a-pend (auth/SVC-STORE)
+                                               (auth/authoritystate-barrier-gen a-pend))))
+         (a-q (auth/authresult-state
+                (auth/auth-confirm-service-teardown a-q0 (auth/SVC-STORE)
+                                                    (auth/authoritystate-barrier-gen a-q0))))
+         (q-get (kc/keychain-get st2 a-q "app.notes" sess-re "app.notes" "k"))
+         ;; Vault-ID isolation: two vaults with IDENTICAL hw-root, pin, salt, AuthorityState!
+         (va0 (kc/kcstateresult-state
+                (kc/keychain-init-with-id "vault-a" (TEST-HW-ROOT) (TEST-PIN) (TEST-SALT) (TEST-ROUNDS) 1000 1)))
+         (vb0 (kc/kcstateresult-state
+                (kc/keychain-init-with-id "vault-b" (TEST-HW-ROOT) (TEST-PIN) (TEST-SALT) (TEST-ROUNDS) 1000 1)))
+         (va1 (kc/kcstateresult-state
+                (kc/keychain-register-app
+                  (kc/kcstateresult-state (kc/keychain-unlock va0 a0 (TEST-HW-ROOT) (TEST-PIN) 1000))
+                  a0 "app.notes" 1)))
+         (vb1 (kc/kcstateresult-state
+                (kc/keychain-register-app
+                  (kc/kcstateresult-state (kc/keychain-unlock vb0 a0 (TEST-HW-ROOT) (TEST-PIN) 1000))
+                  a0 "app.notes" 1)))
+         (s-va (unwrap-session (kc/keychain-open-session va1 a0 "app.notes")))
+         (x-vault-put (kc/keychain-put vb1 a0 "app.notes" s-va "app.notes" "k" "cross"))
+         (x-vault-live (kc/appsession-live? vb1 s-va))
+         ;; 09: LIFE-ONCE grant atomic consumption on keychain-export-app (GPT H3)!
+         (ao0 (make-unlocked-auth "app.clock" "auth-salt-09-once"))
+         (ao1 (grant-storage-export-life ao0 "app.clock" (auth/LIFE-ONCE) 200 5))
+         (vo0 (kc/kcstateresult-state (kc/keychain-register-app (make-unlocked-vault ao1 1000) ao1 "app.clock" 1)))
+         (so (unwrap-session (kc/keychain-open-session vo0 ao1 "app.clock")))
+         (vo1 (kc/kcstateresult-state (kc/keychain-put vo0 ao1 "app.clock" so "app.clock" "tok" "once-val")))
+         (ex1 (kc/keychain-export-app vo1 ao1 "app.clock" so "app.clock"))
+         (ao2 (kc/kcexportresult-auth-state ex1))
+         (ex2 (kc/keychain-export-app vo1 ao2 "app.clock" so "app.clock"))
+         (_l1 (kc/keychain-lock st2 3100))
+         (_l2 (kc/keychain-lock va1 1100))
+         (_l3 (kc/keychain-lock vb1 1100))
+         (_l4 (kc/keychain-lock vo1 1100))
+         (c7-ok (and (= (kc/kcgetresult-code lk-get) (kc/KC-ERR-LOCKED))
+                     (= (kc/kcstateresult-code lk-put) (kc/KC-ERR-LOCKED))
+                     (= (kc/kcstateresult-code lk-del) (kc/KC-ERR-LOCKED))
+                     (= (kc/kcsessionresult-code lk-ses) (kc/KC-ERR-LOCKED))
+                     (= (kc/kcstateresult-code lk-rot) (kc/KC-ERR-LOCKED))
+                     (= (kc/kcstateresult-code lk-unr) (kc/KC-ERR-LOCKED))
+                     (= (kc/kcgetresult-code stale-au-get) (kc/KC-ERR-ACCESS-DENIED))
+                     (= (kc/kcgetresult-code forged-get) (kc/KC-ERR-ACCESS-DENIED))))
+         (c8-ok (and (= (kc/kcexportresult-code exp-no-grant) (kc/KC-ERR-ACCESS-DENIED))
+                     (= (kc/kcexportresult-code exp-with-grant) (kc/KC-OK))
+                     (= (kc/kcgetresult-code pend-get) (kc/KC-ERR-AUTH-BARRIER))
+                     (= (kc/kcstateresult-code pend-rot) (kc/KC-ERR-AUTH-BARRIER))
+                     (= (kc/kcstateresult-code pend-unr) (kc/KC-ERR-AUTH-BARRIER))
+                     (= (kc/kcgetresult-code bg-get) (kc/KC-ERR-ACCESS-DENIED))
+                     (= (kc/kcgetresult-code mis-get) (kc/KC-ERR-ACCESS-DENIED))
+                     (= (kc/kcgetresult-code q-get) (kc/KC-ERR-QUARANTINED))
+                     (= (kc/kcstateresult-code x-vault-put) (kc/KC-ERR-ACCESS-DENIED))
+                     (not x-vault-live)))
+         (c9-ok (and (= (kc/kcexportresult-code ex1) (kc/KC-OK))
+                     (= (len (kc/kcexportresult-entries ex1)) 1)
+                     (not (auth/auth-has-grant? ao2 "app.clock" (auth/CAP-STORAGE-EXPORT)))
+                     (= (kc/kcexportresult-code ex2) (kc/KC-ERR-ACCESS-DENIED)))))
+    (+ (+ (check "07 authority lock-immediate (incl. unregister), session-epoch, and forged auth rejection" c7-ok)
+          (check "08 authority barrier, quarantine, peer mismatch, export grant, and vault-id ticket isolation" c8-ok))
+       (check "09 LIFE-ONCE grant is atomically consumed in keychain-export-app and second export fails" c9-ok))))
+
+;; Check 10-11: AES-256-GCM-SIV round-trips (0B..4096B) and anti-rollback version floors/tombstones.
+(def- test-aead-and-anti-rollback () -> i64 !io
+  (let* ((a (grant-storage-export (make-unlocked-auth "app.notes" "auth-salt-10") "app.notes" 200 5))
+         (s0 (kc/kcstateresult-state (kc/keychain-register-app (make-unlocked-vault a 1000) a "app.notes" 1)))
+         (sess (unwrap-session (kc/keychain-open-session s0 a "app.notes")))
+         (bin256 (all-bytes-256))
+         (max4k (repeat-byte 65 4096))
+         (s1 (kc/kcstateresult-state (kc/keychain-put s0 a "app.notes" sess "app.notes" "empty" "")))
+         (s2 (kc/kcstateresult-state (kc/keychain-put s1 a "app.notes" sess "app.notes" "ascii" "secret-v1")))
+         (s3 (kc/kcstateresult-state (kc/keychain-put s2 a "app.notes" sess "app.notes" "bin" bin256)))
+         (s4 (kc/kcstateresult-state (kc/keychain-put s3 a "app.notes" sess "app.notes" "max4k" max4k)))
+         (g0 (kc/keychain-get s4 a "app.notes" sess "app.notes" "empty"))
+         (g1 (kc/keychain-get s4 a "app.notes" sess "app.notes" "ascii"))
+         (g2 (kc/keychain-get s4 a "app.notes" sess "app.notes" "bin"))
+         (g3 (kc/keychain-get s4 a "app.notes" sess "app.notes" "max4k"))
+         (e-v1 (at (kc/kcexportresult-entries (kc/keychain-export-app s4 a "app.notes" sess "app.notes")) 0))
+         (c10-ok (and (= (kc/kcgetresult-code g0) (kc/KC-OK))
+                      (equal (kc/kcgetresult-value g0) "")
+                      (= (kc/kcgetresult-code g1) (kc/KC-OK))
+                      (equal (kc/kcgetresult-value g1) "secret-v1")
+                      (= (len (kc/secretentry-ciphertext e-v1)) (+ (len "secret-v1") 16))
+                      (not (s/contains (kc/secretentry-ciphertext e-v1) "secret-v1"))
+                      (= (kc/kcgetresult-code g2) (kc/KC-OK))
+                      (c/ct-eq (kc/kcgetresult-value g2) bin256)
+                      (= (kc/kcgetresult-code g3) (kc/KC-OK))
+                      (c/ct-eq (kc/kcgetresult-value g3) max4k)))
+         (s5 (kc/kcstateresult-state (kc/keychain-put s4 a "app.notes" sess "app.notes" "ascii" "secret-v2")))
+         (e-v2 (at (kc/kcexportresult-entries (kc/keychain-export-app s5 a "app.notes" sess "app.notes")) 0))
+         (rep-v1 (kc/keychain-open-entry s5 a "app.notes" sess "app.notes" "ascii" e-v1))
+         (s6 (kc/kcstateresult-state (kc/keychain-delete s5 a "app.notes" sess "app.notes" "ascii")))
+         (g-del (kc/keychain-get s6 a "app.notes" sess "app.notes" "ascii"))
+         (rep-del-v2 (kc/keychain-open-entry s6 a "app.notes" sess "app.notes" "ascii" e-v2))
+         (rep-del-v1 (kc/keychain-open-entry s6 a "app.notes" sess "app.notes" "ascii" e-v1))
+         (s7 (kc/kcstateresult-state (kc/keychain-put s6 a "app.notes" sess "app.notes" "ascii" "secret-v3")))
+         (g-v3 (kc/keychain-get s7 a "app.notes" sess "app.notes" "ascii"))
+         (rep-v2-after (kc/keychain-open-entry s7 a "app.notes" sess "app.notes" "ascii" e-v2))
+         (kl (kc/keychain-list-keys s7 a "app.notes" sess "app.notes"))
+         (_lk (kc/keychain-lock s7 1100))
+         (c11-ok (and (= (kc/secretentry-key-version e-v1) 1)
+                      (= (kc/secretentry-key-version e-v2) 2)
+                      (= (kc/kcgetresult-code rep-v1) (kc/KC-ERR-REPLAY))
+                      (= (kc/kcgetresult-code g-del) (kc/KC-ERR-NOT-FOUND))
+                      (= (kc/kcgetresult-code rep-del-v2) (kc/KC-ERR-REPLAY))
+                      (= (kc/kcgetresult-code rep-del-v1) (kc/KC-ERR-REPLAY))
+                      (= (kc/kcgetresult-code g-v3) (kc/KC-OK))
+                      (= (kc/kcgetresult-key-version g-v3) 3)
+                      (equal (kc/kcgetresult-value g-v3) "secret-v3")
+                      (= (kc/kcgetresult-code rep-v2-after) (kc/KC-ERR-REPLAY))
+                      (equal (kc/kclistresult-keys kl) '("ascii" "bin" "empty" "max4k")))))
+    (+ (check "10 AES-256-GCM-SIV round-trips across 0B, ASCII, 256B binary, and 4096B secrets" c10-ok)
+       (check "11 anti-rollback tombstones block superseded v1 and deleted v2 replay and advance to v3" c11-ok))))
+
+;; Check 12-13: tamper/metadata validation + exact committed ciphertext verification in open-entry (GPT M1).
+(def- test-tampering-and-committed-open () -> i64 !io
+  (let* ((a (grant-storage-export (make-unlocked-auth "app.notes" "auth-salt-12") "app.notes" 200 5))
+         (v0 (kc/kcstateresult-state (kc/keychain-register-app (make-unlocked-vault a 1000) a "app.notes" 1)))
+         (sa (unwrap-session (kc/keychain-open-session v0 a "app.notes")))
+         (v1 (kc/kcstateresult-state (kc/keychain-put v0 a "app.notes" sa "app.notes" "oauth.tok" "bearer-9999")))
+         (entry (car (kc/kcexportresult-entries (kc/keychain-export-app v1 a "app.notes" sa "app.notes"))))
+         (ct (kc/secretentry-ciphertext entry))
+         (nc (kc/secretentry-nonce entry))
+         (nseq (kc/secretentry-nonce-seq entry))
+         (ok-raw (kc/keychain-open-entry v1 a "app.notes" sa "app.notes" "oauth.tok" entry))
+         (e-f0 (kc/make-secretentry "app.notes" 1 "oauth.tok" 1 nseq nc (flip-byte-at ct 0)))
+         (e-tg (kc/make-secretentry "app.notes" 1 "oauth.tok" 1 nseq nc (flip-byte-at ct (fx- (len ct) 1))))
+         (e-tr (kc/make-secretentry "app.notes" 1 "oauth.tok" 1 nseq nc (sub ct 0 (fx- (len ct) 1))))
+         (e-nc (kc/make-secretentry "app.notes" 1 "oauth.tok" 1 nseq (flip-byte-at nc 4) ct))
+         (e-ns (kc/make-secretentry "app.notes" 1 "oauth.tok" 1 nseq (sub nc 0 8) ct))
+         (e-app (kc/make-secretentry "app.calc" 1 "oauth.tok" 1 nseq nc ct))
+         (e-gen (kc/make-secretentry "app.notes" 2 "oauth.tok" 1 nseq nc ct))
+         (e-kn (kc/make-secretentry "app.notes" 1 "other.tok" 1 nseq nc ct))
+         (e-v0 (kc/make-secretentry "app.notes" 1 "oauth.tok" 0 nseq nc ct))
+         (e-v2 (kc/make-secretentry "app.notes" 1 "oauth.tok" 2 nseq nc ct))
+         (e-sq2 (kc/make-secretentry "app.notes" 1 "oauth.tok" 1 2 nc ct))
+         (e-big (kc/make-secretentry "app.notes" 1 "oauth.tok" 1 nseq nc (repeat-byte 88 4113)))
+         (c12-ok (and (= (kc/kcgetresult-code ok-raw) (kc/KC-OK))
+                      (= (kc/kcgetresult-code (kc/keychain-open-entry v1 a "app.notes" sa "app.notes" "oauth.tok" e-f0))
+                         (kc/KC-ERR-AUTH-FAILED))
+                      (= (kc/kcgetresult-code (kc/keychain-open-entry v1 a "app.notes" sa "app.notes" "oauth.tok" e-tg))
+                         (kc/KC-ERR-AUTH-FAILED))
+                      (= (kc/kcgetresult-code (kc/keychain-open-entry v1 a "app.notes" sa "app.notes" "oauth.tok" e-tr))
+                         (kc/KC-ERR-AUTH-FAILED))
+                      (= (kc/kcgetresult-code (kc/keychain-open-entry v1 a "app.notes" sa "app.notes" "oauth.tok" e-nc))
+                         (kc/KC-ERR-AUTH-FAILED))
+                      (= (kc/kcgetresult-code (kc/keychain-open-entry v1 a "app.notes" sa "app.notes" "oauth.tok" e-ns))
+                         (kc/KC-ERR-AUTH-FAILED))
+                      (= (kc/kcgetresult-code (kc/keychain-open-entry v1 a "app.notes" sa "app.notes" "oauth.tok" e-app))
+                         (kc/KC-ERR-AUTH-FAILED))
+                      (= (kc/kcgetresult-code (kc/keychain-open-entry v1 a "app.notes" sa "app.notes" "oauth.tok" e-gen))
+                         (kc/KC-ERR-AUTH-FAILED))
+                      (= (kc/kcgetresult-code (kc/keychain-open-entry v1 a "app.notes" sa "app.notes" "oauth.tok" e-kn))
+                         (kc/KC-ERR-AUTH-FAILED))
+                      (= (kc/kcgetresult-code (kc/keychain-open-entry v1 a "app.notes" sa "app.notes" "oauth.tok" e-v0))
+                         (kc/KC-ERR-AUTH-FAILED))
+                      (= (kc/kcgetresult-code (kc/keychain-open-entry v1 a "app.notes" sa "app.notes" "oauth.tok" e-v2))
+                         (kc/KC-ERR-AUTH-FAILED))
+                      (= (kc/kcgetresult-code (kc/keychain-open-entry v1 a "app.notes" sa "app.notes" "oauth.tok" e-sq2))
+                         (kc/KC-ERR-AUTH-FAILED))
+                      (= (kc/kcgetresult-code (kc/keychain-open-entry v1 a "app.notes" sa "app.notes" "oauth.tok" e-big))
+                         (kc/KC-ERR-QUOTA-SIZE))))
+         ;; 13: Forked state with SAME key-version=1, SAME DEK, VALID tag, DIFFERENT ciphertext MUST fail!
+         (v-fork-b (kc/kcstateresult-state (kc/keychain-put v0 a "app.notes" sa "app.notes" "oauth.tok" "bearer-ALT!")))
+         (open-fork (kc/keychain-open-entry v-fork-b a "app.notes" sa "app.notes" "oauth.tok" entry))
+         ;; Unwritten key returns KC-ERR-NOT-FOUND even with validly structured entry!
+         (e-ghost (kc/make-secretentry "app.notes" 1 "never.written" 1 nseq nc ct))
+         (open-ghost (kc/keychain-open-entry v1 a "app.notes" sa "app.notes" "never.written" e-ghost))
+         (_lk (kc/keychain-lock v1 1100))
+         (c13-ok (and (= (kc/kcgetresult-code open-fork) (kc/KC-ERR-AUTH-FAILED))
+                      (= (kc/kcgetresult-code open-ghost) (kc/KC-ERR-NOT-FOUND)))))
+    (+ (check "12 open-entry rejects ciphertext/tag/nonce tampering, forged metadata, and >4096B entries" c12-ok)
+       (check "13 open-entry enforces exact committed ciphertext match (blocks forked same-version entry)" c13-ok))))
+
+;; Helper: seal one secret in a fresh vault at nonce-seq=1 and return its SecretEntry.
+(def- seal-fresh-at-n1 ((vid str) (app-id str) (gen i64) (kn str) (pt str)) -> kc/SecretEntry
+  (let* ((a (grant-storage-export (make-unlocked-auth app-id "auth-salt-dek") app-id 200 5))
+         (v0 (kc/kcstateresult-state
+               (kc/keychain-unlock
+                 (kc/kcstateresult-state
+                   (kc/keychain-init-with-id vid (TEST-HW-ROOT) (TEST-PIN) (TEST-SALT) (TEST-ROUNDS) 1000 1))
+                 a (TEST-HW-ROOT) (TEST-PIN) 1000)))
+         (v1 (kc/kcstateresult-state (kc/keychain-register-app v0 a app-id gen)))
+         (s (unwrap-session (kc/keychain-open-session v1 a app-id)))
+         (v2 (kc/kcstateresult-state (kc/keychain-put v1 a app-id s app-id kn pt)))
+         (ent (car (kc/kcexportresult-entries (kc/keychain-export-app v2 a app-id s app-id))))
+         (_lk (kc/keychain-lock v2 1100)))
+    ent))
+
+;; Check 14-15: DEK isolation (app-id, gen, vault-id) + 5,000-open-session zero-slot DoS test & close.
+(def- test-dek-isolation-and-session-dos () -> i64 !io
+  (let* ((e-a1 (seal-fresh-at-n1 "vault-1" "app.notes" 1 "tok" "same-secret"))
+         (e-b1 (seal-fresh-at-n1 "vault-1" "app.calc" 1 "tok" "same-secret"))
+         (e-a2 (seal-fresh-at-n1 "vault-1" "app.notes" 2 "tok" "same-secret"))
+         (e-v2 (seal-fresh-at-n1 "vault-2" "app.notes" 1 "tok" "same-secret"))
+         (a-a (make-unlocked-auth "app.notes" "auth-salt-14"))
+         (v0 (make-unlocked-vault a-a 1000))
+         (v1 (kc/kcstateresult-state (kc/keychain-register-app v0 a-a "app.notes" 1)))
+         (v2 (kc/kcstateresult-state (kc/keychain-register-app v1 a-a "app.calc" 1)))
+         (sa (unwrap-session (kc/keychain-open-session v2 a-a "app.notes")))
+         (v3 (kc/kcstateresult-state (kc/keychain-put v2 a-a "app.notes" sa "app.notes" "k" "a-val")))
+         (a-b (auth/auth-focus-change a-a "app.calc" 1100 10))
+         (sb (unwrap-session (kc/keychain-open-session v3 a-b "app.calc")))
+         (v4 (kc/kcstateresult-state (kc/keychain-put v3 a-b "app.calc" sb "app.calc" "k" "b-val")))
+         (x-get (kc/keychain-get v4 a-b "app.calc" sb "app.notes" "k"))
+         (x-put (kc/keychain-put v4 a-b "app.calc" sb "app.notes" "k" "pwn"))
+         (x-del (kc/keychain-delete v4 a-b "app.calc" sb "app.notes" "k"))
+         (c14-ok (and (c/ct-eq (kc/secretentry-nonce e-a1) (kc/secretentry-nonce e-b1))
+                      (c/ct-eq (kc/secretentry-nonce e-a1) (kc/secretentry-nonce e-a2))
+                      (not (c/ct-eq (kc/secretentry-ciphertext e-a1) (kc/secretentry-ciphertext e-b1)))
+                      (not (c/ct-eq (kc/secretentry-ciphertext e-a1) (kc/secretentry-ciphertext e-a2)))
+                      (not (c/ct-eq (kc/secretentry-ciphertext e-a1) (kc/secretentry-ciphertext e-v2)))
+                      (= (kc/kcgetresult-code x-get) (kc/KC-ERR-ACCESS-DENIED))
+                      (= (kc/kcstateresult-code x-put) (kc/KC-ERR-ACCESS-DENIED))
+                      (= (kc/kcstateresult-code x-del) (kc/KC-ERR-ACCESS-DENIED))))
+         ;; 15: 5,000 keychain-open-session calls WITHOUT close (exceeds 4096 SecretSlot table!) -> ZERO crash!
+         (loop-res (open-sessions-loop v4 a-b "app.calc" 0 5000 0 nil))
+         (s5000 (car loop-res))
+         (ok-5000 (= (cdr loop-res) 5000))
+         (g5000 (if (null s5000)
+                  (kc/keychain-get v4 a-b "app.calc" sb "app.calc" "k")
+                  (kc/keychain-get v4 a-b "app.calc" s5000 "app.calc" "k")))
+         ;; keychain-close-session bumps app session-gen -> immediately revokes sb AND s5000!
+         (live-before (kc/appsession-live? v4 sb))
+         (cl-res (kc/keychain-close-session v4 sb))
+         (v5 (kc/kcstateresult-state cl-res))
+         (live-after (kc/appsession-live? v5 sb))
+         (live-5000-after (if (null s5000) t (kc/appsession-live? v5 s5000)))
+         (post-close-get (kc/keychain-get v5 a-b "app.calc" sb "app.calc" "k"))
+         ;; Fresh session after close works cleanly!
+         (sb2 (unwrap-session (kc/keychain-open-session v5 a-b "app.calc")))
+         (fresh-get (kc/keychain-get v5 a-b "app.calc" sb2 "app.calc" "k"))
+         (_lk (kc/keychain-lock v5 1200))
+         (c15-ok (and ok-5000
+                      (not (null s5000))
+                      (= (kc/kcgetresult-code g5000) (kc/KC-OK))
+                      (equal (kc/kcgetresult-value g5000) "b-val")
+                      live-before
+                      (= (kc/kcstateresult-code cl-res) (kc/KC-OK))
+                      (not live-after)
+                      (not live-5000-after)
+                      (= (kc/kcgetresult-code post-close-get) (kc/KC-ERR-ACCESS-DENIED))
+                      (= (kc/kcgetresult-code fresh-get) (kc/KC-OK))
+                      (equal (kc/kcgetresult-value fresh-get) "b-val"))))
+    (+ (check "14 per-app app-id, install-gen, and vault-id DEK isolation + cross-app denial" c14-ok)
+       (check "15 5,000 open-session calls without close allocate zero slots + close-session revokes" c15-ok))))
+
+;; Check 16-17: rotation & unregister (locked + unlocked independent DEK slot wipe & appsession-live?).
+(def- test-lifecycle-rotation-and-unregister () -> i64 !io
+  (let* ((a (grant-storage-export (make-unlocked-auth "app.notes" "auth-salt-16") "app.notes" 200 5))
+         (v0 (kc/kcstateresult-state (kc/keychain-register-app (make-unlocked-vault a 1000) a "app.notes" 1)))
+         (sa (unwrap-session (kc/keychain-open-session v0 a "app.notes")))
+         (v1 (kc/kcstateresult-state (kc/keychain-put v0 a "app.notes" sa "app.notes" "tok" "gen1-secret")))
+         (ea (car (kc/kcexportresult-entries (kc/keychain-export-app v1 a "app.notes" sa "app.notes"))))
+         ;; Unlocked rotation: verify old DEK slot independently wiped, new DEK live, old sess dead!
+         (rot-u (kc/keychain-rotate-app-gen v1 a "app.notes" 2))
+         (v1-rot (kc/kcstateresult-state rot-u))
+         (old-dek-wiped-rot (not (kc/keychain-app-dek-slot-live? v1 "app.notes")))
+         (new-dek-live-rot (kc/keychain-app-dek-slot-live? v1-rot "app.notes"))
+         (sess-dead-rot (and (not (kc/appsession-live? v1 sa)) (not (kc/appsession-live? v1-rot sa))))
+         ;; Locked rotation 2 -> 3: works while vault locked, rejects regression, purges entries!
+         (sa2 (unwrap-session (kc/keychain-open-session v1-rot a "app.notes")))
+         (v2 (kc/kcstateresult-state (kc/keychain-put v1-rot a "app.notes" sa2 "app.notes" "tok" "gen2")))
+         (v2-lk (kc/kcstateresult-state (kc/keychain-lock v2 1100)))
+         (rot-bad (kc/keychain-rotate-app-gen v2-lk a "app.notes" 2))
+         (rot-lk (kc/keychain-rotate-app v2-lk a "app.notes" 3))
+         (v3-lk (kc/kcstateresult-state rot-lk))
+         (v3 (kc/kcstateresult-state (kc/keychain-unlock v3-lk a (TEST-HW-ROOT) (TEST-PIN) 1200)))
+         (sa3 (unwrap-session (kc/keychain-open-session v3 a "app.notes")))
+         (g-purged (kc/keychain-get v3 a "app.notes" sa3 "app.notes" "tok"))
+         (open-old (kc/keychain-open-entry v3 a "app.notes" sa3 "app.notes" "tok" ea))
+         (v4 (kc/kcstateresult-state (kc/keychain-put v3 a "app.notes" sa3 "app.notes" "tok" "gen3-secret")))
+         (g-gen3 (kc/keychain-get v4 a "app.notes" sa3 "app.notes" "tok"))
+         (_lk1 (kc/keychain-lock v4 1300))
+         (c16-ok (and (= (kc/kcstateresult-code rot-u) (kc/KC-OK))
+                      old-dek-wiped-rot new-dek-live-rot sess-dead-rot
+                      (= (kc/kcstateresult-code rot-bad) (kc/KC-ERR-GEN-REGRESSION))
+                      (= (kc/kcstateresult-code rot-lk) (kc/KC-OK))
+                      (kc/keychainstate-locked v3-lk)
+                      (= (kc/keychain-app-gen v3-lk "app.notes") 3)
+                      (= (kc/keychain-app-secret-count v3-lk "app.notes") 0)
+                      (= (kc/kcgetresult-code g-purged) (kc/KC-ERR-NOT-FOUND))
+                      (= (kc/kcgetresult-code open-old) (kc/KC-ERR-AUTH-FAILED))
+                      (= (kc/kcgetresult-code g-gen3) (kc/KC-OK))
+                      (equal (kc/kcgetresult-value g-gen3) "gen3-secret")))
+         ;; 17: Unlocked unregister independently wipes ONLY that app's DEK slot + kills session;
+         ;; locked unregister frees 64-app slot and blocks stale-gen re-registration!
+         (au (make-unlocked-auth "app.q0" "auth-salt-17"))
+         (vu0 (make-unlocked-vault au 1000))
+         (vu1 (kc/kcstateresult-state (kc/keychain-register-app vu0 au "app.q0" 1)))
+         (vu2 (kc/kcstateresult-state (kc/keychain-register-app vu1 au "app.keep" 1)))
+         (su0 (unwrap-session (kc/keychain-open-session vu2 au "app.q0")))
+         (ru-u (kc/keychain-unregister-app vu2 au "app.q0"))
+         (vu3 (kc/kcstateresult-state ru-u))
+         (q0-dek-wiped (not (kc/keychain-app-dek-slot-live? vu2 "app.q0")))
+         (keep-dek-live (kc/keychain-app-dek-slot-live? vu3 "app.keep"))
+         (su0-dead (and (not (kc/appsession-live? vu2 su0)) (not (kc/appsession-live? vu3 su0))))
+         (_lku (kc/keychain-lock vu3 1050))
+         (va64 (car (register-many-apps (make-unlocked-vault au 1000) au 0 64)))
+         (sq0 (unwrap-session (kc/keychain-open-session va64 au "app.q0")))
+         (va64p (kc/kcstateresult-state (kc/keychain-put va64 au "app.q0" sq0 "app.q0" "s" "val")))
+         (va-lk (kc/kcstateresult-state (kc/keychain-lock va64p 1100)))
+         (r-unr (kc/keychain-unregister-app va-lk au "app.q0"))
+         (va-63-lk (kc/kcstateresult-state r-unr))
+         (va-63 (kc/kcstateresult-state (kc/keychain-unlock va-63-lk au (TEST-HW-ROOT) (TEST-PIN) 1200)))
+         (r-re-bad (kc/keychain-register-app va-63 au "app.q0" 1))
+         (r-new64 (kc/keychain-register-app va-63 au "app.q64" 1))
+         (va-64b (kc/kcstateresult-state r-new64))
+         (_lk2 (kc/keychain-lock va-64b 1300))
+         (c17-ok (and (= (kc/kcstateresult-code ru-u) (kc/KC-OK))
+                      q0-dek-wiped keep-dek-live su0-dead
+                      (= (kc/kcstateresult-code r-unr) (kc/KC-OK))
+                      (= (kc/keychain-app-count va-63-lk) 63)
+                      (= (kc/keychain-app-secret-count va-63-lk "app.q0") 0)
+                      (= (kc/kcstateresult-code r-re-bad) (kc/KC-ERR-GEN-REGRESSION))
+                      (= (kc/kcstateresult-code r-new64) (kc/KC-OK))
+                      (= (kc/keychain-app-count va-64b) 64))))
+    (+ (check "16 unlocked+locked rotate-app-gen independently wipes old DEK, purges entries, kills sess" c16-ok)
+       (check "17 unlocked+locked unregister-app independently wipes DEK, frees 64-app slot, blocks stale gen" c17-ok))))
+
+;; Check 18-19: change-pin wrong old-pin throttling/lockout/wipe + nonce-counter preservation & vault wipe.
+(def- test-change-pin-throttling-and-wipe () -> i64 !io
+  (let* ((ap (make-unlocked-auth "app.pin" "auth-salt-18"))
+         (vp0 (kc/kcstateresult-state (kc/keychain-register-app (make-unlocked-vault ap 1000) ap "app.pin" 1)))
+         (sp1 (unwrap-session (kc/keychain-open-session vp0 ap "app.pin")))
+         (vp1 (kc/kcstateresult-state (kc/keychain-put vp0 ap "app.pin" sp1 "app.pin" "k1" "keep-me")))
+         ;; 18: Wrong old-pin -> increments failed-attempts, sets 5s lockout, locks & wipes ALL 3 slot types!
+         (cp-bad (kc/keychain-change-pin vp1 ap (TEST-HW-ROOT) "wrong-old" (NEW-PIN)
+                                         (ALT-SALT) (TEST-ROUNDS) 1100))
+         (st-bad (kc/kcstateresult-state cp-bad))
+         (bad-vmk-wiped (not (kc/keychainstate-vmk-slot-live? vp1)))
+         (bad-mac-wiped (not (kc/keychainstate-sess-mac-slot-live? vp1)))
+         (bad-dek-wiped (not (kc/keychain-app-dek-slot-live? vp1 "app.pin")))
+         ;; Immediate retry during lockout (both change-pin and unlock) MUST return KC-ERR-LOCKED-OUT before KDF!
+         (cp-lo (kc/keychain-change-pin st-bad ap (TEST-HW-ROOT) (TEST-PIN) (NEW-PIN)
+                                        (ALT-SALT) (TEST-ROUNDS) 1200))
+         (u-lo (kc/keychain-unlock (kc/kcstateresult-state cp-lo) ap (TEST-HW-ROOT) (TEST-PIN) 6099))
+         ;; Unlock after 5s lockout expires at t=6100 -> succeeds and resets failed-attempts!
+         (u-ok (kc/keychain-unlock (kc/kcstateresult-state u-lo) ap (TEST-HW-ROOT) (TEST-PIN) 6100))
+         (vp-u (kc/kcstateresult-state u-ok))
+         (c18-ok (and (= (kc/kcstateresult-code cp-bad) (kc/KC-ERR-WRONG-PIN))
+                      (kc/keychainstate-locked st-bad)
+                      (= (kc/keychainstate-failed-attempts st-bad) 1)
+                      (= (kc/keychainstate-lockout-until-ms st-bad) 6100)
+                      (= (kc/keychainstate-last-clock-ms st-bad) 1100)
+                      bad-vmk-wiped bad-mac-wiped bad-dek-wiped
+                      (= (kc/kcstateresult-code cp-lo) (kc/KC-ERR-LOCKED-OUT))
+                      (= (kc/kcstateresult-code u-lo) (kc/KC-ERR-LOCKED-OUT))
+                      (= (kc/kcstateresult-code u-ok) (kc/KC-OK))
+                      (= (kc/keychainstate-failed-attempts vp-u) 0)))
+         ;; 19: Valid change-pin preserves/advances nonce-counter, wipes old slots, re-encrypts; wipe zeroes!
+         (sp-pre (unwrap-session (kc/keychain-open-session vp-u ap "app.pin")))
+         (vp-u2 (kc/kcstateresult-state (kc/keychain-put vp-u ap "app.pin" sp-pre "app.pin" "k2" "keep-2")))
+         (nc-before (kc/keychainstate-nonce-counter vp-u2))
+         (cp-ok (kc/keychain-change-pin vp-u2 ap (TEST-HW-ROOT) (TEST-PIN) (NEW-PIN)
+                                        (ALT-SALT) (TEST-ROUNDS) 6200))
+         (vp2 (kc/kcstateresult-state cp-ok))
+         (nc-after (kc/keychainstate-nonce-counter vp2))
+         (old-sess-dead (and (not (kc/appsession-live? vp-u2 sp-pre))
+                             (not (kc/appsession-live? vp2 sp-pre))))
+         (old-vmk-w (not (kc/keychainstate-vmk-slot-live? vp-u2)))
+         (old-mac-w (not (kc/keychainstate-sess-mac-slot-live? vp-u2)))
+         (old-dek-w (not (kc/keychain-app-dek-slot-live? vp-u2 "app.pin")))
+         (vp2-lk (kc/kcstateresult-state (kc/keychain-lock vp2 6300)))
+         (u-old (kc/keychain-unlock vp2-lk ap (TEST-HW-ROOT) (TEST-PIN) 6300))
+         (u-new (kc/keychain-unlock (kc/kcstateresult-state u-old) ap (TEST-HW-ROOT) (NEW-PIN) 11300))
+         (vp3 (kc/kcstateresult-state u-new))
+         (sp2 (unwrap-session (kc/keychain-open-session vp3 ap "app.pin")))
+         (g-after-pin (kc/keychain-get vp3 ap "app.pin" sp2 "app.pin" "k1"))
+         (rw (kc/keychain-wipe-vault vp3 11400))
+         (vw (kc/kcstateresult-state rw))
+         (w-u (kc/keychain-unlock vw ap (TEST-HW-ROOT) (NEW-PIN) 11500))
+         (w-g (kc/keychain-get vw ap "app.pin" sp2 "app.pin" "k1"))
+         (w-l (kc/keychain-lock vw 11500))
+         (w-b (kc/keychain-on-boot vw 0))
+         (c19-ok (and (= (kc/kcstateresult-code cp-ok) (kc/KC-OK))
+                      (= nc-after (fx+ nc-before 2))
+                      old-sess-dead old-vmk-w old-mac-w old-dek-w
+                      (= (kc/kcstateresult-code u-old) (kc/KC-ERR-WRONG-PIN))
+                      (= (kc/kcstateresult-code u-new) (kc/KC-OK))
+                      (= (kc/kcgetresult-code g-after-pin) (kc/KC-OK))
+                      (equal (kc/kcgetresult-value g-after-pin) "keep-me")
+                      (= (kc/kcstateresult-code rw) (kc/KC-OK))
+                      (kc/keychainstate-wiped vw)
+                      (not (kc/appsession-live? vp3 sp2))
+                      (not (kc/keychainstate-vmk-slot-live? vp3))
+                      (not (kc/keychainstate-sess-mac-slot-live? vp3))
+                      (not (kc/keychain-app-dek-slot-live? vp3 "app.pin"))
+                      (= (kc/keychain-app-count vw) 0)
+                      (= (kc/kcstateresult-code w-u) (kc/KC-ERR-WIPED))
+                      (= (kc/kcgetresult-code w-g) (kc/KC-ERR-WIPED))
+                      (= (kc/kcstateresult-code w-l) (kc/KC-ERR-WIPED))
+                      (= (kc/kcstateresult-code w-b) (kc/KC-ERR-WIPED)))))
+    (+ (check "18 change-pin wrong old-pin charges failed-attempts, enforces lockout, and wipes all slots" c18-ok)
+       (check "19 change-pin preserves/advances nonce-counter & wipes old slots; wipe-vault zeroes all" c19-ok))))
+
+;; Check 20-23: nonce ceiling, quotas, KC-ERR-TOMBSTONE-FULL + rotation reset, 257-uninstall & gen cap.
+(def- test-quotas-tombstones-and-gen-policy () -> i64 !io
+  (let* ((a (make-unlocked-auth "app.q" "auth-salt-20"))
+         ;; 20: Exact KC-MAX-NONCE-COUNTER boundary
+         (rn0 (kc/keychain-init-with-nonce-start (TEST-HW-ROOT) (TEST-PIN) (TEST-SALT)
+                                                 (TEST-ROUNDS) 1000 (kc/KC-MAX-NONCE-COUNTER)))
+         (vn1 (kc/kcstateresult-state
+                (kc/keychain-unlock (kc/kcstateresult-state rn0) a (TEST-HW-ROOT) (TEST-PIN) 1000)))
+         (vn2 (kc/kcstateresult-state (kc/keychain-register-app vn1 a "app.q" 1)))
+         (sn (unwrap-session (kc/keychain-open-session vn2 a "app.q")))
+         (r-last (kc/keychain-put vn2 a "app.q" sn "app.q" "k1" "at-ceiling"))
+         (vn3 (kc/kcstateresult-state r-last))
+         (r-exh (kc/keychain-put vn3 a "app.q" sn "app.q" "k2" "past-ceiling"))
+         (_lkn (kc/keychain-lock vn3 1100))
+         (c20-ok (and (= (kc/kcstateresult-code rn0) (kc/KC-OK))
+                      (= (kc/kcstateresult-code r-last) (kc/KC-OK))
+                      (= (kc/keychainstate-nonce-counter vn3) (fx+ (kc/KC-MAX-NONCE-COUNTER) 1))
+                      (= (kc/kcstateresult-code r-exh) (kc/KC-ERR-NONCE-EXHAUSTED))))
+         ;; 21: Quotas (64 secrets, 4096B, 64 apps), dup reg, gen < 1, >128B id/key-name
+         (vq0 (kc/kcstateresult-state (kc/keychain-register-app (make-unlocked-vault a 1000) a "app.q" 1)))
+         (sq (unwrap-session (kc/keychain-open-session vq0 a "app.q")))
+         (rq64 (put-many-secrets vq0 a sq "app.q" 0 64))
+         (vq64 (car rq64))
+         (r-ovw (kc/keychain-put vq64 a "app.q" sq "app.q" "k0" "overwrite-at-cap"))
+         (vq-ovw (kc/kcstateresult-state r-ovw))
+         (r-65 (kc/keychain-put vq-ovw a "app.q" sq "app.q" "k64" "too-many"))
+         (vq-del (kc/kcstateresult-state (kc/keychain-delete vq-ovw a "app.q" sq "app.q" "k63")))
+         (r-freed (kc/keychain-put vq-del a "app.q" sq "app.q" "k64" "fits"))
+         (r-4097 (kc/keychain-put vq0 a "app.q" sq "app.q" "big" (repeat-byte 90 4097)))
+         (r-dup (kc/keychain-register-app vq0 a "app.q" 1))
+         (r-gen0 (kc/keychain-register-app vq0 a "app.g0" 0))
+         (r-genn (kc/keychain-register-app vq0 a "app.gn" -5))
+         (r-id129 (kc/keychain-register-app vq0 a (repeat-byte 97 129) 1))
+         (r-kn129 (kc/keychain-put vq0 a "app.q" sq "app.q" (repeat-byte 98 129) "v"))
+         (r-colon (kc/keychain-register-app vq0 a "app:bad" 1))
+         (r-space (kc/keychain-put vq0 a "app.q" sq "app.q" "bad key" "v"))
+         (va64 (car (register-many-apps (make-unlocked-vault a 1000) a 0 64)))
+         (r-app65 (kc/keychain-register-app va64 a "app.q64" 1))
+         (_lkq1 (kc/keychain-lock (kc/kcstateresult-state r-freed) 1100))
+         (_lkq2 (kc/keychain-lock va64 1100))
+         (c21-ok (and (= (cdr rq64) (kc/KC-OK))
+                      (= (kc/kcstateresult-code r-ovw) (kc/KC-OK))
+                      (= (kc/kcstateresult-code r-65) (kc/KC-ERR-QUOTA-SECRETS))
+                      (= (kc/kcstateresult-code r-freed) (kc/KC-OK))
+                      (= (kc/kcstateresult-code r-4097) (kc/KC-ERR-QUOTA-SIZE))
+                      (= (kc/kcstateresult-code r-dup) (kc/KC-ERR-BAD-PARAMS))
+                      (= (kc/kcstateresult-code r-gen0) (kc/KC-ERR-BAD-PARAMS))
+                      (= (kc/kcstateresult-code r-genn) (kc/KC-ERR-BAD-PARAMS))
+                      (= (kc/kcstateresult-code r-id129) (kc/KC-ERR-BAD-PARAMS))
+                      (= (kc/kcstateresult-code r-kn129) (kc/KC-ERR-BAD-PARAMS))
+                      (= (kc/kcstateresult-code r-colon) (kc/KC-ERR-BAD-PARAMS))
+                      (= (kc/kcstateresult-code r-space) (kc/KC-ERR-BAD-PARAMS))
+                      (= (kc/kcstateresult-code r-app65) (kc/KC-ERR-QUOTA-APPS))))
+         ;; 22: KC-ERR-TOMBSTONE-FULL at 256 tombstones + reset on install-gen rotation (Opus L2)!
+         (atomb (make-unlocked-auth "app.tomb" "auth-salt-22"))
+         (vt0 (kc/kcstateresult-state (kc/keychain-register-app (make-unlocked-vault atomb 1000) atomb "app.tomb" 1)))
+         (stomb (unwrap-session (kc/keychain-open-session vt0 atomb "app.tomb")))
+         (rt256 (fill-tombstones vt0 atomb stomb "app.tomb" 0 256))
+         (vt256 (car rt256))
+         (r-t257 (kc/keychain-put vt256 atomb "app.tomb" stomb "app.tomb" "t256" "blocked"))
+         (r-treuse (kc/keychain-put vt256 atomb "app.tomb" stomb "app.tomb" "t0" "reused-ok"))
+         (vt-rot (kc/kcstateresult-state (kc/keychain-rotate-app-gen vt256 atomb "app.tomb" 2)))
+         (stomb2 (unwrap-session (kc/keychain-open-session vt-rot atomb "app.tomb")))
+         (r-tafter (kc/keychain-put vt-rot atomb "app.tomb" stomb2 "app.tomb" "t256" "works-now"))
+         (_lkt (kc/keychain-lock (kc/kcstateresult-state r-tafter) 1100))
+         (c22-ok (and (= (cdr rt256) (kc/KC-OK))
+                      (= (kc/kcstateresult-code r-t257) (kc/KC-ERR-TOMBSTONE-FULL))
+                      (= (kc/kcstateresult-code r-treuse) (kc/KC-OK))
+                      (= (kc/kcstateresult-code r-tafter) (kc/KC-OK))))
+         ;; 23: 257-uninstall global floor + keychain-min-next-gen + rejection of install-gen=KC-MAX-COUNTER + clock ceiling!
+         (max-c (kc/KC-MAX-CLOCK-MS))
+         (rc0 (kc/keychain-init (TEST-HW-ROOT) (TEST-PIN) (TEST-SALT) (TEST-ROUNDS) max-c))
+         (rc-bad (kc/keychain-unlock (kc/kcstateresult-state rc0) a (TEST-HW-ROOT) "wrong-pin" max-c))
+         (sc-bad (kc/kcstateresult-state rc-bad))
+         (rc-rb (kc/keychain-on-boot sc-bad 0))
+         (sc-rb (kc/kcstateresult-state rc-rb))
+         (sc-u (kc/kcstateresult-state (kc/keychain-unlock sc-rb a (TEST-HW-ROOT) (TEST-PIN) 5000)))
+         ;; Extreme install-gen = KC-MAX-COUNTER or > KC-MAX-GEN-JUMP rejected (cannot poison vault!)
+         (rg-extreme (kc/keychain-register-app sc-u a "app.poison" (kc/KC-MAX-COUNTER)))
+         (rg-ovf (kc/keychain-register-app sc-u a "app.ovfgen" (fx+ (kc/KC-MAX-COUNTER) 1)))
+         (rg-jump-bad (kc/keychain-register-app sc-u a "app.jump65" (fx+ (kc/KC-MAX-GEN-JUMP) 1)))
+         (rg-jump-ok (kc/keychain-register-app sc-u a "app.jump64" (kc/KC-MAX-GEN-JUMP)))
+         (_lkc (kc/keychain-lock (kc/kcstateresult-state rg-jump-ok) 5100))
+         ;; 257 uninstalls of gen-1 apps: 256 -> min-next-gen=1; 257th -> min-next-gen=2!
+         (vu0 (make-unlocked-vault a 1000))
+         (ru256 (uninstall-many-apps vu0 a 0 256))
+         (vu256 (car ru256))
+         (mng-256 (kc/keychain-min-next-gen vu256))
+         (ru257 (uninstall-many-apps vu256 a 256 257))
+         (vu257 (car ru257))
+         (mng-257 (kc/keychain-min-next-gen vu257))
+         (r-gen1-blocked (kc/keychain-register-app vu257 a "app.fresh" 1))
+         (r-mng-ok (kc/keychain-register-app vu257 a "app.fresh" mng-257))
+         (_lku257 (kc/keychain-lock (kc/kcstateresult-state r-mng-ok) 1100))
+         (c23-ok (and (= (kc/kcstateresult-code rc0) (kc/KC-OK))
+                      (= (kc/keychainstate-lockout-until-ms sc-bad) (fx+ max-c 5000))
+                      (= (kc/keychainstate-lockout-until-ms sc-rb) 5000)
+                      (= (kc/kcstateresult-code rg-extreme) (kc/KC-ERR-BAD-PARAMS))
+                      (= (kc/kcstateresult-code rg-ovf) (kc/KC-ERR-OVERFLOW))
+                      (= (kc/kcstateresult-code rg-jump-bad) (kc/KC-ERR-BAD-PARAMS))
+                      (= (kc/kcstateresult-code rg-jump-ok) (kc/KC-OK))
+                      (= (cdr ru256) (kc/KC-OK))
+                      (= mng-256 1)
+                      (= (cdr ru257) (kc/KC-OK))
+                      (= mng-257 2)
+                      (= (kc/kcstateresult-code r-gen1-blocked) (kc/KC-ERR-GEN-REGRESSION))
+                      (= (kc/kcstateresult-code r-mng-ok) (kc/KC-OK)))))
+    (+ (+ (check "20 exact KC-MAX-NONCE-COUNTER ceiling permits final seal and rejects next" c20-ok)
+          (check "21 quotas (64 apps, 64 secrets, 4096B), duplicate reg, gen<1, and 128B caps" c21-ok))
+       (+ (check "22 KC-ERR-TOMBSTONE-FULL at 256 per-app tombstones and reset on install-gen rotation" c22-ok)
+          (check "23 257-uninstall global floor, min-next-gen, extreme install-gen rejection, 2^55 clock" c23-ok)))))
+
+;; Check 24-25: audit-hash permutation invariance + sensitivity to ciphertext, floors, revoked-gens, vault-id.
+(def- test-audit-hash-sensitivity () -> i64 !io
+  (let* ((aa (make-unlocked-auth "app.notes" "auth-salt-24"))
+         (ab (auth/auth-focus-change aa "app.calc" 1100 10))
+         ;; Vault A: alpha then beta; k1->k2->k1
+         (va0 (make-unlocked-vault aa 1000))
+         (va1 (kc/kcstateresult-state (kc/keychain-register-app va0 aa "app.notes" 1)))
+         (va2 (kc/kcstateresult-state (kc/keychain-register-app va1 aa "app.calc" 1)))
+         (saa (unwrap-session (kc/keychain-open-session va2 aa "app.notes")))
+         (va3 (kc/kcstateresult-state (kc/keychain-put va2 aa "app.notes" saa "app.notes" "k1" "tmp")))
+         (va4 (kc/kcstateresult-state (kc/keychain-put va3 aa "app.notes" saa "app.notes" "k2" "val2")))
+         (va5 (kc/kcstateresult-state (kc/keychain-put va4 aa "app.notes" saa "app.notes" "k1" "val1")))
+         (sba (unwrap-session (kc/keychain-open-session va5 ab "app.calc")))
+         (va6 (kc/kcstateresult-state (kc/keychain-put va5 ab "app.calc" sba "app.calc" "bk1" "TOP-SECRET")))
+         (ha (kc/keychain-audit-hash va6))
+         ;; Vault B: beta then alpha; put k1, delete k1, put k2, put k1 -> different internal list order, same content!
+         (vb0 (make-unlocked-vault aa 1000))
+         (vb1 (kc/kcstateresult-state (kc/keychain-register-app vb0 aa "app.calc" 1)))
+         (vb2 (kc/kcstateresult-state (kc/keychain-register-app vb1 aa "app.notes" 1)))
+         (sab (unwrap-session (kc/keychain-open-session vb2 aa "app.notes")))
+         (vb3 (kc/kcstateresult-state (kc/keychain-put vb2 aa "app.notes" sab "app.notes" "k1" "tmp")))
+         (vb4 (kc/kcstateresult-state (kc/keychain-delete vb3 aa "app.notes" sab "app.notes" "k1")))
+         (vb5 (kc/kcstateresult-state (kc/keychain-put vb4 aa "app.notes" sab "app.notes" "k2" "val2")))
+         (vb6 (kc/kcstateresult-state (kc/keychain-put vb5 aa "app.notes" sab "app.notes" "k1" "val1")))
+         (sbb (unwrap-session (kc/keychain-open-session vb6 ab "app.calc")))
+         (vb7 (kc/kcstateresult-state (kc/keychain-put vb6 ab "app.calc" sbb "app.calc" "bk1" "TOP-SECRET")))
+         (hb (kc/keychain-audit-hash vb7))
+         (diff-app-ord (not (equal (kc/apprecord-app-id (car (kc/keychainstate-apps va6)))
+                                   (kc/apprecord-app-id (car (kc/keychainstate-apps vb7))))))
+         (va-lk (kc/kcstateresult-state (kc/keychain-lock va6 1200)))
+         (h-lk (kc/keychain-audit-hash va-lk))
+         (va-clk (kc/kcstateresult-state (kc/keychain-lock va-lk 1300)))
+         (h-clk (kc/keychain-audit-hash va-clk))
+         (va-bt (kc/kcstateresult-state (kc/keychain-on-boot va-clk 0)))
+         (h-bt (kc/keychain-audit-hash va-bt))
+         (_lkb (kc/keychain-lock vb7 1200))
+         (c24-ok (and (= (len ha) 64)
+                      diff-app-ord
+                      (equal ha hb)
+                      (not (equal ha h-lk))
+                      (not (equal h-lk h-clk))
+                      (not (equal h-clk h-bt))
+                      (not (s/contains ha "TOP-SECRET"))))
+         ;; 25: Audit-hash sensitivity to ciphertext bytes, version floors, revoked gens, and vault-id!
+         (vs0 (kc/kcstateresult-state (kc/keychain-register-app (make-unlocked-vault aa 1000) aa "app.notes" 1)))
+         (ss0 (unwrap-session (kc/keychain-open-session vs0 aa "app.notes")))
+         (vs-ct1 (kc/kcstateresult-state (kc/keychain-put vs0 aa "app.notes" ss0 "app.notes" "k" "AAAA")))
+         (vs-ct2 (kc/kcstateresult-state (kc/keychain-put vs0 aa "app.notes" ss0 "app.notes" "k" "AAAB")))
+         (h-ct1 (kc/keychain-audit-hash vs-ct1))
+         (h-ct2 (kc/keychain-audit-hash vs-ct2))
+         ;; Floor sensitivity: put "k" then delete "k" (empty entries, 1 tombstone) vs fresh vault at nonce=2!
+         (vs-fl (kc/kcstateresult-state (kc/keychain-delete vs-ct1 aa "app.notes" ss0 "app.notes" "k")))
+         (vf-n2 (kc/kcstateresult-state
+                  (kc/keychain-register-app
+                    (kc/kcstateresult-state
+                      (kc/keychain-unlock
+                        (kc/kcstateresult-state
+                          (kc/keychain-init-with-nonce-start (TEST-HW-ROOT) (TEST-PIN) (TEST-SALT)
+                                                             (TEST-ROUNDS) 1000 2))
+                        aa (TEST-HW-ROOT) (TEST-PIN) 1000))
+                    aa "app.notes" 1)))
+         (h-fl (kc/keychain-audit-hash vs-fl))
+         (h-nofl (kc/keychain-audit-hash vf-n2))
+         ;; Revoked-gen sensitivity: register+unregister app.alpha vs empty vault!
+         (vr0 (make-unlocked-vault aa 1000))
+         (h-norev (kc/keychain-audit-hash vr0))
+         (vr1 (kc/kcstateresult-state (kc/keychain-register-app vr0 aa "app.notes" 1)))
+         (vr2 (kc/kcstateresult-state (kc/keychain-unregister-app vr1 aa "app.notes")))
+         (h-rev (kc/keychain-audit-hash vr2))
+         ;; Vault-ID sensitivity: identical params except vault-id!
+         (h-vid1 (kc/keychain-audit-hash
+                   (kc/kcstateresult-state
+                     (kc/keychain-init-with-id "vid-1" (TEST-HW-ROOT) (TEST-PIN) (TEST-SALT) (TEST-ROUNDS) 1000 1))))
+         (h-vid2 (kc/keychain-audit-hash
+                   (kc/kcstateresult-state
+                     (kc/keychain-init-with-id "vid-2" (TEST-HW-ROOT) (TEST-PIN) (TEST-SALT) (TEST-ROUNDS) 1000 1))))
+         (_lks1 (kc/keychain-lock vs-fl 1100))
+         (_lks2 (kc/keychain-lock vf-n2 1100))
+         (_lks3 (kc/keychain-lock vr2 1100))
+         (c25-ok (and (not (equal h-ct1 h-ct2))
+                      (not (equal h-fl h-nofl))
+                      (not (equal h-norev h-rev))
+                      (not (equal h-vid1 h-vid2)))))
+    (+ (check "24 audit-hash is permutation-invariant across app/entry order and commits headers" c24-ok)
+       (check "25 audit-hash commits ciphertext bytes, version floors, revoked gens, and vault-id" c25-ok))))
+
+;; Run the canonical deterministic parity scenario INCLUDING full-capacity 64x64 (4,096-entry) audit hash!
+(def- run-parity-scenario () -> str
+  (let* ((a0 (grant-storage-export (make-unlocked-auth "app.notes" "auth-salt-par") "app.notes" 200 5))
+         (s0 (kc/kcstateresult-state
+               (kc/keychain-init (TEST-HW-ROOT) (TEST-PIN) (TEST-SALT) (TEST-ROUNDS) 1000)))
+         (h0 (kc/keychain-audit-hash s0))
+         (s1 (kc/kcstateresult-state (kc/keychain-unlock s0 a0 (TEST-HW-ROOT) "wrong-pin" 1000)))
+         (h1 (kc/keychain-audit-hash s1))
+         (s2 (kc/kcstateresult-state (kc/keychain-unlock s1 a0 (TEST-HW-ROOT) (TEST-PIN) 6000)))
+         (s3 (kc/kcstateresult-state (kc/keychain-register-app s2 a0 "app.notes" 1)))
+         (sa (unwrap-session (kc/keychain-open-session s3 a0 "app.notes")))
+         (s4 (kc/kcstateresult-state (kc/keychain-put s3 a0 "app.notes" sa "app.notes" "tok" "v1-sec")))
+         (s5 (kc/kcstateresult-state (kc/keychain-put s4 a0 "app.notes" sa "app.notes" "tok" "v2-sec")))
+         (ea (car (kc/kcexportresult-entries (kc/keychain-export-app s5 a0 "app.notes" sa "app.notes"))))
+         (ga (kc/keychain-get s5 a0 "app.notes" sa "app.notes" "tok"))
+         (s6 (kc/kcstateresult-state (kc/keychain-delete s5 a0 "app.notes" sa "app.notes" "tok")))
+         (rep-rc (kc/kcgetresult-code (kc/keychain-open-entry s6 a0 "app.notes" sa "app.notes" "tok" ea)))
+         (s7 (kc/kcstateresult-state (kc/keychain-put s6 a0 "app.notes" sa "app.notes" "tok" "v3-sec")))
+         (g3 (kc/keychain-get s7 a0 "app.notes" sa "app.notes" "tok"))
+         (s8 (kc/kcstateresult-state (kc/keychain-lock s7 6500)))
+         (pre-rc (kc/kcgetresult-code (kc/keychain-get s7 a0 "app.notes" sa "app.notes" "tok")))
+         (h2 (kc/keychain-audit-hash s8))
+         (af0 (make-unlocked-auth "app.c0" "auth-salt-64x64"))
+         (vf0 (make-unlocked-vault af0 1000))
+         (filled (fill-64x64-app vf0 af0 0 64 64))
+         (vf-full (car filled))
+         (h-full (kc/keychain-audit-hash vf-full))
+         (n-apps (kc/keychain-app-count vf-full))
+         (n-ents (kc/keychain-total-secret-count vf-full))
+         (_lkf (kc/keychain-lock vf-full 9000)))
+    (cat h0 "|" h1 "|" h2 "|" h-full "|"
+         (str n-apps) "|" (str n-ents) "|"
+         (c/hex-encode (kc/secretentry-nonce ea)) "|"
+         (c/hex-encode (kc/secretentry-ciphertext ea)) "|"
+         (kc/kcgetresult-value ga) "|" (str rep-rc) "|"
+         (str (kc/kcgetresult-key-version g3)) "|" (str pre-rc))))
+
+;; Generate the self-contained zero-import Wasm32 parity harness (including 64x64 = 4,096 entries!).
+(def- wasm-harness-source () -> str
+  (cat
+    "(import crypto :as c)\n"
+    "(import os.consent_state :as csa)\n"
+    "(import core.authority :as auth)\n"
+    "(import core.keychain :as kc)\n"
+    "(def- unwrap-sess ((r kc/KcSessionResult)) -> kc/AppSession\n"
+    "  (let ((s (kc/kcsessionresult-session r))) (if (null s) (error \"no-sess\") s)))\n"
+    "(def- mk-auth ((fg str) (salt str)) -> auth/AuthorityState\n"
+    "  (let* ((a00 (auth/auth-init-with-salt \"1234\" salt))\n"
+    "         (sa0 (auth/authoritystate-scanout a00))\n"
+    "         (a0 (auth/auth-on-lock-frame-presented a00 (csa/scanoutauthority-fence-gen sa0) (csa/scanoutauthority-scanout-gen sa0) 50 1))\n"
+    "         (a1 (auth/authresult-state (auth/auth-verify-pin a0 \"1234\" 100)))\n"
+    "         (sa1 (auth/authoritystate-scanout a1))\n"
+    "         (a2 (auth/auth-on-neutral-frame-presented a1 (csa/scanoutauthority-handoff-token sa1) (csa/scanoutauthority-scanout-gen sa1) 105 2)))\n"
+    "    (auth/auth-focus-change a2 fg 110 3)))\n"
+    "(def- grant-exp ((a0 auth/AuthorityState) (app str) (t0 i64) (sq0 i64)) -> auth/AuthorityState\n"
+    "  (let* ((a1 (auth/auth-focus-change a0 app t0 sq0))\n"
+    "         (a2 (auth/auth-record-user-gesture (auth/auth-advance-trusted-ms a1 (fx+ t0 10)) (fx+ t0 10)))\n"
+    "         (a3 (auth/authresult-state (auth/auth-request-consent (auth/auth-advance-trusted-ms a2 (fx+ t0 20)) app (auth/CAP-STORAGE-EXPORT)\n"
+    "               (auth/LIFE-WHILE-IN-USE) \"Export vault\" (fx+ t0 20) (fx+ sq0 1) 10 100 300 200)))\n"
+    "         (pr (auth/authoritystate-active-prompt a3))\n"
+    "         (a4 (if (null pr) a3 (auth/auth-on-presented (auth/auth-advance-trusted-ms a3 (fx+ t0 30)) (auth/promptrequest-present-gen pr)\n"
+    "               (auth/promptrequest-content-digest pr) (fx+ t0 30) (fx+ sq0 2) 360 800)))\n"
+    "         (ta (fx+ t0 600))\n"
+    "         (a5 (auth/authresult-state (auth/auth-touch-down (auth/auth-advance-trusted-ms a4 ta) 1 (auth/BTN-ALLOW) ta (fx+ sq0 3))))\n"
+    "         (a6 (auth/authresult-state (auth/auth-touch-up (auth/auth-advance-trusted-ms a5 (fx+ ta 10)) 1 (auth/BTN-ALLOW) (fx+ ta 10) (fx+ sq0 4))))\n"
+    "         (th (fx+ ta 20)) (sh (fx+ sq0 5))\n"
+    "         (pd (auth/authoritystate-pending-decision a6))\n"
+    "         (qid (if (null pd) 0 (auth/pendingdecision-query-id pd)))\n"
+    "         (a7 (auth/authresult-state (auth/auth-on-source-heartbeat a6 0 qid th sh th)))\n"
+    "         (a8 (auth/authresult-state (auth/auth-on-source-heartbeat a7 1 qid th sh th)))\n"
+    "         (a9 (auth/authresult-state (auth/auth-on-source-heartbeat a8 2 qid th sh th)))\n"
+    "         (a10 (auth/authresult-state (auth/auth-on-source-heartbeat a9 3 qid th sh th))))\n"
+    "    (auth/authresult-state (auth/auth-on-source-heartbeat a10 4 qid th sh th))))\n"
+    "(def- put-n ((st kc/KeychainState) (a auth/AuthorityState) (s kc/AppSession)\n"
+    "             (aid str) (i i64) (n i64)) -> kc/KeychainState\n"
+    "  (if (fx>= i n) st\n"
+    "    (put-n (kc/kcstateresult-state (kc/keychain-put st a aid s aid (cat \"k\" (str i)) (cat \"val-\" (str i))))\n"
+    "           a s aid (fx+ i 1) n)))\n"
+    "(def- fill-apps ((st kc/KeychainState) (a auth/AuthorityState) (i i64)) -> kc/KeychainState\n"
+    "  (if (fx>= i 64) st\n"
+    "    (let* ((aid (cat \"app.c\" (str i)))\n"
+    "           (a1 (auth/auth-focus-change a aid (fx+ 1000 (fx* i 10)) (fx+ 10 i)))\n"
+    "           (st1 (kc/kcstateresult-state (kc/keychain-register-app st a1 aid 1)))\n"
+    "           (s (unwrap-sess (kc/keychain-open-session st1 a1 aid)))\n"
+    "           (st2 (put-n st1 a1 s aid 0 64)))\n"
+    "      (fill-apps st2 a1 (fx+ i 1)))))\n"
+    "(def- run-scenario () -> str\n"
+    "  (let* ((hw \"AM-HW-ROOT-KEY-0123456789ABCDEF!\")\n"
+    "         (salt \"AM-VAULT-SALT-9876543210\")\n"
+    "         (pin \"246810\")\n"
+    "         (a0 (grant-exp (mk-auth \"app.notes\" \"auth-salt-par\") \"app.notes\" 200 5))\n"
+    "         (s0 (kc/kcstateresult-state (kc/keychain-init hw pin salt 1000 1000)))\n"
+    "         (h0 (kc/keychain-audit-hash s0))\n"
+    "         (s1 (kc/kcstateresult-state (kc/keychain-unlock s0 a0 hw \"wrong-pin\" 1000)))\n"
+    "         (h1 (kc/keychain-audit-hash s1))\n"
+    "         (s2 (kc/kcstateresult-state (kc/keychain-unlock s1 a0 hw pin 6000)))\n"
+    "         (s3 (kc/kcstateresult-state (kc/keychain-register-app s2 a0 \"app.notes\" 1)))\n"
+    "         (sa (unwrap-sess (kc/keychain-open-session s3 a0 \"app.notes\")))\n"
+    "         (s4 (kc/kcstateresult-state (kc/keychain-put s3 a0 \"app.notes\" sa \"app.notes\" \"tok\" \"v1-sec\")))\n"
+    "         (s5 (kc/kcstateresult-state (kc/keychain-put s4 a0 \"app.notes\" sa \"app.notes\" \"tok\" \"v2-sec\")))\n"
+    "         (ea (car (kc/kcexportresult-entries (kc/keychain-export-app s5 a0 \"app.notes\" sa \"app.notes\"))))\n"
+    "         (ga (kc/keychain-get s5 a0 \"app.notes\" sa \"app.notes\" \"tok\"))\n"
+    "         (s6 (kc/kcstateresult-state (kc/keychain-delete s5 a0 \"app.notes\" sa \"app.notes\" \"tok\")))\n"
+    "         (rep-rc (kc/kcgetresult-code (kc/keychain-open-entry s6 a0 \"app.notes\" sa \"app.notes\" \"tok\" ea)))\n"
+    "         (s7 (kc/kcstateresult-state (kc/keychain-put s6 a0 \"app.notes\" sa \"app.notes\" \"tok\" \"v3-sec\")))\n"
+    "         (g3 (kc/keychain-get s7 a0 \"app.notes\" sa \"app.notes\" \"tok\"))\n"
+    "         (s8 (kc/kcstateresult-state (kc/keychain-lock s7 6500)))\n"
+    "         (pre-rc (kc/kcgetresult-code (kc/keychain-get s7 a0 \"app.notes\" sa \"app.notes\" \"tok\")))\n"
+    "         (h2 (kc/keychain-audit-hash s8))\n"
+    "         (af0 (mk-auth \"app.c0\" \"auth-salt-64x64\"))\n"
+    "         (vf0 (kc/kcstateresult-state (kc/keychain-unlock\n"
+    "                (kc/kcstateresult-state (kc/keychain-init hw pin salt 1000 1000)) af0 hw pin 1000)))\n"
+    "         (vf-full (fill-apps vf0 af0 0))\n"
+    "         (h-full (kc/keychain-audit-hash vf-full))\n"
+    "         (n-apps (kc/keychain-app-count vf-full))\n"
+    "         (n-ents (kc/keychain-total-secret-count vf-full))\n"
+    "         (_lkf (kc/keychain-lock vf-full 9000)))\n"
+    "    (cat h0 \"|\" h1 \"|\" h2 \"|\" h-full \"|\"\n"
+    "         (str n-apps) \"|\" (str n-ents) \"|\"\n"
+    "         (c/hex-encode (kc/secretentry-nonce ea)) \"|\"\n"
+    "         (c/hex-encode (kc/secretentry-ciphertext ea)) \"|\"\n"
+    "         (kc/kcgetresult-value ga) \"|\" (str rep-rc) \"|\"\n"
+    "         (str (kc/kcgetresult-key-version g3)) \"|\" (str pre-rc))))\n"
+    "(def- wasm-parity ((out-ptr int) (out-cap i64)) -> i64 !ffi\n"
+    "  (let* ((res (run-scenario))\n"
+    "         (n (len res)))\n"
+    "    (if (or (ffi-ptr-null? out-ptr) (fx> n out-cap)) -1 (progn (ffi-write-bytes out-ptr n res) n))))\n"
+    "(export-c \"run_parity\" wasm-parity ((out_ptr c-ptr) (out_cap i32)) -> i32)\n"))
+
+;; Node.js script asserting 0 Wasm imports and returning the Wasm32 parity output string.
+(def- node-wasm-parity-script ((wasm-path str)) -> str
+  (cat
+    "const fs = require('fs');\n"
+    "(async () => {\n"
+    "  const bytes = fs.readFileSync(" "\"" wasm-path "\"" ");\n"
+    "  const mod = await WebAssembly.compile(bytes);\n"
+    "  const imports = WebAssembly.Module.imports(mod);\n"
+    "  if (imports.length !== 0) { console.error('NON-ZERO IMPORTS:', imports); process.exit(2); }\n"
+    "  const inst = await WebAssembly.instantiate(mod, {});\n"
+    "  const w = inst.exports;\n"
+    "  const cap = 4096;\n"
+    "  const ptr = w.alien_wasm_alloc(cap);\n"
+    "  if (!ptr) process.exit(3);\n"
+    "  const n = w.run_parity(ptr, cap);\n"
+    "  if (n <= 0) process.exit(4);\n"
+    "  const raw = Buffer.from(w.memory.buffer, ptr >>> 0, n).toString('utf8');\n"
+    "  console.log(raw);\n"
+    "})().catch((e) => { console.error(e); process.exit(1); });\n"))
+
+;; Resolve ALIEN_HOME from environment (defaulting to ../alien to match Makefile).
+(def- resolve-alien-home () -> str !exec
+  (let ((env (shcmd/getenv "ALIEN_HOME")))
+    (if (or (null env) (equal env "")) "../alien" env)))
+
+;; Check 26: native x86-64 vs zero-import Wasm32 -O2 parity INCLUDING 64x64 = 4,096-entry audit hash.
+(def- test-wasm32-full-capacity-parity () -> i64 (!io !exec !fs-rw)
+  (let* ((ah (resolve-alien-home))
+         (mk (shcmd/exec-cmd (list "mktemp" "-d") nil)))
+    (if (not (= (at mk 0) 0))
+      (check "26 native vs zero-import Wasm32 -O2 parity including 64x64 (4096-entry) full-capacity audit" nil)
+      (let* ((td (s/trim (at mk 1)))
+             (src-path (cat td "/kc_wasm_parity.aln"))
+             (wasm-path (cat td "/kc_wasm_parity.wasm"))
+             (_ (write-file src-path (wasm-harness-source)))
+             (comp (shcmd/exec-cmd
+                     (list "env" "ALIEN_POOL_MAX_WORKERS=1" "ALIEN_PAR_WORKERS=1"
+                           (cat ah "/build/alien")
+                           "--target" "wasm32-unknown-unknown" "--lib" "-O2"
+                           "--wasm-no-eh" "--wasm-no-tail-call" "--wasm-strip"
+                           "--wasm-min-pages" "128"
+                           "--lib-dir" (cat ah "/lib") "--lib-dir" "."
+                           "--file" src-path "--out-obj" wasm-path)
+                     nil))
+             (comp-ok (= (at comp 0) 0))
+             (nres (if comp-ok
+                     (shcmd/exec-cmd (list "node" "-e" (node-wasm-parity-script wasm-path)) nil)
+                     (list 1 "" "compile failed")))
+             (native-out (run-parity-scenario))
+             (wasm-out (s/trim (at nres 1)))
+             (_ (shcmd/exec-cmd (list "rm" "-rf" td) nil))
+             (ok (and comp-ok (= (at nres 0) 0) (equal native-out wasm-out))))
+        (if (not ok)
+          (progn
+            (print (cat "  [DEBUG] compile rc=" (str (at comp 0)) " err=" (s/trim (at comp 2))))
+            (print (cat "  [DEBUG] node rc=" (str (at nres 0)) " err=" (s/trim (at nres 2))))
+            (print (cat "  [DEBUG] native=" native-out))
+            (print (cat "  [DEBUG] wasm32=" wasm-out))
+            (check "26 native vs zero-import Wasm32 -O2 parity including 64x64 (4096-entry) full-capacity audit" nil))
+          (check "26 native vs zero-import Wasm32 -O2 parity including 64x64 (4096-entry) full-capacity audit" t))))))
+
+;; Run all 26 keychain security, authority, anti-rollback, lifecycle, mutant-killer, and 64x64 Wasm32 checks.
+(def xa-cli-main () -> i64 (!io !exec !fs-rw)
+  (let ((bad (+ (+ (+ (test-cap-report-and-kat) (test-slot-wipe-and-lifecycle))
+                   (+ (test-backoff-and-boot-rebase) (test-authority-and-vault-binding)))
+                (+ (+ (test-aead-and-anti-rollback) (test-tampering-and-committed-open))
+                   (+ (+ (test-dek-isolation-and-session-dos) (test-lifecycle-rotation-and-unregister))
+                      (+ (+ (test-change-pin-throttling-and-wipe) (test-quotas-tombstones-and-gen-policy))
+                         (+ (test-audit-hash-sensitivity) (test-wasm32-full-capacity-parity))))))))
+    (if (= bad 0)
+      (progn (print "[PASS] test_keychain (26/26 checks, native + 64x64 zero-import Wasm32 parity)") 0)
+      1)))
