@@ -1,0 +1,1971 @@
+;;; core/keychain.aln -- Pure-Alien software-root keychain, authority-bound auth broker,
+;;; and encrypted per-app secrets vault for AlienMobile OS.
+;;;
+;;; Trusted Broker Boundary and Honest Security Assumptions (--caps none):
+;;;   - This module is a pure state machine invoked by the trusted `authority` / `store`
+;;;     system broker. The broker MUST authenticate `peer-app-id` from the IPC transport
+;;;     (never from app-supplied message fields) and supply authentic `AuthorityState` and
+;;;     monotonic clock values.
+;;;   - Under `--caps none`, `hw-root` is a caller-injected software root secret until a
+;;;     platform TEE/TPM/SE HAL supplies hardware-sealed slots. Confidentiality of unlocked
+;;;     secrets depends on `hw-root` secrecy, user PIN entropy, and host memory isolation.
+;;;   - Active long-lived symmetric keys (VMK, vault session-MAC key, and per-app DEKs)
+;;;     live exclusively in non-moving, deterministically wipeable `crypto_safe/GcmSiv256SlotKey`
+;;;     slots (`SecretSlot`, wiped via store-rel + memory fence on lock, failed unlock, failed
+;;;     PIN change, boot rebase, rotation, uninstall, PIN change, and vault wipe).
+;;;     AppSession handles allocate ZERO SecretSlots (preventing slot-table exhaustion) and
+;;;     bind cryptographically to the vault's wipeable session-MAC slot, `vault-id`, epochs,
+;;;     and per-app monotonic `session-gen`.
+;;;   - Honest GC-heap intermediate disclosure: transient GC-heap `str` intermediates exist
+;;;     during KDF/derivation (`hw-root`, user PIN, PBKDF2/HKDF outputs, and decrypted secret
+;;;     plaintexts) until Alien's stdlib exposes slot-to-slot KDF and HAL-sealed root slots.
+;;;   - Secret encryption uses RFC 8452 AES-256-GCM-SIV (`GcmSiv256SlotKey`) for nonce-misuse
+;;;     resistance under state rollback: a repeated nonce leaks at most plaintext equality
+;;;     and never compromises keystream or authentication key material.
+;;;   - Per-(app-id, install-gen, key-name) monotonic version floors/tombstones plus exact
+;;;     committed-entry verification block replay or substitution of superseded, deleted, or
+;;;     forked entries within a vault state. Full external storage snapshot rollback still
+;;;     requires an external monotonic hardware counter (TEE/RPMB/TPM NV).
+;;;   - Global Generation Allocation Policy: per-app `RevokedGen` tracks up to 256 uninstalled
+;;;     apps before compressing into `global-min-gen`; callers query `(keychain-min-next-gen st)`
+;;;     or `(keychain-min-next-gen-for st app-id)` and each step is bounded by `KC-MAX-GEN-JUMP`
+;;;     (64) so no single app can pass an extreme generation and poison the vault.
+;;;
+;;; Cryptographic Design (upstream `crypto` + `crypto_safe`, zero custom primitives):
+;;;   - Master KDF: HMAC-SHA256(hw-root, domain || len(pin) || pin) stretched with
+;;;     PBKDF2-HMAC-SHA256 (>= 1000 rounds) and HKDF-SHA256 into a 32-byte VMK (loaded
+;;;     directly into a wipeable `GcmSiv256SlotKey`) and a domain-separated 32-byte PIN
+;;;     verifier checked in constant time via `crypto/ct-eq`.
+;;;   - Per-App DEK: SecretSlot -> SecretSlot derivation via `gcm-siv256-slot-key-derive`
+;;;     with explicit length-prefixed domain binding `vault-id`, `salt`, `app-id`, `install-gen`.
+;;;   - Authority Binding: every session and vault operation checks `core/authority`
+;;;     `AuthorityState` (unlocked, no pending revocation barrier, `SVC-STORE` not quarantined,
+;;;     verified peer identity / foreground or live `CAP-STORAGE-EXPORT` grant with atomic
+;;;     `LIFE-ONCE` consumption on export, and bound `auth-session-epoch` + authority digest).
+;;;
+;;; 100% pure (--caps none): zero I/O, filesystem, network, exec, or FFI effects.
+
+(module core.keychain
+  (export
+    KC-OK KC-ERR-LOCKED KC-ERR-WRONG-PIN KC-ERR-LOCKED-OUT
+    KC-ERR-CLOCK-REGRESSION KC-ERR-BAD-PARAMS KC-ERR-NOT-FOUND
+    KC-ERR-AUTH-FAILED KC-ERR-QUOTA-APPS KC-ERR-QUOTA-SECRETS
+    KC-ERR-QUOTA-SIZE KC-ERR-ACCESS-DENIED KC-ERR-NONCE-EXHAUSTED
+    KC-ERR-GEN-REGRESSION KC-ERR-AUTH-BARRIER KC-ERR-QUARANTINED
+    KC-ERR-ALREADY-UNLOCKED KC-ERR-REPLAY KC-ERR-WIPED KC-ERR-OVERFLOW
+    KC-ERR-TOMBSTONE-FULL
+    KC-MAX-APPS KC-MAX-SECRETS-PER-APP KC-MAX-TOMBSTONES-PER-APP
+    KC-MAX-GEN-JUMP KC-MAX-VAULT-ID-BYTES KC-DEFAULT-VAULT-ID
+    KC-MAX-SECRET-BYTES KC-MAX-APP-ID-BYTES KC-MAX-KEY-NAME-BYTES
+    KC-MIN-HW-ROOT-BYTES KC-MAX-HW-ROOT-BYTES
+    KC-MIN-SALT-BYTES KC-MAX-SALT-BYTES
+    KC-MIN-PIN-BYTES KC-MAX-PIN-BYTES
+    KC-MIN-KDF-ROUNDS KC-MAX-KDF-ROUNDS KC-DEFAULT-KDF-ROUNDS
+    KC-MAX-NONCE-COUNTER KC-MAX-COUNTER KC-MAX-CLOCK-MS KC-MAX-FAILED-ATTEMPTS
+    KeychainGuarantees keychainguarantees-p
+    keychainguarantees-aead-alg keychainguarantees-kdf-alg
+    keychainguarantees-slot-backed-keys keychainguarantees-hardware-tee-backed
+    keychainguarantees-nonce-misuse-resistant
+    keychainguarantees-external-rollback-protected
+    keychainguarantees-transient-gc-intermediates-present
+    keychainguarantees-pure-caps-none keychainguarantees-notes
+    AppRecord apprecord-p apprecord-app-id apprecord-install-gen
+    apprecord-session-gen apprecord-entries
+    SecretEntry make-secretentry secretentry-p
+    secretentry-app-id secretentry-install-gen secretentry-key-name
+    secretentry-key-version secretentry-nonce-seq secretentry-nonce
+    secretentry-ciphertext
+    AppSession appsession-p
+    appsession-app-id appsession-install-gen appsession-session-gen
+    appsession-session-epoch appsession-auth-session-epoch appsession-live?
+    KeychainState keychainstate-p
+    keychainstate-vault-id keychainstate-salt keychainstate-kdf-rounds
+    keychainstate-pin-verifier keychainstate-nonce-prefix
+    keychainstate-locked keychainstate-wiped
+    keychainstate-vmk-live? keychainstate-vmk-slot-live?
+    keychainstate-sess-mac-slot-live? keychain-app-dek-slot-live?
+    keychainstate-boot-epoch keychainstate-session-epoch
+    keychainstate-nonce-counter keychainstate-failed-attempts
+    keychainstate-lockout-until-ms keychainstate-last-clock-ms
+    keychainstate-apps keychainstate-entries
+    KcStateResult kcstateresult-p kcstateresult-state kcstateresult-code
+    KcSessionResult kcsessionresult-p kcsessionresult-session kcsessionresult-code
+    KcGetResult kcgetresult-p kcgetresult-value kcgetresult-key-version kcgetresult-code
+    KcListResult kclistresult-p kclistresult-keys kclistresult-code
+    KcExportResult kcexportresult-p kcexportresult-entries
+    kcexportresult-auth-state kcexportresult-code
+    keychain-cap-report keychain-backoff-ms
+    keychain-init keychain-init-with-nonce-start keychain-init-with-id
+    keychain-unlock keychain-lock keychain-on-boot
+    keychain-change-pin keychain-wipe-vault
+    keychain-register-app keychain-unregister-app
+    keychain-rotate-app-gen keychain-rotate-app
+    keychain-open-session keychain-close-session
+    keychain-put keychain-get keychain-delete keychain-list-keys
+    keychain-export-app keychain-open-entry
+    keychain-app-count keychain-app-secret-count keychain-total-secret-count
+    keychain-app-gen keychain-min-next-gen keychain-min-next-gen-for
+    keychain-audit-hash)
+
+  (import result :as res)
+  (import crypto :as c)
+  (import crypto_safe :as cs)
+  (import core.authority :as auth)
+
+  ;; Result code: operation succeeded.
+  (def KC-OK () -> i64 0)
+
+  ;; Result code: vault or authority is locked, or active key slots have been wiped.
+  (def KC-ERR-LOCKED () -> i64 1)
+
+  ;; Result code: PIN or hardware root failed constant-time verifier check.
+  (def KC-ERR-WRONG-PIN () -> i64 2)
+
+  ;; Result code: unlock or PIN-change attempt blocked by monotonic exponential backoff lockout.
+  (def KC-ERR-LOCKED-OUT () -> i64 3)
+
+  ;; Result code: caller supplied a regressive timestamp below last trusted clock.
+  (def KC-ERR-CLOCK-REGRESSION () -> i64 4)
+
+  ;; Result code: invalid caller parameters (vault-id, root, salt, pin, app-id, key-name, rounds, gen, or clock).
+  (def KC-ERR-BAD-PARAMS () -> i64 5)
+
+  ;; Result code: requested app or secret key does not exist.
+  (def KC-ERR-NOT-FOUND () -> i64 6)
+
+  ;; Result code: AEAD decryption failed tag/AAD verification or entry did not match committed ciphertext.
+  (def KC-ERR-AUTH-FAILED () -> i64 7)
+
+  ;; Result code: vault reached maximum registered app quota (64).
+  (def KC-ERR-QUOTA-APPS () -> i64 8)
+
+  ;; Result code: app reached maximum live secret quota (64).
+  (def KC-ERR-QUOTA-SECRETS () -> i64 9)
+
+  ;; Result code: secret plaintext exceeds maximum allowed size (4096 bytes).
+  (def KC-ERR-QUOTA-SIZE () -> i64 10)
+
+  ;; Result code: session invalid/closed/stale, peer mismatch, cross-vault ticket, or missing authority grant.
+  (def KC-ERR-ACCESS-DENIED () -> i64 11)
+
+  ;; Result code: per-vault monotonic AEAD nonce counter reached safe ceiling.
+  (def KC-ERR-NONCE-EXHAUSTED () -> i64 12)
+
+  ;; Result code: install-gen rotation or re-registration requested a non-advancing generation.
+  (def KC-ERR-GEN-REGRESSION () -> i64 13)
+
+  ;; Result code: authority has a pending revocation barrier that must complete first.
+  (def KC-ERR-AUTH-BARRIER () -> i64 14)
+
+  ;; Result code: storage service (SVC-STORE) is quarantined by authority.
+  (def KC-ERR-QUARANTINED () -> i64 15)
+
+  ;; Result code: unlock called on a vault that is already unlocked.
+  (def KC-ERR-ALREADY-UNLOCKED () -> i64 16)
+
+  ;; Result code: supplied SecretEntry replays a superseded or deleted key version.
+  (def KC-ERR-REPLAY () -> i64 17)
+
+  ;; Result code: vault has been permanently wiped and refuses all further operations.
+  (def KC-ERR-WIPED () -> i64 18)
+
+  ;; Result code: monotonic counter, epoch, version, or generation reached safe 61-bit ceiling.
+  (def KC-ERR-OVERFLOW () -> i64 19)
+
+  ;; Result code: app reached 256 per-install-gen version-floor tombstones; rotate install-gen to reset.
+  (def KC-ERR-TOMBSTONE-FULL () -> i64 20)
+
+  ;; Maximum number of distinct concurrently registered apps in one vault.
+  (def KC-MAX-APPS () -> i64 64)
+
+  ;; Maximum number of live secrets stored per app.
+  (def KC-MAX-SECRETS-PER-APP () -> i64 64)
+
+  ;; Maximum number of tracked per-app version floors/tombstones per install-gen (reset on gen rotation).
+  (def KC-MAX-TOMBSTONES-PER-APP () -> i64 256)
+
+  ;; Maximum number of individually tracked uninstalled app generations before floor compression.
+  (def- KC-MAX-REVOKED-GENS () -> i64 256)
+
+  ;; Maximum allowed single-step install-gen increment above required floor (prevents global floor poisoning).
+  (def KC-MAX-GEN-JUMP () -> i64 64)
+
+  ;; Maximum length in bytes of a vault identifier.
+  (def KC-MAX-VAULT-ID-BYTES () -> i64 128)
+
+  ;; Default vault identifier used by keychain-init when caller does not specify one explicitly.
+  (def KC-DEFAULT-VAULT-ID () -> str "default-vault")
+
+  ;; Maximum plaintext length in bytes for a single secret entry.
+  (def KC-MAX-SECRET-BYTES () -> i64 4096)
+
+  ;; Maximum length in bytes of an app identifier.
+  (def KC-MAX-APP-ID-BYTES () -> i64 128)
+
+  ;; Maximum length in bytes of a secret key name.
+  (def KC-MAX-KEY-NAME-BYTES () -> i64 128)
+
+  ;; Minimum length in bytes of the injected root secret.
+  (def KC-MIN-HW-ROOT-BYTES () -> i64 32)
+
+  ;; Maximum length in bytes of the injected root secret.
+  (def KC-MAX-HW-ROOT-BYTES () -> i64 1024)
+
+  ;; Minimum length in bytes of the explicit vault salt.
+  (def KC-MIN-SALT-BYTES () -> i64 16)
+
+  ;; Maximum length in bytes of the explicit vault salt.
+  (def KC-MAX-SALT-BYTES () -> i64 256)
+
+  ;; Minimum length in bytes of the user PIN.
+  (def KC-MIN-PIN-BYTES () -> i64 4)
+
+  ;; Maximum length in bytes of the user PIN.
+  (def KC-MAX-PIN-BYTES () -> i64 64)
+
+  ;; Minimum permitted PBKDF2-HMAC-SHA256 stretching rounds.
+  (def KC-MIN-KDF-ROUNDS () -> i64 1000)
+
+  ;; Maximum permitted PBKDF2-HMAC-SHA256 stretching rounds (DoS ceiling).
+  (def KC-MAX-KDF-ROUNDS () -> i64 1000000)
+
+  ;; Default PBKDF2-HMAC-SHA256 rounds for deterministic key stretching.
+  (def KC-DEFAULT-KDF-ROUNDS () -> i64 10000)
+
+  ;; Maximum safe monotonic AEAD nonce counter value before refusing further seals.
+  (def KC-MAX-NONCE-COUNTER () -> i64 4294967295)
+
+  ;; Safe 61-bit ceiling (2^55) for epochs, versions, install-gen, and timestamps.
+  (def KC-MAX-COUNTER () -> i64 36028797018963968)
+
+  ;; Maximum trusted monotonic timestamp in ms (2^55, leaving >30x headroom below 2^60).
+  (def KC-MAX-CLOCK-MS () -> i64 36028797018963968)
+
+  ;; Saturating cap on failed PIN attempt count (prevents 61-bit overflow while keeping max backoff).
+  (def KC-MAX-FAILED-ATTEMPTS () -> i64 1000000)
+
+  ;; Fixed 12-byte domain nonce used strictly with the dedicated session-MAC slot key.
+  (def- KC-SESSION-NONCE () -> str "AM-KC-SESSV3")
+
+  ;; Honest capability and security-assumption report for the pure keychain module.
+  (struct KeychainGuarantees
+    (aead-alg str)
+    (kdf-alg str)
+    (slot-backed-keys bool)
+    (hardware-tee-backed bool)
+    (nonce-misuse-resistant bool)
+    (external-rollback-protected bool)
+    (transient-gc-intermediates-present bool)
+    (pure-caps-none bool)
+    (notes str))
+
+  ;; Encrypted secret record storing AES-256-GCM-SIV ciphertext+tag16 and bound metadata.
+  (struct SecretEntry
+    (app-id str)
+    (install-gen i64)
+    (key-name str)
+    (key-version i64)
+    (nonce-seq i64)
+    (nonce str)
+    (ciphertext str))
+
+  ;; Monotonic version floor and deletion tombstone blocking superseded or deleted entry replay.
+  (struct VersionFloor
+    (app-id str)
+    (install-gen i64)
+    (key-name str)
+    (min-version i64)
+    (deleted bool))
+
+  ;; Registered app record holding install-gen, monotonic session-gen, wipeable per-app DEK slot,
+  ;; and bounded per-app entries (<= 64) and version floors (<= 256) to avoid O(N^2) vault rebuilds.
+  (struct AppRecord
+    (app-id str)
+    (install-gen i64)
+    (session-gen i64)
+    (dek-slot (? cs/GcmSiv256SlotKey))
+    (entries (list SecretEntry))
+    (floors (list VersionFloor)))
+
+  ;; Revoked install-gen record preventing uninstalled apps from re-registering at a stale gen.
+  (struct RevokedGen
+    (app-id str)
+    (max-gen i64))
+
+  ;; Opaque slot-free auth-broker session handle bound to vault-id, app session-gen, epochs, and authority.
+  (struct AppSession
+    (app-id str)
+    (install-gen i64)
+    (session-gen i64)
+    (session-epoch i64)
+    (auth-session-epoch i64)
+    (auth-inst-digest str)
+    (ticket str))
+
+  ;; Pure keychain state holding wipeable key slots (never raw VMK bytes) and per-app records.
+  (struct KeychainState
+    (vault-id str)
+    (salt str)
+    (kdf-rounds i64)
+    (pin-verifier str)
+    (nonce-prefix str)
+    (locked bool)
+    (wiped bool)
+    (vmk-slot (? cs/GcmSiv256SlotKey))
+    (sess-mac-slot (? cs/GcmSiv256SlotKey))
+    (boot-epoch i64)
+    (session-epoch i64)
+    (nonce-counter i64)
+    (failed-attempts i64)
+    (lockout-until-ms i64)
+    (last-clock-ms i64)
+    (global-min-gen i64)
+    (apps (list AppRecord))
+    (revoked-gens (list RevokedGen)))
+
+  ;; Result tuple for keychain transitions returning an updated KeychainState and status code.
+  (struct KcStateResult
+    (state KeychainState)
+    (code i64))
+
+  ;; Result tuple for opening an authority-bound per-app broker session (allocates zero SecretSlots).
+  (struct KcSessionResult
+    (session (? AppSession))
+    (code i64))
+
+  ;; Result tuple for decrypting a secret value and returning its committed key-version.
+  (struct KcGetResult
+    (value str)
+    (key-version i64)
+    (code i64))
+
+  ;; Result tuple for listing an app's secret key names in canonical byte order.
+  (struct KcListResult
+    (keys (list str))
+    (code i64))
+
+  ;; Result tuple for exporting an app's encrypted SecretEntry blobs and updated AuthorityState.
+  (struct KcExportResult
+    (entries (list SecretEntry))
+    (auth-state auth/AuthorityState)
+    (code i64))
+
+  ;; Return the honest security capability and assumption report for this module.
+  (def keychain-cap-report () -> KeychainGuarantees
+    (make-keychainguarantees
+      "AES-256-GCM-SIV"
+      "HMAC-SHA256+PBKDF2-HMAC-SHA256+HKDF-SHA256"
+      t
+      nil
+      t
+      nil
+      t
+      t
+      "Software-injected hw-root in --caps none until TEE/TPM/SE HAL provides hardware-sealed slots; transient GC-heap str intermediates exist during KDF/derivation (hw-root, PIN, PBKDF2/HKDF outputs, and plaintext) until Alien stdlib exposes slot-to-slot KDF, while long-lived VMK/session-MAC/DEK keys live exclusively in wipeable SecretSlots; external snapshot rollback requires HAL monotonic counter."))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Binary encoding, validation, and overflow-checked helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Encode an unsigned 32-bit integer as a 4-byte little-endian byte string.
+  (def- u32-le ((v i64)) -> str
+    (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) (fxand v 4294967295))))
+
+  ;; Encode a non-negative 64-bit integer as an 8-byte little-endian byte string.
+  (def- u64-le ((v i64)) -> str
+    (let* (((sb !strbuf) (strbuf-new 8))
+           ((sb !strbuf) (strbuf-push-u32! sb (fxand v 4294967295)))
+           ((sb !strbuf) (strbuf-push-u32! sb (fxand (fxshr v 32) 4294967295))))
+      (strbuf-to-str sb)))
+
+  ;; Increment x by 1 only if x < ceiling; return -1 on ceiling overflow.
+  (def- inc-checked ((x i64) (ceiling i64)) -> i64
+    (if (or (fx< x 0) (fx>= x ceiling)) -1 (fx+ x 1)))
+
+  ;; Maximum of two i64 values.
+  (def- max-i64 ((a i64) (b i64)) -> i64
+    (if (fx> a b) a b))
+
+  ;; True when byte c is allowed in an app identifier ([A-Za-z0-9._-]).
+  (def- app-id-byte? ((c i64)) -> bool
+    (or (and (fx>= c 48) (fx<= c 57))
+        (and (fx>= c 65) (fx<= c 90))
+        (and (fx>= c 97) (fx<= c 122))
+        (fx= c 46)
+        (fx= c 95)
+        (fx= c 45)))
+
+  ;; Tail-recursive validator checking all bytes in s[i..n) satisfy app-id-byte?.
+  (def- app-id-bytes-ok? ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((app-id-byte? (byte s i)) (app-id-bytes-ok? s (fx+ i 1) n))
+      (t nil)))
+
+  ;; True when app-id is a valid non-empty identifier within KC-MAX-APP-ID-BYTES.
+  (def- valid-app-id? ((app-id str)) -> bool
+    (let ((n (len app-id)))
+      (and (fx>= n 1) (fx<= n (KC-MAX-APP-ID-BYTES)) (app-id-bytes-ok? app-id 0 n))))
+
+  ;; Tail-recursive validator checking bytes are printable non-space ASCII (33..126).
+  (def- printable-ascii-ok? ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((and (fx>= (byte s i) 33) (fx<= (byte s i) 126)) (printable-ascii-ok? s (fx+ i 1) n))
+      (t nil)))
+
+  ;; True when vault-id is non-empty printable ASCII within KC-MAX-VAULT-ID-BYTES.
+  (def- valid-vault-id? ((vault-id str)) -> bool
+    (let ((n (len vault-id)))
+      (and (fx>= n 1) (fx<= n (KC-MAX-VAULT-ID-BYTES)) (printable-ascii-ok? vault-id 0 n))))
+
+  ;; True when key-name is non-empty printable ASCII within KC-MAX-KEY-NAME-BYTES.
+  (def- valid-key-name? ((key-name str)) -> bool
+    (let ((n (len key-name)))
+      (and (fx>= n 1) (fx<= n (KC-MAX-KEY-NAME-BYTES)) (printable-ascii-ok? key-name 0 n))))
+
+  ;; True when timestamp now-ms is within the safe non-negative trusted clock range.
+  (def- valid-clock? ((now-ms i64)) -> bool
+    (and (fx>= now-ms 0) (fx<= now-ms (KC-MAX-CLOCK-MS))))
+
+  ;; True when hw-root length is within [KC-MIN-HW-ROOT-BYTES, KC-MAX-HW-ROOT-BYTES].
+  (def- valid-hw-root? ((hw-root str)) -> bool
+    (let ((n (len hw-root)))
+      (and (fx>= n (KC-MIN-HW-ROOT-BYTES)) (fx<= n (KC-MAX-HW-ROOT-BYTES)))))
+
+  ;; True when salt length is within [KC-MIN-SALT-BYTES, KC-MAX-SALT-BYTES].
+  (def- valid-salt? ((salt str)) -> bool
+    (let ((n (len salt)))
+      (and (fx>= n (KC-MIN-SALT-BYTES)) (fx<= n (KC-MAX-SALT-BYTES)))))
+
+  ;; True when PIN length is within [KC-MIN-PIN-BYTES, KC-MAX-PIN-BYTES].
+  (def- valid-pin? ((pin str)) -> bool
+    (let ((n (len pin)))
+      (and (fx>= n (KC-MIN-PIN-BYTES)) (fx<= n (KC-MAX-PIN-BYTES)))))
+
+  ;; True when KDF rounds are within [KC-MIN-KDF-ROUNDS, KC-MAX-KDF-ROUNDS].
+  (def- valid-rounds? ((rounds i64)) -> bool
+    (and (fx>= rounds (KC-MIN-KDF-ROUNDS)) (fx<= rounds (KC-MAX-KDF-ROUNDS))))
+
+  ;; True when x is present in integer list xs (used for quarantined service checks).
+  (def- mem-i64? ((x i64) (xs (list i64))) -> bool
+    (cond
+      ((null xs) nil)
+      ((fx= x (car xs)) t)
+      (t (mem-i64? x (cdr xs)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Stack-bounded O(N log N) bottom-up merge sort (O(1) stack on Wasm32!)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Lexicographic byte-order comparison of strings a and b from index i (<0, 0, >0).
+  (def- str-cmp-at ((a str) (b str) (i i64) (na i64) (nb i64)) -> i64
+    (cond
+      ((and (fx>= i na) (fx>= i nb)) 0)
+      ((fx>= i na) -1)
+      ((fx>= i nb) 1)
+      (t
+       (let ((ca (byte a i)) (cb (byte b i)))
+         (cond
+           ((fx< ca cb) -1)
+           ((fx> ca cb) 1)
+           (t (str-cmp-at a b (fx+ i 1) na nb)))))))
+
+  ;; Lexicographic byte-order comparison of strings a and b.
+  (def- str-cmp ((a str) (b str)) -> i64
+    (str-cmp-at a b 0 (len a) (len b)))
+
+  ;; Compare two AppRecords canonically by app-id.
+  (def- app-cmp ((a AppRecord) (b AppRecord)) -> i64
+    (str-cmp (apprecord-app-id a) (apprecord-app-id b)))
+
+  ;; Compare two SecretEntries canonically by (app-id, key-name, install-gen, key-version).
+  (def- entry-cmp ((a SecretEntry) (b SecretEntry)) -> i64
+    (let ((c1 (str-cmp (secretentry-app-id a) (secretentry-app-id b))))
+      (if (not (fx= c1 0))
+        c1
+        (let ((c2 (str-cmp (secretentry-key-name a) (secretentry-key-name b))))
+          (if (not (fx= c2 0))
+            c2
+            (let ((g1 (secretentry-install-gen a)) (g2 (secretentry-install-gen b)))
+              (cond
+                ((fx< g1 g2) -1)
+                ((fx> g1 g2) 1)
+                (t
+                 (let ((v1 (secretentry-key-version a)) (v2 (secretentry-key-version b)))
+                   (cond ((fx< v1 v2) -1) ((fx> v1 v2) 1) (t 0)))))))))))
+
+  ;; Compare two VersionFloors canonically by (app-id, install-gen, key-name).
+  (def- floor-cmp ((a VersionFloor) (b VersionFloor)) -> i64
+    (let ((c1 (str-cmp (versionfloor-app-id a) (versionfloor-app-id b))))
+      (if (not (fx= c1 0))
+        c1
+        (let ((g1 (versionfloor-install-gen a)) (g2 (versionfloor-install-gen b)))
+          (cond
+            ((fx< g1 g2) -1)
+            ((fx> g1 g2) 1)
+            (t (str-cmp (versionfloor-key-name a) (versionfloor-key-name b))))))))
+
+  ;; Compare two RevokedGen records canonically by app-id.
+  (def- revoked-cmp ((a RevokedGen) (b RevokedGen)) -> i64
+    (str-cmp (revokedgen-app-id a) (revokedgen-app-id b)))
+
+  ;; Wrap each element of a string list into a singleton run (self-tail-recursive).
+  (def- wrap-strs ((xs (list str)) (acc (list (list str)))) -> (list (list str))
+    (if (null xs) acc (wrap-strs (cdr xs) (cons (list (car xs)) acc))))
+
+  ;; Merge two sorted string runs into one ascending run (self-tail-recursive).
+  (def- merge-strs ((a (list str)) (b (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null a) (if (null b) (reverse acc) (merge-strs nil (cdr b) (cons (car b) acc))))
+      ((null b) (merge-strs (cdr a) nil (cons (car a) acc)))
+      ((fx<= (str-cmp (car a) (car b)) 0) (merge-strs (cdr a) b (cons (car a) acc)))
+      (t (merge-strs a (cdr b) (cons (car b) acc)))))
+
+  ;; Pairwise merge pass over string runs (self-tail-recursive).
+  (def- pass-strs ((runs (list (list str))) (acc (list (list str)))) -> (list (list str))
+    (cond
+      ((null runs) acc)
+      ((null (cdr runs)) (cons (car runs) acc))
+      (t (pass-strs (cddr runs) (cons (merge-strs (car runs) (cadr runs) nil) acc)))))
+
+  ;; Repeatedly merge string runs until at most one sorted list remains (O(log N) passes).
+  (def- loop-strs ((runs (list (list str)))) -> (list str)
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (loop-strs (pass-strs runs nil)))))
+
+  ;; Stack-bounded O(N log N) bottom-up merge sort for string lists.
+  (def- sort-strs ((xs (list str))) -> (list str)
+    (loop-strs (wrap-strs xs nil)))
+
+  ;; Wrap each AppRecord into a singleton run (self-tail-recursive).
+  (def- wrap-apps ((xs (list AppRecord)) (acc (list (list AppRecord)))) -> (list (list AppRecord))
+    (if (null xs) acc (wrap-apps (cdr xs) (cons (list (car xs)) acc))))
+
+  ;; Merge two sorted AppRecord runs into one ascending run (self-tail-recursive).
+  (def- merge-apps ((a (list AppRecord)) (b (list AppRecord)) (acc (list AppRecord))) -> (list AppRecord)
+    (cond
+      ((null a) (if (null b) (reverse acc) (merge-apps nil (cdr b) (cons (car b) acc))))
+      ((null b) (merge-apps (cdr a) nil (cons (car a) acc)))
+      ((fx<= (app-cmp (car a) (car b)) 0) (merge-apps (cdr a) b (cons (car a) acc)))
+      (t (merge-apps a (cdr b) (cons (car b) acc)))))
+
+  ;; Pairwise merge pass over AppRecord runs (self-tail-recursive).
+  (def- pass-apps ((runs (list (list AppRecord))) (acc (list (list AppRecord)))) -> (list (list AppRecord))
+    (cond
+      ((null runs) acc)
+      ((null (cdr runs)) (cons (car runs) acc))
+      (t (pass-apps (cddr runs) (cons (merge-apps (car runs) (cadr runs) nil) acc)))))
+
+  ;; Repeatedly merge AppRecord runs until one sorted list remains.
+  (def- loop-apps ((runs (list (list AppRecord)))) -> (list AppRecord)
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (loop-apps (pass-apps runs nil)))))
+
+  ;; Stack-bounded O(N log N) bottom-up merge sort for AppRecord lists.
+  (def- sort-apps ((xs (list AppRecord))) -> (list AppRecord)
+    (loop-apps (wrap-apps xs nil)))
+
+  ;; Wrap each SecretEntry into a singleton run (self-tail-recursive).
+  (def- wrap-entries ((xs (list SecretEntry)) (acc (list (list SecretEntry)))) -> (list (list SecretEntry))
+    (if (null xs) acc (wrap-entries (cdr xs) (cons (list (car xs)) acc))))
+
+  ;; Merge two sorted SecretEntry runs into one ascending run (self-tail-recursive).
+  (def- merge-entries ((a (list SecretEntry)) (b (list SecretEntry))
+                       (acc (list SecretEntry))) -> (list SecretEntry)
+    (cond
+      ((null a) (if (null b) (reverse acc) (merge-entries nil (cdr b) (cons (car b) acc))))
+      ((null b) (merge-entries (cdr a) nil (cons (car a) acc)))
+      ((fx<= (entry-cmp (car a) (car b)) 0) (merge-entries (cdr a) b (cons (car a) acc)))
+      (t (merge-entries a (cdr b) (cons (car b) acc)))))
+
+  ;; Pairwise merge pass over SecretEntry runs (self-tail-recursive).
+  (def- pass-entries ((runs (list (list SecretEntry)))
+                      (acc (list (list SecretEntry)))) -> (list (list SecretEntry))
+    (cond
+      ((null runs) acc)
+      ((null (cdr runs)) (cons (car runs) acc))
+      (t (pass-entries (cddr runs) (cons (merge-entries (car runs) (cadr runs) nil) acc)))))
+
+  ;; Repeatedly merge SecretEntry runs until one sorted list remains.
+  (def- loop-entries ((runs (list (list SecretEntry)))) -> (list SecretEntry)
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (loop-entries (pass-entries runs nil)))))
+
+  ;; Stack-bounded O(N log N) bottom-up merge sort for SecretEntry lists.
+  (def- sort-entries ((xs (list SecretEntry))) -> (list SecretEntry)
+    (loop-entries (wrap-entries xs nil)))
+
+  ;; Wrap each VersionFloor into a singleton run (self-tail-recursive).
+  (def- wrap-floors ((xs (list VersionFloor)) (acc (list (list VersionFloor)))) -> (list (list VersionFloor))
+    (if (null xs) acc (wrap-floors (cdr xs) (cons (list (car xs)) acc))))
+
+  ;; Merge two sorted VersionFloor runs into one ascending run (self-tail-recursive).
+  (def- merge-floors ((a (list VersionFloor)) (b (list VersionFloor))
+                      (acc (list VersionFloor))) -> (list VersionFloor)
+    (cond
+      ((null a) (if (null b) (reverse acc) (merge-floors nil (cdr b) (cons (car b) acc))))
+      ((null b) (merge-floors (cdr a) nil (cons (car a) acc)))
+      ((fx<= (floor-cmp (car a) (car b)) 0) (merge-floors (cdr a) b (cons (car a) acc)))
+      (t (merge-floors a (cdr b) (cons (car b) acc)))))
+
+  ;; Pairwise merge pass over VersionFloor runs (self-tail-recursive).
+  (def- pass-floors ((runs (list (list VersionFloor)))
+                     (acc (list (list VersionFloor)))) -> (list (list VersionFloor))
+    (cond
+      ((null runs) acc)
+      ((null (cdr runs)) (cons (car runs) acc))
+      (t (pass-floors (cddr runs) (cons (merge-floors (car runs) (cadr runs) nil) acc)))))
+
+  ;; Repeatedly merge VersionFloor runs until one sorted list remains.
+  (def- loop-floors ((runs (list (list VersionFloor)))) -> (list VersionFloor)
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (loop-floors (pass-floors runs nil)))))
+
+  ;; Stack-bounded O(N log N) bottom-up merge sort for VersionFloor lists.
+  (def- sort-floors ((xs (list VersionFloor))) -> (list VersionFloor)
+    (loop-floors (wrap-floors xs nil)))
+
+  ;; Wrap each RevokedGen into a singleton run (self-tail-recursive).
+  (def- wrap-revoked ((xs (list RevokedGen)) (acc (list (list RevokedGen)))) -> (list (list RevokedGen))
+    (if (null xs) acc (wrap-revoked (cdr xs) (cons (list (car xs)) acc))))
+
+  ;; Merge two sorted RevokedGen runs into one ascending run (self-tail-recursive).
+  (def- merge-revoked ((a (list RevokedGen)) (b (list RevokedGen))
+                       (acc (list RevokedGen))) -> (list RevokedGen)
+    (cond
+      ((null a) (if (null b) (reverse acc) (merge-revoked nil (cdr b) (cons (car b) acc))))
+      ((null b) (merge-revoked (cdr a) nil (cons (car a) acc)))
+      ((fx<= (revoked-cmp (car a) (car b)) 0) (merge-revoked (cdr a) b (cons (car a) acc)))
+      (t (merge-revoked a (cdr b) (cons (car b) acc)))))
+
+  ;; Pairwise merge pass over RevokedGen runs (self-tail-recursive).
+  (def- pass-revoked ((runs (list (list RevokedGen)))
+                      (acc (list (list RevokedGen)))) -> (list (list RevokedGen))
+    (cond
+      ((null runs) acc)
+      ((null (cdr runs)) (cons (car runs) acc))
+      (t (pass-revoked (cddr runs) (cons (merge-revoked (car runs) (cadr runs) nil) acc)))))
+
+  ;; Repeatedly merge RevokedGen runs until one sorted list remains.
+  (def- loop-revoked ((runs (list (list RevokedGen)))) -> (list RevokedGen)
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (loop-revoked (pass-revoked runs nil)))))
+
+  ;; Stack-bounded O(N log N) bottom-up merge sort for RevokedGen lists.
+  (def- sort-revoked ((xs (list RevokedGen))) -> (list RevokedGen)
+    (loop-revoked (wrap-revoked xs nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Key derivation, wipeable slot lifecycle, and AEAD framing helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Derive (VMK-bytes . pin-verifier) via HMAC-SHA256 + PBKDF2-HMAC-SHA256 + HKDF-SHA256.
+  (def- derive-master-pair ((hw-root str) (pin str) (salt str) (rounds i64)) -> (pair str str)
+    (let* ((hw-pin (c/hmac-sha256 hw-root (cat "AM-KC-V2:HW-PIN|" (u32-le (len pin)) pin)))
+           (stretched (match (c/pbkdf2-hmac-sha256 hw-pin (cat "AM-KC-V2:PBKDF2|" salt) rounds 32)
+                        ((res/Ok v) v)
+                        ((res/Err _) "")))
+           (prk (if (fx= (len stretched) 32) (c/hkdf-extract salt stretched) ""))
+           (vmk (if (fx= (len prk) 32)
+                  (match (c/hkdf-expand prk "AM-KC-V2:VMK" 32)
+                    ((res/Ok v) v)
+                    ((res/Err _) ""))
+                  ""))
+           (verifier (if (fx= (len prk) 32)
+                       (match (c/hkdf-expand prk "AM-KC-V2:PIN-VERIFIER" 32)
+                         ((res/Ok v) v)
+                         ((res/Err _) ""))
+                       "")))
+      (cons vmk verifier)))
+
+  ;; Derive deterministic 4-byte non-secret AEAD nonce prefix bound to vault-id and salt.
+  (def- derive-nonce-prefix ((vault-id str) (salt str)) -> str
+    (sub (c/sha256 (cat "AM-KC-V3:NONCE-PREFIX|" (u32-le (len vault-id)) vault-id
+                        (u32-le (len salt)) salt))
+         0 4))
+
+  ;; Build explicit length-prefixed HKDF domain binding vault-id, salt, app-id, and install-gen.
+  (def- build-dek-domain ((vault-id str) (salt str) (app-id str) (install-gen i64)) -> str
+    (cat "AM-KC-V3:DEK|"
+         (u32-le (len vault-id)) vault-id
+         (u32-le (len salt)) salt
+         (u32-le (len app-id)) app-id
+         (u64-le install-gen)))
+
+  ;; Derive a wipeable per-app GcmSiv256SlotKey directly from a live VMK slot (zero GC DEK copy).
+  (def- derive-app-dek-slot ((vmk-slot cs/GcmSiv256SlotKey) (vault-id str) (salt str)
+                             (app-id str) (install-gen i64)) -> (? cs/GcmSiv256SlotKey)
+    (if (not (cs/gcm-siv256-slot-key-live-p vmk-slot))
+      nil
+      (match (cs/gcm-siv256-slot-key-derive vmk-slot (build-dek-domain vault-id salt app-id install-gen))
+        ((res/Ok sk) sk)
+        ((res/Err _) nil))))
+
+  ;; Derive the dedicated wipeable session-MAC slot key bound to vault-id and salt.
+  (def- derive-sess-mac-slot ((vmk-slot cs/GcmSiv256SlotKey) (vault-id str)
+                              (salt str)) -> (? cs/GcmSiv256SlotKey)
+    (if (not (cs/gcm-siv256-slot-key-live-p vmk-slot))
+      nil
+      (match (cs/gcm-siv256-slot-key-derive
+               vmk-slot (cat "AM-KC-V3:SESSION-MAC|" (u32-le (len vault-id)) vault-id
+                             (u32-le (len salt)) salt))
+        ((res/Ok sk) sk)
+        ((res/Err _) nil))))
+
+  ;; True when an optional GcmSiv256SlotKey is present and its underlying SecretSlot is live.
+  (def- slot-live-opt? ((sk (? cs/GcmSiv256SlotKey))) -> bool
+    (if (null sk) nil (cs/gcm-siv256-slot-key-live-p sk)))
+
+  ;; Deterministically wipe an optional GcmSiv256SlotKey if present and live.
+  (def- wipe-slot-opt! ((sk (? cs/GcmSiv256SlotKey))) -> bool
+    (cond
+      ((null sk) nil)
+      ((cs/gcm-siv256-slot-key-live-p sk) (cs/gcm-siv256-slot-key-wipe! sk))
+      (t nil)))
+
+  ;; Wipe every app's DEK slot and return updated AppRecords with nil dek-slot (self-tail-recursive).
+  (def- wipe-app-slots! ((apps (list AppRecord)) (acc (list AppRecord))) -> (list AppRecord)
+    (if (null apps)
+      (reverse acc)
+      (let* ((a (car apps))
+             (_w (wipe-slot-opt! (apprecord-dek-slot a))))
+        (wipe-app-slots! (cdr apps)
+                         (cons (make-apprecord (apprecord-app-id a) (apprecord-install-gen a)
+                                               (apprecord-session-gen a) nil
+                                               (apprecord-entries a) (apprecord-floors a))
+                               acc)))))
+
+  ;; Wipe VMK slot, session-MAC slot, and all per-app DEK slots on st, returning cleared AppRecords.
+  (def- wipe-state-slots! ((st KeychainState)) -> (list AppRecord)
+    (let* ((_w1 (wipe-slot-opt! (keychainstate-vmk-slot st)))
+           (_w2 (wipe-slot-opt! (keychainstate-sess-mac-slot st))))
+      (wipe-app-slots! (keychainstate-apps st) nil)))
+
+  ;; Populate fresh per-app DEK slots for all registered apps from a live VMK slot.
+  (def- derive-all-app-slots ((apps (list AppRecord)) (vmk-slot cs/GcmSiv256SlotKey)
+                              (vault-id str) (salt str)
+                              (acc (list AppRecord))) -> (pair bool (list AppRecord))
+    (if (null apps)
+      (cons t (reverse acc))
+      (let* ((a (car apps))
+             (aid (apprecord-app-id a))
+             (gen (apprecord-install-gen a))
+             (sk (derive-app-dek-slot vmk-slot vault-id salt aid gen)))
+        (if (null sk)
+          (let ((_w (wipe-app-slots! acc nil)))
+            (cons nil nil))
+          (derive-all-app-slots (cdr apps) vmk-slot vault-id salt
+                                (cons (make-apprecord aid gen (apprecord-session-gen a) sk
+                                                      (apprecord-entries a) (apprecord-floors a))
+                                      acc))))))
+
+  ;; Build length-prefixed canonical AEAD AAD binding (app-id, install-gen, key-name, key-version).
+  (def- build-aead-aad ((app-id str) (install-gen i64) (key-name str) (key-version i64)) -> str
+    (cat "AM-KC-AAD-V2|"
+         (u32-le (len app-id)) app-id
+         (u64-le install-gen)
+         (u32-le (len key-name)) key-name
+         (u64-le key-version)))
+
+  ;; Build the 12-byte AES-256-GCM-SIV nonce from 4-byte salt-bound prefix + 8-byte LE counter.
+  (def- build-aead-nonce ((prefix str) (counter i64)) -> str
+    (cat prefix (u64-le counter)))
+
+  ;; Compute non-secret 32-byte digest uniquely identifying an AuthorityState instance.
+  (def- auth-instance-digest ((a auth/AuthorityState)) -> str
+    (let ((salt (auth/authoritystate-pin-salt a))
+          (dig (auth/authoritystate-pin-digest a)))
+      (c/sha256 (cat "AM-KC-V2:AUTH-INST|" (u32-le (len salt)) salt (u32-le (len dig)) dig))))
+
+  ;; Build canonical length-prefixed AAD binding a session ticket to vault, app, gens, epochs, and authority.
+  (def- build-session-aad ((vault-id str) (app-id str) (install-gen i64) (session-gen i64)
+                           (kc-ep i64) (auth-ep i64) (auth-inst str)) -> str
+    (cat "AM-KC-V3:SESSION|"
+         (u32-le (len vault-id)) vault-id
+         (u32-le (len app-id)) app-id
+         (u64-le install-gen)
+         (u64-le session-gen)
+         (u64-le kc-ep)
+         (u64-le auth-ep)
+         (u32-le (len auth-inst)) auth-inst))
+
+  ;; Build a fresh locked empty placeholder KeychainState used when keychain-init rejects parameters.
+  (def- empty-locked-state () -> KeychainState
+    (make-keychainstate "" "" 0 "" "" t nil nil nil 1 1 1 0 0 0 0 nil nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Slot probes, authority checks, and session verification helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Find registered AppRecord matching app-id, or nil if unregistered.
+  (def- find-app ((apps (list AppRecord)) (app-id str)) -> (? AppRecord)
+    (cond
+      ((null apps) nil)
+      ((equal (apprecord-app-id (car apps)) app-id) (car apps))
+      (t (find-app (cdr apps) app-id))))
+
+  ;; True when the vault's VMK SecretSlot itself is currently live (independent of locked flag).
+  (def keychainstate-vmk-slot-live? ((st KeychainState)) -> bool
+    (slot-live-opt? (keychainstate-vmk-slot st)))
+
+  ;; True when the vault's session-MAC SecretSlot itself is currently live (independent of locked flag).
+  (def keychainstate-sess-mac-slot-live? ((st KeychainState)) -> bool
+    (slot-live-opt? (keychainstate-sess-mac-slot st)))
+
+  ;; True when app-id's per-app DEK SecretSlot is currently live on st.
+  (def keychain-app-dek-slot-live? ((st KeychainState) (app-id str)) -> bool
+    (let ((rec (find-app (keychainstate-apps st) app-id)))
+      (if (null rec) nil (slot-live-opt? (apprecord-dek-slot rec)))))
+
+  ;; True when the vault is unlocked, non-wiped, and holds live VMK and session-MAC SecretSlots.
+  (def keychainstate-vmk-live? ((st KeychainState)) -> bool
+    (and (not (keychainstate-locked st))
+         (not (keychainstate-wiped st))
+         (keychainstate-vmk-slot-live? st)
+         (keychainstate-sess-mac-slot-live? st)))
+
+  ;; Verify AppSession's ticket and per-app gen/DEK-slot liveness against KeychainState st.
+  (def- session-ticket-valid? ((st KeychainState) (sess AppSession)) -> bool
+    (let* ((aid (appsession-app-id sess))
+           (rec (find-app (keychainstate-apps st) aid))
+           (ms (keychainstate-sess-mac-slot st)))
+      (cond
+        ((or (null rec) (null ms)) nil)
+        ((not (cs/gcm-siv256-slot-key-live-p ms)) nil)
+        ((not (slot-live-opt? (apprecord-dek-slot rec))) nil)
+        ((not (fx= (appsession-install-gen sess) (apprecord-install-gen rec))) nil)
+        ((not (fx= (appsession-session-gen sess) (apprecord-session-gen rec))) nil)
+        ((not (fx= (appsession-session-epoch sess) (keychainstate-session-epoch st))) nil)
+        (t
+         (let ((aad (build-session-aad (keychainstate-vault-id st) aid
+                                       (apprecord-install-gen rec) (apprecord-session-gen rec)
+                                       (keychainstate-session-epoch st)
+                                       (appsession-auth-session-epoch sess)
+                                       (appsession-auth-inst-digest sess))))
+           (match (cs/gcm-siv256-slot-open ms (KC-SESSION-NONCE) aad (appsession-ticket sess))
+             ((res/Ok pt) (fx= (len pt) 0))
+             ((res/Err _) nil)))))))
+
+  ;; True when sess is currently live against st (immediately nil after lock, boot, wipe, PIN change,
+  ;; app unregister, app gen rotation, or keychain-close-session).
+  (def appsession-live? ((st KeychainState) (sess AppSession)) -> bool
+    (and (not (keychainstate-locked st))
+         (not (keychainstate-wiped st))
+         (keychainstate-sess-mac-slot-live? st)
+         (session-ticket-valid? st sess)))
+
+  ;; True when SVC-STORE is listed in authority's quarantined-services.
+  (def- svc-store-quarantined? ((a auth/AuthorityState)) -> bool
+    (mem-i64? (auth/SVC-STORE) (auth/authoritystate-quarantined-services a)))
+
+  ;; Verify authority is unlocked, barrier-free, and SVC-STORE is not quarantined.
+  (def- verify-authority-basic ((a auth/AuthorityState)) -> i64
+    (cond
+      ((auth/authoritystate-revocation-pending a) (KC-ERR-AUTH-BARRIER))
+      ((svc-store-quarantined? a) (KC-ERR-QUARANTINED))
+      ((auth/authoritystate-locked a) (KC-ERR-LOCKED))
+      (t (KC-OK))))
+
+  ;; Verify authenticated transport peer-app-id is either foreground or holds CAP-STORAGE-EXPORT.
+  (def- verify-peer-allowed ((a auth/AuthorityState) (peer-app-id str)) -> i64
+    (cond
+      ((not (valid-app-id? peer-app-id)) (KC-ERR-BAD-PARAMS))
+      ((or (equal peer-app-id (auth/authoritystate-foreground-app a))
+           (auth/auth-has-grant? a peer-app-id (auth/CAP-STORAGE-EXPORT)))
+       (KC-OK))
+      (t (KC-ERR-ACCESS-DENIED))))
+
+  ;; Verify vault state, authority, peer identity, live slots, epochs, session-gen, and GCM-SIV ticket.
+  (def- verify-authorized-session ((st KeychainState) (a auth/AuthorityState) (peer-app-id str)
+                                   (sess AppSession) (target-app-id str)) -> i64
+    (if (keychainstate-wiped st)
+      (KC-ERR-WIPED)
+      (let ((arc (verify-authority-basic a)))
+        (cond
+          ((not (fx= arc (KC-OK))) arc)
+          ((not (keychainstate-vmk-live? st)) (KC-ERR-LOCKED))
+          (t
+           (let ((prc (verify-peer-allowed a peer-app-id)))
+             (cond
+               ((not (fx= prc (KC-OK))) prc)
+               ((not (equal peer-app-id target-app-id)) (KC-ERR-ACCESS-DENIED))
+               (t
+                (let ((rec (find-app (keychainstate-apps st) target-app-id)))
+                  (cond
+                    ((null rec) (KC-ERR-ACCESS-DENIED))
+                    ((not (slot-live-opt? (apprecord-dek-slot rec))) (KC-ERR-LOCKED))
+                    ((not (equal (appsession-app-id sess) target-app-id)) (KC-ERR-ACCESS-DENIED))
+                    ((not (fx= (appsession-install-gen sess) (apprecord-install-gen rec)))
+                     (KC-ERR-ACCESS-DENIED))
+                    ((not (fx= (appsession-session-gen sess) (apprecord-session-gen rec)))
+                     (KC-ERR-ACCESS-DENIED))
+                    ((not (fx= (appsession-session-epoch sess) (keychainstate-session-epoch st)))
+                     (KC-ERR-ACCESS-DENIED))
+                    ((not (fx= (appsession-auth-session-epoch sess)
+                               (auth/authoritystate-session-epoch a)))
+                     (KC-ERR-ACCESS-DENIED))
+                    ((not (c/ct-eq (appsession-auth-inst-digest sess) (auth-instance-digest a)))
+                     (KC-ERR-ACCESS-DENIED))
+                    ((session-ticket-valid? st sess) (KC-OK))
+                    (t (KC-ERR-ACCESS-DENIED))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Per-app record, entry, version-floor, and revoked-gen list helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Replace matching AppRecord with new-rec while preserving all other apps.
+  (def- replace-app ((apps (list AppRecord)) (new-rec AppRecord)
+                     (acc (list AppRecord))) -> (list AppRecord)
+    (if (null apps)
+      (reverse acc)
+      (let ((a (car apps)))
+        (if (equal (apprecord-app-id a) (apprecord-app-id new-rec))
+          (replace-app (cdr apps) new-rec (cons new-rec acc))
+          (replace-app (cdr apps) new-rec (cons a acc))))))
+
+  ;; Remove matching app-id from apps list.
+  (def- remove-app ((apps (list AppRecord)) (app-id str)
+                    (acc (list AppRecord))) -> (list AppRecord)
+    (if (null apps)
+      (reverse acc)
+      (let ((a (car apps)))
+        (if (equal (apprecord-app-id a) app-id)
+          (remove-app (cdr apps) app-id acc)
+          (remove-app (cdr apps) app-id (cons a acc))))))
+
+  ;; Lookup highest revoked install-gen recorded for app-id (or 0 if none).
+  (def- lookup-revoked-gen ((rgs (list RevokedGen)) (app-id str)) -> i64
+    (cond
+      ((null rgs) 0)
+      ((equal (revokedgen-app-id (car rgs)) app-id) (revokedgen-max-gen (car rgs)))
+      (t (lookup-revoked-gen (cdr rgs) app-id))))
+
+  ;; Upsert (app-id, gen) into revoked-gens keeping max-gen monotonic.
+  (def- upsert-revoked-loop ((rgs (list RevokedGen)) (app-id str) (gen i64)
+                             (found bool) (acc (list RevokedGen))) -> (list RevokedGen)
+    (if (null rgs)
+      (reverse (if found acc (cons (make-revokedgen app-id gen) acc)))
+      (let ((r (car rgs)))
+        (if (equal (revokedgen-app-id r) app-id)
+          (let ((mg (max-i64 gen (revokedgen-max-gen r))))
+            (upsert-revoked-loop (cdr rgs) app-id gen t (cons (make-revokedgen app-id mg) acc)))
+          (upsert-revoked-loop (cdr rgs) app-id gen found (cons r acc))))))
+
+  ;; Compute max revoked generation across all RevokedGen entries for bounded compression.
+  (def- max-revoked-loop ((rgs (list RevokedGen)) (best i64)) -> i64
+    (if (null rgs)
+      best
+      (max-revoked-loop (cdr rgs) (max-i64 (revokedgen-max-gen (car rgs)) best))))
+
+  ;; Record an uninstalled app's generation while keeping revoked-gens strictly bounded.
+  (def- record-revoked-gen ((rgs (list RevokedGen)) (global-min i64)
+                            (app-id str) (gen i64)) -> (pair i64 (list RevokedGen))
+    (let ((next-rgs (upsert-revoked-loop rgs app-id gen nil nil)))
+      (if (fx<= (len next-rgs) (KC-MAX-REVOKED-GENS))
+        (cons global-min next-rgs)
+        (cons (max-revoked-loop next-rgs global-min) nil))))
+
+  ;; Find SecretEntry matching key-name within one app's bounded entries list (<= 64).
+  (def- find-app-entry ((entries (list SecretEntry)) (key-name str)) -> (? SecretEntry)
+    (cond
+      ((null entries) nil)
+      ((equal (secretentry-key-name (car entries)) key-name) (car entries))
+      (t (find-app-entry (cdr entries) key-name))))
+
+  ;; Remove a single entry matching key-name from one app's entries list.
+  (def- remove-app-entry ((entries (list SecretEntry)) (key-name str)
+                          (acc (list SecretEntry))) -> (list SecretEntry)
+    (if (null entries)
+      (reverse acc)
+      (let ((e (car entries)))
+        (if (equal (secretentry-key-name e) key-name)
+          (remove-app-entry (cdr entries) key-name acc)
+          (remove-app-entry (cdr entries) key-name (cons e acc))))))
+
+  ;; Upsert SecretEntry matching key-name within one app's entries list.
+  (def- upsert-app-entry ((entries (list SecretEntry)) (new-e SecretEntry) (replaced bool)
+                          (acc (list SecretEntry))) -> (list SecretEntry)
+    (if (null entries)
+      (reverse (if replaced acc (cons new-e acc)))
+      (let ((e (car entries)))
+        (if (equal (secretentry-key-name e) (secretentry-key-name new-e))
+          (upsert-app-entry (cdr entries) new-e t (cons new-e acc))
+          (upsert-app-entry (cdr entries) new-e replaced (cons e acc))))))
+
+  ;; Find VersionFloor matching key-name within one app's bounded floors list (<= 256).
+  (def- find-app-floor ((floors (list VersionFloor)) (key-name str)) -> (? VersionFloor)
+    (cond
+      ((null floors) nil)
+      ((equal (versionfloor-key-name (car floors)) key-name) (car floors))
+      (t (find-app-floor (cdr floors) key-name))))
+
+  ;; Upsert VersionFloor matching key-name within one app's floors list.
+  (def- upsert-app-floor ((floors (list VersionFloor)) (nf VersionFloor) (replaced bool)
+                          (acc (list VersionFloor))) -> (list VersionFloor)
+    (if (null floors)
+      (reverse (if replaced acc (cons nf acc)))
+      (let ((f (car floors)))
+        (if (equal (versionfloor-key-name f) (versionfloor-key-name nf))
+          (upsert-app-floor (cdr floors) nf t (cons nf acc))
+          (upsert-app-floor (cdr floors) nf replaced (cons f acc))))))
+
+  ;; Collect key names from one app's entries list in canonical ascending byte order.
+  (def- collect-keys-loop ((entries (list SecretEntry)) (acc (list str))) -> (list str)
+    (if (null entries)
+      (sort-strs acc)
+      (collect-keys-loop (cdr entries) (cons (secretentry-key-name (car entries)) acc))))
+
+  ;; Append reversed src entries onto acc (self-tail-recursive).
+  (def- prepend-entries ((src (list SecretEntry)) (acc (list SecretEntry))) -> (list SecretEntry)
+    (if (null src) acc (prepend-entries (cdr src) (cons (car src) acc))))
+
+  ;; Collect all SecretEntries across all registered apps.
+  (def- collect-all-entries ((apps (list AppRecord)) (acc (list SecretEntry))) -> (list SecretEntry)
+    (if (null apps)
+      (reverse acc)
+      (collect-all-entries (cdr apps) (prepend-entries (apprecord-entries (car apps)) acc))))
+
+  ;; Sum live secret counts across all registered apps.
+  (def- count-all-entries ((apps (list AppRecord)) (n i64)) -> i64
+    (if (null apps)
+      n
+      (count-all-entries (cdr apps) (fx+ n (len (apprecord-entries (car apps)))))))
+
+  ;; Return all encrypted SecretEntries currently stored across all registered apps.
+  (def keychainstate-entries ((st KeychainState)) -> (list SecretEntry)
+    (collect-all-entries (keychainstate-apps st) nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Public lifecycle API: backoff, init, unlock, lock, boot rebase, PIN change, wipe
+  ;; ---------------------------------------------------------------------------
+
+  ;; Compute monotonic exponential PIN lockout duration in ms: 5s -> 30s -> 120s -> 300s.
+  (def keychain-backoff-ms ((failed-attempts i64)) -> i64
+    (cond
+      ((fx<= failed-attempts 0) 0)
+      ((fx= failed-attempts 1) 5000)
+      ((fx= failed-attempts 2) 30000)
+      ((fx= failed-attempts 3) 120000)
+      (t 300000)))
+
+  ;; Build a locked state after a failed PIN check (shared by keychain-unlock and keychain-change-pin).
+  (def- apply-pin-failure ((st KeychainState) (now-ms i64) (next-ep i64)) -> KcStateResult
+    (let* ((cleared-apps (wipe-state-slots! st))
+           (prev-f (keychainstate-failed-attempts st))
+           (nf (if (fx< prev-f (KC-MAX-FAILED-ATTEMPTS))
+                 (fx+ prev-f 1)
+                 (KC-MAX-FAILED-ATTEMPTS)))
+           (until (fx+ now-ms (keychain-backoff-ms nf)))
+           (mono-until (max-i64 until (keychainstate-lockout-until-ms st))))
+      (make-kcstateresult
+        (make-keychainstate
+          (keychainstate-vault-id st) (keychainstate-salt st) (keychainstate-kdf-rounds st)
+          (keychainstate-pin-verifier st) (keychainstate-nonce-prefix st)
+          t nil nil nil
+          (keychainstate-boot-epoch st) next-ep
+          (keychainstate-nonce-counter st) nf mono-until now-ms
+          (keychainstate-global-min-gen st)
+          cleared-apps (keychainstate-revoked-gens st))
+        (KC-ERR-WRONG-PIN))))
+
+  ;; Advance last-clock-ms on a locked-out state without running KDF.
+  (def- return-locked-out ((st KeychainState) (now-ms i64)) -> KcStateResult
+    (make-kcstateresult
+      (make-keychainstate
+        (keychainstate-vault-id st) (keychainstate-salt st) (keychainstate-kdf-rounds st)
+        (keychainstate-pin-verifier st) (keychainstate-nonce-prefix st)
+        (keychainstate-locked st) nil (keychainstate-vmk-slot st) (keychainstate-sess-mac-slot st)
+        (keychainstate-boot-epoch st) (keychainstate-session-epoch st)
+        (keychainstate-nonce-counter st) (keychainstate-failed-attempts st)
+        (keychainstate-lockout-until-ms st) now-ms
+        (keychainstate-global-min-gen st)
+        (keychainstate-apps st) (keychainstate-revoked-gens st))
+      (KC-ERR-LOCKED-OUT)))
+
+  ;; Initialize a new vault in fail-closed LOCKED state with explicit vault-id and starting nonce (>= 1).
+  ;; Never stores raw hw-root, raw PIN, or VMK; binds vault-id into DEKs, session tickets, and audit hash.
+  (def keychain-init-with-id ((vault-id str) (hw-root str) (pin str) (salt str)
+                              (kdf-rounds i64) (now-ms i64) (start-nonce i64)) -> KcStateResult
+    (if (or (not (valid-vault-id? vault-id))
+            (not (valid-hw-root? hw-root))
+            (not (valid-pin? pin))
+            (not (valid-salt? salt))
+            (not (valid-rounds? kdf-rounds))
+            (not (valid-clock? now-ms))
+            (fx< start-nonce 1)
+            (fx> start-nonce (fx+ (KC-MAX-NONCE-COUNTER) 1)))
+      (make-kcstateresult (empty-locked-state) (KC-ERR-BAD-PARAMS))
+      (let* ((pair (derive-master-pair hw-root pin salt kdf-rounds))
+             (vmk (car pair))
+             (verifier (cdr pair))
+             (npfx (derive-nonce-prefix vault-id salt)))
+        (if (or (not (fx= (len vmk) 32)) (not (fx= (len verifier) 32)) (not (fx= (len npfx) 4)))
+          (make-kcstateresult (empty-locked-state) (KC-ERR-BAD-PARAMS))
+          (make-kcstateresult
+            (make-keychainstate vault-id salt kdf-rounds verifier npfx t nil nil nil
+                                1 1 start-nonce 0 0 now-ms 0 nil nil)
+            (KC-OK))))))
+
+  ;; Initialize a new vault in fail-closed LOCKED state using KC-DEFAULT-VAULT-ID and explicit start-nonce.
+  (def keychain-init-with-nonce-start ((hw-root str) (pin str) (salt str) (kdf-rounds i64)
+                                       (now-ms i64) (start-nonce i64)) -> KcStateResult
+    (keychain-init-with-id (KC-DEFAULT-VAULT-ID) hw-root pin salt kdf-rounds now-ms start-nonce))
+
+  ;; Initialize a new vault in fail-closed LOCKED state using KC-DEFAULT-VAULT-ID starting at nonce 1.
+  (def keychain-init ((hw-root str) (pin str) (salt str) (kdf-rounds i64) (now-ms i64)) -> KcStateResult
+    (keychain-init-with-id (KC-DEFAULT-VAULT-ID) hw-root pin salt kdf-rounds now-ms 1))
+
+  ;; Load VMK, session-MAC, and per-app DEK SecretSlots after PIN verification succeeds on unlock.
+  (def- unlock-load-slots ((st KeychainState) (cand-vmk str) (next-ep i64)
+                           (now-ms i64)) -> KcStateResult
+    (match (cs/gcm-siv256-slot-key cand-vmk)
+      ((res/Err _) (make-kcstateresult st (KC-ERR-BAD-PARAMS)))
+      ((res/Ok vmk-slot)
+       (let ((mac-slot (derive-sess-mac-slot vmk-slot (keychainstate-vault-id st)
+                                             (keychainstate-salt st))))
+         (if (null mac-slot)
+           (let ((_w (wipe-slot-opt! vmk-slot)))
+             (make-kcstateresult st (KC-ERR-AUTH-FAILED)))
+           (let ((dres (derive-all-app-slots (keychainstate-apps st) vmk-slot
+                                             (keychainstate-vault-id st)
+                                             (keychainstate-salt st) nil)))
+             (if (not (car dres))
+               (let* ((_w1 (wipe-slot-opt! vmk-slot))
+                      (_w2 (wipe-slot-opt! mac-slot)))
+                 (make-kcstateresult st (KC-ERR-AUTH-FAILED)))
+               (make-kcstateresult
+                 (make-keychainstate
+                   (keychainstate-vault-id st) (keychainstate-salt st)
+                   (keychainstate-kdf-rounds st) (keychainstate-pin-verifier st)
+                   (keychainstate-nonce-prefix st) nil nil vmk-slot mac-slot
+                   (keychainstate-boot-epoch st) next-ep
+                   (keychainstate-nonce-counter st) 0 0 now-ms
+                   (keychainstate-global-min-gen st)
+                   (cdr dres) (keychainstate-revoked-gens st))
+                 (KC-OK)))))))))
+
+  ;; Unlock the keychain under an unlocked, barrier-free AuthorityState at monotonic clock now-ms.
+  ;; Rejects already-unlocked vaults cleanly, enforces backoff/clock before KDF, and loads wipeable slots.
+  (def keychain-unlock ((st KeychainState) (a auth/AuthorityState)
+                        (hw-root str) (pin str) (now-ms i64)) -> KcStateResult
+    (if (keychainstate-wiped st)
+      (make-kcstateresult st (KC-ERR-WIPED))
+      (let ((arc (verify-authority-basic a)))
+        (cond
+          ((not (fx= arc (KC-OK))) (make-kcstateresult st arc))
+          ((or (not (valid-clock? now-ms))
+               (not (valid-hw-root? hw-root))
+               (not (valid-pin? pin))
+               (not (valid-vault-id? (keychainstate-vault-id st)))
+               (not (valid-salt? (keychainstate-salt st)))
+               (not (fx= (len (keychainstate-pin-verifier st)) 32))
+               (not (valid-rounds? (keychainstate-kdf-rounds st))))
+           (make-kcstateresult st (KC-ERR-BAD-PARAMS)))
+          ((fx< now-ms (keychainstate-last-clock-ms st))
+           (make-kcstateresult st (KC-ERR-CLOCK-REGRESSION)))
+          ((not (keychainstate-locked st))
+           (make-kcstateresult st (KC-ERR-ALREADY-UNLOCKED)))
+          ((fx< now-ms (keychainstate-lockout-until-ms st))
+           (return-locked-out st now-ms))
+          (t
+           (let ((next-ep (inc-checked (keychainstate-session-epoch st) (KC-MAX-COUNTER))))
+             (if (fx< next-ep 0)
+               (make-kcstateresult st (KC-ERR-OVERFLOW))
+               (let* ((pair (derive-master-pair hw-root pin (keychainstate-salt st)
+                                                (keychainstate-kdf-rounds st)))
+                      (cand-vmk (car pair))
+                      (cand-ver (cdr pair)))
+                 (if (and (fx= (len cand-vmk) 32)
+                          (c/ct-eq cand-ver (keychainstate-pin-verifier st)))
+                   (unlock-load-slots st cand-vmk next-ep now-ms)
+                   (apply-pin-failure st now-ms (keychainstate-session-epoch st)))))))))))
+
+  ;; Lock the vault fail-closed: wipes VMK, session-MAC, and all per-app DEK slots in place.
+  ;; Increments session-epoch on every unlocked->locked transition and rejects backwards clocks.
+  (def keychain-lock ((st KeychainState) (now-ms i64)) -> KcStateResult
+    (if (keychainstate-wiped st)
+      (make-kcstateresult st (KC-ERR-WIPED))
+      (let* ((was-unlocked (not (keychainstate-locked st)))
+             (cleared-apps (wipe-state-slots! st))
+             (cur-ep (keychainstate-session-epoch st))
+             (cand-ep (if was-unlocked (inc-checked cur-ep (KC-MAX-COUNTER)) cur-ep))
+             (ep-ovf (fx< cand-ep 0))
+             (next-ep (if ep-ovf (KC-MAX-COUNTER) cand-ep))
+             (prev-clk (keychainstate-last-clock-ms st))
+             (bad-clk (not (valid-clock? now-ms)))
+             (reg-clk (and (not bad-clk) (fx< now-ms prev-clk)))
+             (next-clk (if (or bad-clk reg-clk) prev-clk now-ms))
+             (rc (cond
+                   (bad-clk (KC-ERR-BAD-PARAMS))
+                   (reg-clk (KC-ERR-CLOCK-REGRESSION))
+                   (ep-ovf (KC-ERR-OVERFLOW))
+                   (t (KC-OK)))))
+        (make-kcstateresult
+          (make-keychainstate
+            (keychainstate-vault-id st) (keychainstate-salt st) (keychainstate-kdf-rounds st)
+            (keychainstate-pin-verifier st) (keychainstate-nonce-prefix st)
+            t nil nil nil
+            (keychainstate-boot-epoch st) next-ep
+            (keychainstate-nonce-counter st) (keychainstate-failed-attempts st)
+            (keychainstate-lockout-until-ms st) next-clk
+            (keychainstate-global-min-gen st)
+            cleared-apps (keychainstate-revoked-gens st))
+          rc))))
+
+  ;; Rebase monotonic clock on device reboot: advances boot-epoch, wipes volatile slots fail-closed,
+  ;; resets clock floor to new-boot-clock-ms, and carries forward any remaining lockout duration.
+  (def keychain-on-boot ((st KeychainState) (new-boot-clock-ms i64)) -> KcStateResult
+    (if (keychainstate-wiped st)
+      (make-kcstateresult st (KC-ERR-WIPED))
+      (let* ((was-unlocked (not (keychainstate-locked st)))
+             (cleared-apps (wipe-state-slots! st))
+             (cur-boot (keychainstate-boot-epoch st))
+             (cur-ep (keychainstate-session-epoch st))
+             (next-boot (inc-checked cur-boot (KC-MAX-COUNTER)))
+             (next-ep (if was-unlocked (inc-checked cur-ep (KC-MAX-COUNTER)) cur-ep)))
+        (cond
+          ((not (valid-clock? new-boot-clock-ms))
+           (make-kcstateresult
+             (make-keychainstate
+               (keychainstate-vault-id st) (keychainstate-salt st) (keychainstate-kdf-rounds st)
+               (keychainstate-pin-verifier st) (keychainstate-nonce-prefix st)
+               t nil nil nil cur-boot cur-ep
+               (keychainstate-nonce-counter st) (keychainstate-failed-attempts st)
+               (keychainstate-lockout-until-ms st) (keychainstate-last-clock-ms st)
+               (keychainstate-global-min-gen st) cleared-apps (keychainstate-revoked-gens st))
+             (KC-ERR-BAD-PARAMS)))
+          ((or (fx< next-boot 0) (fx< next-ep 0))
+           (make-kcstateresult
+             (make-keychainstate
+               (keychainstate-vault-id st) (keychainstate-salt st) (keychainstate-kdf-rounds st)
+               (keychainstate-pin-verifier st) (keychainstate-nonce-prefix st)
+               t nil nil nil cur-boot cur-ep
+               (keychainstate-nonce-counter st) (keychainstate-failed-attempts st)
+               (keychainstate-lockout-until-ms st) (keychainstate-last-clock-ms st)
+               (keychainstate-global-min-gen st) cleared-apps (keychainstate-revoked-gens st))
+             (KC-ERR-OVERFLOW)))
+          (t
+           (let* ((prev-clk (keychainstate-last-clock-ms st))
+                  (prev-until (keychainstate-lockout-until-ms st))
+                  (rem (if (fx> prev-until prev-clk) (fx- prev-until prev-clk) 0))
+                  (next-until (if (fx> rem 0) (fx+ new-boot-clock-ms rem) 0)))
+             (make-kcstateresult
+               (make-keychainstate
+                 (keychainstate-vault-id st) (keychainstate-salt st) (keychainstate-kdf-rounds st)
+                 (keychainstate-pin-verifier st) (keychainstate-nonce-prefix st)
+                 t nil nil nil next-boot next-ep
+                 (keychainstate-nonce-counter st) (keychainstate-failed-attempts st)
+                 next-until new-boot-clock-ms
+                 (keychainstate-global-min-gen st) cleared-apps (keychainstate-revoked-gens st))
+               (KC-OK))))))))
+
+  ;; Re-encrypt one app's entries from old-dk to new-dk while advancing nonce-counter monotonically.
+  (def- reencrypt-app-entries ((entries (list SecretEntry)) (old-dk cs/GcmSiv256SlotKey)
+                               (new-dk cs/GcmSiv256SlotKey) (new-npfx str) (nseq i64)
+                               (acc (list SecretEntry))) -> (pair i64 (list SecretEntry))
+    (cond
+      ((null entries) (cons nseq (reverse acc)))
+      ((fx> nseq (KC-MAX-NONCE-COUNTER)) (cons -2 nil))
+      (t
+       (let* ((e (car entries))
+              (aid (secretentry-app-id e))
+              (gen (secretentry-install-gen e))
+              (kn (secretentry-key-name e))
+              (ver (secretentry-key-version e))
+              (aad (build-aead-aad aid gen kn ver)))
+         (match (cs/gcm-siv256-slot-open old-dk (secretentry-nonce e) aad (secretentry-ciphertext e))
+           ((res/Err _) (cons -1 nil))
+           ((res/Ok pt)
+            (if (fx> (len pt) (KC-MAX-SECRET-BYTES))
+              (cons -1 nil)
+              (let ((new-nonce (build-aead-nonce new-npfx nseq)))
+                (match (cs/gcm-siv256-slot-seal new-dk new-nonce aad pt)
+                  ((res/Err _) (cons -1 nil))
+                  ((res/Ok ct)
+                   (reencrypt-app-entries
+                     (cdr entries) old-dk new-dk new-npfx (fx+ nseq 1)
+                     (cons (make-secretentry aid gen kn ver nseq new-nonce ct) acc))))))))))))
+
+  ;; Derive fresh DEK slots and re-encrypt entries for all registered apps during PIN change.
+  (def- reencrypt-all-apps ((apps (list AppRecord)) (new-vmk cs/GcmSiv256SlotKey) (vault-id str)
+                            (new-salt str) (new-npfx str) (nseq i64)
+                            (acc (list AppRecord))) -> (pair i64 (list AppRecord))
+    (if (null apps)
+      (cons nseq (reverse acc))
+      (let* ((a (car apps))
+             (aid (apprecord-app-id a))
+             (gen (apprecord-install-gen a))
+             (old-dk (apprecord-dek-slot a))
+             (new-dk (derive-app-dek-slot new-vmk vault-id new-salt aid gen)))
+        (if (or (null old-dk) (null new-dk)
+                (not (cs/gcm-siv256-slot-key-live-p old-dk))
+                (not (cs/gcm-siv256-slot-key-live-p new-dk)))
+          (let* ((_w1 (wipe-slot-opt! new-dk))
+                 (_w2 (wipe-app-slots! acc nil)))
+            (cons -1 nil))
+          (let ((rres (reencrypt-app-entries (apprecord-entries a) old-dk new-dk new-npfx nseq nil)))
+            (if (fx< (car rres) 0)
+              (let* ((_w1 (wipe-slot-opt! new-dk))
+                     (_w2 (wipe-app-slots! acc nil)))
+                (cons (car rres) nil))
+              (reencrypt-all-apps
+                (cdr apps) new-vmk vault-id new-salt new-npfx (car rres)
+                (cons (make-apprecord aid gen (apprecord-session-gen a) new-dk
+                                      (cdr rres) (apprecord-floors a))
+                      acc))))))))
+
+  ;; Apply PIN rotation once old-pin is verified: allocate new slots, re-encrypt, wipe old slots.
+  (def- change-pin-apply ((st KeychainState) (hw-root str) (new-pin str) (new-salt str)
+                          (new-rounds i64) (now-ms i64) (next-ep i64)) -> KcStateResult
+    (let* ((vid (keychainstate-vault-id st))
+           (new-pair (derive-master-pair hw-root new-pin new-salt new-rounds))
+           (new-vmk (car new-pair))
+           (new-ver (cdr new-pair))
+           (new-npfx (derive-nonce-prefix vid new-salt)))
+      (if (or (not (fx= (len new-vmk) 32))
+              (not (fx= (len new-ver) 32))
+              (not (fx= (len new-npfx) 4)))
+        (make-kcstateresult st (KC-ERR-BAD-PARAMS))
+        (match (cs/gcm-siv256-slot-key new-vmk)
+          ((res/Err _) (make-kcstateresult st (KC-ERR-AUTH-FAILED)))
+          ((res/Ok new-vmk-slot)
+           (let ((new-mac-slot (derive-sess-mac-slot new-vmk-slot vid new-salt)))
+             (if (null new-mac-slot)
+               (let ((_w (wipe-slot-opt! new-vmk-slot)))
+                 (make-kcstateresult st (KC-ERR-AUTH-FAILED)))
+               (let ((rres (reencrypt-all-apps (keychainstate-apps st) new-vmk-slot vid
+                                               new-salt new-npfx (keychainstate-nonce-counter st) nil)))
+                 (if (fx< (car rres) 0)
+                   (let* ((_w1 (wipe-slot-opt! new-vmk-slot))
+                          (_w2 (wipe-slot-opt! new-mac-slot)))
+                     (make-kcstateresult
+                       st (if (fx= (car rres) -2) (KC-ERR-NONCE-EXHAUSTED) (KC-ERR-AUTH-FAILED))))
+                   (let ((_wo (wipe-state-slots! st)))
+                     (make-kcstateresult
+                       (make-keychainstate
+                         vid new-salt new-rounds new-ver new-npfx
+                         nil nil new-vmk-slot new-mac-slot
+                         (keychainstate-boot-epoch st) next-ep
+                         (car rres) 0 0 now-ms
+                         (keychainstate-global-min-gen st)
+                         (cdr rres) (keychainstate-revoked-gens st))
+                       (KC-OK))))))))))))
+
+  ;; Rotate user PIN, salt, and KDF rounds while unlocked. Shares lockout budget with keychain-unlock:
+  ;; enforces lockout BEFORE KDF, and on wrong old-pin charges failed-attempts + backoff and locks/wipes
+  ;; live slots fail-closed. Preserves and advances monotonic nonce-counter across re-encryption.
+  (def keychain-change-pin ((st KeychainState) (a auth/AuthorityState) (hw-root str)
+                            (old-pin str) (new-pin str) (new-salt str)
+                            (new-rounds i64) (now-ms i64)) -> KcStateResult
+    (if (keychainstate-wiped st)
+      (make-kcstateresult st (KC-ERR-WIPED))
+      (let ((arc (verify-authority-basic a)))
+        (cond
+          ((not (fx= arc (KC-OK))) (make-kcstateresult st arc))
+          ((or (not (valid-clock? now-ms))
+               (not (valid-hw-root? hw-root))
+               (not (valid-pin? old-pin))
+               (not (valid-pin? new-pin))
+               (not (valid-salt? new-salt))
+               (not (valid-rounds? new-rounds)))
+           (make-kcstateresult st (KC-ERR-BAD-PARAMS)))
+          ((fx< now-ms (keychainstate-last-clock-ms st))
+           (make-kcstateresult st (KC-ERR-CLOCK-REGRESSION)))
+          ((fx< now-ms (keychainstate-lockout-until-ms st))
+           (return-locked-out st now-ms))
+          ((not (keychainstate-vmk-live? st))
+           (make-kcstateresult st (KC-ERR-LOCKED)))
+          (t
+           (let ((next-ep (inc-checked (keychainstate-session-epoch st) (KC-MAX-COUNTER))))
+             (if (fx< next-ep 0)
+               (make-kcstateresult st (KC-ERR-OVERFLOW))
+               (let ((old-pair (derive-master-pair hw-root old-pin (keychainstate-salt st)
+                                                   (keychainstate-kdf-rounds st))))
+                 (if (not (c/ct-eq (cdr old-pair) (keychainstate-pin-verifier st)))
+                   (apply-pin-failure st now-ms next-ep)
+                   (change-pin-apply st hw-root new-pin new-salt new-rounds now-ms next-ep))))))))))
+
+  ;; Permanently wipe the vault fail-closed: zeroes all key slots and clears all state/metadata.
+  (def keychain-wipe-vault ((st KeychainState) (now-ms i64)) -> KcStateResult
+    (let* ((_w (wipe-state-slots! st))
+           (cur-ep (keychainstate-session-epoch st))
+           (cand-ep (inc-checked cur-ep (KC-MAX-COUNTER)))
+           (next-ep (if (fx< cand-ep 0) (KC-MAX-COUNTER) cand-ep))
+           (prev-clk (keychainstate-last-clock-ms st))
+           (bad-clk (not (valid-clock? now-ms)))
+           (reg-clk (and (not bad-clk) (fx< now-ms prev-clk)))
+           (next-clk (if (or bad-clk reg-clk) prev-clk now-ms))
+           (rc (cond
+                 (bad-clk (KC-ERR-BAD-PARAMS))
+                 (reg-clk (KC-ERR-CLOCK-REGRESSION))
+                 (t (KC-OK)))))
+      (make-kcstateresult
+        (make-keychainstate "" "" 0 "" "" t t nil nil
+                            (keychainstate-boot-epoch st) next-ep
+                            (keychainstate-nonce-counter st) 0 0 next-clk 0
+                            nil nil)
+        rc)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. App registration, uninstall, install-gen rotation, and session lifecycle
+  ;; ---------------------------------------------------------------------------
+
+  ;; Return the vault-wide minimum next install-gen required for registering any new app.
+  (def keychain-min-next-gen ((st KeychainState)) -> i64
+    (fx+ (keychainstate-global-min-gen st) 1))
+
+  ;; Return the minimum next install-gen required for registering or rotating app-id.
+  (def keychain-min-next-gen-for ((st KeychainState) (app-id str)) -> i64
+    (let* ((g0 (keychainstate-global-min-gen st))
+           (g1 (lookup-revoked-gen (keychainstate-revoked-gens st) app-id))
+           (rec (find-app (keychainstate-apps st) app-id))
+           (g2 (if (null rec) 0 (apprecord-install-gen rec))))
+      (fx+ (max-i64 (max-i64 g0 g1) g2) 1)))
+
+  ;; Register an app with bounded install-gen (> revoked/global floor, <= floor + KC-MAX-GEN-JUMP).
+  ;; Enforces the 64-app quota and rejects extreme caller jumps that could poison global-min-gen.
+  (def keychain-register-app ((st KeychainState) (a auth/AuthorityState)
+                              (app-id str) (install-gen i64)) -> KcStateResult
+    (if (keychainstate-wiped st)
+      (make-kcstateresult st (KC-ERR-WIPED))
+      (let ((arc (verify-authority-basic a)))
+        (cond
+          ((not (fx= arc (KC-OK))) (make-kcstateresult st arc))
+          ((not (keychainstate-vmk-live? st)) (make-kcstateresult st (KC-ERR-LOCKED)))
+          ((or (not (valid-app-id? app-id)) (fx< install-gen 1))
+           (make-kcstateresult st (KC-ERR-BAD-PARAMS)))
+          ((fx> install-gen (KC-MAX-COUNTER))
+           (make-kcstateresult st (KC-ERR-OVERFLOW)))
+          ((not (null (find-app (keychainstate-apps st) app-id)))
+           (make-kcstateresult st (KC-ERR-BAD-PARAMS)))
+          (t
+           (let ((floor-gen (max-i64 (keychainstate-global-min-gen st)
+                                     (lookup-revoked-gen (keychainstate-revoked-gens st) app-id))))
+             (cond
+               ((fx<= install-gen floor-gen) (make-kcstateresult st (KC-ERR-GEN-REGRESSION)))
+               ((fx> (fx- install-gen floor-gen) (KC-MAX-GEN-JUMP))
+                (make-kcstateresult st (KC-ERR-BAD-PARAMS)))
+               ((fx>= (len (keychainstate-apps st)) (KC-MAX-APPS))
+                (make-kcstateresult st (KC-ERR-QUOTA-APPS)))
+               (t
+                (let* ((vmk-slot (keychainstate-vmk-slot st))
+                       (dek-slot (if (null vmk-slot)
+                                   nil
+                                   (derive-app-dek-slot vmk-slot (keychainstate-vault-id st)
+                                                        (keychainstate-salt st)
+                                                        app-id install-gen))))
+                  (if (null dek-slot)
+                    (make-kcstateresult st (KC-ERR-LOCKED))
+                    (make-kcstateresult
+                      (make-keychainstate
+                        (keychainstate-vault-id st) (keychainstate-salt st)
+                        (keychainstate-kdf-rounds st) (keychainstate-pin-verifier st)
+                        (keychainstate-nonce-prefix st) nil nil vmk-slot
+                        (keychainstate-sess-mac-slot st)
+                        (keychainstate-boot-epoch st) (keychainstate-session-epoch st)
+                        (keychainstate-nonce-counter st) (keychainstate-failed-attempts st)
+                        (keychainstate-lockout-until-ms st) (keychainstate-last-clock-ms st)
+                        (keychainstate-global-min-gen st)
+                        (cons (make-apprecord app-id install-gen 1 dek-slot nil nil)
+                              (keychainstate-apps st))
+                        (keychainstate-revoked-gens st))
+                      (KC-OK))))))))))))
+
+  ;; Unregister an app on uninstall: requires unlocked non-barrier AuthorityState (works even when
+  ;; KeychainState is locked!), wipes DEK slot, drops per-app entries/floors, records revoked gen.
+  (def keychain-unregister-app ((st KeychainState) (a auth/AuthorityState)
+                                (app-id str)) -> KcStateResult
+    (if (keychainstate-wiped st)
+      (make-kcstateresult st (KC-ERR-WIPED))
+      (let ((arc (verify-authority-basic a)))
+        (cond
+          ((not (fx= arc (KC-OK))) (make-kcstateresult st arc))
+          ((not (valid-app-id? app-id)) (make-kcstateresult st (KC-ERR-BAD-PARAMS)))
+          (t
+           (let ((rec (find-app (keychainstate-apps st) app-id)))
+             (if (null rec)
+               (make-kcstateresult st (KC-ERR-NOT-FOUND))
+               (let* ((_w (wipe-slot-opt! (apprecord-dek-slot rec)))
+                      (rev-pair (record-revoked-gen (keychainstate-revoked-gens st)
+                                                    (keychainstate-global-min-gen st)
+                                                    app-id (apprecord-install-gen rec))))
+                 (make-kcstateresult
+                   (make-keychainstate
+                     (keychainstate-vault-id st) (keychainstate-salt st)
+                     (keychainstate-kdf-rounds st) (keychainstate-pin-verifier st)
+                     (keychainstate-nonce-prefix st) (keychainstate-locked st) nil
+                     (keychainstate-vmk-slot st) (keychainstate-sess-mac-slot st)
+                     (keychainstate-boot-epoch st) (keychainstate-session-epoch st)
+                     (keychainstate-nonce-counter st) (keychainstate-failed-attempts st)
+                     (keychainstate-lockout-until-ms st) (keychainstate-last-clock-ms st)
+                     (car rev-pair)
+                     (remove-app (keychainstate-apps st) app-id nil)
+                     (cdr rev-pair))
+                   (KC-OK))))))))))
+
+  ;; Rotate an app's install-gen strictly forward (within KC-MAX-GEN-JUMP) and purge prior entries
+  ;; and version-floor tombstones (resetting KC-ERR-TOMBSTONE-FULL). Works both unlocked and locked.
+  (def keychain-rotate-app-gen ((st KeychainState) (a auth/AuthorityState)
+                                (app-id str) (new-gen i64)) -> KcStateResult
+    (if (keychainstate-wiped st)
+      (make-kcstateresult st (KC-ERR-WIPED))
+      (let ((arc (verify-authority-basic a)))
+        (cond
+          ((not (fx= arc (KC-OK))) (make-kcstateresult st arc))
+          ((not (valid-app-id? app-id)) (make-kcstateresult st (KC-ERR-BAD-PARAMS)))
+          ((fx> new-gen (KC-MAX-COUNTER)) (make-kcstateresult st (KC-ERR-OVERFLOW)))
+          (t
+           (let ((rec (find-app (keychainstate-apps st) app-id)))
+             (if (null rec)
+               (make-kcstateresult st (KC-ERR-NOT-FOUND))
+               (let ((floor-gen (max-i64 (apprecord-install-gen rec)
+                                         (keychainstate-global-min-gen st))))
+                 (cond
+                   ((fx<= new-gen floor-gen) (make-kcstateresult st (KC-ERR-GEN-REGRESSION)))
+                   ((fx> (fx- new-gen floor-gen) (KC-MAX-GEN-JUMP))
+                    (make-kcstateresult st (KC-ERR-BAD-PARAMS)))
+                   (t
+                    (let* ((unlocked (keychainstate-vmk-live? st))
+                           (_w (wipe-slot-opt! (apprecord-dek-slot rec)))
+                           (vs (keychainstate-vmk-slot st))
+                           (new-dek (if (and unlocked (not (null vs)))
+                                      (derive-app-dek-slot vs (keychainstate-vault-id st)
+                                                           (keychainstate-salt st) app-id new-gen)
+                                      nil)))
+                      (if (and unlocked (null new-dek))
+                        (make-kcstateresult st (KC-ERR-LOCKED))
+                        (let ((new-rec (make-apprecord app-id new-gen 1 new-dek nil nil)))
+                          (make-kcstateresult
+                            (make-keychainstate
+                              (keychainstate-vault-id st) (keychainstate-salt st)
+                              (keychainstate-kdf-rounds st) (keychainstate-pin-verifier st)
+                              (keychainstate-nonce-prefix st) (keychainstate-locked st) nil
+                              (keychainstate-vmk-slot st) (keychainstate-sess-mac-slot st)
+                              (keychainstate-boot-epoch st) (keychainstate-session-epoch st)
+                              (keychainstate-nonce-counter st) (keychainstate-failed-attempts st)
+                              (keychainstate-lockout-until-ms st) (keychainstate-last-clock-ms st)
+                              (keychainstate-global-min-gen st)
+                              (replace-app (keychainstate-apps st) new-rec nil)
+                              (keychainstate-revoked-gens st))
+                            (KC-OK)))))))))))))))
+
+  ;; Alias for keychain-rotate-app-gen for concise callers.
+  (def keychain-rotate-app ((st KeychainState) (a auth/AuthorityState)
+                            (app-id str) (new-gen i64)) -> KcStateResult
+    (keychain-rotate-app-gen st a app-id new-gen))
+
+  ;; Open an authority-bound, slot-free AppSession for authenticated peer-app-id (zero SecretSlots!).
+  (def keychain-open-session ((st KeychainState) (a auth/AuthorityState)
+                              (peer-app-id str)) -> KcSessionResult
+    (if (keychainstate-wiped st)
+      (make-kcsessionresult nil (KC-ERR-WIPED))
+      (let ((arc (verify-authority-basic a)))
+        (cond
+          ((not (fx= arc (KC-OK))) (make-kcsessionresult nil arc))
+          ((not (keychainstate-vmk-live? st)) (make-kcsessionresult nil (KC-ERR-LOCKED)))
+          (t
+           (let ((prc (verify-peer-allowed a peer-app-id)))
+             (if (not (fx= prc (KC-OK)))
+               (make-kcsessionresult nil prc)
+               (let ((rec (find-app (keychainstate-apps st) peer-app-id)))
+                 (cond
+                   ((null rec) (make-kcsessionresult nil (KC-ERR-NOT-FOUND)))
+                   ((not (slot-live-opt? (apprecord-dek-slot rec)))
+                    (make-kcsessionresult nil (KC-ERR-LOCKED)))
+                   (t
+                    (let* ((gen (apprecord-install-gen rec))
+                           (sgen (apprecord-session-gen rec))
+                           (kc-ep (keychainstate-session-epoch st))
+                           (au-ep (auth/authoritystate-session-epoch a))
+                           (adig (auth-instance-digest a))
+                           (aad (build-session-aad (keychainstate-vault-id st) peer-app-id
+                                                   gen sgen kc-ep au-ep adig))
+                           (ms (keychainstate-sess-mac-slot st)))
+                      (if (or (null ms) (not (cs/gcm-siv256-slot-key-live-p ms)))
+                        (make-kcsessionresult nil (KC-ERR-LOCKED))
+                        (match (cs/gcm-siv256-slot-seal ms (KC-SESSION-NONCE) aad "")
+                          ((res/Err _) (make-kcsessionresult nil (KC-ERR-AUTH-FAILED)))
+                          ((res/Ok ticket)
+                           (make-kcsessionresult
+                             (make-appsession peer-app-id gen sgen kc-ep au-ep adig ticket)
+                             (KC-OK))))))))))))))))
+
+  ;; Immediately revoke sess and all prior sessions for its app by bumping AppRecord.session-gen.
+  (def keychain-close-session ((st KeychainState) (sess AppSession)) -> KcStateResult
+    (cond
+      ((keychainstate-wiped st) (make-kcstateresult st (KC-ERR-WIPED)))
+      ((not (keychainstate-vmk-live? st)) (make-kcstateresult st (KC-ERR-LOCKED)))
+      ((not (appsession-live? st sess)) (make-kcstateresult st (KC-ERR-ACCESS-DENIED)))
+      (t
+       (let ((rec (find-app (keychainstate-apps st) (appsession-app-id sess))))
+         (if (null rec)
+           (make-kcstateresult st (KC-ERR-ACCESS-DENIED))
+           (let ((next-sgen (inc-checked (apprecord-session-gen rec) (KC-MAX-COUNTER))))
+             (if (fx< next-sgen 0)
+               (make-kcstateresult st (KC-ERR-OVERFLOW))
+               (let ((new-rec (make-apprecord (apprecord-app-id rec) (apprecord-install-gen rec)
+                                              next-sgen (apprecord-dek-slot rec)
+                                              (apprecord-entries rec) (apprecord-floors rec))))
+                 (make-kcstateresult
+                   (make-keychainstate
+                     (keychainstate-vault-id st) (keychainstate-salt st)
+                     (keychainstate-kdf-rounds st) (keychainstate-pin-verifier st)
+                     (keychainstate-nonce-prefix st) nil nil
+                     (keychainstate-vmk-slot st) (keychainstate-sess-mac-slot st)
+                     (keychainstate-boot-epoch st) (keychainstate-session-epoch st)
+                     (keychainstate-nonce-counter st) (keychainstate-failed-attempts st)
+                     (keychainstate-lockout-until-ms st) (keychainstate-last-clock-ms st)
+                     (keychainstate-global-min-gen st)
+                     (replace-app (keychainstate-apps st) new-rec nil)
+                     (keychainstate-revoked-gens st))
+                   (KC-OK))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. Per-app encrypted secrets CRUD, LIFE-ONCE export, and committed open-entry
+  ;; ---------------------------------------------------------------------------
+
+  ;; Seal and store a secret in AppRecord's bounded per-app entries/floors using AES-256-GCM-SIV.
+  ;; Returns KC-ERR-TOMBSTONE-FULL at 256 tombstones (rotate install-gen to reset).
+  (def keychain-put ((st KeychainState) (a auth/AuthorityState) (peer-app-id str)
+                     (sess AppSession) (target-app-id str)
+                     (key-name str) (plaintext str)) -> KcStateResult
+    (let ((auth-rc (verify-authorized-session st a peer-app-id sess target-app-id)))
+      (cond
+        ((not (fx= auth-rc (KC-OK))) (make-kcstateresult st auth-rc))
+        ((not (valid-key-name? key-name)) (make-kcstateresult st (KC-ERR-BAD-PARAMS)))
+        ((fx> (len plaintext) (KC-MAX-SECRET-BYTES)) (make-kcstateresult st (KC-ERR-QUOTA-SIZE)))
+        ((or (fx< (keychainstate-nonce-counter st) 1)
+             (fx> (keychainstate-nonce-counter st) (KC-MAX-NONCE-COUNTER)))
+         (make-kcstateresult st (KC-ERR-NONCE-EXHAUSTED)))
+        (t
+         (let ((rec (find-app (keychainstate-apps st) target-app-id)))
+           (if (null rec)
+             (make-kcstateresult st (KC-ERR-LOCKED))
+             (let* ((entries (apprecord-entries rec))
+                    (floors (apprecord-floors rec))
+                    (gen (apprecord-install-gen rec))
+                    (existing (find-app-entry entries key-name))
+                    (cur-floor (find-app-floor floors key-name)))
+               (cond
+                 ((and (null existing) (fx>= (len entries) (KC-MAX-SECRETS-PER-APP)))
+                  (make-kcstateresult st (KC-ERR-QUOTA-SECRETS)))
+                 ((and (null cur-floor) (fx>= (len floors) (KC-MAX-TOMBSTONES-PER-APP)))
+                  (make-kcstateresult st (KC-ERR-TOMBSTONE-FULL)))
+                 (t
+                  (let* ((prev-ver (cond
+                                     ((not (null cur-floor)) (versionfloor-min-version cur-floor))
+                                     ((not (null existing)) (secretentry-key-version existing))
+                                     (t 0)))
+                         (ver (inc-checked prev-ver (KC-MAX-COUNTER)))
+                         (dk (apprecord-dek-slot rec)))
+                    (cond
+                      ((fx< ver 0) (make-kcstateresult st (KC-ERR-OVERFLOW)))
+                      ((or (null dk) (not (cs/gcm-siv256-slot-key-live-p dk)))
+                       (make-kcstateresult st (KC-ERR-LOCKED)))
+                      (t
+                       (let* ((nseq (keychainstate-nonce-counter st))
+                              (nonce (build-aead-nonce (keychainstate-nonce-prefix st) nseq))
+                              (aad (build-aead-aad target-app-id gen key-name ver)))
+                         (match (cs/gcm-siv256-slot-seal dk nonce aad plaintext)
+                           ((res/Err _) (make-kcstateresult st (KC-ERR-AUTH-FAILED)))
+                           ((res/Ok ct)
+                            (let* ((entry (make-secretentry target-app-id gen key-name ver nseq nonce ct))
+                                   (nf (make-versionfloor target-app-id gen key-name ver nil))
+                                   (new-rec (make-apprecord target-app-id gen (apprecord-session-gen rec) dk
+                                                            (upsert-app-entry entries entry nil nil)
+                                                            (upsert-app-floor floors nf nil nil))))
+                              (make-kcstateresult
+                                (make-keychainstate
+                                  (keychainstate-vault-id st) (keychainstate-salt st)
+                                  (keychainstate-kdf-rounds st) (keychainstate-pin-verifier st)
+                                  (keychainstate-nonce-prefix st) nil nil
+                                  (keychainstate-vmk-slot st) (keychainstate-sess-mac-slot st)
+                                  (keychainstate-boot-epoch st) (keychainstate-session-epoch st)
+                                  (fx+ nseq 1)
+                                  (keychainstate-failed-attempts st)
+                                  (keychainstate-lockout-until-ms st)
+                                  (keychainstate-last-clock-ms st)
+                                  (keychainstate-global-min-gen st)
+                                  (replace-app (keychainstate-apps st) new-rec nil)
+                                  (keychainstate-revoked-gens st))
+                                (KC-OK))))))))))))))))))
+
+  ;; True when candidate SecretEntry matches the vault's committed SecretEntry byte-for-byte.
+  (def- entry-exact-match? ((committed SecretEntry) (cand SecretEntry)) -> bool
+    (and (equal (secretentry-app-id committed) (secretentry-app-id cand))
+         (fx= (secretentry-install-gen committed) (secretentry-install-gen cand))
+         (equal (secretentry-key-name committed) (secretentry-key-name cand))
+         (fx= (secretentry-key-version committed) (secretentry-key-version cand))
+         (fx= (secretentry-nonce-seq committed) (secretentry-nonce-seq cand))
+         (c/ct-eq (secretentry-nonce committed) (secretentry-nonce cand))
+         (c/ct-eq (secretentry-ciphertext committed) (secretentry-ciphertext cand))))
+
+  ;; Decrypt and authenticate a supplied SecretEntry under caller's authorized session.
+  ;; Verifies metadata, anti-rollback version floors/tombstones, EXACT byte-for-byte match against
+  ;; the vault's committed entry (blocking forked/stale same-version substitution), and GCM-SIV tag.
+  (def keychain-open-entry ((st KeychainState) (a auth/AuthorityState) (peer-app-id str)
+                            (sess AppSession) (target-app-id str)
+                            (expected-key-name str) (entry SecretEntry)) -> KcGetResult
+    (let ((auth-rc (verify-authorized-session st a peer-app-id sess target-app-id)))
+      (cond
+        ((not (fx= auth-rc (KC-OK))) (make-kcgetresult "" 0 auth-rc))
+        ((not (valid-key-name? expected-key-name)) (make-kcgetresult "" 0 (KC-ERR-BAD-PARAMS)))
+        (t
+         (let ((rec (find-app (keychainstate-apps st) target-app-id)))
+           (if (null rec)
+             (make-kcgetresult "" 0 (KC-ERR-LOCKED))
+             (let* ((gen (apprecord-install-gen rec))
+                    (ver (secretentry-key-version entry))
+                    (nseq (secretentry-nonce-seq entry))
+                    (nc (secretentry-nonce entry))
+                    (ct (secretentry-ciphertext entry))
+                    (exp-nc (build-aead-nonce (keychainstate-nonce-prefix st) nseq))
+                    (fl (find-app-floor (apprecord-floors rec) expected-key-name))
+                    (committed (find-app-entry (apprecord-entries rec) expected-key-name)))
+               (cond
+                 ((or (not (equal (secretentry-app-id entry) target-app-id))
+                      (not (fx= (secretentry-install-gen entry) gen))
+                      (not (equal (secretentry-key-name entry) expected-key-name))
+                      (fx< ver 1)
+                      (fx> ver (KC-MAX-COUNTER))
+                      (fx< nseq 1)
+                      (fx> nseq (KC-MAX-NONCE-COUNTER))
+                      (not (fx= (len nc) 12))
+                      (not (c/ct-eq nc exp-nc))
+                      (fx< (len ct) 16))
+                  (make-kcgetresult "" 0 (KC-ERR-AUTH-FAILED)))
+                 ((fx> (len ct) (fx+ (KC-MAX-SECRET-BYTES) 16))
+                  (make-kcgetresult "" 0 (KC-ERR-QUOTA-SIZE)))
+                 ((and (not (null fl))
+                       (if (versionfloor-deleted fl)
+                         (fx<= ver (versionfloor-min-version fl))
+                         (fx< ver (versionfloor-min-version fl))))
+                  (make-kcgetresult "" 0 (KC-ERR-REPLAY)))
+                 ((null committed) (make-kcgetresult "" 0 (KC-ERR-NOT-FOUND)))
+                 ((not (entry-exact-match? committed entry))
+                  (make-kcgetresult "" 0 (KC-ERR-AUTH-FAILED)))
+                 (t
+                  (let ((dk (apprecord-dek-slot rec)))
+                    (if (or (null dk) (not (cs/gcm-siv256-slot-key-live-p dk)))
+                      (make-kcgetresult "" 0 (KC-ERR-LOCKED))
+                      (let ((aad (build-aead-aad target-app-id gen expected-key-name ver)))
+                        (match (cs/gcm-siv256-slot-open dk nc aad ct)
+                          ((res/Err _) (make-kcgetresult "" 0 (KC-ERR-AUTH-FAILED)))
+                          ((res/Ok pt)
+                           (if (fx> (len pt) (KC-MAX-SECRET-BYTES))
+                             (make-kcgetresult "" 0 (KC-ERR-QUOTA-SIZE))
+                             (make-kcgetresult pt ver (KC-OK)))))))))))))))))
+
+  ;; Retrieve and authenticate a stored secret for (target-app-id, key-name).
+  (def keychain-get ((st KeychainState) (a auth/AuthorityState) (peer-app-id str)
+                     (sess AppSession) (target-app-id str) (key-name str)) -> KcGetResult
+    (let ((auth-rc (verify-authorized-session st a peer-app-id sess target-app-id)))
+      (cond
+        ((not (fx= auth-rc (KC-OK))) (make-kcgetresult "" 0 auth-rc))
+        ((not (valid-key-name? key-name)) (make-kcgetresult "" 0 (KC-ERR-BAD-PARAMS)))
+        (t
+         (let ((rec (find-app (keychainstate-apps st) target-app-id)))
+           (if (null rec)
+             (make-kcgetresult "" 0 (KC-ERR-NOT-FOUND))
+             (let ((entry (find-app-entry (apprecord-entries rec) key-name)))
+               (if (null entry)
+                 (make-kcgetresult "" 0 (KC-ERR-NOT-FOUND))
+                 (keychain-open-entry st a peer-app-id sess target-app-id key-name entry)))))))))
+
+  ;; Delete a stored secret while preserving its VersionFloor tombstone so replay is blocked and
+  ;; recreation advances to v(prev+1) instead of resetting to 1.
+  (def keychain-delete ((st KeychainState) (a auth/AuthorityState) (peer-app-id str)
+                        (sess AppSession) (target-app-id str)
+                        (key-name str)) -> KcStateResult
+    (let ((auth-rc (verify-authorized-session st a peer-app-id sess target-app-id)))
+      (cond
+        ((not (fx= auth-rc (KC-OK))) (make-kcstateresult st auth-rc))
+        ((not (valid-key-name? key-name)) (make-kcstateresult st (KC-ERR-BAD-PARAMS)))
+        (t
+         (let ((rec (find-app (keychainstate-apps st) target-app-id)))
+           (if (null rec)
+             (make-kcstateresult st (KC-ERR-NOT-FOUND))
+             (let ((existing (find-app-entry (apprecord-entries rec) key-name)))
+               (if (null existing)
+                 (make-kcstateresult st (KC-ERR-NOT-FOUND))
+                 (let* ((gen (apprecord-install-gen rec))
+                        (floors (apprecord-floors rec))
+                        (prev-fl (find-app-floor floors key-name))
+                        (e-ver (secretentry-key-version existing))
+                        (max-ver (if (null prev-fl) e-ver (max-i64 (versionfloor-min-version prev-fl) e-ver)))
+                        (tomb (make-versionfloor target-app-id gen key-name max-ver t))
+                        (new-rec (make-apprecord target-app-id gen (apprecord-session-gen rec)
+                                                 (apprecord-dek-slot rec)
+                                                 (remove-app-entry (apprecord-entries rec) key-name nil)
+                                                 (upsert-app-floor floors tomb nil nil))))
+                   (make-kcstateresult
+                     (make-keychainstate
+                       (keychainstate-vault-id st) (keychainstate-salt st)
+                       (keychainstate-kdf-rounds st) (keychainstate-pin-verifier st)
+                       (keychainstate-nonce-prefix st) nil nil
+                       (keychainstate-vmk-slot st) (keychainstate-sess-mac-slot st)
+                       (keychainstate-boot-epoch st) (keychainstate-session-epoch st)
+                       (keychainstate-nonce-counter st)
+                       (keychainstate-failed-attempts st)
+                       (keychainstate-lockout-until-ms st)
+                       (keychainstate-last-clock-ms st)
+                       (keychainstate-global-min-gen st)
+                       (replace-app (keychainstate-apps st) new-rec nil)
+                       (keychainstate-revoked-gens st))
+                     (KC-OK)))))))))))
+
+  ;; List all live secret key names belonging to target-app-id in canonical ascending byte order.
+  (def keychain-list-keys ((st KeychainState) (a auth/AuthorityState) (peer-app-id str)
+                           (sess AppSession) (target-app-id str)) -> KcListResult
+    (let ((auth-rc (verify-authorized-session st a peer-app-id sess target-app-id)))
+      (if (not (fx= auth-rc (KC-OK)))
+        (make-kclistresult nil auth-rc)
+        (let ((rec (find-app (keychainstate-apps st) target-app-id)))
+          (if (null rec)
+            (make-kclistresult nil (KC-ERR-NOT-FOUND))
+            (make-kclistresult (collect-keys-loop (apprecord-entries rec) nil) (KC-OK)))))))
+
+  ;; Export encrypted SecretEntry blobs for target-app-id (requires live CAP-STORAGE-EXPORT grant).
+  ;; Atomically consumes any LIFE-ONCE grant via auth/auth-consume-once and returns updated AuthorityState.
+  (def keychain-export-app ((st KeychainState) (a auth/AuthorityState) (peer-app-id str)
+                            (sess AppSession) (target-app-id str)) -> KcExportResult
+    (let ((auth-rc (verify-authorized-session st a peer-app-id sess target-app-id)))
+      (cond
+        ((not (fx= auth-rc (KC-OK))) (make-kcexportresult nil a auth-rc))
+        ((not (auth/auth-has-grant? a peer-app-id (auth/CAP-STORAGE-EXPORT)))
+         (make-kcexportresult nil a (KC-ERR-ACCESS-DENIED)))
+        (t
+         (let ((rec (find-app (keychainstate-apps st) target-app-id)))
+           (if (null rec)
+             (make-kcexportresult nil a (KC-ERR-NOT-FOUND))
+             (let* ((cr (auth/auth-consume-once a peer-app-id (auth/CAP-STORAGE-EXPORT)))
+                    (a-next (if (fx= (auth/authresult-code cr) (auth/AUTH-OK))
+                              (auth/authresult-state cr)
+                              a)))
+               (make-kcexportresult (sort-entries (apprecord-entries rec)) a-next (KC-OK)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 9. Non-secret metadata inspection and stack-safe deterministic audit hash
+  ;; ---------------------------------------------------------------------------
+
+  ;; Return total number of registered apps in the vault.
+  (def keychain-app-count ((st KeychainState)) -> i64
+    (len (keychainstate-apps st)))
+
+  ;; Return number of encrypted secrets currently stored for app-id.
+  (def keychain-app-secret-count ((st KeychainState) (app-id str)) -> i64
+    (let ((rec (find-app (keychainstate-apps st) app-id)))
+      (if (null rec) 0 (len (apprecord-entries rec)))))
+
+  ;; Return total number of encrypted secrets stored across all registered apps.
+  (def keychain-total-secret-count ((st KeychainState)) -> i64
+    (count-all-entries (keychainstate-apps st) 0))
+
+  ;; Return current install-gen of app-id, or 0 if not registered.
+  (def keychain-app-gen ((st KeychainState) (app-id str)) -> i64
+    (let ((rec (find-app (keychainstate-apps st) app-id)))
+      (if (null rec) 0 (apprecord-install-gen rec))))
+
+  ;; Append canonical metadata lines for sorted AppRecords into sb (never reads dek-slot).
+  (def- audit-push-apps! ((sb !strbuf) (apps (list AppRecord))) -> !strbuf
+    (if (null apps)
+      sb
+      (let* ((a (car apps))
+             (aid (apprecord-app-id a))
+             (part (cat "A|" (str (len aid)) ":" aid
+                        "|" (str (apprecord-install-gen a))
+                        "|" (str (apprecord-session-gen a)) "\n")))
+        (audit-push-apps! (strbuf-push-str! sb part) (cdr apps)))))
+
+  ;; Append canonical metadata + SHA-256(nonce) + SHA-256(ciphertext) lines for sorted entries.
+  (def- audit-push-entries! ((sb !strbuf) (entries (list SecretEntry))) -> !strbuf
+    (if (null entries)
+      sb
+      (let* ((e (car entries))
+             (aid (secretentry-app-id e))
+             (kn (secretentry-key-name e))
+             (part (cat "E|" (str (len aid)) ":" aid
+                        "|" (str (secretentry-install-gen e))
+                        "|" (str (len kn)) ":" kn
+                        "|" (str (secretentry-key-version e))
+                        "|" (str (secretentry-nonce-seq e))
+                        "|" (c/sha256-hex (secretentry-nonce e))
+                        "|" (c/sha256-hex (secretentry-ciphertext e)) "\n")))
+        (audit-push-entries! (strbuf-push-str! sb part) (cdr entries)))))
+
+  ;; Append sorted per-app SecretEntries across canonically sorted apps into sb.
+  (def- audit-push-app-entries! ((sb !strbuf) (apps (list AppRecord))) -> !strbuf
+    (if (null apps)
+      sb
+      (audit-push-app-entries!
+        (audit-push-entries! sb (sort-entries (apprecord-entries (car apps))))
+        (cdr apps))))
+
+  ;; Append canonical lines for sorted VersionFloors into sb.
+  (def- audit-push-floors! ((sb !strbuf) (floors (list VersionFloor))) -> !strbuf
+    (if (null floors)
+      sb
+      (let* ((f (car floors))
+             (aid (versionfloor-app-id f))
+             (kn (versionfloor-key-name f))
+             (part (cat "F|" (str (len aid)) ":" aid
+                        "|" (str (versionfloor-install-gen f))
+                        "|" (str (len kn)) ":" kn
+                        "|" (str (versionfloor-min-version f))
+                        "|" (if (versionfloor-deleted f) "1" "0") "\n")))
+        (audit-push-floors! (strbuf-push-str! sb part) (cdr floors)))))
+
+  ;; Append sorted per-app VersionFloors across canonically sorted apps into sb.
+  (def- audit-push-app-floors! ((sb !strbuf) (apps (list AppRecord))) -> !strbuf
+    (if (null apps)
+      sb
+      (audit-push-app-floors!
+        (audit-push-floors! sb (sort-floors (apprecord-floors (car apps))))
+        (cdr apps))))
+
+  ;; Append canonical lines for sorted RevokedGen records into sb.
+  (def- audit-push-revoked! ((sb !strbuf) (rgs (list RevokedGen))) -> !strbuf
+    (if (null rgs)
+      sb
+      (let* ((r (car rgs))
+             (aid (revokedgen-app-id r))
+             (part (cat "R|" (str (len aid)) ":" aid "|" (str (revokedgen-max-gen r)) "\n")))
+        (audit-push-revoked! (strbuf-push-str! sb part) (cdr rgs)))))
+
+  ;; Compute deterministic 64-char SHA-256 hex audit commitment over vault state metadata,
+  ;; vault-id, locked/boot/session/clock headers, tombstones, revoked gens, and ciphertext/nonce
+  ;; digests ONLY. Never accesses key slots, never decrypts entries, runs stack-bounded at 64x64.
+  (def keychain-audit-hash ((st KeychainState)) -> str
+    (let* ((hdr (cat "AM-KC-AUDIT-V3|"
+                     (c/sha256-hex (keychainstate-vault-id st)) "|"
+                     (c/sha256-hex (keychainstate-salt st)) "|"
+                     (str (keychainstate-kdf-rounds st)) "|"
+                     (c/sha256-hex (keychainstate-pin-verifier st)) "|"
+                     (c/sha256-hex (keychainstate-nonce-prefix st)) "|"
+                     (if (keychainstate-locked st) "1" "0") "|"
+                     (if (keychainstate-wiped st) "1" "0") "|"
+                     (str (keychainstate-boot-epoch st)) "|"
+                     (str (keychainstate-session-epoch st)) "|"
+                     (str (keychainstate-nonce-counter st)) "|"
+                     (str (keychainstate-failed-attempts st)) "|"
+                     (str (keychainstate-lockout-until-ms st)) "|"
+                     (str (keychainstate-last-clock-ms st)) "|"
+                     (str (keychainstate-global-min-gen st)) "\n"))
+           (sapps (sort-apps (keychainstate-apps st)))
+           ((sb !strbuf) (strbuf-push-str! (strbuf-new 512) hdr))
+           ((sb !strbuf) (audit-push-apps! sb sapps))
+           ((sb !strbuf) (audit-push-app-entries! sb sapps))
+           ((sb !strbuf) (audit-push-app-floors! sb sapps))
+           ((sb !strbuf) (audit-push-revoked! sb (sort-revoked (keychainstate-revoked-gens st)))))
+      (c/sha256-hex (strbuf-to-str sb)))))
