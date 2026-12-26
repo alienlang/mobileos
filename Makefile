@@ -30,6 +30,9 @@ check-pre-push: check-toolchain
 	trap 'cleanup' EXIT; \
 	trap 'on_sig' HUP INT TERM; \
 	git -c core.attributesFile=/dev/null show "$(HEAD):tools/scripts/check_pre_push.aln" > "$$gdir/check_pre_push.aln"; \
+	if git -c core.attributesFile=/dev/null cat-file -e "$(HEAD):tools/scripts/check_anti_vendor.aln" 2>/dev/null; then \
+		git -c core.attributesFile=/dev/null show "$(HEAD):tools/scripts/check_anti_vendor.aln" > "$$gdir/check_anti_vendor.aln"; \
+	fi; \
 	ALIEN_HOME="$$ah" "$$ah/build/alien-run" --lib-dir "$$ah/lib" "$$gdir/check_pre_push.aln" --self-test; \
 	ALIEN_HOME="$$ah" "$$ah/build/alien-run" --lib-dir "$$ah/lib" "$$gdir/check_pre_push.aln" \
 		--base "$(PRE_PUSH_BASE)" --head "$(HEAD)" --trusted-ref "$(HEAD)" $(PRE_PUSH_REVIEW_FLAG) $(PRE_PUSH_FF_FLAG)
@@ -143,9 +146,9 @@ test-gate: check-toolchain
 # Refuses uncommitted hook/gate/ALIEN_REV edits, symlinked hook directories or toolchain files; never prunes live snapshots.
 install-hooks:
 	@set -eu; \
-	DIRTY="$$(git -c core.hooksPath=/dev/null status --porcelain --untracked-files=all -- .githooks tools/scripts/check_pre_push.aln ALIEN_REV)"; \
+	DIRTY="$$(git -c core.hooksPath=/dev/null status --porcelain --untracked-files=all -- .githooks tools/scripts/check_pre_push.aln tools/scripts/check_anti_vendor.aln ALIEN_REV)"; \
 	if [ -n "$$DIRTY" ]; then \
-		echo "[FAIL] install-hooks: uncommitted changes in .githooks/, tools/scripts/check_pre_push.aln, or ALIEN_REV; commit them first" >&2; exit 1; \
+		echo "[FAIL] install-hooks: uncommitted changes in .githooks/, tools/scripts/check_pre_push.aln, tools/scripts/check_anti_vendor.aln, or ALIEN_REV; commit them first" >&2; exit 1; \
 	fi; \
 	REF="$$(git -c core.hooksPath=/dev/null rev-parse --verify --end-of-options "$(INSTALL_HOOKS_REF)^{commit}")"; \
 	PIN_REV="$$(git -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null show "$${REF}:ALIEN_REV" | tr -d '[:space:]')"; \
@@ -223,6 +226,9 @@ install-hooks:
 	git -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null show "$${REF}:.githooks/pre-commit" > "$$STAGE/pre-commit"; \
 	git -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null show "$${REF}:.githooks/pre-push" > "$$STAGE/pre-push"; \
 	git -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null show "$${REF}:tools/scripts/check_pre_push.aln" > "$$STAGE/tools/scripts/check_pre_push.aln"; \
+	if git -c core.attributesFile=/dev/null cat-file -e "$${REF}:tools/scripts/check_anti_vendor.aln" 2>/dev/null; then \
+		git -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null show "$${REF}:tools/scripts/check_anti_vendor.aln" > "$$STAGE/tools/scripts/check_anti_vendor.aln"; \
+	fi; \
 	printf '%s\n' "$$PIN_REV" > "$$STAGE/ALIEN_REV"; \
 	for b in alien alien-run alien-fmt alien-compiler; do \
 		cp -f "$$AH/build/$$b" "$$STAGE/$$b"; \
