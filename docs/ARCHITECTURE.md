@@ -1,7 +1,11 @@
 # AlienMobile OS Architecture
 
-Status: DRAFT 2, under design review. No subsystem is implemented yet. **Measured** facts were observed on a running
-system. **Unproven** plans need a named gate to pass before anyone may claim them.
+Status: **Milestone 1a foundation preview** in progress. Core pure-Alien (`--caps none`) AMHAL-1 codec, authority and
+consent adapter (reusing upstream `os.consent_state` and `os.ui_access`), 32-bit RGBA software compositor (reusing
+upstream `os.ui_font`), starter apps (Clock, Calculator, Notes, Settings), Backend W Wasm32 preview, and P1-P4
+verification suites are implemented; Terminal, AlienBrowser integration, on-screen keyboard, multi-touch shell
+gestures, Backend B (Linux), and Backend A (bare metal) remain unimplemented. **Measured** facts were observed on a
+running system. **Unproven** plans need a named gate to pass before anyone may claim them.
 
 ## 1. Goal
 
@@ -240,7 +244,10 @@ nothing, and gives the user a recognizable system strip and gesture to spot a fa
     dwell, button and barrier rules.
   - Before committing a grant, the decision handler verifies per-source completeness across all trusted event sources
     (display, focus, mode, input and accessibility) through the action's completion timestamp and `event-seq` watermark
-    with no invalidation; if any source is stalled or incomplete past the action time, the decision is rejected.
+    with no invalidation. Because an idle source produces no events on its own, the decision handler issues a
+    completeness progress/heartbeat query to any source whose watermark trails the action, and that source confirms it
+    has no earlier events up to the requested time and `event-seq` before advancing its watermark; if any source is
+    stalled, unconfirmed or incomplete past the action time, the decision is rejected.
   - The decision binds to the request, button, app identity, focus/session epoch, `present-gen` and `content-digest`,
     and is consumed once by `authority`. Any delayed, reordered, ambiguous or superseded presentation evidence, or any
     change in content, focus, visibility, mode or input continuity up to that completion watermark, cancels it.
@@ -248,8 +255,12 @@ nothing, and gives the user a recognizable system strip and gesture to spot a fa
 - The system supplies the app name and all prompt wording. Text from an app is one quoted, length-limited line with
   control and direction-override characters removed.
 
-These rules extend upstream `os.consent_state`, `os.consent_admit`, `os.input` and `os.display`. We do not write a
-second consent engine.
+These rules extend upstream `os.consent_state`, `os.ui_access`, `os.consent_admit`, `os.input` and `os.display`.
+`core/authority.aln` imports upstream `os.consent_state` (ledger states, cooldown backoff, label sanitizer,
+`ScanoutAuthority` lock-fence helpers) and `os.ui_access` (`os-ui-consent-admit-core`), adding only the thin
+MobileOS-specific extensions (idle-source completeness heartbeat, authenticated `accessible-activate`, phone
+`while in use` grants, and prompt-scoped SHA-256 `content-digest` / `present-gen`). We do not write a second consent
+engine.
 
 ### 4.3 App identity
 
@@ -329,6 +340,8 @@ transport. This is a direction, not a commitment, and it has two hard parts:
 
 - The core, compositor and apps compile to Wasm32. The page blits compositor RGBA bytes to a canvas via `putImageData`
   unchanged, and never draws text or shapes with Canvas2D. Pointer events become touch frames.
+- Browser `putImageData` scanout attestation (`step_presented`) and the Preview A11y button (`step_a11y`) are simulated
+  Backend W preview triggers, not hardware KMS/DRM scanout or OS-authenticated accessibility services.
 - It is the fastest way to develop, and it runs the same replay fixtures.
 - It is not a security boundary. The preview relies on the browser's isolation, not ours.
 
@@ -342,19 +355,23 @@ except for the board-only 1080 x 2400 half of P1 noted below.
   raster-plus-copy time and the count of missing or late expected frames across the full trace (including stalls and
   trace end).
   - Pass at 360 x 800: p99 raster-plus-copy at or below 16.0 ms in the browser preview and on the CI host (does not
-    claim 60 Hz scanout on a phone).
+    claim 60 Hz scanout on a phone). On headless hosts without a live browser or GPU, `tests/test_p1_frame_cost.aln`
+    measures CPU software-render plus Wasm32 host frame cost at 360 x 800 (native x86-64 and headless Node.js Wasm32
+    paced at 60 Hz), and explicitly reports `[SKIP]` for phone-class 1080 x 2400 hardware scanout and live browser
+    `putImageData`/GPU presentation.
   - Pass at 1080 x 2400: p99 raster-plus-copy at or below 16.0 ms and under 1% missing or late expected 60 Hz frames on
     a named phone-class board (such as PinePhone Pro or Raspberry Pi 4/5). QEMU numbers do not count. Until a board is
-    measured, this half reports SKIP and blocks only the 60 Hz claim, not a stage.
+    measured, this half reports `[SKIP]` and blocks only the 60 Hz hardware scanout claim, not a stage.
 - **P2, replay:** identical canonical state and pre-host 32-bit RGBA frame hashes for each fixture across the targets
   the stage has.
 - **P3, decoding:** explicit bounds per message in the decoder, checked by mutation tests that verify rejection with no
   trap and no state change (mutation testing is a regression check, not a standalone proof of totality).
 - **P4, consent:** property tests over event sequences: no grant without a decision that meets Section 4.2 (including
   invalidations delayed before sequence assignment as well as during delivery, delayed pre-dwell activation, delayed
-  decisions arriving after focus loss/regain or lock/unlock, reordered and superseded presentation evidence, and
-  app-forged accessible actions), and no effect after revocation completes. A proof of the state machine is a later
-  goal, tracked upstream.
+  decisions arriving after focus loss/regain or lock/unlock, reordered and superseded presentation evidence,
+  app-forged accessible actions, and idle event sources that must confirm completeness via progress/heartbeat queries
+  before a grant can commit), and no effect after revocation completes. A proof of the state machine is a later goal,
+  tracked upstream.
 - **P5, Backend B boot:** QEMU with a fixed RTC (`-rtc base=2026-01-01,clock=vm`), stock Linux, our PID 1. A scripted
   touch trace unlocks, opens Notes, types a line and returns home. QEMU screendumps captured at those four settled
   checkpoints are normalized to 32-bit RGBA with the status-strip clock masked, and compared against a P5 capture

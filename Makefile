@@ -13,7 +13,9 @@ PRE_PUSH_REVIEW_FLAG ?= $(if $(filter main,$(PRE_PUSH_BRANCH)),,--skip-review-tr
 PRE_PUSH_FF_FLAG ?= $(if $(filter main,$(PRE_PUSH_BRANCH)),$(if $(filter root,$(PRE_PUSH_BASE)),,--require-ff),)
 INSTALL_HOOKS_REF ?= HEAD
 
-.PHONY: check check-pre-push check-clean check-toolchain check-sources test test-gate install-hooks
+.PHONY: check check-pre-push check-clean check-toolchain check-sources build-web serve clean test test-gate install-hooks
+
+PORT ?= 8080
 
 check: check-clean check-toolchain check-sources check-pre-push
 
@@ -77,8 +79,37 @@ check-sources:
 		find . -type f -name '*.als' -print0 | xargs -0 -r sh -c 'set -e; ah="$$1"; obj="$$2"; shift 2; for f in "$$@"; do \
 			"$$ah/build/alien" --target aarch64-none --alien-s --file "$$f" --out-obj "$$obj"; done' _ "$$ah" "$$obj")
 
-# Run repository tests (currently the gate integration regression suite).
-test: test-gate
+# Build Backend W Wasm32 browser preview into build/web/ (zero imports).
+build-web: check-toolchain
+	@set -eu; \
+	ah="$$(cd "$(ALIEN_HOME)" && pwd -P)"; \
+	mkdir -p build/web; \
+	"$$ah/build/alien" --target wasm32-unknown-unknown --lib -O2 \
+		--wasm-no-eh --wasm-no-tail-call --wasm-strip --wasm-min-pages 64 \
+		--lib-dir "$$ah/lib" --lib-dir . \
+		--file hal/web/wasm_entry.aln --out-obj build/web/mobileos.wasm; \
+	cp hal/web/index.html hal/web/style.css hal/web/app.mjs build/web/
+
+# Serve the built Backend W Wasm32 browser preview locally on PORT (default 8080).
+serve: build-web
+	@echo "Serving build/web/ on http://127.0.0.1:$(PORT)/ (preview demo PIN: 1234)"
+	python3 -m http.server "$(PORT)" --bind 127.0.0.1 --directory build/web
+
+# Remove generated build artifacts.
+clean:
+	rm -rf build
+
+# Run P1-P4 verification gates, P1 frame-cost check, native-vs-Wasm32 RGBA parity, and gate regressions.
+test: check-toolchain build-web
+	@set -eu; \
+	ah="$$(cd "$(ALIEN_HOME)" && pwd -P)"; \
+	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_p1_frame_cost.aln; \
+	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_p1_determinism.aln; \
+	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_p2_render.aln; \
+	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_p3_authority.aln; \
+	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_p4_consent.aln; \
+	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_wasm_parity.aln; \
+	"$$ah/build/alien-run" --lib-dir "$$ah/lib" tools/test_check_pre_push.aln "$$ah"
 
 # Run integration regressions for the hygiene gate in an isolated temporary clone.
 test-gate: check-toolchain

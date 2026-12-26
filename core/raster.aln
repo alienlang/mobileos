@@ -1,0 +1,703 @@
+;;; core/raster.aln -- Pure-Alien 32-bit RGBA software rasterizer and bitmap font renderer.
+;;; Reuses upstream os.ui_font (compiled-in 5x8->8x16 ASCII glyphs) with integer-only geometry,
+;;; explicit dimension/buffer bounds guards, zero per-row string allocation in rounded/circle
+;;; fills, power-of-2 row doubling, and 8-row block blits for sub-16ms p99 Wasm32 rendering.
+;;;
+;;; 100% pure (--caps none): zero I/O, filesystem, network, exec, or FFI effects.
+
+(module core.raster
+  (export
+    ICON-CLOCK ICON-CALC ICON-NOTES ICON-SETTINGS ICON-LOCK ICON-SHIELD
+    DL-CLEAR DL-FILL-RECT DL-FILL-RRECT DL-STROKE-RRECT DL-FILL-CIRCLE DL-DIM-RECT DL-DRAW-TEXT
+    DrawOp make-drawop drawop-p
+    drawop-kind drawop-a drawop-b drawop-c drawop-d drawop-e drawop-f drawop-text
+    Surface make-surface surface-p surface-w surface-h surface-pixels
+    rgba surface-dims-ok? clampi color-px color-le-u32 repeat-px corner-inset circle-dx
+    surface-clear-into! surface-alloc
+    fill-rect! fill-rrect! stroke-rect! stroke-rrect! fill-circle! dim-rect!
+    draw-text! draw-text-centered! draw-icon! draw-touch-indicator!
+    mask-canvas-rect!
+    dl-clear dl-fill-rect dl-fill-rrect dl-stroke-rrect dl-fill-circle dl-dim-rect
+    dl-draw-text dl-draw-text-centered dl-draw-icon dl-draw-touch-indicator dl-mask-canvas-rect
+    dl-exec-u8!)
+
+  (import os.ui_font :as font)
+  (import core.amhal :as amhal)
+
+  ;; Icon identifier for the Clock app tile.
+  (def ICON-CLOCK () -> i64 1)
+
+  ;; Icon identifier for the Calculator app tile.
+  (def ICON-CALC () -> i64 2)
+
+  ;; Icon identifier for the Notes app tile.
+  (def ICON-NOTES () -> i64 3)
+
+  ;; Icon identifier for the Settings app tile.
+  (def ICON-SETTINGS () -> i64 4)
+
+  ;; Icon identifier for the Lock emblem.
+  (def ICON-LOCK () -> i64 5)
+
+  ;; Icon identifier for the Capability Shield emblem.
+  (def ICON-SHIELD () -> i64 6)
+
+  ;; DisplayList op kind: clear entire framebuffer to opaque color (a=color).
+  (def DL-CLEAR () -> i64 1)
+
+  ;; DisplayList op kind: fill clipped rectangle (a=x, b=y, c=rw, d=rh, e=color).
+  (def DL-FILL-RECT () -> i64 2)
+
+  ;; DisplayList op kind: fill clipped rounded rectangle (a=x, b=y, c=rw, d=rh, e=rad, f=color).
+  (def DL-FILL-RRECT () -> i64 3)
+
+  ;; DisplayList op kind: stroke clipped rounded rectangle (a=x, b=y, c=rw, d=rh, e=rad|(thick<<16), f=color).
+  (def DL-STROKE-RRECT () -> i64 4)
+
+  ;; DisplayList op kind: fill clipped circle (a=cx, b=cy, c=r, d=color).
+  (def DL-FILL-CIRCLE () -> i64 5)
+
+  ;; DisplayList op kind: dim clipped rectangle to 50% RGB brightness (a=x, b=y, c=rw, d=rh).
+  (def DL-DIM-RECT () -> i64 6)
+
+  ;; DisplayList op kind: draw bitmap text via upstream os.ui_font (a=x, b=y, c=color, d=scale, text=str).
+  (def DL-DRAW-TEXT () -> i64 7)
+
+  ;; Pure backend-independent DisplayList primitive consumed by both !u8-vec and Wasm linear-memory rasterizers.
+  (struct DrawOp
+    (kind i64)
+    (a i64)
+    (b i64)
+    (c i64)
+    (d i64)
+    (e i64)
+    (f i64)
+    (text str))
+
+  ;; Flat 32-bit RGBA pixel buffer with explicit width and height.
+  (struct Surface
+    (w i64)
+    (h i64)
+    (pixels u8-vec))
+
+  ;; Pack 8-bit R, G, B, A channels into one 32-bit integer 0xRRGGBBAA.
+  (def rgba ((r i64) (g i64) (b i64) (a i64)) -> i64
+    (fxor (fxshl (fxand r 255) 24)
+          (fxor (fxshl (fxand g 255) 16)
+                (fxor (fxshl (fxand b 255) 8)
+                      (fxand a 255)))))
+
+  ;; True when (w, h) is within safe software rasterizer bounds (1..4096 per side, <= 16M px).
+  (def surface-dims-ok? ((w i64) (h i64)) -> bool
+    (and (fx> w 0) (fx> h 0) (fx<= w 4096) (fx<= h 4096) (fx<= (fx* w h) 16777216)))
+
+  ;; True when buffer byte length blen can safely hold w*h*4 bytes without OOB traps.
+  (def- dims-fit-len? ((blen i64) (w i64) (h i64)) -> bool
+    (and (surface-dims-ok? w h) (fx>= blen (fxshl (fx* w h) 2))))
+
+  ;; Clamp integer x to inclusive bounds [lo, hi].
+  (def clampi ((x i64) (lo i64) (hi i64)) -> i64
+    (cond ((fx< x lo) lo) ((fx> x hi) hi) (t x)))
+
+  ;; Build a 4-byte pixel string for packed 0xRRGGBBAA color c.
+  (def color-px ((c i64)) -> str
+    (let* (((sb0 !strbuf) (strbuf-new 4))
+           ((sb1 !strbuf) (strbuf-push-byte! sb0 (fxand (fxshr c 24) 255)))
+           ((sb2 !strbuf) (strbuf-push-byte! sb1 (fxand (fxshr c 16) 255)))
+           ((sb3 !strbuf) (strbuf-push-byte! sb2 (fxand (fxshr c 8) 255)))
+           ((sb4 !strbuf) (strbuf-push-byte! sb3 (fxand c 255))))
+      (strbuf-to-str sb4)))
+
+  ;; Repeat byte chunk s n times in O(log n) concatenations via binary doubling.
+  (def- repeat-doubling ((chunk str) (n i64) (acc str)) -> str
+    (cond
+      ((fx<= n 0) acc)
+      ((fx= (fxand n 1) 1) (repeat-doubling (cat chunk chunk) (fxshr n 1) (cat acc chunk)))
+      (t (repeat-doubling (cat chunk chunk) (fxshr n 1) acc))))
+
+  ;; Repeat a 4-byte pixel string n times into a contiguous scanline span string.
+  (def repeat-px ((px str) (n i64)) -> str
+    (if (fx<= n 0) "" (repeat-doubling px n "")))
+
+  ;; Copy an 8-row full-width block across rows y..y1-1, falling back to single rows for the tail.
+  (def- fill-full-blocks! ((buf !u8-vec) (w i64) (y i64) (y1 i64) (row str) (blk8 str)) -> !u8-vec
+    (cond
+      ((fx>= y y1) buf)
+      ((fx<= (fx+ y 8) y1)
+       (let (((b1 !u8-vec) (u8-vec-copy-str buf (fxshl (fx* y w) 2) blk8)))
+         (fill-full-blocks! b1 w (fx+ y 8) y1 row blk8)))
+      (t
+       (let (((b1 !u8-vec) (u8-vec-copy-str buf (fxshl (fx* y w) 2) row)))
+         (fill-full-blocks! b1 w (fx+ y 1) y1 row blk8)))))
+
+  ;; Copy a prebuilt opaque row string across rows y..y1-1 at column x0.
+  (def- fill-rows-opaque! ((buf !u8-vec) (w i64) (x0 i64) (y i64) (y1 i64) (row str)) -> !u8-vec
+    (if (fx>= y y1)
+      buf
+      (let (((b1 !u8-vec) (u8-vec-copy-str buf (fxshl (fx+ (fx* y w) x0) 2) row)))
+        (fill-rows-opaque! b1 w x0 (fx+ y 1) y1 row))))
+
+  ;; Convert packed 0xRRGGBBAA color c into little-endian RGBA u32 (R in byte 0, A in byte 3).
+  (def color-le-u32 ((c i64)) -> i64
+    (fxor (fxand (fxshr c 24) 255)
+          (fxor (fxshl (fxand (fxshr c 16) 255) 8)
+                (fxor (fxshl (fxand (fxshr c 8) 255) 16)
+                      (fxshl (fxand c 255) 24)))))
+
+  ;; Zero-allocation binary-doubling in-place fill of buf[0..total) from an already-seeded prefix buf[0..made).
+  (def- double-fill-u8! ((buf !u8-vec) (made i64) (total i64)) -> !u8-vec
+    (if (fx>= made total)
+      buf
+      (let* ((rem (fx- total made))
+             (take (if (fx< made rem) made rem))
+             ((b1 !u8-vec) (u8-vec-copy buf made buf 0 take)))
+        (double-fill-u8! b1 (fx+ made take) total))))
+
+  ;; Clear an existing reusable w*h*4 affine RGBA buffer in-place to background color bg (zero allocations).
+  (def surface-clear-into! ((buf !u8-vec) (w i64) (h i64) (bg i64)) -> !u8-vec
+    (if (not (dims-fit-len? (u8-vec-len buf) w h))
+      buf
+      (let* ((total (fxshl (fx* w h) 2))
+             ((b1 !u8-vec) (u8-vec-set-u32 buf 0 (color-le-u32 bg))))
+        (double-fill-u8! b1 4 total))))
+
+  ;; Allocate an affine w*h*4 RGBA buffer cleared to opaque background color bg (empty if invalid dims).
+  (def surface-alloc ((w i64) (h i64) (bg i64)) -> !u8-vec
+    (if (not (surface-dims-ok? w h))
+      (u8-vec-make 0 0)
+      (surface-clear-into! (u8-vec-make (fxshl (fx* w h) 2) 0) w h bg)))
+
+  ;; Alpha-blend a single pixel (sr, sg, sb, sa) over opaque destination at byte offset off.
+  (def- blend-px! ((buf !u8-vec) (off i64) (sr i64) (sg i64) (sb i64) (sa i64)) -> !u8-vec
+    (let* ((inv (fx- 255 sa))
+           (dr (u8-vec-ref buf off))
+           (dg (u8-vec-ref buf (fx+ off 1)))
+           (db (u8-vec-ref buf (fx+ off 2)))
+           (nr (fxshr (fx+ (fx+ (fx* sr sa) (fx* dr inv)) 128) 8))
+           (ng (fxshr (fx+ (fx+ (fx* sg sa) (fx* dg inv)) 128) 8))
+           (nb (fxshr (fx+ (fx+ (fx* sb sa) (fx* db inv)) 128) 8))
+           ((b1 !u8-vec) (u8-vec-set buf off nr))
+           ((b2 !u8-vec) (u8-vec-set b1 (fx+ off 1) ng))
+           ((b3 !u8-vec) (u8-vec-set b2 (fx+ off 2) nb)))
+      (u8-vec-set b3 (fx+ off 3) 255)))
+
+  ;; Alpha-blend one horizontal span x..x1-1 on row y.
+  (def- blend-span! ((buf !u8-vec) (w i64) (y i64) (x i64) (x1 i64)
+                     (sr i64) (sg i64) (sb i64) (sa i64)) -> !u8-vec
+    (if (fx>= x x1)
+      buf
+      (let (((b1 !u8-vec) (blend-px! buf (fxshl (fx+ (fx* y w) x) 2) sr sg sb sa)))
+        (blend-span! b1 w y (fx+ x 1) x1 sr sg sb sa))))
+
+  ;; Alpha-blend rows y..y1-1 over horizontal span x0..x1-1.
+  (def- blend-rows! ((buf !u8-vec) (w i64) (x0 i64) (x1 i64) (y i64) (y1 i64)
+                     (sr i64) (sg i64) (sb i64) (sa i64)) -> !u8-vec
+    (if (fx>= y y1)
+      buf
+      (let (((b1 !u8-vec) (blend-span! buf w y x0 x1 sr sg sb sa)))
+        (blend-rows! b1 w x0 x1 (fx+ y 1) y1 sr sg sb sa))))
+
+  ;; Fill a clipped rectangle (x, y, rw, rh) with packed 0xRRGGBBAA color c.
+  (def fill-rect! ((buf !u8-vec) (w i64) (h i64) (x i64) (y i64) (rw i64) (rh i64) (c i64)) -> !u8-vec
+    (if (not (dims-fit-len? (u8-vec-len buf) w h))
+      buf
+      (let* ((x0 (clampi x 0 w))
+             (y0 (clampi y 0 h))
+             (x1 (clampi (fx+ x rw) 0 w))
+             (y1 (clampi (fx+ y rh) 0 h))
+             (sa (fxand c 255)))
+        (cond
+          ((or (fx>= x0 x1) (fx>= y0 y1) (fx= sa 0)) buf)
+          ((fx= sa 255)
+           (let* ((span (fx- x1 x0))
+                  (row (repeat-px (color-px c) span)))
+             (if (and (fx= x0 0) (fx= span w) (fx>= (fx- y1 y0) 8))
+               (let* ((r2 (cat row row)) (r4 (cat r2 r2)) (blk8 (cat r4 r4)))
+                 (fill-full-blocks! buf w y0 y1 row blk8))
+               (fill-rows-opaque! buf w x0 y0 y1 row))))
+          (t
+           (blend-rows! buf w x0 x1 y0 y1
+                        (fxand (fxshr c 24) 255)
+                        (fxand (fxshr c 16) 255)
+                        (fxand (fxshr c 8) 255)
+                        sa))))))
+
+  ;; Integer square root (floor) via binary search for deterministic corner insets.
+  (def- isqrt-loop ((n i64) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi)
+      lo
+      (let ((mid (fx+ lo (fxshr (fx+ (fx- hi lo) 1) 1))))
+        (if (fx<= (fx* mid mid) n)
+          (isqrt-loop n mid hi)
+          (isqrt-loop n lo (fx- mid 1))))))
+
+  ;; Horizontal inset in pixels at row offset row inside a corner of radius rad.
+  (def corner-inset ((rad i64) (row i64)) -> i64
+    (if (or (fx<= rad 0) (fx< row 0) (fx>= row rad))
+      0
+      (let* ((dy (fx- rad row))
+             (sq (fx- (fx* rad rad) (fx* dy dy))))
+        (if (fx<= sq 0)
+          rad
+          (let ((dx (isqrt-loop sq 0 rad)))
+            (if (fx> rad dx) (fx- rad dx) 0))))))
+
+  ;; Horizontal half-chord dx for a circle of radius r at vertical offset dy (shared by all rasterizers).
+  (def circle-dx ((r i64) (dy i64)) -> i64
+    (let ((sq (fx- (fx* r r) (fx* dy dy))))
+      (if (fx<= sq 0) 0 (isqrt-loop sq 0 r))))
+
+  ;; Draw visible scanlines row..row-end-1 of an opaque rounded rectangle reusing one clamped row string.
+  (def- fill-rrect-opaque-loop! ((buf !u8-vec) (w i64) (h i64) (x i64) (y i64) (rw i64) (rh i64)
+                                 (rad i64) (row i64) (row-end i64) (full-row str) (row-cap i64)) -> !u8-vec
+    (if (fx>= row row-end)
+      buf
+      (let* ((py (fx+ y row))
+             (ins (cond
+                    ((fx< row rad) (corner-inset rad row))
+                    ((fx>= row (fx- rh rad)) (corner-inset rad (fx- (fx- rh 1) row)))
+                    (t 0)))
+             (x0 (clampi (fx+ x ins) 0 w))
+             (x1 (clampi (fx- (fx+ x rw) ins) 0 w))
+             (span (fx- x1 x0))
+             ((b1 !u8-vec) (if (fx<= span 0)
+                             buf
+                             (let ((seg (if (fx= span row-cap) full-row (sub full-row 0 (fxshl span 2)))))
+                               (u8-vec-copy-str buf (fxshl (fx+ (fx* py w) x0) 2) seg)))))
+        (fill-rrect-opaque-loop! b1 w h x y rw rh rad (fx+ row 1) row-end full-row row-cap))))
+
+  ;; Draw visible scanlines row..row-end-1 of a translucent rounded rectangle using exact corner insets.
+  (def- fill-rrect-loop! ((buf !u8-vec) (w i64) (h i64) (x i64) (y i64) (rw i64) (rh i64)
+                          (rad i64) (row i64) (row-end i64) (c i64)) -> !u8-vec
+    (if (fx>= row row-end)
+      buf
+      (let* ((ins (cond
+                    ((fx< row rad) (corner-inset rad row))
+                    ((fx>= row (fx- rh rad)) (corner-inset rad (fx- (fx- rh 1) row)))
+                    (t 0)))
+             (rx (fx+ x ins))
+             (rrw (fx- rw (fxshl ins 1)))
+             ((b1 !u8-vec) (if (fx> rrw 0) (fill-rect! buf w h rx (fx+ y row) rrw 1 c) buf)))
+        (fill-rrect-loop! b1 w h x y rw rh rad (fx+ row 1) row-end c))))
+
+  ;; Fill a clipped rounded rectangle with corner radius rad and packed color c (clamps buffers to viewport).
+  (def fill-rrect! ((buf !u8-vec) (w i64) (h i64) (x i64) (y i64) (rw i64) (rh i64)
+                    (rad i64) (c i64)) -> !u8-vec
+    (if (or (not (dims-fit-len? (u8-vec-len buf) w h))
+            (fx<= rw 0) (fx<= rh 0)
+            (fx<= (fx+ x rw) 0) (fx>= x w) (fx<= (fx+ y rh) 0) (fx>= y h))
+      buf
+      (let* ((half-w (fxshr rw 1))
+             (half-h (fxshr rh 1))
+             (rmax0 (if (fx< half-w half-h) half-w half-h))
+             (rmax (if (fx> rmax0 4096) 4096 rmax0))
+             (r (clampi rad 0 rmax))
+             (row0 (if (fx< y 0) (fx- 0 y) 0))
+             (row1 (let ((lim (fx- h y))) (if (fx< lim rh) lim rh))))
+        (cond
+          ((fx>= row0 row1) buf)
+          ((fx<= r 0) (fill-rect! buf w h x y rw rh c))
+          ((fx= (fxand c 255) 255)
+           (let* ((cap (if (fx< rw w) rw w))
+                  (full-row (repeat-px (color-px c) cap)))
+             (fill-rrect-opaque-loop! buf w h x y rw rh r row0 row1 full-row cap)))
+          (t (fill-rrect-loop! buf w h x y rw rh r row0 row1 c))))))
+
+  ;; Draw a rectangular border of thickness thick inside (x, y, rw, rh).
+  (def stroke-rect! ((buf !u8-vec) (w i64) (h i64) (x i64) (y i64) (rw i64) (rh i64)
+                     (thick i64) (c i64)) -> !u8-vec
+    (if (or (not (dims-fit-len? (u8-vec-len buf) w h)) (fx<= rw 0) (fx<= rh 0) (fx<= thick 0))
+      buf
+      (let* (((b1 !u8-vec) (fill-rect! buf w h x y rw thick c))
+             ((b2 !u8-vec) (fill-rect! b1 w h x (fx- (fx+ y rh) thick) rw thick c))
+             ((b3 !u8-vec) (fill-rect! b2 w h x y thick rh c)))
+        (fill-rect! b3 w h (fx- (fx+ x rw) thick) y thick rh c))))
+
+  ;; Draw visible rounded rectangle border scanlines row..row-end-1 reusing viewport-clamped strings.
+  (def- stroke-rrect-loop! ((buf !u8-vec) (w i64) (h i64) (x i64) (y i64) (rw i64) (rh i64)
+                            (rad i64) (thick i64) (row i64) (row-end i64)
+                            (full-row str) (row-cap i64) (edge-row str) (edge-cap i64)) -> !u8-vec
+    (if (fx>= row row-end)
+      buf
+      (let* ((py (fx+ y row))
+             (ins (cond
+                    ((fx< row rad) (corner-inset rad row))
+                    ((fx>= row (fx- rh rad)) (corner-inset rad (fx- (fx- rh 1) row)))
+                    (t 0)))
+             (rx (fx+ x ins))
+             (rrw (fx- rw (fxshl ins 1))))
+        (cond
+          ((fx<= rrw 0)
+           (stroke-rrect-loop! buf w h x y rw rh rad thick (fx+ row 1) row-end full-row row-cap edge-row edge-cap))
+          ((or (fx< row thick) (fx>= row (fx- rh thick)))
+           (let* ((x0 (clampi rx 0 w))
+                  (x1 (clampi (fx+ rx rrw) 0 w))
+                  (sp (fx- x1 x0))
+                  ((b1 !u8-vec) (if (fx<= sp 0)
+                                  buf
+                                  (u8-vec-copy-str buf (fxshl (fx+ (fx* py w) x0) 2)
+                                                   (if (fx= sp row-cap) full-row (sub full-row 0 (fxshl sp 2)))))))
+             (stroke-rrect-loop! b1 w h x y rw rh rad thick (fx+ row 1) row-end full-row row-cap edge-row edge-cap)))
+          (t
+           (let* ((lx0 (clampi rx 0 w))
+                  (lx1 (clampi (fx+ rx thick) 0 w))
+                  (lsp (fx- lx1 lx0))
+                  ((b1 !u8-vec) (if (fx<= lsp 0)
+                                  buf
+                                  (u8-vec-copy-str buf (fxshl (fx+ (fx* py w) lx0) 2)
+                                                   (if (fx= lsp edge-cap) edge-row (sub edge-row 0 (fxshl lsp 2))))))
+                  (rx0 (clampi (fx- (fx+ rx rrw) thick) 0 w))
+                  (rx1 (clampi (fx+ rx rrw) 0 w))
+                  (rsp (fx- rx1 rx0))
+                  ((b2 !u8-vec) (if (fx<= rsp 0)
+                                  b1
+                                  (u8-vec-copy-str b1 (fxshl (fx+ (fx* py w) rx0) 2)
+                                                   (if (fx= rsp edge-cap) edge-row (sub edge-row 0 (fxshl rsp 2)))))))
+             (stroke-rrect-loop! b2 w h x y rw rh rad thick (fx+ row 1) row-end full-row row-cap edge-row edge-cap)))))))
+
+  ;; Stroke a clipped rounded rectangle border with corner radius rad and thickness thick.
+  (def stroke-rrect! ((buf !u8-vec) (w i64) (h i64) (x i64) (y i64) (rw i64) (rh i64)
+                      (rad i64) (thick i64) (c i64)) -> !u8-vec
+    (if (or (not (dims-fit-len? (u8-vec-len buf) w h))
+            (fx<= rw 0) (fx<= rh 0) (fx<= thick 0)
+            (fx<= (fx+ x rw) 0) (fx>= x w) (fx<= (fx+ y rh) 0) (fx>= y h))
+      buf
+      (let* ((rmax0 (let ((hw (fxshr rw 1)) (hh (fxshr rh 1))) (if (fx< hw hh) hw hh)))
+             (rmax (if (fx> rmax0 4096) 4096 rmax0))
+             (r (clampi rad 0 rmax))
+             (row0 (if (fx< y 0) (fx- 0 y) 0))
+             (row1 (let ((lim (fx- h y))) (if (fx< lim rh) lim rh)))
+             (rcap (if (fx< rw w) rw w))
+             (tcap0 (if (fx< thick rw) thick rw))
+             (tcap (if (fx< tcap0 w) tcap0 w))
+             (px (color-px c))
+             (full-row (repeat-px px rcap))
+             (edge-row (repeat-px px tcap)))
+        (if (fx>= row0 row1)
+          buf
+          (stroke-rrect-loop! buf w h x y rw rh r thick row0 row1 full-row rcap edge-row tcap)))))
+
+  ;; Draw visible opaque circle scanlines dy..dy-end reusing one viewport-clamped diameter row string.
+  (def- circle-opaque-loop! ((buf !u8-vec) (w i64) (h i64) (cx i64) (cy i64)
+                             (r i64) (dy i64) (dy-end i64) (diam-row str) (row-cap i64)) -> !u8-vec
+    (if (fx> dy dy-end)
+      buf
+      (let* ((py (fx+ cy dy))
+             (sq (fx- (fx* r r) (fx* dy dy)))
+             (dx (if (fx<= sq 0) 0 (isqrt-loop sq 0 r)))
+             (x0 (clampi (fx- cx dx) 0 w))
+             (x1 (clampi (fx+ (fx+ cx dx) 1) 0 w))
+             (sp (fx- x1 x0))
+             ((b1 !u8-vec) (if (fx<= sp 0)
+                             buf
+                             (u8-vec-copy-str buf (fxshl (fx+ (fx* py w) x0) 2)
+                                              (if (fx= sp row-cap) diam-row (sub diam-row 0 (fxshl sp 2)))))))
+        (circle-opaque-loop! b1 w h cx cy r (fx+ dy 1) dy-end diam-row row-cap))))
+
+  ;; Draw visible translucent circle scanlines dy..dy-end centered at (cx, cy) with radius r.
+  (def- circle-loop! ((buf !u8-vec) (w i64) (h i64) (cx i64) (cy i64)
+                      (r i64) (dy i64) (dy-end i64) (c i64)) -> !u8-vec
+    (if (fx> dy dy-end)
+      buf
+      (let* ((sq (fx- (fx* r r) (fx* dy dy)))
+             (dx (if (fx<= sq 0) 0 (isqrt-loop sq 0 r)))
+             ((b1 !u8-vec) (fill-rect! buf w h (fx- cx dx) (fx+ cy dy) (fx+ (fxshl dx 1) 1) 1 c)))
+        (circle-loop! b1 w h cx cy r (fx+ dy 1) dy-end c))))
+
+  ;; Fill a clipped circle centered at (cx, cy) with radius r and color c (rejects oversized/offscreen radii).
+  (def fill-circle! ((buf !u8-vec) (w i64) (h i64) (cx i64) (cy i64) (r i64) (c i64)) -> !u8-vec
+    (if (or (not (dims-fit-len? (u8-vec-len buf) w h))
+            (fx<= r 0) (fx> r 4096)
+            (fx< (fx+ cx r) 0) (fx>= (fx- cx r) w)
+            (fx< (fx+ cy r) 0) (fx>= (fx- cy r) h))
+      buf
+      (let* ((dy0 (let ((lo (fx- 0 cy))) (if (fx> lo (fx- 0 r)) lo (fx- 0 r))))
+             (dy1 (let ((hi (fx- (fx- h 1) cy))) (if (fx< hi r) hi r))))
+        (cond
+          ((fx> dy0 dy1) buf)
+          ((fx= (fxand c 255) 255)
+           (let* ((diam (fx+ (fxshl r 1) 1))
+                  (rcap (if (fx< diam w) diam w))
+                  (drow (repeat-px (color-px c) rcap)))
+             (circle-opaque-loop! buf w h cx cy r dy0 dy1 drow rcap)))
+          (t (circle-loop! buf w h cx cy r dy0 dy1 c))))))
+
+  ;; Dim one pixel at byte offset off to 50% brightness (r>>1, g>>1, b>>1).
+  (def- dim-px! ((buf !u8-vec) (off i64)) -> !u8-vec
+    (let* ((r (u8-vec-ref buf off))
+           (g (u8-vec-ref buf (fx+ off 1)))
+           (b (u8-vec-ref buf (fx+ off 2)))
+           ((b1 !u8-vec) (u8-vec-set buf off (fxshr r 1)))
+           ((b2 !u8-vec) (u8-vec-set b1 (fx+ off 1) (fxshr g 1))))
+      (u8-vec-set b2 (fx+ off 2) (fxshr b 1))))
+
+  ;; Dim one horizontal pixel span x..x1-1 (4x unrolled for low loop overhead in Wasm32).
+  (def- dim-span! ((buf !u8-vec) (off i64) (end-off i64)) -> !u8-vec
+    (cond
+      ((fx>= off end-off) buf)
+      ((fx<= (fx+ off 16) end-off)
+       (let* (((b1 !u8-vec) (dim-px! buf off))
+              ((b2 !u8-vec) (dim-px! b1 (fx+ off 4)))
+              ((b3 !u8-vec) (dim-px! b2 (fx+ off 8)))
+              ((b4 !u8-vec) (dim-px! b3 (fx+ off 12))))
+         (dim-span! b4 (fx+ off 16) end-off)))
+      (t
+       (let (((b1 !u8-vec) (dim-px! buf off)))
+         (dim-span! b1 (fx+ off 4) end-off)))))
+
+  ;; Dim rows y..y1-1 over horizontal span x0..x1-1.
+  (def- dim-rows! ((buf !u8-vec) (w i64) (x0 i64) (x1 i64) (y i64) (y1 i64)) -> !u8-vec
+    (if (fx>= y y1)
+      buf
+      (let* ((base (fxshl (fx+ (fx* y w) x0) 2))
+             (end (fxshl (fx+ (fx* y w) x1) 2))
+             ((b1 !u8-vec) (dim-span! buf base end)))
+        (dim-rows! b1 w x0 x1 (fx+ y 1) y1))))
+
+  ;; Dim a clipped rectangle inside buf so app layers visibly recede behind system prompts.
+  (def dim-rect! ((buf !u8-vec) (w i64) (h i64) (x i64) (y i64) (rw i64) (rh i64)) -> !u8-vec
+    (if (not (dims-fit-len? (u8-vec-len buf) w h))
+      buf
+      (let ((x0 (clampi x 0 w)) (y0 (clampi y 0 h))
+            (x1 (clampi (fx+ x rw) 0 w)) (y1 (clampi (fx+ y rh) 0 h)))
+        (if (or (fx>= x0 x1) (fx>= y0 y1))
+          buf
+          (dim-rows! buf w x0 x1 y0 y1)))))
+
+  ;; Write one opaque RGBA pixel directly at (px, py) if within [0..w) x [0..h) (zero allocation).
+  (def- set-px! ((buf !u8-vec) (w i64) (h i64) (px i64) (py i64) (cr i64) (cg i64) (cb i64)) -> !u8-vec
+    (if (or (fx< px 0) (fx>= px w) (fx< py 0) (fx>= py h))
+      buf
+      (let* ((off (fxshl (fx+ (fx* py w) px) 2))
+             ((b1 !u8-vec) (u8-vec-set buf off cr))
+             ((b2 !u8-vec) (u8-vec-set b1 (fx+ off 1) cg))
+             ((b3 !u8-vec) (u8-vec-set b2 (fx+ off 2) cb)))
+        (u8-vec-set b3 (fx+ off 3) 255))))
+
+  ;; Draw one bitmap glyph column gx..7 of row mask m at (x, y) with zero per-pixel string allocation.
+  (def- draw-glyph-cols! ((buf !u8-vec) (w i64) (h i64) (x i64) (y i64)
+                          (m i64) (gx i64) (scale i64) (cr i64) (cg i64) (cb i64)) -> !u8-vec
+    (if (fx>= gx 8)
+      buf
+      (let* ((bit (fxand (fxshr m (fx- 7 gx)) 1))
+             ((b1 !u8-vec) (if (fx= bit 0)
+                             buf
+                             (let ((px (fx+ x (fx* gx scale))))
+                               (if (fx= scale 1)
+                                 (set-px! buf w h px y cr cg cb)
+                                 (let* (((p1 !u8-vec) (set-px! buf w h px y cr cg cb))
+                                        ((p2 !u8-vec) (set-px! p1 w h (fx+ px 1) y cr cg cb))
+                                        ((p3 !u8-vec) (set-px! p2 w h px (fx+ y 1) cr cg cb)))
+                                   (set-px! p3 w h (fx+ px 1) (fx+ y 1) cr cg cb)))))))
+        (draw-glyph-cols! b1 w h x y m (fx+ gx 1) scale cr cg cb))))
+
+  ;; Draw all 8 grid rows (each doubled to 16px at scale 1) of upstream os.ui_font glyph byte ch.
+  (def- draw-glyph-rows! ((buf !u8-vec) (w i64) (h i64) (x i64) (y i64)
+                          (ch i64) (gy i64) (scale i64) (cr i64) (cg i64) (cb i64)) -> !u8-vec
+    (if (fx>= gy 16)
+      buf
+      (let* ((m (font/os-ui-font-row ch gy))
+             ((b1 !u8-vec) (if (fx= m 0)
+                             buf
+                             (draw-glyph-cols! buf w h x (fx+ y (fx* gy scale)) m 0 scale cr cg cb))))
+        (draw-glyph-rows! b1 w h x y ch (fx+ gy 1) scale cr cg cb))))
+
+  ;; Render ASCII text bytes i..n-1 horizontally at (x, y) with integer scale 1 or 2.
+  (def- draw-text-loop! ((buf !u8-vec) (w i64) (h i64) (x i64) (y i64)
+                         (text str) (i i64) (n i64) (scale i64) (cr i64) (cg i64) (cb i64)) -> !u8-vec
+    (if (fx>= i n)
+      buf
+      (let* ((step (fx* 8 scale))
+             (cx (fx+ x (fx* i step)))
+             ((b1 !u8-vec) (if (or (fx>= cx w) (fx<= (fx+ cx step) 0))
+                             buf
+                             (draw-glyph-rows! buf w h cx y (byte text i) 0 scale cr cg cb))))
+        (draw-text-loop! b1 w h x y text (fx+ i 1) n scale cr cg cb))))
+
+  ;; Draw ASCII text at (x, y) using upstream os.ui_font at integer scale (1 = 8x16, 2 = 16x32).
+  (def draw-text! ((buf !u8-vec) (w i64) (h i64) (x i64) (y i64)
+                   (text str) (c i64) (scale i64)) -> !u8-vec
+    (if (not (dims-fit-len? (u8-vec-len buf) w h))
+      buf
+      (let ((sc (if (fx<= scale 1) 1 2))
+            (cr (fxand (fxshr c 24) 255))
+            (cg (fxand (fxshr c 16) 255))
+            (cb (fxand (fxshr c 8) 255)))
+        (draw-text-loop! buf w h x y text 0 (len text) sc cr cg cb))))
+
+  ;; Draw ASCII text centered inside rectangle (rx, ry, rw, rh).
+  (def draw-text-centered! ((buf !u8-vec) (w i64) (h i64) (rx i64) (ry i64) (rw i64) (rh i64)
+                            (text str) (c i64) (scale i64)) -> !u8-vec
+    (let* ((sc (if (fx<= scale 1) 1 2))
+           (tw (fx* (fx* (len text) 8) sc))
+           (th (fx* 16 sc))
+           (tx (fx+ rx (fxshr (fx- rw tw) 1)))
+           (ty (fx+ ry (fxshr (fx- rh th) 1))))
+      (draw-text! buf w h tx ty text c sc)))
+
+  ;; Draw a crisp geometric system or app icon inside (x, y, size, size).
+  (def draw-icon! ((buf !u8-vec) (w i64) (h i64) (x i64) (y i64) (size i64)
+                   (icon-id i64) (fg i64) (bg i64)) -> !u8-vec
+    (if (not (dims-fit-len? (u8-vec-len buf) w h))
+      buf
+      (let* ((cx (fx+ x (fxshr size 1)))
+             (cy (fx+ y (fxshr size 1)))
+             (r (fx- (fxshr size 1) 4)))
+        (cond
+          ((fx= icon-id 1)
+           (let* (((b1 !u8-vec) (fill-circle! buf w h cx cy r fg))
+                  ((b2 !u8-vec) (fill-circle! b1 w h cx cy (fx- r 4) bg))
+                  ((b3 !u8-vec) (fill-rect! b2 w h (fx- cx 2) (fx- cy (fxshr r 1)) 4 (fxshr r 1) fg)))
+             (fill-rect! b3 w h cx (fx- cy 2) (fxshr r 2) 4 fg)))
+          ((fx= icon-id 2)
+           (let* ((cell (fxshr (fx- size 16) 1))
+                  ((b1 !u8-vec) (fill-rrect! buf w h (fx+ x 4) (fx+ y 4) cell cell 4 fg))
+                  ((b2 !u8-vec) (fill-rrect! b1 w h (fx+ x (fx+ cell 10)) (fx+ y 4) cell cell 4 fg))
+                  ((b3 !u8-vec) (fill-rrect! b2 w h (fx+ x 4) (fx+ y (fx+ cell 10)) cell cell 4 fg)))
+             (fill-rrect! b3 w h (fx+ x (fx+ cell 10)) (fx+ y (fx+ cell 10)) cell cell 4 fg)))
+          ((fx= icon-id 3)
+           (let* (((b1 !u8-vec) (fill-rrect! buf w h (fx+ x 6) (fx+ y 4) (fx- size 12) (fx- size 8) 6 fg))
+                  ((b2 !u8-vec) (fill-rect! b1 w h (fx+ x 12) (fx+ y 14) (fx- size 24) 4 bg))
+                  ((b3 !u8-vec) (fill-rect! b2 w h (fx+ x 12) (fx+ y 24) (fx- size 28) 4 bg)))
+             (fill-rect! b3 w h (fx+ x 12) (fx+ y 34) (fx- size 22) 4 bg)))
+          ((fx= icon-id 4)
+           (let* (((b1 !u8-vec) (fill-rect! buf w h (fx+ x 6) (fx+ y 12) (fx- size 12) 4 fg))
+                  ((b2 !u8-vec) (fill-circle! b1 w h (fx+ x 18) (fx+ y 14) 6 fg))
+                  ((b3 !u8-vec) (fill-rect! b2 w h (fx+ x 6) (fx+ y 28) (fx- size 12) 4 fg))
+                  ((b4 !u8-vec) (fill-circle! b3 w h (fx+ x (fx- size 18)) (fx+ y 30) 6 fg))
+                  ((b5 !u8-vec) (fill-rect! b4 w h (fx+ x 6) (fx+ y 44) (fx- size 12) 4 fg)))
+             (fill-circle! b5 w h (fx+ x 22) (fx+ y 46) 6 fg)))
+          ((fx= icon-id 5)
+           (let* (((b1 !u8-vec) (fill-circle! buf w h cx (fx+ y 16) 11 fg))
+                  ((b2 !u8-vec) (fill-circle! b1 w h cx (fx+ y 16) 6 bg))
+                  ((b3 !u8-vec) (fill-rrect! b2 w h (fx+ x 8) (fx+ y 18) (fx- size 16) (fx- size 22) 5 fg)))
+             (fill-circle! b3 w h cx (fx+ y 31) 4 bg)))
+          (t
+           (let* (((b1 !u8-vec) (fill-rrect! buf w h (fx+ x 8) (fx+ y 4) (fx- size 16) (fx- size 14) 8 fg))
+                  ((b2 !u8-vec) (fill-rrect! b1 w h (fx+ x 13) (fx+ y 9) (fx- size 26) (fx- size 24) 5 bg)))
+             (fill-circle! b2 w h cx cy 5 fg)))))))
+
+  ;; Draw a crisp touch indicator ring centered at integer pixel (x, y).
+  (def draw-touch-indicator! ((buf !u8-vec) (w i64) (h i64) (x i64) (y i64)) -> !u8-vec
+    (if (not (dims-fit-len? (u8-vec-len buf) w h))
+      buf
+      (let* (((b1 !u8-vec) (fill-circle! buf w h x y 14 (rgba 56 189 248 96)))
+             ((b2 !u8-vec) (fill-circle! b1 w h x y 6 (rgba 125 211 252 180))))
+        b2)))
+
+  ;; Mask an app pixel-buffer surface region to fixed constant 0xFF202020 for P2 replay determinism.
+  (def mask-canvas-rect! ((buf !u8-vec) (w i64) (h i64) (x i64) (y i64) (rw i64) (rh i64)) -> !u8-vec
+    (amhal/mask-surface-rect! buf w h x y rw rh))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure DisplayList builders (prepended onto reversed accumulator, then reversed)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Prepend a clear-screen DrawOp onto reversed DisplayList accumulator acc.
+  (def dl-clear ((acc (list DrawOp)) (bg i64)) -> (list DrawOp)
+    (cons (make-DrawOp 1 bg 0 0 0 0 0 "") acc))
+
+  ;; Prepend a fill-rect DrawOp onto reversed DisplayList accumulator acc.
+  (def dl-fill-rect ((acc (list DrawOp)) (x i64) (y i64) (rw i64) (rh i64) (c i64)) -> (list DrawOp)
+    (cons (make-DrawOp 2 x y rw rh c 0 "") acc))
+
+  ;; Prepend a fill-rrect DrawOp onto reversed DisplayList accumulator acc.
+  (def dl-fill-rrect ((acc (list DrawOp)) (x i64) (y i64) (rw i64) (rh i64) (rad i64) (c i64)) -> (list DrawOp)
+    (cons (make-DrawOp 3 x y rw rh rad c "") acc))
+
+  ;; Prepend a stroke-rrect DrawOp onto reversed DisplayList accumulator acc.
+  (def dl-stroke-rrect ((acc (list DrawOp)) (x i64) (y i64) (rw i64) (rh i64)
+                        (rad i64) (thick i64) (c i64)) -> (list DrawOp)
+    (cons (make-DrawOp 4 x y rw rh (fxor (fxand rad 65535) (fxshl (fxand thick 65535) 16)) c "") acc))
+
+  ;; Prepend a fill-circle DrawOp onto reversed DisplayList accumulator acc.
+  (def dl-fill-circle ((acc (list DrawOp)) (cx i64) (cy i64) (r i64) (c i64)) -> (list DrawOp)
+    (cons (make-DrawOp 5 cx cy r c 0 0 "") acc))
+
+  ;; Prepend a dim-rect DrawOp onto reversed DisplayList accumulator acc.
+  (def dl-dim-rect ((acc (list DrawOp)) (x i64) (y i64) (rw i64) (rh i64)) -> (list DrawOp)
+    (cons (make-DrawOp 6 x y rw rh 0 0 "") acc))
+
+  ;; Prepend a draw-text DrawOp onto reversed DisplayList accumulator acc.
+  (def dl-draw-text ((acc (list DrawOp)) (x i64) (y i64) (text str) (c i64) (scale i64)) -> (list DrawOp)
+    (cons (make-DrawOp 7 x y c (if (fx<= scale 1) 1 2) 0 0 text) acc))
+
+  ;; Prepend a centered draw-text DrawOp inside (rx, ry, rw, rh) onto reversed accumulator acc.
+  (def dl-draw-text-centered ((acc (list DrawOp)) (rx i64) (ry i64) (rw i64) (rh i64)
+                              (text str) (c i64) (scale i64)) -> (list DrawOp)
+    (let* ((sc (if (fx<= scale 1) 1 2))
+           (tw (fx* (fx* (len text) 8) sc))
+           (th (fx* 16 sc))
+           (tx (fx+ rx (fxshr (fx- rw tw) 1)))
+           (ty (fx+ ry (fxshr (fx- rh th) 1))))
+      (dl-draw-text acc tx ty text c sc)))
+
+  ;; Prepend geometric icon DrawOps matching draw-icon! bit-for-bit onto reversed accumulator acc.
+  (def dl-draw-icon ((acc (list DrawOp)) (x i64) (y i64) (size i64)
+                     (icon-id i64) (fg i64) (bg i64)) -> (list DrawOp)
+    (let* ((cx (fx+ x (fxshr size 1)))
+           (cy (fx+ y (fxshr size 1)))
+           (r (fx- (fxshr size 1) 4)))
+      (cond
+        ((fx= icon-id 1)
+         (let* ((a1 (dl-fill-circle acc cx cy r fg))
+                (a2 (dl-fill-circle a1 cx cy (fx- r 4) bg))
+                (a3 (dl-fill-rect a2 (fx- cx 2) (fx- cy (fxshr r 1)) 4 (fxshr r 1) fg)))
+           (dl-fill-rect a3 cx (fx- cy 2) (fxshr r 2) 4 fg)))
+        ((fx= icon-id 2)
+         (let* ((cell (fxshr (fx- size 16) 1))
+                (a1 (dl-fill-rrect acc (fx+ x 4) (fx+ y 4) cell cell 4 fg))
+                (a2 (dl-fill-rrect a1 (fx+ x (fx+ cell 10)) (fx+ y 4) cell cell 4 fg))
+                (a3 (dl-fill-rrect a2 (fx+ x 4) (fx+ y (fx+ cell 10)) cell cell 4 fg)))
+           (dl-fill-rrect a3 (fx+ x (fx+ cell 10)) (fx+ y (fx+ cell 10)) cell cell 4 fg)))
+        ((fx= icon-id 3)
+         (let* ((a1 (dl-fill-rrect acc (fx+ x 6) (fx+ y 4) (fx- size 12) (fx- size 8) 6 fg))
+                (a2 (dl-fill-rect a1 (fx+ x 12) (fx+ y 14) (fx- size 24) 4 bg))
+                (a3 (dl-fill-rect a2 (fx+ x 12) (fx+ y 24) (fx- size 28) 4 bg)))
+           (dl-fill-rect a3 (fx+ x 12) (fx+ y 34) (fx- size 22) 4 bg)))
+        ((fx= icon-id 4)
+         (let* ((a1 (dl-fill-rect acc (fx+ x 6) (fx+ y 12) (fx- size 12) 4 fg))
+                (a2 (dl-fill-circle a1 (fx+ x 18) (fx+ y 14) 6 fg))
+                (a3 (dl-fill-rect a2 (fx+ x 6) (fx+ y 28) (fx- size 12) 4 fg))
+                (a4 (dl-fill-circle a3 (fx+ x (fx- size 18)) (fx+ y 30) 6 fg))
+                (a5 (dl-fill-rect a4 (fx+ x 6) (fx+ y 44) (fx- size 12) 4 fg)))
+           (dl-fill-circle a5 (fx+ x 22) (fx+ y 46) 6 fg)))
+        ((fx= icon-id 5)
+         (let* ((a1 (dl-fill-circle acc cx (fx+ y 16) 11 fg))
+                (a2 (dl-fill-circle a1 cx (fx+ y 16) 6 bg))
+                (a3 (dl-fill-rrect a2 (fx+ x 8) (fx+ y 18) (fx- size 16) (fx- size 22) 5 fg)))
+           (dl-fill-circle a3 cx (fx+ y 31) 4 bg)))
+        (t
+         (let* ((a1 (dl-fill-rrect acc (fx+ x 8) (fx+ y 4) (fx- size 16) (fx- size 14) 8 fg))
+                (a2 (dl-fill-rrect a1 (fx+ x 13) (fx+ y 9) (fx- size 26) (fx- size 24) 5 bg)))
+           (dl-fill-circle a2 cx cy 5 fg))))))
+
+  ;; Prepend touch indicator circle DrawOps onto reversed DisplayList accumulator acc.
+  (def dl-draw-touch-indicator ((acc (list DrawOp)) (x i64) (y i64)) -> (list DrawOp)
+    (dl-fill-circle (dl-fill-circle acc x y 14 (rgba 56 189 248 96)) x y 6 (rgba 125 211 252 180)))
+
+  ;; Prepend a 0xFF202020 masked pixel-buffer rectangle DrawOp onto reversed accumulator acc.
+  (def dl-mask-canvas-rect ((acc (list DrawOp)) (x i64) (y i64) (rw i64) (rh i64)) -> (list DrawOp)
+    (dl-fill-rect acc x y rw rh
+                  (rgba (amhal/MASK-PIXEL-R) (amhal/MASK-PIXEL-G) (amhal/MASK-PIXEL-B) (amhal/MASK-PIXEL-A))))
+
+  ;; Execute an ordered DisplayList into an affine !u8-vec RGBA buffer (native software rasterizer).
+  (def dl-exec-u8! ((buf !u8-vec) (w i64) (h i64) (ops (list DrawOp))) -> !u8-vec
+    (if (null ops)
+      buf
+      (let* ((op (car ops))
+             (k (drawop-kind op))
+             ((b1 !u8-vec)
+              (cond
+                ((fx= k 1) (surface-clear-into! buf w h (drawop-a op)))
+                ((fx= k 2) (fill-rect! buf w h (drawop-a op) (drawop-b op) (drawop-c op) (drawop-d op) (drawop-e op)))
+                ((fx= k 3) (fill-rrect! buf w h (drawop-a op) (drawop-b op) (drawop-c op) (drawop-d op) (drawop-e op) (drawop-f op)))
+                ((fx= k 4)
+                 (let ((rad (fxand (drawop-e op) 65535))
+                       (thick (fxand (fxshr (drawop-e op) 16) 65535)))
+                   (stroke-rrect! buf w h (drawop-a op) (drawop-b op) (drawop-c op) (drawop-d op) rad thick (drawop-f op))))
+                ((fx= k 5) (fill-circle! buf w h (drawop-a op) (drawop-b op) (drawop-c op) (drawop-d op)))
+                ((fx= k 6) (dim-rect! buf w h (drawop-a op) (drawop-b op) (drawop-c op) (drawop-d op)))
+                ((fx= k 7) (draw-text! buf w h (drawop-a op) (drawop-b op) (drawop-text op) (drawop-c op) (drawop-d op)))
+                (t buf))))
+        (dl-exec-u8! b1 w h (cdr ops))))))

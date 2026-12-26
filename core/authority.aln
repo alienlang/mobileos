@@ -1,0 +1,1875 @@
+;;; core/authority.aln -- Pure-Alien authority and consent adapter for AlienMobile OS.
+;;; Reuses upstream `os.consent_state` (ledger states, cooldown backoff, label sanitizer,
+;;; active `ScanoutAuthority` lock-fence state machine) and `os.ui_access`
+;;; (`os-ui-consent-admit-core`), adding MobileOS-specific extensions: salted PIN
+;;; verification/lockout, backend-attested ScanoutAuthority lock/neutral frame latching,
+;;; separated quarantine timeout vs confirmed service teardown, prompt-scoped SHA-256
+;;; content-digest & present-gen, pre-routing physical contact continuity, transport-bound
+;;; source-id + query-id + receipt-clock heartbeat completion (T2), and system-only
+;;; accessible-activate. All evidence/state constructors and commit are strictly private.
+;;;
+;;; 100% pure (--caps none): zero I/O, filesystem, network, exec, or FFI effects.
+
+(module core.authority
+  (export
+    CAP-STORAGE-EXPORT CAP-CAMERA CAP-MIC CAP-NETWORK CAP-LOCATION
+    LIFE-ONCE LIFE-WHILE-IN-USE
+    PIN-MAX-ATTEMPTS PIN-LOCKOUT-MS PROMPT-DWELL-MS PROMPT-COOLDOWN-MS
+    PENDING-DECISION-DEADLINE-MS MAX-DOWN-CONTACTS
+    BTN-NONE BTN-DENY BTN-ALLOW
+    SVC-STORE SVC-NET SVC-AUDIO
+    FRAME-NORMAL FRAME-LOCK FRAME-NEUTRAL
+    AUTH-OK AUTH-ERR-WRONG-PIN AUTH-ERR-LOCKED-OUT AUTH-ERR-BARRIER-PENDING
+    AUTH-ERR-NOT-PRESENTED AUTH-ERR-DWELL-SHORT AUTH-ERR-SEQ-BARRIER
+    AUTH-ERR-DIGEST-MISMATCH AUTH-ERR-GEN-MISMATCH AUTH-ERR-EPOCH-MISMATCH
+    AUTH-ERR-INCOMPLETE-WM AUTH-ERR-INVALIDATED AUTH-ERR-CONSUMED
+    AUTH-ERR-UNTRUSTED-A11Y AUTH-ERR-DENIED AUTH-ERR-NO-PROMPT
+    AUTH-ERR-COOLDOWN AUTH-ERR-NOT-FOREGROUND AUTH-ERR-BAD-TOUCH
+    AUTH-ERR-PROMPT-OPEN AUTH-ERR-QUARANTINED AUTH-ERR-PENDING-EXPIRED
+    AUTH-ERR-UNSOLICITED-HB
+    ;; Read-only type exports; all make-* constructors stay private to prevent forged evidence.
+    ActiveContact activecontact-p
+    activecontact-contact-id activecontact-down-time-ms
+    activecontact-down-event-seq activecontact-cancelled
+    CapGrant capgrant-p
+    capgrant-grant-id capgrant-app-id capgrant-cap-kind capgrant-lifetime
+    capgrant-focus-epoch capgrant-session-epoch capgrant-active
+    PendingDecision pendingdecision-p
+    pendingdecision-query-id pendingdecision-deadline-ms pendingdecision-queried-sources-mask
+    pendingdecision-req-id pendingdecision-btn pendingdecision-present-gen
+    pendingdecision-content-digest pendingdecision-focus-epoch pendingdecision-session-epoch
+    pendingdecision-action-time-ms pendingdecision-action-seq
+    PromptRequest promptrequest-p
+    promptrequest-req-id promptrequest-app-id promptrequest-cap-kind promptrequest-lifetime
+    promptrequest-reason-quoted promptrequest-focus-epoch promptrequest-session-epoch
+    promptrequest-present-gen promptrequest-content-digest
+    promptrequest-gx promptrequest-gy promptrequest-gw promptrequest-gh
+    promptrequest-created-time-ms promptrequest-created-seq promptrequest-ledger-state
+    promptrequest-presented promptrequest-presented-time-ms promptrequest-presented-event-seq
+    promptrequest-dwell-ms promptrequest-invalidated promptrequest-consumed
+    promptrequest-touch-armed promptrequest-touch-contact-id promptrequest-touch-btn
+    promptrequest-touch-down-time-ms promptrequest-touch-down-seq
+    AuthorityState authoritystate-p
+    authoritystate-pin-salt authoritystate-pin-digest
+    authoritystate-locked authoritystate-failed-attempts authoritystate-lockout-until-ms
+    authoritystate-session-epoch authoritystate-focus-epoch authoritystate-foreground-app
+    authoritystate-revocation-pending authoritystate-barrier-gen
+    authoritystate-pending-services authoritystate-quarantined-services
+    authoritystate-scanout authoritystate-next-req-id authoritystate-next-grant-id
+    authoritystate-next-query-id
+    authoritystate-active-prompt authoritystate-pending-decision
+    authoritystate-grants authoritystate-watermark
+    authoritystate-down-contacts authoritystate-cancelled-contacts
+    authoritystate-contacts-overflowed
+    authoritystate-cooldown-until-ms authoritystate-deny-streak
+    authoritystate-last-user-gesture-ms authoritystate-latest-trusted-ms
+    AuthResult authresult-p
+    authresult-state authresult-code authresult-granted authresult-grant-id
+    cap-kind-name cap-service-id services-to-mask sanitize-app-reason compute-prompt-digest
+    auth-valid-cap-kind? auth-valid-lifetime? auth-valid-focus-app?
+    auth-init-with-salt auth-init auth-record-user-gesture auth-advance-trusted-ms
+    auth-contact-down? auth-contact-cancelled? auth-contacts-full?
+    auth-note-contacts-overflow auth-reset-contacts auth-fail-open-prompt
+    auth-observe-input auth-observe-input-strict auth-note-contact-down auth-note-contact-up auth-disarm-contact
+    auth-note-contact-cancelled-down auth-note-unknown-move auth-terminal-contact
+    auth-scanout-needs-lock-latch? auth-scanout-needs-neutral-latch?
+    auth-verify-pin auth-lock-immediate auth-ack-revoke auth-quarantine-service
+    auth-confirm-service-teardown auth-service-restarted auth-restart
+    auth-focus-change auth-on-mode-change auth-expire-pending auth-on-source-heartbeat
+    auth-request-consent auth-on-presented auth-on-lock-frame-presented
+    auth-on-neutral-frame-presented auth-on-prompt-change
+    auth-touch-down auth-touch-up auth-touch-cancel auth-accessible-activate
+    auth-has-grant? auth-active-grant-count
+    auth-consume-once auth-revoke-all-grants)
+
+  (import result :as res)
+  (import os.consent_state :as cs)
+  (import os.ui_access :as ui)
+  (import core.amhal :as amhal)
+
+  ;; Capability kind: export a note to external storage.
+  (def CAP-STORAGE-EXPORT () -> i64 1)
+
+  ;; Capability kind: camera access.
+  (def CAP-CAMERA () -> i64 2)
+
+  ;; Capability kind: microphone access.
+  (def CAP-MIC () -> i64 3)
+
+  ;; Capability kind: network access.
+  (def CAP-NETWORK () -> i64 4)
+
+  ;; Capability kind: location access.
+  (def CAP-LOCATION () -> i64 5)
+
+  ;; Grant lifetime: single operation or foreground stream, ends on lock/focus-loss/exit.
+  (def LIFE-ONCE () -> i64 1)
+
+  ;; Grant lifetime: valid while app remains in foreground, ends on lock/focus-loss/exit.
+  (def LIFE-WHILE-IN-USE () -> i64 2)
+
+  ;; Consecutive wrong PIN submissions before temporary lockout engages.
+  (def PIN-MAX-ATTEMPTS () -> i64 5)
+
+  ;; Duration in milliseconds of PIN retry lockout after PIN-MAX-ATTEMPTS failures.
+  (def PIN-LOCKOUT-MS () -> i64 30000)
+
+  ;; Minimum exposure dwell time in milliseconds after trusted presented attestation.
+  (def PROMPT-DWELL-MS () -> i64 500)
+
+  ;; Base cooldown in milliseconds between closed prompts (backed by upstream cs/cooldown-delay).
+  (def PROMPT-COOLDOWN-MS () -> i64 1000)
+
+  ;; Maximum milliseconds a PendingDecision may wait for idle-source heartbeat completion before expiring.
+  (def PENDING-DECISION-DEADLINE-MS () -> i64 2000)
+
+  ;; Maximum simultaneous tracked active physical touch contacts (prevents unbounded growth).
+  (def MAX-DOWN-CONTACTS () -> i64 64)
+
+  ;; Prompt button id: outside any decision button.
+  (def BTN-NONE () -> i64 0)
+
+  ;; Prompt button id: DENY button.
+  (def BTN-DENY () -> i64 1)
+
+  ;; Prompt button id: ALLOW button.
+  (def BTN-ALLOW () -> i64 2)
+
+  ;; System service id: storage service participating in revocation barriers.
+  (def SVC-STORE () -> i64 1)
+
+  ;; System service id: network service participating in revocation barriers.
+  (def SVC-NET () -> i64 2)
+
+  ;; System service id: audio/media service participating in revocation barriers.
+  (def SVC-AUDIO () -> i64 3)
+
+  ;; Trusted display presentation frame kind: normal or prompt frame attestation.
+  (def FRAME-NORMAL () -> i64 0)
+
+  ;; Trusted display presentation frame kind: lock screen frame latch attestation.
+  (def FRAME-LOCK () -> i64 1)
+
+  ;; Trusted display presentation frame kind: post-unlock neutral frame latch attestation.
+  (def FRAME-NEUTRAL () -> i64 2)
+
+  ;; Authority result code: operation succeeded.
+  (def AUTH-OK () -> i64 0)
+
+  ;; Authority result code: PIN verification failed.
+  (def AUTH-ERR-WRONG-PIN () -> i64 1)
+
+  ;; Authority result code: PIN verification blocked by retry lockout cooldown.
+  (def AUTH-ERR-LOCKED-OUT () -> i64 2)
+
+  ;; Authority result code: blocked by lock state, ScanoutAuthority fence, or pending revocation barrier.
+  (def AUTH-ERR-BARRIER-PENDING () -> i64 3)
+
+  ;; Authority result code: prompt has no trusted presented attestation yet.
+  (def AUTH-ERR-NOT-PRESENTED () -> i64 4)
+
+  ;; Authority result code: activation occurred before minimum exposure dwell elapsed.
+  (def AUTH-ERR-DWELL-SHORT () -> i64 5)
+
+  ;; Authority result code: activation event-seq did not strictly follow presented or down seq.
+  (def AUTH-ERR-SEQ-BARRIER () -> i64 6)
+
+  ;; Authority result code: prompt SHA-256 content-digest did not match presented prompt.
+  (def AUTH-ERR-DIGEST-MISMATCH () -> i64 7)
+
+  ;; Authority result code: prompt present-gen did not match current prompt generation.
+  (def AUTH-ERR-GEN-MISMATCH () -> i64 8)
+
+  ;; Authority result code: focus or session epoch changed before atomic grant commit.
+  (def AUTH-ERR-EPOCH-MISMATCH () -> i64 9)
+
+  ;; Authority result code: one or more trusted event sources did not complete watermark yet.
+  (def AUTH-ERR-INCOMPLETE-WM () -> i64 10)
+
+  ;; Authority result code: prompt was invalidated by focus/mode/content/reordering/clip change.
+  (def AUTH-ERR-INVALIDATED () -> i64 11)
+
+  ;; Authority result code: decision was already consumed (single-use enforcement).
+  (def AUTH-ERR-CONSUMED () -> i64 12)
+
+  ;; Authority result code: accessible-activate rejected at system boundary.
+  (def AUTH-ERR-UNTRUSTED-A11Y () -> i64 13)
+
+  ;; Authority result code: user explicitly pressed DENY or no matching grant/pending entry exists.
+  (def AUTH-ERR-DENIED () -> i64 14)
+
+  ;; Authority result code: no matching pending prompt request exists.
+  (def AUTH-ERR-NO-PROMPT () -> i64 15)
+
+  ;; Authority result code: consent request rejected due to prompt cooldown.
+  (def AUTH-ERR-COOLDOWN () -> i64 16)
+
+  ;; Authority result code: consent request rejected because app is not in foreground or had no fresh gesture.
+  (def AUTH-ERR-NOT-FOREGROUND () -> i64 17)
+
+  ;; Authority result code: multi-contact, duplicate DOWN, preexisting/unknown contact, or mismatched touch up/down.
+  (def AUTH-ERR-BAD-TOUCH () -> i64 18)
+
+  ;; Authority result code: consent request rejected because another prompt is already open.
+  (def AUTH-ERR-PROMPT-OPEN () -> i64 19)
+
+  ;; Authority result code: capability refused because its enforcing service is currently quarantined.
+  (def AUTH-ERR-QUARANTINED () -> i64 20)
+
+  ;; Authority result code: pending heartbeat decision expired past its deadline (fresh tap required).
+  (def AUTH-ERR-PENDING-EXPIRED () -> i64 21)
+
+  ;; Authority result code: unsolicited heartbeat reply rejected (no active PendingDecision).
+  (def AUTH-ERR-UNSOLICITED-HB () -> i64 22)
+
+  ;; Active physically pressed contact storing its per-contact DOWN ordering floor and cancelled flag.
+  ;; Cancellation lives on the active contact itself so unknown-ID MOVE floods can never evict it.
+  (struct ActiveContact
+    (contact-id i64)
+    (down-time-ms i64)
+    (down-event-seq i64)
+    (cancelled bool))
+
+  ;; Capability grant entry bound to an app, capability, lifetime, and focus/session epochs.
+  (struct CapGrant
+    (grant-id i64)
+    (app-id str)
+    (cap-kind i64)
+    (lifetime i64)
+    (focus-epoch i64)
+    (session-epoch i64)
+    (active bool))
+
+  ;; Validated user activation held pending query-id + source-mask correlated heartbeat replies with deadline.
+  ;; Constructor stays private to this module so external callers cannot forge in-flight activation evidence.
+  (struct PendingDecision
+    (query-id i64)
+    (deadline-ms i64)
+    (queried-sources-mask i64)
+    (req-id i64)
+    (btn i64)
+    (present-gen i64)
+    (content-digest str)
+    (focus-epoch i64)
+    (session-epoch i64)
+    (action-time-ms i64)
+    (action-seq i64))
+
+  ;; Pending consent prompt request bound to epochs, geometry, present-gen, and SHA-256 content-digest.
+  (struct PromptRequest
+    (req-id i64)
+    (app-id str)
+    (cap-kind i64)
+    (lifetime i64)
+    (reason-quoted str)
+    (focus-epoch i64)
+    (session-epoch i64)
+    (present-gen i64)
+    (content-digest str)
+    (gx i64)
+    (gy i64)
+    (gw i64)
+    (gh i64)
+    (created-time-ms i64)
+    (created-seq i64)
+    (ledger-state i64)
+    (presented bool)
+    (presented-time-ms i64)
+    (presented-event-seq i64)
+    (dwell-ms i64)
+    (invalidated bool)
+    (consumed bool)
+    (touch-armed bool)
+    (touch-contact-id i64)
+    (touch-btn i64)
+    (touch-down-time-ms i64)
+    (touch-down-seq i64))
+
+  ;; Pure state of the authority role combining active upstream ScanoutAuthority with MobileOS extensions.
+  (struct AuthorityState
+    (pin-salt str)
+    (pin-digest str)
+    (locked bool)
+    (failed-attempts i64)
+    (lockout-until-ms i64)
+    (session-epoch i64)
+    (focus-epoch i64)
+    (foreground-app str)
+    (revocation-pending bool)
+    (barrier-gen i64)
+    (pending-services (list i64))
+    (quarantined-services (list i64))
+    (scanout cs/ScanoutAuthority)
+    (next-req-id i64)
+    (next-grant-id i64)
+    (next-query-id i64)
+    (active-prompt (? PromptRequest))
+    (pending-decision (? PendingDecision))
+    (grants (list CapGrant))
+    (watermark amhal/WatermarkState)
+    (down-contacts (list ActiveContact))
+    (cancelled-contacts (list i64))
+    (contacts-overflowed bool)
+    (cooldown-until-ms i64)
+    (deny-streak i64)
+    (last-user-gesture-ms i64)
+    (latest-trusted-ms i64))
+
+  ;; Structured return tuple from authority state transitions.
+  (struct AuthResult
+    (state AuthorityState)
+    (code i64)
+    (granted bool)
+    (grant-id i64))
+
+  ;; Human-readable system wording for a capability kind (apps never supply prompt wording).
+  (def cap-kind-name ((cap-kind i64)) -> str
+    (cond
+      ((fx= cap-kind 1) "Export Note Storage")
+      ((fx= cap-kind 2) "Camera Access")
+      ((fx= cap-kind 3) "Microphone Access")
+      ((fx= cap-kind 4) "Network Access")
+      ((fx= cap-kind 5) "Location Access")
+      (t "Protected Capability")))
+
+  ;; Map a mobile capability kind to its enforcing system service id for revocation barriers and quarantine.
+  (def cap-service-id ((cap-kind i64)) -> i64
+    (cond
+      ((fx= cap-kind 1) 1)
+      ((or (fx= cap-kind 2) (fx= cap-kind 3)) 3)
+      ((or (fx= cap-kind 4) (fx= cap-kind 5)) 2)
+      (t 1)))
+
+  ;; Map mobile capability kind to upstream os.consent_state kind bit for os-ui-consent-admit-core.
+  (def- upstream-consent-kind ((cap-kind i64)) -> i64
+    (cond
+      ((fx= cap-kind 2) (cs/CONSENT-CAMERA))
+      ((fx= cap-kind 3) (cs/CONSENT-MIC))
+      (t (cs/CONSENT-PHOTO-PICK))))
+
+  ;; True when cap-kind is one of the 5 allowed MobileOS capabilities (1..5).
+  (def auth-valid-cap-kind? ((cap-kind i64)) -> bool
+    (and (fx>= cap-kind 1) (fx<= cap-kind 5)))
+
+  ;; True when lifetime is one of the 2 allowed grant lifetimes (1=ONCE, 2=WHILE-IN-USE).
+  (def auth-valid-lifetime? ((lifetime i64)) -> bool
+    (or (fx= lifetime 1) (fx= lifetime 2)))
+
+  ;; True when app-id is in the allowed foreground focus app allowlist.
+  (def auth-valid-focus-app? ((app-id str)) -> bool
+    (or (equal app-id "launcher")
+        (equal app-id "app.home")
+        (equal app-id "app.notes")
+        (equal app-id "app.calc")
+        (equal app-id "app.clock")
+        (equal app-id "app.settings")))
+
+  ;; Encode a list of service ids (1=store, 2=net, 3=audio) into a 3-bit mask.
+  (def services-to-mask ((svcs (list i64))) -> i64
+    (if (null svcs)
+      0
+      (let ((s (car svcs)) (rest (services-to-mask (cdr svcs))))
+        (if (and (fx>= s 1) (fx<= s 3))
+          (fxor rest (fxshl 1 (fx- s 1)))
+          rest))))
+
+  ;; Monotonically advance a trusted millisecond timestamp (never regresses).
+  (def- bump-ts ((prev i64) (ts i64)) -> i64
+    (if (fx> ts prev) ts prev))
+
+  ;; Return the smaller of two fixnum integers.
+  (def- mini ((a i64) (b i64)) -> i64
+    (if (fx< a b) a b))
+
+  ;; True when integer x is present in list xs.
+  (def- mem-i64? ((x i64) (xs (list i64))) -> bool
+    (cond
+      ((null xs) nil)
+      ((fx= x (car xs)) t)
+      (t (mem-i64? x (cdr xs)))))
+
+  ;; Add x to list xs only if not already present (preserves deduplicated set).
+  (def- set-add-i64 ((x i64) (xs (list i64))) -> (list i64)
+    (if (mem-i64? x xs) xs (cons x xs)))
+
+  ;; Remove all occurrences of target from integer list xs.
+  (def- remove-i64 ((xs (list i64)) (target i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((null xs) (reverse acc))
+      ((fx= (car xs) target) (remove-i64 (cdr xs) target acc))
+      (t (remove-i64 (cdr xs) target (cons (car xs) acc)))))
+
+  ;; Deduplicated union of two integer id lists.
+  (def- union-i64 ((a (list i64)) (b (list i64))) -> (list i64)
+    (if (null a)
+      b
+      (union-i64 (cdr a) (set-add-i64 (car a) b))))
+
+  ;; Keep at most the first k elements of integer list xs in order.
+  (def- take-i64 ((xs (list i64)) (k i64) (acc (list i64))) -> (list i64)
+    (if (or (null xs) (fx<= k 0))
+      (reverse acc)
+      (take-i64 (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+  ;; Add unknown contact x to the separate bounded 64-entry cancelled-contacts cache (O(1) memory).
+  (def- set-add-cancelled ((x i64) (xs (list i64))) -> (list i64)
+    (if (mem-i64? x xs)
+      xs
+      (cons x (if (fx>= (len xs) 64) (take-i64 xs 63 nil) xs))))
+
+  ;; Look up an ActiveContact entry by contact-id in downs, or nil if not physically down.
+  (def- find-active-contact ((downs (list ActiveContact)) (cid i64)) -> (? ActiveContact)
+    (cond
+      ((null downs) nil)
+      ((fx= (activecontact-contact-id (car downs)) cid) (car downs))
+      (t (find-active-contact (cdr downs) cid))))
+
+  ;; True when contact-id is present in the bounded active down-contacts list.
+  (def- has-active-contact? ((downs (list ActiveContact)) (cid i64)) -> bool
+    (not (null (find-active-contact downs cid))))
+
+  ;; Remove all entries matching target contact-id from active down-contacts.
+  (def- remove-active-contact ((downs (list ActiveContact)) (target i64)
+                               (acc (list ActiveContact))) -> (list ActiveContact)
+    (cond
+      ((null downs) (reverse acc))
+      ((fx= (activecontact-contact-id (car downs)) target)
+       (remove-active-contact (cdr downs) target acc))
+      (t (remove-active-contact (cdr downs) target (cons (car downs) acc)))))
+
+  ;; Mark every currently held active contact cancelled in place (never evictable by unknown-ID MOVEs).
+  (def- mark-all-active-cancelled ((downs (list ActiveContact))
+                                   (acc (list ActiveContact))) -> (list ActiveContact)
+    (if (null downs)
+      (reverse acc)
+      (let ((ac (car downs)))
+        (mark-all-active-cancelled
+          (cdr downs)
+          (cons (make-ActiveContact (activecontact-contact-id ac)
+                                    (activecontact-down-time-ms ac)
+                                    (activecontact-down-event-seq ac)
+                                    t)
+                acc)))))
+
+  ;; Replace an existing ActiveContact entry matching cid, bumping its DOWN floor monotonically.
+  (def- replace-active-contact ((downs (list ActiveContact)) (cid i64)
+                                (tms i64) (seq i64) (canc? bool)
+                                (acc (list ActiveContact))) -> (list ActiveContact)
+    (cond
+      ((null downs) (reverse acc))
+      ((fx= (activecontact-contact-id (car downs)) cid)
+       (let ((ac (car downs)))
+         (replace-active-contact
+           (cdr downs) cid tms seq canc?
+           (cons (make-ActiveContact cid
+                                     (bump-ts (activecontact-down-time-ms ac) tms)
+                                     (bump-ts (activecontact-down-event-seq ac) seq)
+                                     (or (activecontact-cancelled ac) canc?))
+                 acc))))
+      (t (replace-active-contact (cdr downs) cid tms seq canc? (cons (car downs) acc)))))
+
+  ;; Insert or update an ActiveContact in downs, enforcing the hard MAX-DOWN-CONTACTS (64) bound.
+  (def- upsert-active-contact ((downs (list ActiveContact)) (cid i64)
+                               (tms i64) (seq i64) (canc? bool)) -> (list ActiveContact)
+    (cond
+      ((has-active-contact? downs cid) (replace-active-contact downs cid tms seq canc? nil))
+      ((fx>= (len downs) (MAX-DOWN-CONTACTS)) downs)
+      (t (cons (make-ActiveContact cid tms seq canc?) downs))))
+
+  ;; True when terminal (time-ms, event-seq) does not regress below contact-id's recorded DOWN floor.
+  (def- contact-floor-ok? ((st AuthorityState) (cid i64) (time-ms i64) (event-seq i64)) -> bool
+    (let ((ac (find-active-contact (authoritystate-down-contacts st) cid)))
+      (if (null ac)
+        t
+        (and (fx>= time-ms (activecontact-down-time-ms ac))
+             (fx>= event-seq (activecontact-down-event-seq ac))))))
+
+  ;; Collect distinct affected service ids for all currently active grants.
+  (def- active-grant-services ((gs (list CapGrant)) (acc (list i64))) -> (list i64)
+    (if (null gs)
+      acc
+      (let ((g (car gs)))
+        (active-grant-services (cdr gs)
+                               (if (capgrant-active g)
+                                 (set-add-i64 (cap-service-id (capgrant-cap-kind g)) acc)
+                                 acc)))))
+
+  ;; True when the service enforcing cap-kind is currently quarantined.
+  (def- service-quarantined? ((st AuthorityState) (cap-kind i64)) -> bool
+    (mem-i64? (cap-service-id cap-kind) (authoritystate-quarantined-services st)))
+
+  ;; True when the lock fence or upstream ScanoutAuthority refuses unlocked capability operations.
+  (def- lock-fenced? ((st AuthorityState)) -> bool
+    (let ((sa (authoritystate-scanout st)))
+      (or (authoritystate-locked st)
+          (authoritystate-revocation-pending st)
+          (cs/os-consent-locked-p sa)
+          (cs/os-consent-quarantined-p sa))))
+
+  ;; True when ScanoutAuthority requires a trusted host lock-frame presentation attestation.
+  (def auth-scanout-needs-lock-latch? ((st AuthorityState)) -> bool
+    (let* ((sa (authoritystate-scanout st))
+           (ls (cs/scanoutauthority-lock-state sa)))
+      (and (or (fx= ls 0) (fx= ls 2) (fx= ls 3))
+           (not (fx= (cs/scanoutauthority-latched-lock-ev-gen sa)
+                     (cs/scanoutauthority-lock-evidence-gen sa))))))
+
+  ;; True when ScanoutAuthority is in UNLOCKING-DISPLAY awaiting a trusted neutral-frame presentation.
+  (def auth-scanout-needs-neutral-latch? ((st AuthorityState)) -> bool
+    (fx= (cs/scanoutauthority-lock-state (authoritystate-scanout st)) 4))
+
+  ;; True when contact-id is currently tracked as physically pressed down.
+  (def auth-contact-down? ((st AuthorityState) (contact-id i64)) -> bool
+    (has-active-contact? (authoritystate-down-contacts st) contact-id))
+
+  ;; True when contact-id is currently marked cancelled (checked on active contact entry first,
+  ;; falling back to the separate bounded 64-entry unknown-ID cache for non-down contacts).
+  (def auth-contact-cancelled? ((st AuthorityState) (contact-id i64)) -> bool
+    (let ((ac (find-active-contact (authoritystate-down-contacts st) contact-id)))
+      (if (not (null ac))
+        (activecontact-cancelled ac)
+        (mem-i64? contact-id (authoritystate-cancelled-contacts st)))))
+
+  ;; True when inserting contact-id would exceed the hard MAX-DOWN-CONTACTS (64) limit.
+  (def auth-contacts-full? ((st AuthorityState) (contact-id i64)) -> bool
+    (and (not (auth-contact-down? st contact-id))
+         (fx>= (len (authoritystate-down-contacts st)) (MAX-DOWN-CONTACTS))))
+
+  ;; True when a 3-byte UTF-8 sequence starting at i in s is a Unicode bidi override/isolate control.
+  (def- bidi-seq-at? ((s str) (i i64) (n i64)) -> bool
+    (if (fx> (fx+ i 3) n)
+      nil
+      (let ((b0 (byte s i)) (b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))))
+        (and (fx= b0 226)
+             (or (and (fx= b1 128) (fx>= b2 170) (fx<= b2 174))
+                 (and (fx= b1 129) (fx>= b2 166) (fx<= b2 169)))))))
+
+  ;; Strip ASCII control bytes, quotes, and UTF-8 bidi overrides before upstream label normalization.
+  (def- strip-unsafe-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (cond
+      ((fx>= i n) (strbuf-to-str sb))
+      ((bidi-seq-at? s i n) (strip-unsafe-loop s (fx+ i 3) n sb))
+      (t
+       (let ((c (byte s i)))
+         (if (and (fx>= c 32) (fx<= c 126) (not (fx= c 34)))
+           (strip-unsafe-loop s (fx+ i 1) n (strbuf-push-byte! sb c))
+           (strip-unsafe-loop s (fx+ i 1) n sb))))))
+
+  ;; Sanitize app-supplied prompt context via control/bidi removal + upstream os-consent-sanitize-label.
+  (def sanitize-app-reason ((raw str)) -> str
+    (let* ((stripped (strip-unsafe-loop raw 0 (len raw) (strbuf-new (len raw))))
+           (clean (cs/os-consent-sanitize-label stripped)))
+      (cat "\"" clean "\"")))
+
+  ;; Compute prompt-scoped 64-char SHA-256 hex content-digest over length-prefixed canonical prompt fields.
+  ;; Excludes status-strip clock state so clock ticks never alter content-digest or cancel prompts.
+  (def compute-prompt-digest ((req-id i64) (app-id str) (cap-kind i64) (lifetime i64)
+                              (reason-quoted str) (gx i64) (gy i64) (gw i64) (gh i64)) -> str
+    (let ((canon (cat "AMHAL1-PROMPT-V2|"
+                      (str req-id) "|"
+                      (str (len app-id)) ":" app-id "|"
+                      (str cap-kind) "|"
+                      (str lifetime) "|"
+                      (str (len reason-quoted)) ":" reason-quoted "|"
+                      (str gx) "," (str gy) "," (str gw) "," (str gh))))
+      (amhal/sha256-hex canon)))
+
+  ;; Constant-length byte comparison accumulator for fixed-size SHA-256 hex digests.
+  (def- ct-eq-loop ((a str) (b str) (i i64) (n i64) (diff i64)) -> bool
+    (if (fx>= i n)
+      (fx= diff 0)
+      (ct-eq-loop a b (fx+ i 1) n (fxor diff (fxxor (byte a i) (byte b i))))))
+
+  ;; Compare two digest strings without early exit on first mismatch.
+  (def- ct-str-eq? ((a str) (b str)) -> bool
+    (if (not (fx= (len a) (len b)))
+      nil
+      (ct-eq-loop a b 0 (len a) 0)))
+
+  ;; Compute salted SHA-256 hex digest of a candidate PIN without storing or returning raw PIN bytes.
+  (def- pin-hash ((salt str) (pin str)) -> str
+    (amhal/sha256-hex (cat "AMHAL1-PIN-V1|" (str (len salt)) ":" salt "|" (str (len pin)) ":" pin)))
+
+  ;; True when PromptRequest pr is currently open (non-null, not consumed, not invalidated).
+  (def- prompt-open-p ((pr (? PromptRequest))) -> bool
+    (and (not (null pr))
+         (not (promptrequest-consumed pr))
+         (not (promptrequest-invalidated pr))))
+
+  ;; Mark an active prompt as invalidated, disarming any touch contact and closing its ledger state.
+  (def- invalidate-prompt ((pr (? PromptRequest))) -> (? PromptRequest)
+    (if (null pr)
+      nil
+      (make-PromptRequest
+        (promptrequest-req-id pr) (promptrequest-app-id pr) (promptrequest-cap-kind pr)
+        (promptrequest-lifetime pr) (promptrequest-reason-quoted pr)
+        (promptrequest-focus-epoch pr) (promptrequest-session-epoch pr)
+        (promptrequest-present-gen pr) (promptrequest-content-digest pr)
+        (promptrequest-gx pr) (promptrequest-gy pr) (promptrequest-gw pr) (promptrequest-gh pr)
+        (promptrequest-created-time-ms pr) (promptrequest-created-seq pr)
+        (cs/LEDGER-CLOSED)
+        (promptrequest-presented pr) (promptrequest-presented-time-ms pr)
+        (promptrequest-presented-event-seq pr) (promptrequest-dwell-ms pr)
+        t (promptrequest-consumed pr) nil 0 0 0 0)))
+
+  ;; Clear armed touch state on PromptRequest pr without invalidating the prompt.
+  (def- disarm-prompt ((pr PromptRequest)) -> PromptRequest
+    (make-PromptRequest
+      (promptrequest-req-id pr) (promptrequest-app-id pr) (promptrequest-cap-kind pr)
+      (promptrequest-lifetime pr) (promptrequest-reason-quoted pr)
+      (promptrequest-focus-epoch pr) (promptrequest-session-epoch pr)
+      (promptrequest-present-gen pr) (promptrequest-content-digest pr)
+      (promptrequest-gx pr) (promptrequest-gy pr) (promptrequest-gw pr) (promptrequest-gh pr)
+      (promptrequest-created-time-ms pr) (promptrequest-created-seq pr)
+      (promptrequest-ledger-state pr)
+      (promptrequest-presented pr) (promptrequest-presented-time-ms pr)
+      (promptrequest-presented-event-seq pr) (promptrequest-dwell-ms pr)
+      (promptrequest-invalidated pr) (promptrequest-consumed pr)
+      nil 0 0 0 0))
+
+  ;; Deactivate all grants in list gs (marked inactive until revocation barrier completes and retires them).
+  (def- deactivate-all-grants ((gs (list CapGrant)) (acc (list CapGrant))) -> (list CapGrant)
+    (if (null gs)
+      (reverse acc)
+      (let ((g (car gs)))
+        (deactivate-all-grants
+          (cdr gs)
+          (cons (make-CapGrant (capgrant-grant-id g) (capgrant-app-id g) (capgrant-cap-kind g)
+                               (capgrant-lifetime g) (capgrant-focus-epoch g)
+                               (capgrant-session-epoch g) nil)
+                acc)))))
+
+  ;; Retain only active grants once revocation completes, keeping the capability ledger bounded.
+  (def- retire-inactive-grants ((gs (list CapGrant)) (acc (list CapGrant))) -> (list CapGrant)
+    (cond
+      ((null gs) (reverse acc))
+      ((capgrant-active (car gs)) (retire-inactive-grants (cdr gs) (cons (car gs) acc)))
+      (t (retire-inactive-grants (cdr gs) acc))))
+
+  ;; Unwrap an upstream ScanoutAuthority Result, preserving fallback on error.
+  (def- unwrap-sa ((r (res/Result cs/ScanoutAuthority str)) (fallback cs/ScanoutAuthority)) -> cs/ScanoutAuthority
+    (match r
+      ((res/Ok sa) sa)
+      ((res/Err _) fallback)))
+
+  ;; Rebuild AuthorityState updating watermark ONLY (preserves latest-trusted-ms for untrusted ingress).
+  (def- st-with-wm ((st AuthorityState) (wm amhal/WatermarkState)) -> AuthorityState
+    (make-AuthorityState
+      (authoritystate-pin-salt st) (authoritystate-pin-digest st)
+      (authoritystate-locked st) (authoritystate-failed-attempts st) (authoritystate-lockout-until-ms st)
+      (authoritystate-session-epoch st) (authoritystate-focus-epoch st) (authoritystate-foreground-app st)
+      (authoritystate-revocation-pending st) (authoritystate-barrier-gen st)
+      (authoritystate-pending-services st) (authoritystate-quarantined-services st)
+      (authoritystate-scanout st) (authoritystate-next-req-id st)
+      (authoritystate-next-grant-id st) (authoritystate-next-query-id st)
+      (authoritystate-active-prompt st) (authoritystate-pending-decision st)
+      (authoritystate-grants st) wm
+      (authoritystate-down-contacts st) (authoritystate-cancelled-contacts st)
+      (authoritystate-contacts-overflowed st)
+      (authoritystate-cooldown-until-ms st) (authoritystate-deny-streak st)
+      (authoritystate-last-user-gesture-ms st)
+      (authoritystate-latest-trusted-ms st)))
+
+  ;; Rebuild AuthorityState updating watermark and latest-trusted-ms from trusted host monotonic time.
+  (def- st-with-wm-ts ((st AuthorityState) (wm amhal/WatermarkState) (ts i64)) -> AuthorityState
+    (make-AuthorityState
+      (authoritystate-pin-salt st) (authoritystate-pin-digest st)
+      (authoritystate-locked st) (authoritystate-failed-attempts st) (authoritystate-lockout-until-ms st)
+      (authoritystate-session-epoch st) (authoritystate-focus-epoch st) (authoritystate-foreground-app st)
+      (authoritystate-revocation-pending st) (authoritystate-barrier-gen st)
+      (authoritystate-pending-services st) (authoritystate-quarantined-services st)
+      (authoritystate-scanout st) (authoritystate-next-req-id st)
+      (authoritystate-next-grant-id st) (authoritystate-next-query-id st)
+      (authoritystate-active-prompt st) (authoritystate-pending-decision st)
+      (authoritystate-grants st) wm
+      (authoritystate-down-contacts st) (authoritystate-cancelled-contacts st)
+      (authoritystate-contacts-overflowed st)
+      (authoritystate-cooldown-until-ms st) (authoritystate-deny-streak st)
+      (authoritystate-last-user-gesture-ms st)
+      (bump-ts (authoritystate-latest-trusted-ms st) ts)))
+
+  ;; Rebuild AuthorityState updating only the contacts-overflowed fail-closed latch.
+  (def- st-with-overflow ((st AuthorityState) (ovf bool)) -> AuthorityState
+    (make-AuthorityState
+      (authoritystate-pin-salt st) (authoritystate-pin-digest st)
+      (authoritystate-locked st) (authoritystate-failed-attempts st) (authoritystate-lockout-until-ms st)
+      (authoritystate-session-epoch st) (authoritystate-focus-epoch st) (authoritystate-foreground-app st)
+      (authoritystate-revocation-pending st) (authoritystate-barrier-gen st)
+      (authoritystate-pending-services st) (authoritystate-quarantined-services st)
+      (authoritystate-scanout st) (authoritystate-next-req-id st)
+      (authoritystate-next-grant-id st) (authoritystate-next-query-id st)
+      (authoritystate-active-prompt st) (authoritystate-pending-decision st)
+      (authoritystate-grants st) (authoritystate-watermark st)
+      (authoritystate-down-contacts st) (authoritystate-cancelled-contacts st)
+      ovf
+      (authoritystate-cooldown-until-ms st) (authoritystate-deny-streak st)
+      (authoritystate-last-user-gesture-ms st)
+      (authoritystate-latest-trusted-ms st)))
+
+  ;; Rebuild AuthorityState clearing only pending-decision to nil (used by commit-decision-internal rejections).
+  (def- st-clear-pending ((st AuthorityState)) -> AuthorityState
+    (st-with-prompt-cd st (authoritystate-active-prompt st) nil
+                       (authoritystate-down-contacts st) (authoritystate-cancelled-contacts st)
+                       (authoritystate-cooldown-until-ms st) (authoritystate-deny-streak st)))
+
+  ;; Rebuild AuthorityState updating ScanoutAuthority only.
+  (def- st-with-scanout ((st AuthorityState) (sa cs/ScanoutAuthority)) -> AuthorityState
+    (make-AuthorityState
+      (authoritystate-pin-salt st) (authoritystate-pin-digest st)
+      (authoritystate-locked st) (authoritystate-failed-attempts st) (authoritystate-lockout-until-ms st)
+      (authoritystate-session-epoch st) (authoritystate-focus-epoch st) (authoritystate-foreground-app st)
+      (authoritystate-revocation-pending st) (authoritystate-barrier-gen st)
+      (authoritystate-pending-services st) (authoritystate-quarantined-services st)
+      sa (authoritystate-next-req-id st)
+      (authoritystate-next-grant-id st) (authoritystate-next-query-id st)
+      (authoritystate-active-prompt st) (authoritystate-pending-decision st)
+      (authoritystate-grants st) (authoritystate-watermark st)
+      (authoritystate-down-contacts st) (authoritystate-cancelled-contacts st)
+      (authoritystate-contacts-overflowed st)
+      (authoritystate-cooldown-until-ms st) (authoritystate-deny-streak st)
+      (authoritystate-last-user-gesture-ms st)
+      (authoritystate-latest-trusted-ms st)))
+
+  ;; Rebuild AuthorityState updating prompt, pending-decision, down/cancelled contacts, and cooldown.
+  (def- st-with-prompt-cd ((st AuthorityState) (pr (? PromptRequest)) (pd (? PendingDecision))
+                           (downs (list ActiveContact)) (cancs (list i64))
+                           (cd-until i64) (streak i64)) -> AuthorityState
+    (make-AuthorityState
+      (authoritystate-pin-salt st) (authoritystate-pin-digest st)
+      (authoritystate-locked st) (authoritystate-failed-attempts st) (authoritystate-lockout-until-ms st)
+      (authoritystate-session-epoch st) (authoritystate-focus-epoch st) (authoritystate-foreground-app st)
+      (authoritystate-revocation-pending st) (authoritystate-barrier-gen st)
+      (authoritystate-pending-services st) (authoritystate-quarantined-services st)
+      (authoritystate-scanout st) (authoritystate-next-req-id st)
+      (authoritystate-next-grant-id st) (authoritystate-next-query-id st)
+      pr pd (authoritystate-grants st) (authoritystate-watermark st)
+      downs cancs (authoritystate-contacts-overflowed st) cd-until streak
+      (authoritystate-last-user-gesture-ms st)
+      (authoritystate-latest-trusted-ms st)))
+
+  ;; Saturating 61-bit timestamp addition across the full AMHAL-1 clock range [0, FX-MAX].
+  ;; Avoids upstream cs/add-ts's 2^52-1 ceiling so valid near-FX-MAX timestamps never produce
+  ;; already-expired PendingDecision deadlines, PIN lockouts, or prompt cooldowns.
+  (def- add-ts-sat ((base i64) (delta i64)) -> i64
+    (let ((b (if (fx< base 0) 0 base))
+          (d (if (fx< delta 0) 0 delta)))
+      (if (fx> b (fx- (amhal/FX-MAX) d))
+        (amhal/FX-MAX)
+        (fx+ b d))))
+
+  ;; Invalidate open prompt on st, clear pending-decision, and apply monotonic upstream cooldown backoff
+  ;; anchored STRICTLY to latest-trusted-ms so untrusted future timestamps (e.g. 2^56-1) can never
+  ;; lock out consent indefinitely and backdated timestamps (e.g. t=0) never weaken cooldown.
+  (def- fail-open-prompt ((st AuthorityState) (now-ms i64)) -> AuthorityState
+    (let* ((pr (authoritystate-active-prompt st))
+           (was-open (prompt-open-p pr))
+           (s1 (if was-open (fx+ (authoritystate-deny-streak st) 1) (authoritystate-deny-streak st)))
+           (base-ts (authoritystate-latest-trusted-ms st))
+           (cd1 (if was-open
+                  (bump-ts (authoritystate-cooldown-until-ms st)
+                           (add-ts-sat base-ts (cs/cooldown-delay (PROMPT-COOLDOWN-MS) s1)))
+                  (authoritystate-cooldown-until-ms st))))
+      (st-with-prompt-cd st (invalidate-prompt pr) nil
+                         (authoritystate-down-contacts st) (authoritystate-cancelled-contacts st)
+                         cd1 s1)))
+
+  ;; Latch contacts-overflowed=t when a 65th concurrent contact DOWN arrives, invalidating any open
+  ;; prompt and clearing PendingDecision so all consent commits fail closed until a reset boundary.
+  (def auth-note-contacts-overflow ((st AuthorityState) (now-ms i64)) -> AuthorityState
+    (st-with-overflow (fail-open-prompt st now-ms) t))
+
+  ;; Full input reset clearing all tracked contacts, cancelled cache, and the contacts-overflowed latch.
+  (def auth-reset-contacts ((st AuthorityState)) -> AuthorityState
+    (let* ((pr (authoritystate-active-prompt st))
+           (pr1 (if (and (not (null pr)) (promptrequest-touch-armed pr)) (disarm-prompt pr) pr)))
+      (st-with-overflow
+        (st-with-prompt-cd st pr1 (authoritystate-pending-decision st) nil nil
+                           (authoritystate-cooldown-until-ms st) (authoritystate-deny-streak st))
+        nil)))
+
+  ;; Exported fail-closed helper cancelling any open prompt and PendingDecision (e.g. rejected mode change).
+  (def auth-fail-open-prompt ((st AuthorityState) (now-ms i64)) -> AuthorityState
+    (fail-open-prompt st now-ms))
+
+  ;; Advance latest-trusted-ms monotonically from a trusted host-channel receipt-mono-ms timestamp.
+  (def auth-advance-trusted-ms ((st AuthorityState) (receipt-mono-ms i64)) -> AuthorityState
+    (if (fx< receipt-mono-ms 0)
+      st
+      (st-with-wm-ts st (authoritystate-watermark st) receipt-mono-ms)))
+
+  ;; Initialize a locked AuthorityState with explicit salt/PIN and UNLATCHED initial ScanoutAuthority.
+  ;; Unlock stays refused until the trusted display backend attests lock frame presentation.
+  (def auth-init-with-salt ((pin str) (salt str)) -> AuthorityState
+    (make-AuthorityState
+      salt (pin-hash salt pin)
+      t 0 0
+      1 1 "lockscreen"
+      nil 0 nil nil
+      (cs/os-consent-scanout-new)
+      1 1 1
+      nil nil nil (amhal/wm-init)
+      nil nil nil 0 0 0 0))
+
+  ;; Preview-only convenience initializer (M1a demo default PIN; production passes per-device salt).
+  (def auth-init ((demo-pin str)) -> AuthorityState
+    (auth-init-with-salt demo-pin "mobileos-m1a-preview-salt-v1"))
+
+  ;; Record timestamp of a user gesture, clamped strictly to latest-trusted-ms so a future-stamped
+  ;; untrusted event (e.g. 2^56 - 1) can never poison last-user-gesture-ms.
+  (def auth-record-user-gesture ((st AuthorityState) (now-ms i64)) -> AuthorityState
+    (let* ((trusted (authoritystate-latest-trusted-ms st))
+           (g (bump-ts (authoritystate-last-user-gesture-ms st) (mini now-ms trusted))))
+      (make-AuthorityState
+        (authoritystate-pin-salt st) (authoritystate-pin-digest st)
+        (authoritystate-locked st) (authoritystate-failed-attempts st) (authoritystate-lockout-until-ms st)
+        (authoritystate-session-epoch st) (authoritystate-focus-epoch st) (authoritystate-foreground-app st)
+        (authoritystate-revocation-pending st) (authoritystate-barrier-gen st)
+        (authoritystate-pending-services st) (authoritystate-quarantined-services st)
+        (authoritystate-scanout st) (authoritystate-next-req-id st)
+        (authoritystate-next-grant-id st) (authoritystate-next-query-id st)
+        (authoritystate-active-prompt st) (authoritystate-pending-decision st)
+        (authoritystate-grants st) (authoritystate-watermark st)
+        (authoritystate-down-contacts st) (authoritystate-cancelled-contacts st)
+        (authoritystate-contacts-overflowed st)
+        (authoritystate-cooldown-until-ms st) (authoritystate-deny-streak st)
+        g trusted)))
+
+  ;; Observe SRC-INPUT atomic (time-ms, event-seq) pair monotonically; invalidates open prompt on regression.
+  ;; Does NOT advance latest-trusted-ms from untrusted input payload time.
+  (def auth-observe-input ((st AuthorityState) (time-ms i64) (event-seq i64)) -> AuthResult
+    (let* ((wm0 (authoritystate-watermark st))
+           (mono? (amhal/wm-monotonic-pair? wm0 3 time-ms event-seq)))
+      (if (not mono?)
+        (make-AuthResult (fail-open-prompt st time-ms) 11 nil 0)
+        (let ((st1 (st-with-wm st (amhal/wm-observe wm0 3 time-ms event-seq))))
+          (make-AuthResult st1 0 nil 0)))))
+
+  ;; Observe SRC-INPUT strictly (requiring fx> event-seq prev-seq, rejecting duplicate seq=0 keys!).
+  ;; Does NOT advance latest-trusted-ms from untrusted key payload time.
+  (def auth-observe-input-strict ((st AuthorityState) (time-ms i64) (event-seq i64)) -> AuthResult
+    (let* ((wm0 (authoritystate-watermark st))
+           (cur (amhal/wm-source-mark wm0 3))
+           (mono? (and (amhal/wm-monotonic-pair? wm0 3 time-ms event-seq)
+                       (fx> event-seq (amhal/sourcemark-event-seq cur)))))
+      (if (not mono?)
+        (make-AuthResult (fail-open-prompt st time-ms) 11 nil 0)
+        (let ((st1 (st-with-wm st (amhal/wm-observe wm0 3 time-ms event-seq))))
+          (make-AuthResult st1 0 nil 0)))))
+
+  ;; Track a physical contact press with its (down-time-ms, down-event-seq) floor (bounded <= 64).
+  ;; Latches contacts-overflowed=t and fails closed if a 65th concurrent contact DOWN arrives.
+  (def auth-note-contact-down ((st AuthorityState) (contact-id i64)
+                               (time-ms i64) (event-seq i64)) -> AuthorityState
+    (if (auth-contacts-full? st contact-id)
+      (auth-note-contacts-overflow st time-ms)
+      (st-with-prompt-cd st (authoritystate-active-prompt st) (authoritystate-pending-decision st)
+                         (upsert-active-contact (authoritystate-down-contacts st) contact-id time-ms event-seq nil)
+                         (authoritystate-cancelled-contacts st)
+                         (authoritystate-cooldown-until-ms st) (authoritystate-deny-streak st))))
+
+  ;; Track terminal contact release or cancellation in the bounded active down-contacts list.
+  (def auth-note-contact-up ((st AuthorityState) (contact-id i64)) -> AuthorityState
+    (st-with-prompt-cd st (authoritystate-active-prompt st) (authoritystate-pending-decision st)
+                       (remove-active-contact (authoritystate-down-contacts st) contact-id nil)
+                       (remove-i64 (authoritystate-cancelled-contacts st) contact-id nil)
+                       (authoritystate-cooldown-until-ms st) (authoritystate-deny-streak st)))
+
+  ;; Release contact-id from physical down/cancelled sets AND disarm any armed prompt touch for it.
+  (def auth-disarm-contact ((st AuthorityState) (contact-id i64)) -> AuthorityState
+    (let* ((downs1 (remove-active-contact (authoritystate-down-contacts st) contact-id nil))
+           (cancs1 (remove-i64 (authoritystate-cancelled-contacts st) contact-id nil))
+           (pr (authoritystate-active-prompt st))
+           (pr1 (if (and (not (null pr)) (promptrequest-touch-armed pr)
+                         (fx= (promptrequest-touch-contact-id pr) contact-id))
+                  (disarm-prompt pr)
+                  pr)))
+      (st-with-prompt-cd st pr1 (authoritystate-pending-decision st) downs1 cancs1
+                         (authoritystate-cooldown-until-ms st) (authoritystate-deny-streak st))))
+
+  ;; Record a stale-epoch or duplicate DOWN contact in bounded down-contacts with its per-contact
+  ;; (down-time-ms, down-event-seq) floor and cancelled=true (keeping unknown-ID cache separate),
+  ;; latching contacts-overflowed=t on a 65th concurrent contact and failing closed on open prompts.
+  (def auth-note-contact-cancelled-down ((st AuthorityState) (contact-id i64)
+                                         (time-ms i64) (event-seq i64)
+                                         (check-mono? bool) (invalidate-prompt? bool)) -> AuthResult
+    (let* ((wm0 (authoritystate-watermark st))
+           (mono? (if check-mono? (amhal/wm-monotonic-pair? wm0 3 time-ms event-seq) t))
+           (st1 (if (and check-mono? mono?)
+                  (st-with-wm st (amhal/wm-observe wm0 3 time-ms event-seq))
+                  st))
+           (full? (auth-contacts-full? st1 contact-id))
+           (downs1 (if full?
+                     (authoritystate-down-contacts st1)
+                     (upsert-active-contact (authoritystate-down-contacts st1) contact-id time-ms event-seq t)))
+           (st2 (st-with-overflow
+                  (st-with-prompt-cd st1 (authoritystate-active-prompt st1) (authoritystate-pending-decision st1)
+                                     downs1 (authoritystate-cancelled-contacts st1)
+                                     (authoritystate-cooldown-until-ms st1) (authoritystate-deny-streak st1))
+                  (or (authoritystate-contacts-overflowed st1) full?))))
+      (cond
+        ((not mono?) (make-AuthResult (fail-open-prompt st2 time-ms) 11 nil 0))
+        ((or full? invalidate-prompt?) (make-AuthResult (fail-open-prompt st2 time-ms) 18 nil 0))
+        (t (make-AuthResult st2 18 nil 0)))))
+
+  ;; Record an unknown-contact MOVE (contact not in down-contacts) in the separate bounded 64-entry
+  ;; unknown-ID cancelled-contacts cache (never evicts any held ActiveContact cancellation bit).
+  (def auth-note-unknown-move ((st AuthorityState) (contact-id i64)
+                               (time-ms i64) (event-seq i64)) -> AuthResult
+    (let* ((wm0 (authoritystate-watermark st))
+           (mono? (amhal/wm-monotonic-pair? wm0 3 time-ms event-seq))
+           (cancs1 (set-add-cancelled contact-id (authoritystate-cancelled-contacts st)))
+           (st1 (st-with-prompt-cd st (authoritystate-active-prompt st) (authoritystate-pending-decision st)
+                                   (authoritystate-down-contacts st) cancs1
+                                   (authoritystate-cooldown-until-ms st) (authoritystate-deny-streak st))))
+      (if (not mono?)
+        (make-AuthResult (fail-open-prompt st1 time-ms) 11 nil 0)
+        (make-AuthResult st1 18 nil 0))))
+
+  ;; Handle a terminal UP/CANCEL across stale-mode, PIN-owned, locked, and unlocked branches:
+  ;; checks BOTH global SRC-INPUT monotonicity AND the contact's recorded DOWN ordering floor FIRST;
+  ;; on regression rejects (code 11), invalidates open prompt, AND PRESERVES down-contacts ownership.
+  (def auth-terminal-contact ((st AuthorityState) (contact-id i64)
+                              (time-ms i64) (event-seq i64)) -> AuthResult
+    (let* ((wm0 (authoritystate-watermark st))
+           (mono? (and (amhal/wm-monotonic-pair? wm0 3 time-ms event-seq)
+                       (contact-floor-ok? st contact-id time-ms event-seq))))
+      (if (not mono?)
+        (make-AuthResult (fail-open-prompt st time-ms) 11 nil 0)
+        (let* ((st1 (st-with-wm st (amhal/wm-observe wm0 3 time-ms event-seq)))
+               (st2 (auth-disarm-contact st1 contact-id)))
+          (make-AuthResult st2 0 nil 0)))))
+
+  ;; Verify a completed PIN candidate submission, charging retries and honoring lockout + barrier + ScanoutAuthority.
+  ;; Checks active lockout strictly against latest-trusted-ms (never untrusted future-dated key payload time!)
+  ;; and anchors lockout deadline to ts1 = latest-trusted-ms so backdated t=0 cannot weaken the 30s lockout.
+  ;; Commits ONLY unlock handoff (SESSION-UNLOCKING-DISPLAY); neutral frame latch requires backend EV-PRESENTED.
+  ;; Preserves physical down-contacts across unlock (marking any still-down fingers in cancelled-contacts).
+  (def auth-verify-pin ((st AuthorityState) (candidate-pin str) (now-ms i64)) -> AuthResult
+    (let ((ts1 (authoritystate-latest-trusted-ms st)))
+      (cond
+        ((authoritystate-revocation-pending st)
+         (make-AuthResult st 3 nil 0))
+        ((and (fx> (authoritystate-lockout-until-ms st) 0)
+              (fx< ts1 (authoritystate-lockout-until-ms st)))
+         (make-AuthResult st 2 nil 0))
+        ((ct-str-eq? (pin-hash (authoritystate-pin-salt st) candidate-pin) (authoritystate-pin-digest st))
+         (match (cs/os-consent-commit-unlock-handoff
+                  (authoritystate-scanout st) (fx+ 100 (authoritystate-session-epoch st)))
+           ((res/Err _)
+            (make-AuthResult st 3 nil 0))
+           ((res/Ok sa-unlocking)
+            (let* ((downs (mark-all-active-cancelled (authoritystate-down-contacts st) nil))
+                   (st1 (make-AuthorityState
+                          (authoritystate-pin-salt st) (authoritystate-pin-digest st)
+                          nil 0 0
+                          (authoritystate-session-epoch st) (authoritystate-focus-epoch st)
+                          "neutral"
+                          nil (authoritystate-barrier-gen st)
+                          nil (authoritystate-quarantined-services st)
+                          sa-unlocking
+                          (authoritystate-next-req-id st) (authoritystate-next-grant-id st)
+                          (authoritystate-next-query-id st)
+                          nil nil (retire-inactive-grants (authoritystate-grants st) nil)
+                          (authoritystate-watermark st)
+                          downs (authoritystate-cancelled-contacts st)
+                          nil
+                          (authoritystate-cooldown-until-ms st) (authoritystate-deny-streak st)
+                          (bump-ts (authoritystate-last-user-gesture-ms st) ts1) ts1)))
+              (make-AuthResult st1 0 nil 0)))))
+        (t
+         (let* ((fails (fx+ (authoritystate-failed-attempts st) 1))
+                (locked-out? (fx>= fails 5))
+                (until (if locked-out?
+                         (bump-ts (authoritystate-lockout-until-ms st)
+                                  (add-ts-sat ts1 (PIN-LOCKOUT-MS)))
+                         (authoritystate-lockout-until-ms st)))
+                (st1 (make-AuthorityState
+                       (authoritystate-pin-salt st) (authoritystate-pin-digest st)
+                       t (if locked-out? 0 fails) until
+                       (authoritystate-session-epoch st) (authoritystate-focus-epoch st)
+                       (authoritystate-foreground-app st)
+                       (authoritystate-revocation-pending st) (authoritystate-barrier-gen st)
+                       (authoritystate-pending-services st) (authoritystate-quarantined-services st)
+                       (authoritystate-scanout st)
+                       (authoritystate-next-req-id st) (authoritystate-next-grant-id st)
+                       (authoritystate-next-query-id st)
+                       (authoritystate-active-prompt st) (authoritystate-pending-decision st)
+                       (authoritystate-grants st) (authoritystate-watermark st)
+                       (authoritystate-down-contacts st) (authoritystate-cancelled-contacts st)
+                       (authoritystate-contacts-overflowed st)
+                       (authoritystate-cooldown-until-ms st) (authoritystate-deny-streak st)
+                       (authoritystate-last-user-gesture-ms st) ts1)))
+           (make-AuthResult st1 (if locked-out? 2 1) nil 0))))))
+
+  ;; Transition upstream ScanoutAuthority into LOCKING without self-latching the lock frame.
+  ;; Lock frame latch completes ONLY when the trusted display backend attests EV-PRESENTED (FRAME-LOCK).
+  (def- enter-locking-scanout ((sa cs/ScanoutAuthority) (pending? bool)) -> cs/ScanoutAuthority
+    (let ((sa1 (cs/os-consent-enter-locking sa)))
+      (if pending?
+        sa1
+        (unwrap-sa (cs/os-consent-ack-keystore-barrier sa1 (cs/scanoutauthority-fence-gen sa1)) sa1))))
+
+  ;; Immediately transition to locked state, derive affected services from live grants, union pending
+  ;; barriers across repeated locks, bump barrier-gen, apply prompt cooldown, and preserve down-contacts.
+  (def auth-lock-immediate ((st AuthorityState) (extra-services (list i64)) (now-ms i64)) -> AuthorityState
+    (let* ((from-grants (active-grant-services (authoritystate-grants st) nil))
+           (new-svcs (union-i64 extra-services from-grants))
+           (all-pend (union-i64 new-svcs (authoritystate-pending-services st)))
+           (pending? (not (null all-pend)))
+           (bgen (if pending? (fx+ (authoritystate-barrier-gen st) 1) (authoritystate-barrier-gen st)))
+           (sa2 (enter-locking-scanout (authoritystate-scanout st) pending?))
+           (gs1 (if pending? (deactivate-all-grants (authoritystate-grants st) nil) nil))
+           (st0 (fail-open-prompt st now-ms))
+           (downs (mark-all-active-cancelled (authoritystate-down-contacts st0) nil)))
+      (make-AuthorityState
+        (authoritystate-pin-salt st0) (authoritystate-pin-digest st0)
+        t (authoritystate-failed-attempts st0) (authoritystate-lockout-until-ms st0)
+        (fx+ (authoritystate-session-epoch st0) 1)
+        (fx+ (authoritystate-focus-epoch st0) 1)
+        "lockscreen"
+        pending? bgen all-pend (authoritystate-quarantined-services st0)
+        sa2
+        (authoritystate-next-req-id st0) (authoritystate-next-grant-id st0)
+        (authoritystate-next-query-id st0)
+        (authoritystate-active-prompt st0) nil
+        gs1 (authoritystate-watermark st0)
+        downs (authoritystate-cancelled-contacts st0)
+        nil
+        (authoritystate-cooldown-until-ms st0) (authoritystate-deny-streak st0)
+        (authoritystate-last-user-gesture-ms st0)
+        (authoritystate-latest-trusted-ms st0))))
+
+  ;; Acknowledge normal revocation completion for non-quarantined pending (service-id, barrier-gen).
+  ;; Retires inactive grants and acks upstream ScanoutAuthority keystore barrier once all services finish.
+  (def auth-ack-revoke ((st AuthorityState) (service-id i64) (barrier-gen i64)) -> AuthorityState
+    (if (or (not (authoritystate-revocation-pending st))
+            (not (fx= barrier-gen (authoritystate-barrier-gen st)))
+            (not (mem-i64? service-id (authoritystate-pending-services st)))
+            (mem-i64? service-id (authoritystate-quarantined-services st)))
+      st
+      (let* ((rem (remove-i64 (authoritystate-pending-services st) service-id nil))
+             (pending? (not (null rem)))
+             (sa0 (authoritystate-scanout st))
+             (sa1 (if pending?
+                    sa0
+                    (unwrap-sa (cs/os-consent-ack-keystore-barrier sa0 (cs/scanoutauthority-fence-gen sa0)) sa0)))
+             (gs1 (if pending? (authoritystate-grants st) (retire-inactive-grants (authoritystate-grants st) nil))))
+        (make-AuthorityState
+          (authoritystate-pin-salt st) (authoritystate-pin-digest st)
+          (authoritystate-locked st) (authoritystate-failed-attempts st) (authoritystate-lockout-until-ms st)
+          (authoritystate-session-epoch st) (authoritystate-focus-epoch st) (authoritystate-foreground-app st)
+          pending? (authoritystate-barrier-gen st) rem (authoritystate-quarantined-services st)
+          sa1
+          (authoritystate-next-req-id st) (authoritystate-next-grant-id st)
+          (authoritystate-next-query-id st)
+          (authoritystate-active-prompt st) (authoritystate-pending-decision st)
+          gs1 (authoritystate-watermark st)
+          (authoritystate-down-contacts st) (authoritystate-cancelled-contacts st)
+          (authoritystate-contacts-overflowed st)
+          (authoritystate-cooldown-until-ms st) (authoritystate-deny-streak st)
+          (authoritystate-last-user-gesture-ms st)
+          (authoritystate-latest-trusted-ms st)))))
+
+  ;; Quarantine a pending service that missed its revocation deadline for matching (service-id, barrier-gen).
+  ;; Blocks all future grants for service-id while keeping the revocation barrier FAIL-CLOSED until an
+  ;; explicit confirmed teardown event arrives (returns code 0 when applied so shell emits force-kill).
+  (def auth-quarantine-service ((st AuthorityState) (service-id i64) (barrier-gen i64)) -> AuthResult
+    (if (or (not (authoritystate-revocation-pending st))
+            (not (fx= barrier-gen (authoritystate-barrier-gen st)))
+            (not (mem-i64? service-id (authoritystate-pending-services st))))
+      (make-AuthResult st 14 nil 0)
+      (let* ((qlist (set-add-i64 service-id (authoritystate-quarantined-services st)))
+             (st1 (make-AuthorityState
+                    (authoritystate-pin-salt st) (authoritystate-pin-digest st)
+                    (authoritystate-locked st) (authoritystate-failed-attempts st)
+                    (authoritystate-lockout-until-ms st)
+                    (authoritystate-session-epoch st) (authoritystate-focus-epoch st)
+                    (authoritystate-foreground-app st)
+                    t (authoritystate-barrier-gen st)
+                    (authoritystate-pending-services st) qlist
+                    (authoritystate-scanout st)
+                    (authoritystate-next-req-id st) (authoritystate-next-grant-id st)
+                    (authoritystate-next-query-id st)
+                    (authoritystate-active-prompt st) (authoritystate-pending-decision st)
+                    (authoritystate-grants st) (authoritystate-watermark st)
+                    (authoritystate-down-contacts st) (authoritystate-cancelled-contacts st)
+                    (authoritystate-contacts-overflowed st)
+                    (authoritystate-cooldown-until-ms st) (authoritystate-deny-streak st)
+                    (authoritystate-last-user-gesture-ms st)
+                    (authoritystate-latest-trusted-ms st))))
+        (make-AuthResult st1 0 nil 0))))
+
+  ;; Confirm explicit teardown/disconnect for a matching pending (service-id, barrier-gen).
+  ;; Removes service-id from pending-services (keeping quarantine intact) and clears barrier once empty.
+  (def auth-confirm-service-teardown ((st AuthorityState) (service-id i64) (barrier-gen i64)) -> AuthResult
+    (if (or (not (authoritystate-revocation-pending st))
+            (not (fx= barrier-gen (authoritystate-barrier-gen st)))
+            (not (mem-i64? service-id (authoritystate-pending-services st))))
+      (make-AuthResult st 14 nil 0)
+      (let* ((rem (remove-i64 (authoritystate-pending-services st) service-id nil))
+             (pending? (not (null rem)))
+             (sa0 (authoritystate-scanout st))
+             (sa1 (if pending?
+                    sa0
+                    (unwrap-sa (cs/os-consent-ack-keystore-barrier sa0 (cs/scanoutauthority-fence-gen sa0)) sa0)))
+             (gs1 (if pending? (authoritystate-grants st) (retire-inactive-grants (authoritystate-grants st) nil)))
+             (st1 (make-AuthorityState
+                    (authoritystate-pin-salt st) (authoritystate-pin-digest st)
+                    (authoritystate-locked st) (authoritystate-failed-attempts st)
+                    (authoritystate-lockout-until-ms st)
+                    (authoritystate-session-epoch st) (authoritystate-focus-epoch st)
+                    (authoritystate-foreground-app st)
+                    pending? (authoritystate-barrier-gen st) rem (authoritystate-quarantined-services st)
+                    sa1
+                    (authoritystate-next-req-id st) (authoritystate-next-grant-id st)
+                    (authoritystate-next-query-id st)
+                    (authoritystate-active-prompt st) (authoritystate-pending-decision st)
+                    gs1 (authoritystate-watermark st)
+                    (authoritystate-down-contacts st) (authoritystate-cancelled-contacts st)
+                    (authoritystate-contacts-overflowed st)
+                    (authoritystate-cooldown-until-ms st) (authoritystate-deny-streak st)
+                    (authoritystate-last-user-gesture-ms st)
+                    (authoritystate-latest-trusted-ms st))))
+        (make-AuthResult st1 0 nil 0))))
+
+  ;; Clear quarantine on service-id after an explicit trusted service restart event.
+  (def auth-service-restarted ((st AuthorityState) (service-id i64)) -> AuthorityState
+    (make-AuthorityState
+      (authoritystate-pin-salt st) (authoritystate-pin-digest st)
+      (authoritystate-locked st) (authoritystate-failed-attempts st) (authoritystate-lockout-until-ms st)
+      (authoritystate-session-epoch st) (authoritystate-focus-epoch st) (authoritystate-foreground-app st)
+      (authoritystate-revocation-pending st) (authoritystate-barrier-gen st)
+      (authoritystate-pending-services st)
+      (remove-i64 (authoritystate-quarantined-services st) service-id nil)
+      (authoritystate-scanout st)
+      (authoritystate-next-req-id st) (authoritystate-next-grant-id st)
+      (authoritystate-next-query-id st)
+      (authoritystate-active-prompt st) (authoritystate-pending-decision st)
+      (authoritystate-grants st) (authoritystate-watermark st)
+      (authoritystate-down-contacts st) (authoritystate-cancelled-contacts st)
+      (authoritystate-contacts-overflowed st)
+      (authoritystate-cooldown-until-ms st) (authoritystate-deny-streak st)
+      (authoritystate-last-user-gesture-ms st)
+      (authoritystate-latest-trusted-ms st)))
+
+  ;; Simulate authority restart: stay locked, bump session/focus epochs, apply prompt cooldown, drop live
+  ;; grants, preserve failed-attempts, lockout-until-ms, pending barriers, and physical down-contacts.
+  (def auth-restart ((st AuthorityState) (now-ms i64)) -> AuthorityState
+    (let* ((st0 (fail-open-prompt st now-ms))
+           (from-grants (active-grant-services (authoritystate-grants st0) nil))
+           (all-pend (union-i64 from-grants (authoritystate-pending-services st0)))
+           (pending? (not (null all-pend)))
+           (bgen (if (and pending? (not (null from-grants)))
+                   (fx+ (authoritystate-barrier-gen st0) 1)
+                   (authoritystate-barrier-gen st0)))
+           (sa2 (enter-locking-scanout (authoritystate-scanout st0) pending?))
+           (downs (mark-all-active-cancelled (authoritystate-down-contacts st0) nil)))
+      (make-AuthorityState
+        (authoritystate-pin-salt st0) (authoritystate-pin-digest st0)
+        t (authoritystate-failed-attempts st0) (authoritystate-lockout-until-ms st0)
+        (fx+ (authoritystate-session-epoch st0) 1)
+        (fx+ (authoritystate-focus-epoch st0) 1)
+        "lockscreen"
+        pending? bgen all-pend (authoritystate-quarantined-services st0)
+        sa2
+        (authoritystate-next-req-id st0) (authoritystate-next-grant-id st0)
+        (authoritystate-next-query-id st0)
+        nil nil nil (authoritystate-watermark st0)
+        downs (authoritystate-cancelled-contacts st0)
+        nil
+        (authoritystate-cooldown-until-ms st0) (authoritystate-deny-streak st0)
+        (authoritystate-last-user-gesture-ms st0)
+        (authoritystate-latest-trusted-ms st0))))
+
+  ;; Handle a focus transition: bump focus-epoch, observe atomic SRC-FOCUS watermark, deactivate
+  ;; ALL prior-epoch grants, derive affected revocation services, and invalidate any open prompt.
+  ;; Clears contacts-overflowed ONLY when transitioning focus to neutral ("" or "neutral").
+  (def auth-focus-change ((st AuthorityState) (new-app-id str) (time-ms i64) (event-seq i64)) -> AuthorityState
+    (let* ((wm1 (amhal/wm-observe (authoritystate-watermark st) 1 time-ms event-seq))
+           (from-grants (active-grant-services (authoritystate-grants st) nil))
+           (all-pend (union-i64 from-grants (authoritystate-pending-services st)))
+           (pending? (not (null all-pend)))
+           (bgen (if (not (null from-grants))
+                   (fx+ (authoritystate-barrier-gen st) 1)
+                   (authoritystate-barrier-gen st)))
+           (gs1 (if pending? (deactivate-all-grants (authoritystate-grants st) nil) nil))
+           (st0 (fail-open-prompt (st-with-wm st wm1) time-ms))
+           (ovf1 (if (or (equal new-app-id "") (equal new-app-id "neutral"))
+                   nil
+                   (authoritystate-contacts-overflowed st0))))
+      (make-AuthorityState
+        (authoritystate-pin-salt st0) (authoritystate-pin-digest st0)
+        (authoritystate-locked st0) (authoritystate-failed-attempts st0) (authoritystate-lockout-until-ms st0)
+        (authoritystate-session-epoch st0)
+        (fx+ (authoritystate-focus-epoch st0) 1)
+        new-app-id
+        pending? bgen all-pend (authoritystate-quarantined-services st0)
+        (authoritystate-scanout st0)
+        (authoritystate-next-req-id st0) (authoritystate-next-grant-id st0)
+        (authoritystate-next-query-id st0)
+        (authoritystate-active-prompt st0) nil
+        gs1 wm1
+        (authoritystate-down-contacts st0) (authoritystate-cancelled-contacts st0)
+        ovf1
+        (authoritystate-cooldown-until-ms st0) (authoritystate-deny-streak st0)
+        (authoritystate-last-user-gesture-ms st0)
+        (authoritystate-latest-trusted-ms st0))))
+
+  ;; Handle a display/input mode transition: observe SRC-MODE watermark, invalidate open prompt,
+  ;; clear contacts-overflowed, and mark all currently held active contacts cancelled in place.
+  (def auth-on-mode-change ((st AuthorityState) (time-ms i64) (event-seq i64)) -> AuthorityState
+    (let* ((wm1 (amhal/wm-observe (authoritystate-watermark st) 2 time-ms event-seq))
+           (st0 (fail-open-prompt (st-with-wm st wm1) time-ms))
+           (downs (mark-all-active-cancelled (authoritystate-down-contacts st0) nil)))
+      (st-with-overflow
+        (st-with-prompt-cd st0 (authoritystate-active-prompt st0) nil downs
+                           (authoritystate-cancelled-contacts st0)
+                           (authoritystate-cooldown-until-ms st0) (authoritystate-deny-streak st0))
+        nil)))
+
+  ;; Advance latest-trusted-ms from trusted host monotonic time and expire overdue PendingDecision.
+  (def auth-expire-pending ((st AuthorityState) (now-ms i64)) -> AuthorityState
+    (let* ((st1 (if (fx< now-ms 0) st (st-with-wm-ts st (authoritystate-watermark st) now-ms)))
+           (pd (authoritystate-pending-decision st1))
+           (eff-now (authoritystate-latest-trusted-ms st1)))
+      (cond
+        ((null pd) st1)
+        ((fx> eff-now (pendingdecision-deadline-ms pd))
+         (st-with-prompt-cd st1 (authoritystate-active-prompt st1) nil
+                            (authoritystate-down-contacts st1) (authoritystate-cancelled-contacts st1)
+                            (authoritystate-cooldown-until-ms st1) (authoritystate-deny-streak st1)))
+        (t st1))))
+
+  ;; Record a validated activation in PendingDecision while waiting for idle-source heartbeats.
+  ;; Anchors deadline-ms strictly to latest-trusted-ms so untrusted future timestamps never disable expiry.
+  (def- hold-pending-decision ((st AuthorityState) (pr PromptRequest) (req-id i64) (btn i64)
+                               (present-gen i64) (content-digest str)
+                               (dec-focus-ep i64) (dec-session-ep i64)
+                               (action-time-ms i64) (action-seq i64)) -> AuthResult
+    (let* ((qid (authoritystate-next-query-id st))
+           (dl (add-ts-sat (authoritystate-latest-trusted-ms st) (PENDING-DECISION-DEADLINE-MS)))
+           (qmask (amhal/wm-missing-mask (authoritystate-watermark st) action-time-ms action-seq))
+           (pd (make-PendingDecision qid dl qmask req-id btn present-gen content-digest
+                                     dec-focus-ep dec-session-ep action-time-ms action-seq))
+           (st1 (make-AuthorityState
+                  (authoritystate-pin-salt st) (authoritystate-pin-digest st)
+                  (authoritystate-locked st) (authoritystate-failed-attempts st)
+                  (authoritystate-lockout-until-ms st)
+                  (authoritystate-session-epoch st) (authoritystate-focus-epoch st)
+                  (authoritystate-foreground-app st)
+                  (authoritystate-revocation-pending st) (authoritystate-barrier-gen st)
+                  (authoritystate-pending-services st) (authoritystate-quarantined-services st)
+                  (authoritystate-scanout st)
+                  (authoritystate-next-req-id st) (authoritystate-next-grant-id st)
+                  (fx+ qid 1)
+                  (disarm-prompt pr) pd (authoritystate-grants st) (authoritystate-watermark st)
+                  (authoritystate-down-contacts st) (authoritystate-cancelled-contacts st)
+                  (authoritystate-contacts-overflowed st)
+                  (authoritystate-cooldown-until-ms st) (authoritystate-deny-streak st)
+                  (authoritystate-last-user-gesture-ms st)
+                  (authoritystate-latest-trusted-ms st))))
+      (make-AuthResult st1 10 nil 0)))
+
+  ;; Finalize an ALLOW decision: mint CapGrant, consume prompt, and anchor cooldown strictly to latest-trusted-ms.
+  (def- commit-allow-grant ((st AuthorityState) (pr PromptRequest)) -> AuthResult
+    (let* ((gid (authoritystate-next-grant-id st))
+           (grant (make-CapGrant
+                    gid (promptrequest-app-id pr) (promptrequest-cap-kind pr)
+                    (promptrequest-lifetime pr) (authoritystate-focus-epoch st)
+                    (authoritystate-session-epoch st) t))
+           (pr-done (make-PromptRequest
+                      (promptrequest-req-id pr) (promptrequest-app-id pr) (promptrequest-cap-kind pr)
+                      (promptrequest-lifetime pr) (promptrequest-reason-quoted pr)
+                      (promptrequest-focus-epoch pr) (promptrequest-session-epoch pr)
+                      (promptrequest-present-gen pr) (promptrequest-content-digest pr)
+                      (promptrequest-gx pr) (promptrequest-gy pr) (promptrequest-gw pr) (promptrequest-gh pr)
+                      (promptrequest-created-time-ms pr) (promptrequest-created-seq pr)
+                      (cs/LEDGER-CONFIRMED)
+                      t (promptrequest-presented-time-ms pr) (promptrequest-presented-event-seq pr)
+                      (promptrequest-dwell-ms pr) nil t nil 0 0 0 0))
+           (base-ts (authoritystate-latest-trusted-ms st))
+           (cd1 (bump-ts (authoritystate-cooldown-until-ms st) (add-ts-sat base-ts (PROMPT-COOLDOWN-MS))))
+           (st1 (make-AuthorityState
+                  (authoritystate-pin-salt st) (authoritystate-pin-digest st)
+                  (authoritystate-locked st) (authoritystate-failed-attempts st)
+                  (authoritystate-lockout-until-ms st)
+                  (authoritystate-session-epoch st) (authoritystate-focus-epoch st)
+                  (authoritystate-foreground-app st)
+                  (authoritystate-revocation-pending st) (authoritystate-barrier-gen st)
+                  (authoritystate-pending-services st) (authoritystate-quarantined-services st)
+                  (authoritystate-scanout st)
+                  (authoritystate-next-req-id st) (fx+ gid 1)
+                  (authoritystate-next-query-id st)
+                  pr-done nil (cons grant (authoritystate-grants st)) (authoritystate-watermark st)
+                  (authoritystate-down-contacts st) (authoritystate-cancelled-contacts st)
+                  (authoritystate-contacts-overflowed st)
+                  cd1 0 (authoritystate-last-user-gesture-ms st)
+                  (authoritystate-latest-trusted-ms st))))
+      (make-AuthResult st1 0 t gid)))
+
+  ;; Finalize a DENY decision: consume prompt, bump deny-streak, and anchor cooldown strictly to latest-trusted-ms.
+  (def- commit-deny-prompt ((st AuthorityState) (pr PromptRequest)) -> AuthResult
+    (let* ((pr-done (make-PromptRequest
+                      (promptrequest-req-id pr) (promptrequest-app-id pr) (promptrequest-cap-kind pr)
+                      (promptrequest-lifetime pr) (promptrequest-reason-quoted pr)
+                      (promptrequest-focus-epoch pr) (promptrequest-session-epoch pr)
+                      (promptrequest-present-gen pr) (promptrequest-content-digest pr)
+                      (promptrequest-gx pr) (promptrequest-gy pr) (promptrequest-gw pr) (promptrequest-gh pr)
+                      (promptrequest-created-time-ms pr) (promptrequest-created-seq pr)
+                      (cs/LEDGER-CLOSED)
+                      t (promptrequest-presented-time-ms pr) (promptrequest-presented-event-seq pr)
+                      (promptrequest-dwell-ms pr) nil t nil 0 0 0 0))
+           (s1 (fx+ (authoritystate-deny-streak st) 1))
+           (base-ts (authoritystate-latest-trusted-ms st))
+           (cd1 (bump-ts (authoritystate-cooldown-until-ms st)
+                         (add-ts-sat base-ts (cs/cooldown-delay (PROMPT-COOLDOWN-MS) s1))))
+           (st1 (make-AuthorityState
+                  (authoritystate-pin-salt st) (authoritystate-pin-digest st)
+                  (authoritystate-locked st) (authoritystate-failed-attempts st)
+                  (authoritystate-lockout-until-ms st)
+                  (authoritystate-session-epoch st) (authoritystate-focus-epoch st)
+                  (authoritystate-foreground-app st)
+                  (authoritystate-revocation-pending st) (authoritystate-barrier-gen st)
+                  (authoritystate-pending-services st) (authoritystate-quarantined-services st)
+                  (authoritystate-scanout st)
+                  (authoritystate-next-req-id st) (authoritystate-next-grant-id st)
+                  (authoritystate-next-query-id st)
+                  pr-done nil (authoritystate-grants st) (authoritystate-watermark st)
+                  (authoritystate-down-contacts st) (authoritystate-cancelled-contacts st)
+                  (authoritystate-contacts-overflowed st)
+                  cd1 s1 (authoritystate-last-user-gesture-ms st)
+                  (authoritystate-latest-trusted-ms st))))
+      (make-AuthResult st1 14 nil 0)))
+
+  ;; True when exposure dwell has strictly elapsed on action-ms AND at least elapsed on trusted-ms,
+  ;; using subtraction after ordering checks so near-max 61-bit timestamps can never overflow or wrap.
+  (def- dwell-elapsed? ((presented-ms i64) (dwell-ms i64) (action-ms i64) (trusted-ms i64)) -> bool
+    (and (fx>= action-ms presented-ms)
+         (fx> (fx- action-ms presented-ms) dwell-ms)
+         (fx>= trusted-ms presented-ms)
+         (fx>= (fx- trusted-ms presented-ms) dwell-ms)))
+
+  ;; Private atomic commit enforcing ALL Section 4.2 invariants (strictly unexported):
+  ;; lock/ScanoutAuthority/neutral-handoff/barrier fence, contact-overflow latch, held-contact
+  ;; ALLOW guard, service quarantine, prompt id, single-use, non-invalidated, presented,
+  ;; overflow-safe trust-bounded dwell (BOTH action-time-ms AND latest-trusted-ms), event-seq
+  ;; barrier, present-gen, SHA-256 content-digest, focus/session epochs, and 5-source completeness.
+  ;; EVERY rejection branch clears pending-decision so a refused decision can NEVER commit later.
+  (def- commit-decision-internal ((st AuthorityState) (req-id i64) (btn i64)
+                                  (present-gen i64) (content-digest str)
+                                  (dec-focus-ep i64) (dec-session-ep i64)
+                                  (action-time-ms i64) (action-seq i64)) -> AuthResult
+    (let ((pr (authoritystate-active-prompt st)))
+      (cond
+        ((or (lock-fenced? st) (auth-scanout-needs-neutral-latch? st))
+         (make-AuthResult (fail-open-prompt st action-time-ms) 3 nil 0))
+        ((or (authoritystate-contacts-overflowed st)
+             (and (fx= btn 2) (not (null (authoritystate-down-contacts st)))))
+         (make-AuthResult (fail-open-prompt st action-time-ms) 18 nil 0))
+        ((or (null pr) (not (fx= (promptrequest-req-id pr) req-id)))
+         (make-AuthResult (st-clear-pending st) 15 nil 0))
+        ((service-quarantined? st (promptrequest-cap-kind pr))
+         (make-AuthResult (fail-open-prompt st action-time-ms) 20 nil 0))
+        ((promptrequest-consumed pr)
+         (make-AuthResult (st-clear-pending st) 12 nil 0))
+        ((promptrequest-invalidated pr)
+         (make-AuthResult (st-clear-pending st) 11 nil 0))
+        ((not (promptrequest-presented pr))
+         (make-AuthResult (st-clear-pending st) 4 nil 0))
+        ((not (dwell-elapsed? (promptrequest-presented-time-ms pr) (promptrequest-dwell-ms pr)
+                              action-time-ms (authoritystate-latest-trusted-ms st)))
+         (make-AuthResult (st-clear-pending st) 5 nil 0))
+        ((fx<= action-seq (promptrequest-presented-event-seq pr))
+         (make-AuthResult (st-clear-pending st) 6 nil 0))
+        ((not (fx= present-gen (promptrequest-present-gen pr)))
+         (make-AuthResult (st-clear-pending st) 8 nil 0))
+        ((not (ct-str-eq? content-digest (promptrequest-content-digest pr)))
+         (make-AuthResult (st-clear-pending st) 7 nil 0))
+        ;; Defense-in-depth invariant-redundant guard: auth-focus-change, auth-lock-immediate, and
+        ;; auth-restart already invalidate any active prompt and clear pending-decision before commit.
+        ((or (not (fx= dec-focus-ep (authoritystate-focus-epoch st)))
+             (not (fx= dec-session-ep (authoritystate-session-epoch st)))
+             (not (fx= (promptrequest-focus-epoch pr) (authoritystate-focus-epoch st)))
+             (not (fx= (promptrequest-session-epoch pr) (authoritystate-session-epoch st)))
+             (not (equal (promptrequest-app-id pr) (authoritystate-foreground-app st))))
+         (make-AuthResult (fail-open-prompt st action-time-ms) 9 nil 0))
+        ((not (amhal/wm-all-complete? (authoritystate-watermark st) action-time-ms action-seq))
+         (hold-pending-decision st pr req-id btn present-gen content-digest
+                                dec-focus-ep dec-session-ep action-time-ms action-seq))
+        ((fx= btn 2) (commit-allow-grant st pr))
+        (t (commit-deny-prompt st pr)))))
+
+  ;; Handle a transport-authenticated idle-source completeness heartbeat reply (Section 4.2 T2).
+  ;; Enforces: (1) advance latest-trusted-ms from trusted receipt-mono-ms uniformly even on dropped/no-op
+  ;; replies, (2) reject unsolicited replies when no PendingDecision exists (code 22, watermark unchanged),
+  ;; (3) verify (query-id, channel-source-id) match BEFORE deadline check, (4) check deadline against
+  ;; max(latest-trusted-ms, receipt-mono-ms), (5) tolerate harmless post-tap display re-presentation where
+  ;; source watermark already moved >= pending target (Opus L4), failing closed ONLY on real regression.
+  (def auth-on-source-heartbeat ((st AuthorityState) (channel-source-id i64) (query-id i64)
+                                 (progress-time-ms i64) (progress-seq i64)
+                                 (receipt-mono-ms i64)) -> AuthResult
+    (let* ((st-t (auth-advance-trusted-ms st receipt-mono-ms))
+           (pd (authoritystate-pending-decision st-t))
+           (wm0 (authoritystate-watermark st-t))
+           (eff-now (authoritystate-latest-trusted-ms st-t)))
+      (cond
+        ((null pd)
+         (make-AuthResult st-t 22 nil 0))
+        ((or (fx< channel-source-id 0) (fx>= channel-source-id 5)
+             (not (fx= query-id (pendingdecision-query-id pd)))
+             (fx= (fxand (pendingdecision-queried-sources-mask pd) (fxshl 1 channel-source-id)) 0))
+         (make-AuthResult st-t 10 nil 0))
+        ((or (fx< receipt-mono-ms 0) (fx> eff-now (pendingdecision-deadline-ms pd)))
+         (make-AuthResult (st-clear-pending st-t) 21 nil 0))
+        ((amhal/wm-monotonic-pair? wm0 channel-source-id progress-time-ms progress-seq)
+         (let* ((wm1 (amhal/wm-heartbeat wm0 channel-source-id progress-time-ms progress-seq))
+                (st1 (st-with-wm st-t wm1)))
+           (if (amhal/wm-all-complete? wm1 (pendingdecision-action-time-ms pd) (pendingdecision-action-seq pd))
+             (commit-decision-internal
+               st1 (pendingdecision-req-id pd) (pendingdecision-btn pd)
+               (pendingdecision-present-gen pd) (pendingdecision-content-digest pd)
+               (pendingdecision-focus-epoch pd) (pendingdecision-session-epoch pd)
+               (pendingdecision-action-time-ms pd) (pendingdecision-action-seq pd))
+             (make-AuthResult st1 10 nil 0))))
+        ((and (amhal/wm-source-complete? wm0 channel-source-id
+                                         (pendingdecision-action-time-ms pd)
+                                         (pendingdecision-action-seq pd))
+              (fx>= progress-time-ms (pendingdecision-action-time-ms pd))
+              (fx>= progress-seq (pendingdecision-action-seq pd)))
+         ;; Harmless post-tap re-presentation already advanced source past target; do not cancel consent.
+         (if (amhal/wm-all-complete? wm0 (pendingdecision-action-time-ms pd) (pendingdecision-action-seq pd))
+           (commit-decision-internal
+             st-t (pendingdecision-req-id pd) (pendingdecision-btn pd)
+             (pendingdecision-present-gen pd) (pendingdecision-content-digest pd)
+             (pendingdecision-focus-epoch pd) (pendingdecision-session-epoch pd)
+             (pendingdecision-action-time-ms pd) (pendingdecision-action-seq pd))
+           (make-AuthResult st-t 10 nil 0)))
+        (t
+         (make-AuthResult (fail-open-prompt st-t eff-now) 11 nil 0)))))
+
+  ;; Admit a new foreground consent prompt via upstream os-ui-consent-admit-core plus MobileOS bindings.
+  ;; Validates cap-kind (1..5) and lifetime (1..2) allowlists, ScanoutAuthority lock fence, quarantine,
+  ;; cooldown (strictly against BOTH latest-trusted-ms and now-ms), and 10s recent-gesture window
+  ;; (against eff-now = max(latest-trusted-ms, now-ms)); cancels any down physical contacts (<= 64).
+  (def auth-request-consent ((st AuthorityState) (app-id str) (cap-kind i64) (lifetime i64)
+                             (raw-reason str) (now-ms i64) (event-seq i64)
+                             (gx i64) (gy i64) (gw i64) (gh i64)) -> AuthResult
+    (let* ((cap-ok (auth-valid-cap-kind? cap-kind))
+           (life-ok (auth-valid-lifetime? lifetime))
+           (already-open (prompt-open-p (authoritystate-active-prompt st)))
+           (ukind (upstream-consent-kind cap-kind))
+           (fg-ok (and (auth-valid-focus-app? app-id)
+                       (equal app-id (authoritystate-foreground-app st))))
+           (trusted-ms (authoritystate-latest-trusted-ms st))
+           (eff-now (bump-ts trusted-ms now-ms))
+           (last-g (authoritystate-last-user-gesture-ms st))
+           (gest-ok (and (fx>= now-ms last-g)
+                         (fx>= eff-now last-g)
+                         (fx<= (fx- eff-now last-g) 10000)))
+           (cd-until (authoritystate-cooldown-until-ms st))
+           (cd-blocked? (or (fx< now-ms cd-until) (fx< trusted-ms cd-until)))
+           (admit-now (let ((m (mini now-ms trusted-ms))) (if (fx< m 0) 0 m)))
+           (svc-quar? (service-quarantined? st cap-kind))
+           (admit-ok (ui/os-ui-consent-admit-core
+                       0 1 (ui/HOLDER-APP) 0 (if fg-ok 1 0) (if gest-ok 1 0)
+                       ukind 7 1 (if already-open 1 0) 0 10 cd-until
+                       admit-now
+                       (if (lock-fenced? st) 1 0) 1 (if svc-quar? 1 0))))
+      (cond
+        ((or (not cap-ok) (not life-ok))
+         (make-AuthResult st 14 nil 0))
+        ((lock-fenced? st)
+         (make-AuthResult st 3 nil 0))
+        (svc-quar?
+         (make-AuthResult st 20 nil 0))
+        (already-open
+         (make-AuthResult st 19 nil 0))
+        ((or (not fg-ok) (not gest-ok))
+         (make-AuthResult st 17 nil 0))
+        (cd-blocked?
+         (make-AuthResult st 16 nil 0))
+        ((not admit-ok)
+         (make-AuthResult st 17 nil 0))
+        (t
+         (let* ((rid (authoritystate-next-req-id st))
+                (reason (sanitize-app-reason raw-reason))
+                (dig (compute-prompt-digest rid app-id cap-kind lifetime reason gx gy gw gh))
+                (pr (make-PromptRequest
+                      rid app-id cap-kind lifetime reason
+                      (authoritystate-focus-epoch st) (authoritystate-session-epoch st)
+                      1 dig gx gy gw gh now-ms event-seq (cs/LEDGER-PENDING)
+                      nil 0 0 (PROMPT-DWELL-MS) nil nil nil 0 0 0 0))
+                (downs1 (mark-all-active-cancelled (authoritystate-down-contacts st) nil))
+                (st1 (make-AuthorityState
+                       (authoritystate-pin-salt st) (authoritystate-pin-digest st)
+                       (authoritystate-locked st) (authoritystate-failed-attempts st)
+                       (authoritystate-lockout-until-ms st)
+                       (authoritystate-session-epoch st) (authoritystate-focus-epoch st)
+                       (authoritystate-foreground-app st)
+                       (authoritystate-revocation-pending st) (authoritystate-barrier-gen st)
+                       (authoritystate-pending-services st) (authoritystate-quarantined-services st)
+                       (authoritystate-scanout st)
+                       (fx+ rid 1) (authoritystate-next-grant-id st)
+                       (authoritystate-next-query-id st)
+                       pr nil (authoritystate-grants st) (authoritystate-watermark st)
+                       downs1 (authoritystate-cancelled-contacts st)
+                       (authoritystate-contacts-overflowed st)
+                       (authoritystate-cooldown-until-ms st) (authoritystate-deny-streak st)
+                       (authoritystate-last-user-gesture-ms st)
+                       (authoritystate-latest-trusted-ms st))))
+           (make-AuthResult st1 0 nil 0))))))
+
+  ;; Process a trusted display backend `presented` attestation verifying monotonic SRC-DISPLAY pair,
+  ;; non-clipped viewport geometry, post-creation timestamp/seq, matching present-gen, and SHA-256 digest.
+  ;; Repeated frames with identical present-gen and content-digest (e.g., clock tick) preserve dwell start.
+  (def auth-on-presented ((st AuthorityState) (present-gen i64) (content-digest str)
+                          (time-ms i64) (event-seq i64) (vp-w i64) (vp-h i64)) -> AuthorityState
+    (let* ((wm0 (authoritystate-watermark st))
+           (mono? (amhal/wm-monotonic-pair? wm0 0 time-ms event-seq)))
+      (if (not mono?)
+        (fail-open-prompt st time-ms)
+        (let* ((wm1 (amhal/wm-observe wm0 0 time-ms event-seq))
+               (st1 (st-with-wm st wm1))
+               (pr (authoritystate-active-prompt st1)))
+          (cond
+            ((null pr) st1)
+            ((or (promptrequest-invalidated pr) (promptrequest-consumed pr)) st1)
+            ((or (fx< vp-w (fx+ (promptrequest-gx pr) (promptrequest-gw pr)))
+                 (fx< vp-h (fx+ (promptrequest-gy pr) (promptrequest-gh pr)))
+                 (fx< (promptrequest-gx pr) 0)
+                 (fx< (promptrequest-gy pr) 0))
+             (fail-open-prompt st1 time-ms))
+            ((or (fx< time-ms (promptrequest-created-time-ms pr))
+                 (fx< event-seq (promptrequest-created-seq pr)))
+             (fail-open-prompt st1 time-ms))
+            ((or (not (fx= present-gen (promptrequest-present-gen pr)))
+                 (not (ct-str-eq? content-digest (promptrequest-content-digest pr))))
+             (fail-open-prompt st1 time-ms))
+            ((promptrequest-presented pr) st1)
+            (t
+             (let ((pr1 (make-PromptRequest
+                          (promptrequest-req-id pr) (promptrequest-app-id pr) (promptrequest-cap-kind pr)
+                          (promptrequest-lifetime pr) (promptrequest-reason-quoted pr)
+                          (promptrequest-focus-epoch pr) (promptrequest-session-epoch pr)
+                          (promptrequest-present-gen pr) (promptrequest-content-digest pr)
+                          (promptrequest-gx pr) (promptrequest-gy pr) (promptrequest-gw pr) (promptrequest-gh pr)
+                          (promptrequest-created-time-ms pr) (promptrequest-created-seq pr)
+                          (cs/LEDGER-PRESENTED)
+                          t time-ms event-seq (promptrequest-dwell-ms pr) nil nil
+                          nil 0 0 0 0)))
+               (st-with-prompt-cd st1 pr1 nil
+                                  (authoritystate-down-contacts st1) (authoritystate-cancelled-contacts st1)
+                                  (authoritystate-cooldown-until-ms st1) (authoritystate-deny-streak st1)))))))))
+
+  ;; Advance ScanoutAuthority lock-frame latch ONLY upon trusted display attestation matching (fence-gen, scanout-gen).
+  (def auth-on-lock-frame-presented ((st AuthorityState) (fence-gen i64) (scanout-gen i64)
+                                     (time-ms i64) (event-seq i64)) -> AuthorityState
+    (let* ((wm0 (authoritystate-watermark st))
+           (mono? (amhal/wm-monotonic-pair? wm0 0 time-ms event-seq)))
+      (if (not mono?)
+        (fail-open-prompt st time-ms)
+        (let* ((wm1 (amhal/wm-observe wm0 0 time-ms event-seq))
+               (st1 (st-with-wm st wm1))
+               (sa0 (authoritystate-scanout st1))
+               (sa1 (unwrap-sa (cs/os-consent-latch-lock-frame sa0 fence-gen scanout-gen) sa0)))
+          (st-with-scanout st1 sa1)))))
+
+  ;; Advance ScanoutAuthority neutral-frame latch ONLY upon trusted display attestation matching (handoff-token, scanout-gen).
+  (def auth-on-neutral-frame-presented ((st AuthorityState) (handoff-token i64) (scanout-gen i64)
+                                        (time-ms i64) (event-seq i64)) -> AuthorityState
+    (let* ((wm0 (authoritystate-watermark st))
+           (mono? (amhal/wm-monotonic-pair? wm0 0 time-ms event-seq)))
+      (if (not mono?)
+        (fail-open-prompt st time-ms)
+        (let* ((wm1 (amhal/wm-observe wm0 0 time-ms event-seq))
+               (st1 (st-with-wm st wm1))
+               (sa0 (authoritystate-scanout st1))
+               (sa1 (unwrap-sa (cs/os-consent-latch-neutral-frame sa0 handoff-token scanout-gen) sa0)))
+          (st-with-scanout st1 sa1)))))
+
+  ;; Advance prompt present-gen and SHA-256 content-digest ONLY when prompt is open (never resurrects).
+  (def auth-on-prompt-change ((st AuthorityState) (new-digest str)) -> AuthorityState
+    (let ((pr (authoritystate-active-prompt st)))
+      (cond
+        ((null pr) st)
+        ((or (promptrequest-invalidated pr) (promptrequest-consumed pr)) st)
+        (t
+         (let ((pr1 (make-PromptRequest
+                      (promptrequest-req-id pr) (promptrequest-app-id pr) (promptrequest-cap-kind pr)
+                      (promptrequest-lifetime pr) (promptrequest-reason-quoted pr)
+                      (promptrequest-focus-epoch pr) (promptrequest-session-epoch pr)
+                      (fx+ (promptrequest-present-gen pr) 1) new-digest
+                      (promptrequest-gx pr) (promptrequest-gy pr) (promptrequest-gw pr) (promptrequest-gh pr)
+                      (promptrequest-created-time-ms pr) (promptrequest-created-seq pr)
+                      (cs/LEDGER-PENDING)
+                      nil 0 0 (promptrequest-dwell-ms pr) nil nil
+                      nil 0 0 0 0)))
+           (st-with-prompt-cd st pr1 nil
+                              (authoritystate-down-contacts st) (authoritystate-cancelled-contacts st)
+                              (authoritystate-cooldown-until-ms st) (authoritystate-deny-streak st)))))))
+
+  ;; Handle touch-down on an active consent prompt: enforces 64-contact bound, fails closed on
+  ;; duplicate DOWN, multi-contact, or cancelled contact; enforces trust-bounded dwell and seq barrier.
+  (def auth-touch-down ((st AuthorityState) (contact-id i64) (btn i64)
+                        (time-ms i64) (event-seq i64)) -> AuthResult
+    (let* ((wm0 (authoritystate-watermark st))
+           (mono? (amhal/wm-monotonic-pair? wm0 3 time-ms event-seq))
+           (wm1 (if mono? (amhal/wm-observe wm0 3 time-ms event-seq) wm0))
+           (st1 (if mono? (st-with-wm st wm1) st))
+           (pr (authoritystate-active-prompt st1))
+           (downs0 (authoritystate-down-contacts st1))
+           (dup-down? (has-active-contact? downs0 contact-id))
+           (other-down? (not (null downs0)))
+           (full? (and (not dup-down?) (fx>= (len downs0) (MAX-DOWN-CONTACTS))))
+           (ovf? (or (authoritystate-contacts-overflowed st1) full?))
+           (downs1 (if full? downs0 (upsert-active-contact downs0 contact-id time-ms event-seq nil)))
+           (st-d (st-with-overflow
+                   (st-with-prompt-cd st1 pr (authoritystate-pending-decision st1)
+                                      downs1 (authoritystate-cancelled-contacts st1)
+                                      (authoritystate-cooldown-until-ms st1) (authoritystate-deny-streak st1))
+                   ovf?)))
+      (cond
+        ((not mono?) (make-AuthResult (fail-open-prompt st-d time-ms) 11 nil 0))
+        ((null pr) (make-AuthResult st-d 15 nil 0))
+        ((promptrequest-consumed pr) (make-AuthResult st-d 12 nil 0))
+        ((promptrequest-invalidated pr) (make-AuthResult st-d 11 nil 0))
+        ((or ovf? dup-down? other-down? (mem-i64? contact-id (authoritystate-cancelled-contacts st1)))
+         (make-AuthResult (fail-open-prompt st-d time-ms) 18 nil 0))
+        ((not (promptrequest-presented pr)) (make-AuthResult st-d 4 nil 0))
+        ((not (dwell-elapsed? (promptrequest-presented-time-ms pr) (promptrequest-dwell-ms pr)
+                              time-ms (authoritystate-latest-trusted-ms st-d)))
+         (make-AuthResult st-d 5 nil 0))
+        ((fx<= event-seq (promptrequest-presented-event-seq pr))
+         (make-AuthResult st-d 6 nil 0))
+        ((or (fx= btn 1) (fx= btn 2))
+         (let ((pr1 (make-PromptRequest
+                      (promptrequest-req-id pr) (promptrequest-app-id pr) (promptrequest-cap-kind pr)
+                      (promptrequest-lifetime pr) (promptrequest-reason-quoted pr)
+                      (promptrequest-focus-epoch pr) (promptrequest-session-epoch pr)
+                      (promptrequest-present-gen pr) (promptrequest-content-digest pr)
+                      (promptrequest-gx pr) (promptrequest-gy pr) (promptrequest-gw pr) (promptrequest-gh pr)
+                      (promptrequest-created-time-ms pr) (promptrequest-created-seq pr)
+                      (promptrequest-ledger-state pr)
+                      t (promptrequest-presented-time-ms pr) (promptrequest-presented-event-seq pr)
+                      (promptrequest-dwell-ms pr) nil nil
+                      t contact-id btn time-ms event-seq)))
+           (make-AuthResult
+             (st-with-prompt-cd st-d pr1 nil downs1 (authoritystate-cancelled-contacts st-d)
+                                (authoritystate-cooldown-until-ms st-d) (authoritystate-deny-streak st-d))
+             0 nil 0)))
+        (t (make-AuthResult st-d 18 nil 0)))))
+
+  ;; Handle touch-up on an active consent prompt: checks BOTH global SRC-INPUT monotonicity AND the
+  ;; contact's DOWN ordering floor FIRST (preserving down-contacts on regression); requires contact-id
+  ;; in down-contacts and NO other physical contacts remaining down, then disarms and commits.
+  (def auth-touch-up ((st AuthorityState) (contact-id i64) (btn i64)
+                      (time-ms i64) (event-seq i64)) -> AuthResult
+    (let* ((wm0 (authoritystate-watermark st))
+           (mono? (and (amhal/wm-monotonic-pair? wm0 3 time-ms event-seq)
+                       (contact-floor-ok? st contact-id time-ms event-seq))))
+      (if (not mono?)
+        ;; Regressive UP: invalidate open prompt AND preserve down-contacts ownership!
+        (make-AuthResult (fail-open-prompt st time-ms) 11 nil 0)
+        (let* ((wm1 (amhal/wm-observe wm0 3 time-ms event-seq))
+               (st1 (st-with-wm st wm1))
+               (ac (find-active-contact (authoritystate-down-contacts st1) contact-id))
+               (was-down? (not (null ac)))
+               (was-canc? (or (if (not (null ac)) (activecontact-cancelled ac) nil)
+                              (mem-i64? contact-id (authoritystate-cancelled-contacts st1))))
+               (downs1 (remove-active-contact (authoritystate-down-contacts st1) contact-id nil))
+               (cancs1 (remove-i64 (authoritystate-cancelled-contacts st1) contact-id nil))
+               (pr (authoritystate-active-prompt st1))
+               (st-clean (st-with-prompt-cd st1 (if (null pr) nil (disarm-prompt pr))
+                                            (authoritystate-pending-decision st1)
+                                            downs1 cancs1
+                                            (authoritystate-cooldown-until-ms st1) (authoritystate-deny-streak st1))))
+          (cond
+            ((null pr) (make-AuthResult st-clean 15 nil 0))
+            ((authoritystate-contacts-overflowed st-clean)
+             (make-AuthResult (fail-open-prompt st-clean time-ms) 18 nil 0))
+            ((or (not was-down?) was-canc?) (make-AuthResult st-clean 18 nil 0))
+            ((not (null downs1))
+             (make-AuthResult (fail-open-prompt st-clean time-ms) 18 nil 0))
+            ((not (promptrequest-touch-armed pr)) (make-AuthResult st-clean 18 nil 0))
+            ((or (not (fx= (promptrequest-touch-contact-id pr) contact-id))
+                 (not (fx= (promptrequest-touch-btn pr) btn)))
+             (make-AuthResult (fail-open-prompt st-clean time-ms) 18 nil 0))
+            ((or (fx< time-ms (promptrequest-touch-down-time-ms pr))
+                 (fx<= event-seq (promptrequest-touch-down-seq pr)))
+             (make-AuthResult (fail-open-prompt st-clean time-ms) 6 nil 0))
+            (t
+             (commit-decision-internal
+               st-clean (promptrequest-req-id pr) btn
+               (promptrequest-present-gen pr) (promptrequest-content-digest pr)
+               (promptrequest-focus-epoch pr) (promptrequest-session-epoch pr)
+               time-ms event-seq)))))))
+
+  ;; Handle TOUCH-CANCEL (phase 4) on an active consent prompt: checks BOTH global SRC-INPUT monotonicity
+  ;; AND the contact's recorded DOWN floor FIRST (preserving down-contacts on regression with code 11);
+  ;; on valid monotonic CANCEL releases contact and disarms without committing.
+  (def auth-touch-cancel ((st AuthorityState) (contact-id i64) (time-ms i64) (event-seq i64)) -> AuthResult
+    (let* ((wm0 (authoritystate-watermark st))
+           (mono? (and (amhal/wm-monotonic-pair? wm0 3 time-ms event-seq)
+                       (contact-floor-ok? st contact-id time-ms event-seq))))
+      (if (not mono?)
+        ;; Regressive CANCEL: invalidate open prompt AND preserve down-contacts ownership!
+        (make-AuthResult (fail-open-prompt st time-ms) 11 nil 0)
+        (let* ((wm1 (amhal/wm-observe wm0 3 time-ms event-seq))
+               (st1 (st-with-wm st wm1))
+               (downs1 (remove-active-contact (authoritystate-down-contacts st1) contact-id nil))
+               (cancs1 (remove-i64 (authoritystate-cancelled-contacts st1) contact-id nil))
+               (pr (authoritystate-active-prompt st1))
+               (pr1 (if (and (not (null pr)) (promptrequest-touch-armed pr)
+                             (fx= (promptrequest-touch-contact-id pr) contact-id))
+                      (disarm-prompt pr)
+                      pr))
+               (st-clean (st-with-prompt-cd st1 pr1 nil downs1 cancs1
+                                            (authoritystate-cooldown-until-ms st1) (authoritystate-deny-streak st1))))
+          (make-AuthResult st-clean 0 nil 0)))))
+
+  ;; System-adapter-only accessible-activate (no caller-supplied trust bit; apps cannot reach this entry).
+  ;; Enforces neutral-handoff / lock-fence, SRC-A11Y watermark monotonicity, zero held touchscreen
+  ;; contacts and non-overflowed contact state on ALLOW, overflow-safe dwell, seq barrier, and commit.
+  (def auth-accessible-activate ((st AuthorityState)
+                                 (req-id i64) (btn i64)
+                                 (present-gen i64) (content-digest str)
+                                 (action-time-ms i64) (action-event-seq i64)) -> AuthResult
+    (let* ((wm0 (authoritystate-watermark st))
+           (mono? (amhal/wm-monotonic-pair? wm0 4 action-time-ms action-event-seq)))
+      (if (not mono?)
+        (make-AuthResult (fail-open-prompt st action-time-ms) 11 nil 0)
+        (let* ((wm1 (amhal/wm-observe wm0 4 action-time-ms action-event-seq))
+               (st1 (st-with-wm st wm1))
+               (pr (authoritystate-active-prompt st1)))
+          (cond
+            ((or (lock-fenced? st1) (auth-scanout-needs-neutral-latch? st1))
+             (make-AuthResult (fail-open-prompt st1 action-time-ms) 3 nil 0))
+            ((and (not (fx= btn 1)) (not (fx= btn 2)))
+             (make-AuthResult (st-clear-pending st1) 18 nil 0))
+            ((and (fx= btn 2)
+                  (or (not (null (authoritystate-down-contacts st1)))
+                      (authoritystate-contacts-overflowed st1)))
+             (make-AuthResult (fail-open-prompt st1 action-time-ms) 18 nil 0))
+            ((null pr) (make-AuthResult (st-clear-pending st1) 15 nil 0))
+            (t
+             (commit-decision-internal
+               st1 req-id btn present-gen content-digest
+               (promptrequest-focus-epoch pr) (promptrequest-session-epoch pr)
+               action-time-ms action-event-seq)))))))
+
+  ;; Tail-recursive search checking whether an active grant exists for (app-id, cap-kind, epochs).
+  (def- has-grant-loop ((gs (list CapGrant)) (app-id str) (cap-kind i64)
+                        (fep i64) (sep i64)) -> bool
+    (cond
+      ((null gs) nil)
+      (t
+       (let ((g (car gs)))
+         (if (and (capgrant-active g)
+                  (equal (capgrant-app-id g) app-id)
+                  (fx= (capgrant-cap-kind g) cap-kind)
+                  (fx= (capgrant-session-epoch g) sep)
+                  (fx= (capgrant-focus-epoch g) fep))
+           t
+           (has-grant-loop (cdr gs) app-id cap-kind fep sep))))))
+
+  ;; True when app-id currently holds a live, non-revoked, non-quarantined grant under unlocked ScanoutAuthority.
+  (def auth-has-grant? ((st AuthorityState) (app-id str) (cap-kind i64)) -> bool
+    (if (or (lock-fenced? st) (service-quarantined? st cap-kind))
+      nil
+      (has-grant-loop (authoritystate-grants st) app-id cap-kind
+                      (authoritystate-focus-epoch st) (authoritystate-session-epoch st))))
+
+  ;; Count active capability grants matching BOTH live focus-epoch and live session-epoch (excluding quarantined).
+  (def- count-grants-loop ((st AuthorityState) (gs (list CapGrant)) (fep i64) (sep i64) (acc i64)) -> i64
+    (if (null gs)
+      acc
+      (let ((g (car gs)))
+        (count-grants-loop st (cdr gs) fep sep
+                           (if (and (capgrant-active g)
+                                    (fx= (capgrant-focus-epoch g) fep)
+                                    (fx= (capgrant-session-epoch g) sep)
+                                    (not (service-quarantined? st (capgrant-cap-kind g))))
+                             (fx+ acc 1) acc)))))
+
+  ;; Return the count of currently active grants valid in the live focus and session epochs.
+  (def auth-active-grant-count ((st AuthorityState)) -> i64
+    (if (lock-fenced? st)
+      0
+      (count-grants-loop st (authoritystate-grants st)
+                         (authoritystate-focus-epoch st)
+                         (authoritystate-session-epoch st) 0)))
+
+  ;; Consume one live LIFE-ONCE grant matching (app-id, cap-kind, fep, sep) and retire it from ledger.
+  (def- consume-once-loop ((gs (list CapGrant)) (app-id str) (cap-kind i64)
+                           (fep i64) (sep i64) (acc (list CapGrant)) (found-id i64)) -> (vec any)
+    (if (null gs)
+      (vec found-id (reverse acc))
+      (let ((g (car gs)))
+        (if (and (fx= found-id 0)
+                 (capgrant-active g)
+                 (fx= (capgrant-lifetime g) 1)
+                 (equal (capgrant-app-id g) app-id)
+                 (fx= (capgrant-cap-kind g) cap-kind)
+                 (fx= (capgrant-focus-epoch g) fep)
+                 (fx= (capgrant-session-epoch g) sep))
+          (consume-once-loop (cdr gs) app-id cap-kind fep sep acc (capgrant-grant-id g))
+          (consume-once-loop (cdr gs) app-id cap-kind fep sep (cons g acc) found-id)))))
+
+  ;; Atomically validate and consume a single-use LIFE-ONCE grant (refuses when fenced or quarantined).
+  (def auth-consume-once ((st AuthorityState) (app-id str) (cap-kind i64)) -> AuthResult
+    (cond
+      ((lock-fenced? st) (make-AuthResult st 3 nil 0))
+      ((service-quarantined? st cap-kind) (make-AuthResult st 20 nil 0))
+      (t
+       (let* ((res (consume-once-loop (authoritystate-grants st) app-id cap-kind
+                                      (authoritystate-focus-epoch st) (authoritystate-session-epoch st) nil 0))
+              (gid (at res 0))
+              (gs1 (at res 1)))
+         (if (fx<= gid 0)
+           (make-AuthResult st 14 nil 0)
+           (let ((st1 (make-AuthorityState
+                        (authoritystate-pin-salt st) (authoritystate-pin-digest st)
+                        (authoritystate-locked st) (authoritystate-failed-attempts st)
+                        (authoritystate-lockout-until-ms st)
+                        (authoritystate-session-epoch st) (authoritystate-focus-epoch st)
+                        (authoritystate-foreground-app st)
+                        (authoritystate-revocation-pending st) (authoritystate-barrier-gen st)
+                        (authoritystate-pending-services st) (authoritystate-quarantined-services st)
+                        (authoritystate-scanout st)
+                        (authoritystate-next-req-id st) (authoritystate-next-grant-id st)
+                        (authoritystate-next-query-id st)
+                        (authoritystate-active-prompt st) (authoritystate-pending-decision st)
+                        gs1 (authoritystate-watermark st)
+                        (authoritystate-down-contacts st) (authoritystate-cancelled-contacts st)
+                        (authoritystate-contacts-overflowed st)
+                        (authoritystate-cooldown-until-ms st) (authoritystate-deny-streak st)
+                        (authoritystate-last-user-gesture-ms st)
+                        (authoritystate-latest-trusted-ms st))))
+             (make-AuthResult st1 0 t gid)))))))
+
+  ;; Revoke all currently active grants, invalidate any open prompt and clear pending-decision
+  ;; (Gemini H1), derive affected services, and arm the revocation barrier.
+  (def auth-revoke-all-grants ((st AuthorityState)) -> AuthorityState
+    (let* ((st0 (fail-open-prompt st (authoritystate-latest-trusted-ms st)))
+           (from-grants (active-grant-services (authoritystate-grants st0) nil))
+           (all-pend (union-i64 from-grants (authoritystate-pending-services st0)))
+           (pending? (not (null all-pend)))
+           (bgen (if (not (null from-grants))
+                   (fx+ (authoritystate-barrier-gen st0) 1)
+                   (authoritystate-barrier-gen st0)))
+           (gs1 (if pending? (deactivate-all-grants (authoritystate-grants st0) nil) nil)))
+      (make-AuthorityState
+        (authoritystate-pin-salt st0) (authoritystate-pin-digest st0)
+        (authoritystate-locked st0) (authoritystate-failed-attempts st0) (authoritystate-lockout-until-ms st0)
+        (authoritystate-session-epoch st0) (authoritystate-focus-epoch st0) (authoritystate-foreground-app st0)
+        pending? bgen all-pend (authoritystate-quarantined-services st0)
+        (authoritystate-scanout st0)
+        (authoritystate-next-req-id st0) (authoritystate-next-grant-id st0)
+        (authoritystate-next-query-id st0)
+        (authoritystate-active-prompt st0) nil
+        gs1 (authoritystate-watermark st0)
+        (authoritystate-down-contacts st0) (authoritystate-cancelled-contacts st0)
+        (authoritystate-contacts-overflowed st0)
+        (authoritystate-cooldown-until-ms st0) (authoritystate-deny-streak st0)
+        (authoritystate-last-user-gesture-ms st0)
+        (authoritystate-latest-trusted-ms st0)))))
