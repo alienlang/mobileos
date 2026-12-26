@@ -1,0 +1,588 @@
+;;; hal/linux/alsa_pcm.aln -- Backend B Linux ALSA PCM output framing and ring-buffer scheduler.
+;;; Implements 48 kHz / S16_LE / stereo period pacing, circular ring-buffer wrap-around with
+;;; consumed-slot zeroing, deterministic underrun (XRUN) detection and recovery, Linux ALSA
+;;; UAPI ioctl constants, and capability-gated immediate silence/disconnect with canonical
+;;; AMHAL-1 OP-REVOKE-ACK wire frame emission on revocation barriers.
+
+(module hal.linux.alsa_pcm
+  (export
+    ALSA-IOCTL-BASE ALSA-RATE-48K ALSA-CHANNELS-STEREO ALSA-FMT-S16-LE
+    ALSA-BYTES-PER-SAMPLE ALSA-FRAME-BYTES
+    ALSA-DEFAULT-PERIOD-FRAMES ALSA-DEFAULT-PERIODS
+    ALSA-MAX-PERIOD-FRAMES ALSA-MAX-PERIODS
+    SNDRV-PCM-IOCTL-PVERSION SNDRV-PCM-IOCTL-INFO SNDRV-PCM-IOCTL-HW-PARAMS
+    SNDRV-PCM-IOCTL-SW-PARAMS SNDRV-PCM-IOCTL-STATUS SNDRV-PCM-IOCTL-PREPARE
+    SNDRV-PCM-IOCTL-START SNDRV-PCM-IOCTL-DROP SNDRV-PCM-IOCTL-DRAIN
+    SNDRV-PCM-IOCTL-WRITEI-FRAMES
+    PCM-STATE-OPEN PCM-STATE-SETUP PCM-STATE-PREPARED PCM-STATE-RUNNING
+    PCM-STATE-XRUN PCM-STATE-DRAINING PCM-STATE-PAUSED PCM-STATE-SUSPENDED
+    PCM-STATE-DISCONNECTED
+    ALSA-OK ALSA-ERR-BAD-PARAMS ALSA-ERR-NOT-GRANTED ALSA-ERR-MUTED
+    ALSA-ERR-REVOKED ALSA-ERR-BAD-ALIGNMENT ALSA-ERR-RING-FULL
+    ALSA-ERR-BAD-STATE ALSA-ERR-XRUN
+    AlsaPcmState make-alsapcmstate alsapcmstate-p
+    alsapcmstate-state alsapcmstate-sample-rate alsapcmstate-channels alsapcmstate-format
+    alsapcmstate-period-frames alsapcmstate-periods alsapcmstate-buffer-frames
+    alsapcmstate-ring alsapcmstate-read-pos alsapcmstate-write-pos alsapcmstate-avail-frames
+    alsapcmstate-last-tick-ms alsapcmstate-period-ms
+    alsapcmstate-frames-played alsapcmstate-periods-elapsed
+    alsapcmstate-xrun-count alsapcmstate-xrun-recoveries
+    alsapcmstate-service-id alsapcmstate-cap-grant-id
+    alsapcmstate-cap-session-epoch alsapcmstate-cap-focus-epoch
+    alsapcmstate-cap-active alsapcmstate-muted
+    alsapcmstate-revoked-barrier-gen alsapcmstate-revoked-count
+    alsapcmstate-session-gen alsapcmstate-obj-gen
+    AlsaStepResult make-alsastepresult alsastepresult-p
+    alsastepresult-ok alsastepresult-code alsastepresult-state
+    alsastepresult-out-period alsastepresult-frames-transferred
+    alsastepresult-revoke-ack alsastepresult-wire-frame
+    alsa-ioc alsa-encode-s16le-stereo alsa-buf-is-silent?
+    alsa-init alsa-init-default alsa-attach-grant alsa-set-mute alsa-set-obj-gen alsa-sync-clock
+    alsa-write-frames alsa-tick-period alsa-recover-xrun
+    alsa-handle-revocation-barrier)
+
+  (import core.amhal :as amhal)
+  (import core.authority :as auth)
+
+  ;; Linux ALSA PCM ioctl type character 'A' (0x41).
+  (def ALSA-IOCTL-BASE () -> i64 65)
+
+  ;; Canonical MobileOS ALSA PCM sample rate: 48,000 Hz.
+  (def ALSA-RATE-48K () -> i64 48000)
+
+  ;; Canonical MobileOS ALSA PCM channel count: 2 (interleaved stereo).
+  (def ALSA-CHANNELS-STEREO () -> i64 2)
+
+  ;; Linux SNDRV_PCM_FORMAT_S16_LE (signed 16-bit little-endian PCM).
+  (def ALSA-FMT-S16-LE () -> i64 2)
+
+  ;; Bytes per S16_LE sample per channel.
+  (def ALSA-BYTES-PER-SAMPLE () -> i64 2)
+
+  ;; Bytes per interleaved stereo S16_LE audio frame (2 channels * 2 bytes).
+  (def ALSA-FRAME-BYTES () -> i64 4)
+
+  ;; Default period length: 480 frames = 10 ms at 48 kHz (1,920 bytes).
+  (def ALSA-DEFAULT-PERIOD-FRAMES () -> i64 480)
+
+  ;; Default number of ring-buffer periods: 4 periods = 1,920 frames = 40 ms.
+  (def ALSA-DEFAULT-PERIODS () -> i64 4)
+
+  ;; Upper bound on frames per ALSA period for bounded ring allocation.
+  (def ALSA-MAX-PERIOD-FRAMES () -> i64 4096)
+
+  ;; Upper bound on periods per ring buffer.
+  (def ALSA-MAX-PERIODS () -> i64 16)
+
+  ;; Construct a canonical Linux _IOC(dir, 'A', nr, size) ALSA PCM ioctl number.
+  (def alsa-ioc ((dir i64) (nr i64) (size i64)) -> i64
+    (fxor (fxshl (fxand dir 3) 30)
+          (fxor (fxshl (fxand size 16383) 16)
+                (fxor (fxshl (ALSA-IOCTL-BASE) 8)
+                      (fxand nr 255)))))
+
+  ;; Linux SNDRV_PCM_IOCTL_PVERSION (_IOR('A', 0x00, 4)).
+  (def SNDRV-PCM-IOCTL-PVERSION () -> i64 (alsa-ioc 2 0 4))
+
+  ;; Linux SNDRV_PCM_IOCTL_INFO (_IOR('A', 0x01, 288)).
+  (def SNDRV-PCM-IOCTL-INFO () -> i64 (alsa-ioc 2 1 288))
+
+  ;; Linux SNDRV_PCM_IOCTL_HW_PARAMS (_IOWR('A', 0x11, 608)).
+  (def SNDRV-PCM-IOCTL-HW-PARAMS () -> i64 (alsa-ioc 3 17 608))
+
+  ;; Linux SNDRV_PCM_IOCTL_SW_PARAMS (_IOWR('A', 0x13, 136)).
+  (def SNDRV-PCM-IOCTL-SW-PARAMS () -> i64 (alsa-ioc 3 19 136))
+
+  ;; Linux SNDRV_PCM_IOCTL_STATUS (_IOR('A', 0x20, 152)).
+  (def SNDRV-PCM-IOCTL-STATUS () -> i64 (alsa-ioc 2 32 152))
+
+  ;; Linux SNDRV_PCM_IOCTL_PREPARE (_IO('A', 0x40)).
+  (def SNDRV-PCM-IOCTL-PREPARE () -> i64 (alsa-ioc 0 64 0))
+
+  ;; Linux SNDRV_PCM_IOCTL_START (_IO('A', 0x42)).
+  (def SNDRV-PCM-IOCTL-START () -> i64 (alsa-ioc 0 66 0))
+
+  ;; Linux SNDRV_PCM_IOCTL_DROP (_IO('A', 0x43)).
+  (def SNDRV-PCM-IOCTL-DROP () -> i64 (alsa-ioc 0 67 0))
+
+  ;; Linux SNDRV_PCM_IOCTL_DRAIN (_IO('A', 0x44)).
+  (def SNDRV-PCM-IOCTL-DRAIN () -> i64 (alsa-ioc 0 68 0))
+
+  ;; Linux SNDRV_PCM_IOCTL_WRITEI_FRAMES (_IOW('A', 0x50, 24)).
+  (def SNDRV-PCM-IOCTL-WRITEI-FRAMES () -> i64 (alsa-ioc 1 80 24))
+
+  ;; Linux UAPI SNDRV_PCM_STATE_OPEN (0): device opened, parameters not yet configured.
+  (def PCM-STATE-OPEN () -> i64 0)
+
+  ;; Linux UAPI SNDRV_PCM_STATE_SETUP (1): hardware/software parameters configured.
+  (def PCM-STATE-SETUP () -> i64 1)
+
+  ;; Linux UAPI SNDRV_PCM_STATE_PREPARED (2): hardware/ring prepared and ready for frames.
+  (def PCM-STATE-PREPARED () -> i64 2)
+
+  ;; Linux UAPI SNDRV_PCM_STATE_RUNNING (3): actively pacing stereo periods to hardware.
+  (def PCM-STATE-RUNNING () -> i64 3)
+
+  ;; Linux UAPI SNDRV_PCM_STATE_XRUN (4): buffer underrun occurred; requires recovery.
+  (def PCM-STATE-XRUN () -> i64 4)
+
+  ;; Linux UAPI SNDRV_PCM_STATE_DRAINING (5): draining buffered frames before stop.
+  (def PCM-STATE-DRAINING () -> i64 5)
+
+  ;; Linux UAPI SNDRV_PCM_STATE_PAUSED (6): playback paused.
+  (def PCM-STATE-PAUSED () -> i64 6)
+
+  ;; Linux UAPI SNDRV_PCM_STATE_SUSPENDED (7): hardware suspended.
+  (def PCM-STATE-SUSPENDED () -> i64 7)
+
+  ;; Linux UAPI SNDRV_PCM_STATE_DISCONNECTED (8): forcibly disconnected and muted by revocation barrier.
+  (def PCM-STATE-DISCONNECTED () -> i64 8)
+
+  ;; Result code: ALSA PCM operation succeeded.
+  (def ALSA-OK () -> i64 0)
+
+  ;; Result code: invalid period/buffer parameter or grant id.
+  (def ALSA-ERR-BAD-PARAMS () -> i64 1)
+
+  ;; Result code: write rejected because audio service holds no active capability grant.
+  (def ALSA-ERR-NOT-GRANTED () -> i64 2)
+
+  ;; Result code: write rejected because stream is muted.
+  (def ALSA-ERR-MUTED () -> i64 3)
+
+  ;; Result code: stream was forcibly disconnected by an authority revocation barrier.
+  (def ALSA-ERR-REVOKED () -> i64 4)
+
+  ;; Result code: PCM byte payload is empty or not a multiple of 4-byte stereo S16_LE frames.
+  (def ALSA-ERR-BAD-ALIGNMENT () -> i64 5)
+
+  ;; Result code: bounded ring buffer lacks space for the requested write.
+  (def ALSA-ERR-RING-FULL () -> i64 6)
+
+  ;; Result code: operation not valid in current PCM stream state.
+  (def ALSA-ERR-BAD-STATE () -> i64 7)
+
+  ;; Result code: playback period tick encountered buffer underrun (XRUN).
+  (def ALSA-ERR-XRUN () -> i64 8)
+
+  ;; Complete 48 kHz / S16_LE / stereo ALSA PCM ring-buffer scheduler and capability gate state.
+  (struct AlsaPcmState
+    (state i64)
+    (sample-rate i64)
+    (channels i64)
+    (format i64)
+    (period-frames i64)
+    (periods i64)
+    (buffer-frames i64)
+    (ring u8-vec)
+    (read-pos i64)
+    (write-pos i64)
+    (avail-frames i64)
+    (last-tick-ms i64)
+    (period-ms i64)
+    (frames-played i64)
+    (periods-elapsed i64)
+    (xrun-count i64)
+    (xrun-recoveries i64)
+    (service-id i64)
+    (cap-grant-id i64)
+    (cap-session-epoch i64)
+    (cap-focus-epoch i64)
+    (cap-active bool)
+    (muted bool)
+    (revoked-barrier-gen i64)
+    (revoked-count i64)
+    (session-gen i64)
+    (obj-gen i64))
+
+  ;; Structured return tuple from ALSA PCM write, period tick, recovery, and revocation operations.
+  (struct AlsaStepResult
+    (ok bool)
+    (code i64)
+    (state AlsaPcmState)
+    (out-period u8-vec)
+    (frames-transferred i64)
+    (revoke-ack (? amhal/AmhalRevokeAck))
+    (wire-frame str))
+
+  ;; Clamp signed 16-bit PCM sample to [-32768, 32767] and convert to unsigned 16-bit two's complement.
+  (def- s16-to-u16 ((v i64)) -> i64
+    (let ((c (cond ((fx< v -32768) -32768) ((fx> v 32767) 32767) (t v))))
+      (if (fx< c 0) (fx+ c 65536) c)))
+
+  ;; Fill nframes of interleaved stereo S16_LE samples (l0, l1, r0, r1) into affine buffer buf.
+  (def- fill-s16-loop! ((buf !u8-vec) (i i64) (n i64) (l0 i64) (l1 i64) (r0 i64) (r1 i64)) -> !u8-vec
+    (if (fx>= i n)
+      buf
+      (let* ((off (fxshl i 2))
+             ((b1 !u8-vec) (u8-vec-set buf off l0))
+             ((b2 !u8-vec) (u8-vec-set b1 (fx+ off 1) l1))
+             ((b3 !u8-vec) (u8-vec-set b2 (fx+ off 2) r0))
+             ((b4 !u8-vec) (u8-vec-set b3 (fx+ off 3) r1)))
+        (fill-s16-loop! b4 (fx+ i 1) n l0 l1 r0 r1))))
+
+  ;; Encode nframes of constant stereo S16_LE samples (left, right) into a packed u8-vec.
+  (def alsa-encode-s16le-stereo ((left i64) (right i64) (nframes i64)) -> u8-vec
+    (if (or (fx<= nframes 0) (fx> nframes 65536))
+      (u8-vec-make 0 0)
+      (let ((ul (s16-to-u16 left))
+            (ur (s16-to-u16 right)))
+        (fill-s16-loop! (u8-vec-make (fxshl nframes 2) 0) 0 nframes
+                        (fxand ul 255) (fxand (fxshr ul 8) 255)
+                        (fxand ur 255) (fxand (fxshr ur 8) 255)))))
+
+  ;; Check whether every byte in buf[i..n) is zero (pure digital silence).
+  (def- silent-loop? ((buf u8-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (u8-vec-ref buf i) 0)) nil)
+      (t (silent-loop? buf (fx+ i 1) n))))
+
+  ;; True when every byte in PCM buffer buf is 0x00 (verified silence / zeroed ring).
+  (def alsa-buf-is-silent? ((buf u8-vec)) -> bool
+    (silent-loop? buf 0 (u8-vec-len buf)))
+
+  ;; Copy immutable u8-vec src into a fresh mutable !u8-vec.
+  (def- clone-u8-loop! ((src u8-vec) (dst !u8-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n)
+      dst
+      (clone-u8-loop! src (u8-vec-set dst i (u8-vec-ref src i)) (fx+ i 1) n)))
+
+  ;; Create an independent mutable copy of ring buffer src.
+  (def- clone-ring ((src u8-vec)) -> !u8-vec
+    (let ((n (u8-vec-len src)))
+      (clone-u8-loop! src (u8-vec-make n 0) 0 n)))
+
+  ;; Initialize muted 48 kHz stereo PCM. Unsupported period/buffer sizes use defaults;
+  ;; period frames must be a multiple of 48 for exact millisecond pacing.
+  (def alsa-init ((period-frames i64) (periods i64) (session-gen i64) (obj-gen i64)) -> AlsaPcmState
+    (let* ((pf (if (and (fx>= period-frames 48) (fx<= period-frames (ALSA-MAX-PERIOD-FRAMES))
+                       (fx= (mod period-frames 48) 0))
+                 period-frames
+                 (ALSA-DEFAULT-PERIOD-FRAMES)))
+           (np (if (and (fx>= periods 2) (fx<= periods (ALSA-MAX-PERIODS)))
+                 periods
+                 (ALSA-DEFAULT-PERIODS)))
+           (bf (fx* pf np))
+           (pms (/ (fx* pf 1000) (ALSA-RATE-48K)))
+           (ring (u8-vec-make (fxshl bf 2) 0)))
+      (make-AlsaPcmState
+        (PCM-STATE-PREPARED) (ALSA-RATE-48K) (ALSA-CHANNELS-STEREO) (ALSA-FMT-S16-LE)
+        pf np bf ring 0 0 0 0 (if (fx<= pms 0) 1 pms) 0 0 0 0
+        (auth/SVC-AUDIO) 0 0 0 nil t 0 0 session-gen obj-gen)))
+
+  ;; Convenience constructor for default 48 kHz / S16_LE / stereo / 480-frame x 4-period PCM ring.
+  (def alsa-init-default ((session-gen i64) (obj-gen i64)) -> AlsaPcmState
+    (alsa-init (ALSA-DEFAULT-PERIOD-FRAMES) (ALSA-DEFAULT-PERIODS) session-gen obj-gen))
+
+  ;; Attach an active authority capability grant to the audio stream, unmuting into PREPARED state.
+  (def alsa-attach-grant ((st AlsaPcmState) (grant-id i64) (session-epoch i64)
+                          (focus-epoch i64)) -> AlsaStepResult
+    (if (or (fx<= grant-id 0) (fx<= session-epoch 0) (fx<= focus-epoch 0))
+      (make-AlsaStepResult nil (ALSA-ERR-BAD-PARAMS) st (u8-vec-make 0 0) 0 nil "")
+      (let* ((bf (alsapcmstate-buffer-frames st))
+             (zring (u8-vec-make (fxshl bf 2) 0))
+             (st1 (make-AlsaPcmState
+                    (PCM-STATE-PREPARED) (alsapcmstate-sample-rate st) (alsapcmstate-channels st)
+                    (alsapcmstate-format st) (alsapcmstate-period-frames st) (alsapcmstate-periods st)
+                    bf zring 0 0 0 (alsapcmstate-last-tick-ms st) (alsapcmstate-period-ms st)
+                    (alsapcmstate-frames-played st) (alsapcmstate-periods-elapsed st)
+                    (alsapcmstate-xrun-count st) (alsapcmstate-xrun-recoveries st)
+                    (alsapcmstate-service-id st) grant-id session-epoch focus-epoch
+                    t nil (alsapcmstate-revoked-barrier-gen st) (alsapcmstate-revoked-count st)
+                    (alsapcmstate-session-gen st) (alsapcmstate-obj-gen st))))
+        (make-AlsaStepResult t (ALSA-OK) st1 (u8-vec-make 0 0) 0 nil ""))))
+
+  ;; Toggle stream mute flag (unmuting is ignored unless an active capability grant is attached).
+  (def alsa-set-mute ((st AlsaPcmState) (mute? bool)) -> AlsaPcmState
+    (let ((eff-mute (if (not (alsapcmstate-cap-active st)) t mute?)))
+      (make-AlsaPcmState
+        (alsapcmstate-state st) (alsapcmstate-sample-rate st) (alsapcmstate-channels st)
+        (alsapcmstate-format st) (alsapcmstate-period-frames st) (alsapcmstate-periods st)
+        (alsapcmstate-buffer-frames st) (alsapcmstate-ring st)
+        (alsapcmstate-read-pos st) (alsapcmstate-write-pos st) (alsapcmstate-avail-frames st)
+        (alsapcmstate-last-tick-ms st) (alsapcmstate-period-ms st)
+        (alsapcmstate-frames-played st) (alsapcmstate-periods-elapsed st)
+        (alsapcmstate-xrun-count st) (alsapcmstate-xrun-recoveries st)
+        (alsapcmstate-service-id st) (alsapcmstate-cap-grant-id st)
+        (alsapcmstate-cap-session-epoch st) (alsapcmstate-cap-focus-epoch st)
+        (alsapcmstate-cap-active st) eff-mute
+        (alsapcmstate-revoked-barrier-gen st) (alsapcmstate-revoked-count st)
+        (alsapcmstate-session-gen st) (alsapcmstate-obj-gen st))))
+
+  ;; Advance the pacing clock anchor forward to now-ms when the stream is idle (not RUNNING).
+  (def alsa-sync-clock ((st AlsaPcmState) (now-ms i64)) -> AlsaPcmState
+    (if (or (fx= (alsapcmstate-state st) (PCM-STATE-RUNNING))
+            (fx< now-ms (alsapcmstate-last-tick-ms st))
+            (fx> now-ms 4294967295))
+      st
+      (make-AlsaPcmState
+        (alsapcmstate-state st) (alsapcmstate-sample-rate st) (alsapcmstate-channels st)
+        (alsapcmstate-format st) (alsapcmstate-period-frames st) (alsapcmstate-periods st)
+        (alsapcmstate-buffer-frames st) (alsapcmstate-ring st)
+        (alsapcmstate-read-pos st) (alsapcmstate-write-pos st) (alsapcmstate-avail-frames st)
+        now-ms (alsapcmstate-period-ms st)
+        (alsapcmstate-frames-played st) (alsapcmstate-periods-elapsed st)
+        (alsapcmstate-xrun-count st) (alsapcmstate-xrun-recoveries st)
+        (alsapcmstate-service-id st) (alsapcmstate-cap-grant-id st)
+        (alsapcmstate-cap-session-epoch st) (alsapcmstate-cap-focus-epoch st)
+        (alsapcmstate-cap-active st) (alsapcmstate-muted st)
+        (alsapcmstate-revoked-barrier-gen st) (alsapcmstate-revoked-count st)
+        (alsapcmstate-session-gen st) (alsapcmstate-obj-gen st))))
+
+  ;; Advance the stream's AMHAL-1 object generation monotonically to stay synced with HAL mode transitions.
+  (def alsa-set-obj-gen ((st AlsaPcmState) (new-obj-gen i64)) -> AlsaPcmState
+    (if (fx<= new-obj-gen (alsapcmstate-obj-gen st))
+      st
+      (make-AlsaPcmState
+        (alsapcmstate-state st) (alsapcmstate-sample-rate st) (alsapcmstate-channels st)
+        (alsapcmstate-format st) (alsapcmstate-period-frames st) (alsapcmstate-periods st)
+        (alsapcmstate-buffer-frames st) (alsapcmstate-ring st)
+        (alsapcmstate-read-pos st) (alsapcmstate-write-pos st) (alsapcmstate-avail-frames st)
+        (alsapcmstate-last-tick-ms st) (alsapcmstate-period-ms st)
+        (alsapcmstate-frames-played st) (alsapcmstate-periods-elapsed st)
+        (alsapcmstate-xrun-count st) (alsapcmstate-xrun-recoveries st)
+        (alsapcmstate-service-id st) (alsapcmstate-cap-grant-id st)
+        (alsapcmstate-cap-session-epoch st) (alsapcmstate-cap-focus-epoch st)
+        (alsapcmstate-cap-active st) (alsapcmstate-muted st)
+        (alsapcmstate-revoked-barrier-gen st) (alsapcmstate-revoked-count st)
+        (alsapcmstate-session-gen st) new-obj-gen)))
+
+  ;; Copy nframes stereo S16_LE frames from src into circular ring dst starting at frame wpos.
+  (def- ring-write-loop! ((src u8-vec) (ring !u8-vec) (bf i64) (wpos i64) (i i64) (nframes i64)) -> !u8-vec
+    (if (fx>= i nframes)
+      ring
+      (let* ((s-off (fxshl i 2))
+             (d-frame (mod (fx+ wpos i) bf))
+             (d-off (fxshl d-frame 2))
+             ((r1 !u8-vec) (u8-vec-set ring d-off (u8-vec-ref src s-off)))
+             ((r2 !u8-vec) (u8-vec-set r1 (fx+ d-off 1) (u8-vec-ref src (fx+ s-off 1))))
+             ((r3 !u8-vec) (u8-vec-set r2 (fx+ d-off 2) (u8-vec-ref src (fx+ s-off 2))))
+             ((r4 !u8-vec) (u8-vec-set r3 (fx+ d-off 3) (u8-vec-ref src (fx+ s-off 3)))))
+        (ring-write-loop! src r4 bf wpos (fx+ i 1) nframes))))
+
+  ;; Queue stereo S16_LE PCM bytes into the bounded ring buffer after verifying capability and state gates.
+  (def alsa-write-frames ((st AlsaPcmState) (pcm-bytes u8-vec)) -> AlsaStepResult
+    (let ((blen (u8-vec-len pcm-bytes))
+          (cur-st (alsapcmstate-state st))
+          (bf (alsapcmstate-buffer-frames st))
+          (avail (alsapcmstate-avail-frames st)))
+      (cond
+        ((fx= cur-st (PCM-STATE-DISCONNECTED))
+         (make-AlsaStepResult nil (ALSA-ERR-REVOKED) st (u8-vec-make 0 0) 0 nil ""))
+        ((not (alsapcmstate-cap-active st))
+         (make-AlsaStepResult nil (ALSA-ERR-NOT-GRANTED) st (u8-vec-make 0 0) 0 nil ""))
+        ((alsapcmstate-muted st)
+         (make-AlsaStepResult nil (ALSA-ERR-MUTED) st (u8-vec-make 0 0) 0 nil ""))
+        ((fx= cur-st (PCM-STATE-XRUN))
+         (make-AlsaStepResult nil (ALSA-ERR-XRUN) st (u8-vec-make 0 0) 0 nil ""))
+        ((and (not (fx= cur-st (PCM-STATE-PREPARED))) (not (fx= cur-st (PCM-STATE-RUNNING))))
+         (make-AlsaStepResult nil (ALSA-ERR-BAD-STATE) st (u8-vec-make 0 0) 0 nil ""))
+        ((or (fx<= blen 0) (not (fx= (fxand blen 3) 0)))
+         (make-AlsaStepResult nil (ALSA-ERR-BAD-ALIGNMENT) st (u8-vec-make 0 0) 0 nil ""))
+        (t
+         (let* ((nframes (fxshr blen 2))
+                (free (fx- bf avail)))
+           (if (fx> nframes free)
+             (make-AlsaStepResult nil (ALSA-ERR-RING-FULL) st (u8-vec-make 0 0) 0 nil "")
+             (let* ((wpos (alsapcmstate-write-pos st))
+                    ((ring1 !u8-vec) (ring-write-loop! pcm-bytes (clone-ring (alsapcmstate-ring st))
+                                                       bf wpos 0 nframes))
+                    (nwpos (mod (fx+ wpos nframes) bf))
+                    (navail (fx+ avail nframes))
+                    (next-st (if (or (fx= cur-st (PCM-STATE-RUNNING))
+                                     (fx>= navail (alsapcmstate-period-frames st)))
+                               (PCM-STATE-RUNNING)
+                               (PCM-STATE-PREPARED)))
+                    (st1 (make-AlsaPcmState
+                           next-st (alsapcmstate-sample-rate st) (alsapcmstate-channels st)
+                           (alsapcmstate-format st) (alsapcmstate-period-frames st)
+                           (alsapcmstate-periods st) bf ring1
+                           (alsapcmstate-read-pos st) nwpos navail
+                           (alsapcmstate-last-tick-ms st) (alsapcmstate-period-ms st)
+                           (alsapcmstate-frames-played st) (alsapcmstate-periods-elapsed st)
+                           (alsapcmstate-xrun-count st) (alsapcmstate-xrun-recoveries st)
+                           (alsapcmstate-service-id st) (alsapcmstate-cap-grant-id st)
+                           (alsapcmstate-cap-session-epoch st) (alsapcmstate-cap-focus-epoch st)
+                           (alsapcmstate-cap-active st) (alsapcmstate-muted st)
+                           (alsapcmstate-revoked-barrier-gen st) (alsapcmstate-revoked-count st)
+                           (alsapcmstate-session-gen st) (alsapcmstate-obj-gen st))))
+               (make-AlsaStepResult t (ALSA-OK) st1 (u8-vec-make 0 0) nframes nil ""))))))))
+
+  ;; Read nframes from circular ring starting at rpos into output period buffer out.
+  (def- ring-read-loop! ((ring u8-vec) (out !u8-vec) (bf i64) (rpos i64) (i i64) (nframes i64)) -> !u8-vec
+    (if (fx>= i nframes)
+      out
+      (let* ((s-frame (mod (fx+ rpos i) bf))
+             (s-off (fxshl s-frame 2))
+             (d-off (fxshl i 2))
+             ((o1 !u8-vec) (u8-vec-set out d-off (u8-vec-ref ring s-off)))
+             ((o2 !u8-vec) (u8-vec-set o1 (fx+ d-off 1) (u8-vec-ref ring (fx+ s-off 1))))
+             ((o3 !u8-vec) (u8-vec-set o2 (fx+ d-off 2) (u8-vec-ref ring (fx+ s-off 2))))
+             ((o4 !u8-vec) (u8-vec-set o3 (fx+ d-off 3) (u8-vec-ref ring (fx+ s-off 3)))))
+        (ring-read-loop! ring o4 bf rpos (fx+ i 1) nframes))))
+
+  ;; Zero nframes consumed from circular ring starting at rpos so no stale audio persists in memory.
+  (def- ring-zero-loop! ((ring !u8-vec) (bf i64) (rpos i64) (i i64) (nframes i64)) -> !u8-vec
+    (if (fx>= i nframes)
+      ring
+      (let* ((z-frame (mod (fx+ rpos i) bf))
+             (z-off (fxshl z-frame 2))
+             ((r1 !u8-vec) (u8-vec-set ring z-off 0))
+             ((r2 !u8-vec) (u8-vec-set r1 (fx+ z-off 1) 0))
+             ((r3 !u8-vec) (u8-vec-set r2 (fx+ z-off 2) 0))
+             ((r4 !u8-vec) (u8-vec-set r3 (fx+ z-off 3) 0)))
+        (ring-zero-loop! r4 bf rpos (fx+ i 1) nframes))))
+
+  ;; Rebuild AlsaPcmState after a silence/non-running period tick advancing the pacing grid.
+  (def- tick-advance-idle ((st AlsaPcmState) (next-tick i64) (due i64)
+                            (zero-ring? bool) (force-mute? bool)) -> AlsaPcmState
+    (let ((bf (alsapcmstate-buffer-frames st)))
+      (make-AlsaPcmState
+        (alsapcmstate-state st) (alsapcmstate-sample-rate st) (alsapcmstate-channels st)
+        (alsapcmstate-format st) (alsapcmstate-period-frames st) (alsapcmstate-periods st) bf
+        (if zero-ring? (u8-vec-make (fxshl bf 2) 0) (alsapcmstate-ring st))
+        (if zero-ring? 0 (alsapcmstate-read-pos st))
+        (if zero-ring? 0 (alsapcmstate-write-pos st))
+        (if zero-ring? 0 (alsapcmstate-avail-frames st))
+        next-tick (alsapcmstate-period-ms st)
+        (alsapcmstate-frames-played st) (fx+ (alsapcmstate-periods-elapsed st) due)
+        (alsapcmstate-xrun-count st) (alsapcmstate-xrun-recoveries st)
+        (alsapcmstate-service-id st) (alsapcmstate-cap-grant-id st)
+        (alsapcmstate-cap-session-epoch st) (alsapcmstate-cap-focus-epoch st)
+        (alsapcmstate-cap-active st) (if force-mute? t (alsapcmstate-muted st))
+        (alsapcmstate-revoked-barrier-gen st) (alsapcmstate-revoked-count st)
+        (alsapcmstate-session-gen st) (alsapcmstate-obj-gen st))))
+
+  ;; Advance playback scheduler by one non-drifting period (period-ms = 10 ms at 48 kHz).
+  ;; Never duplicates silence for the same timestamp, advances last-tick-ms by period-ms (not now-ms)
+  ;; during RUNNING catch-up, and reports XRUN when ring overflows in time or underruns frames.
+  (def alsa-tick-period ((st AlsaPcmState) (now-ms i64)) -> AlsaStepResult
+    (let* ((pf (alsapcmstate-period-frames st))
+           (bf (alsapcmstate-buffer-frames st))
+           (pms (alsapcmstate-period-ms st))
+           (last-ms (alsapcmstate-last-tick-ms st))
+           (cur-st (alsapcmstate-state st)))
+      (cond
+        ((or (fx< now-ms 0) (fx> now-ms 4294967295) (fx< now-ms last-ms))
+         (make-AlsaStepResult nil (ALSA-ERR-BAD-PARAMS) st (u8-vec-make 0 0) 0 nil ""))
+        ((fx< (fx- now-ms last-ms) pms)
+         (make-AlsaStepResult t (ALSA-OK) st (u8-vec-make 0 0) 0 nil ""))
+        (t
+         (let* ((due (/ (fx- now-ms last-ms) pms))
+                (grid-tick (fx+ last-ms (fx* due pms)))
+                (step-tick (fx+ last-ms pms))
+                (silence (u8-vec-make (fxshl pf 2) 0)))
+           (cond
+             ((or (not (alsapcmstate-cap-active st)) (alsapcmstate-muted st)
+                  (fx= cur-st (PCM-STATE-DISCONNECTED)))
+              (make-AlsaStepResult t (ALSA-OK) (tick-advance-idle st grid-tick due t t) silence 0 nil ""))
+             ((not (fx= cur-st (PCM-STATE-RUNNING)))
+              (make-AlsaStepResult t (ALSA-OK) (tick-advance-idle st grid-tick due nil nil) silence 0 nil ""))
+             ((fx> due (alsapcmstate-periods st))
+              (let ((st1 (make-AlsaPcmState
+                           (PCM-STATE-XRUN) (alsapcmstate-sample-rate st) (alsapcmstate-channels st)
+                           (alsapcmstate-format st) pf (alsapcmstate-periods st) bf
+                           (u8-vec-make (fxshl bf 2) 0) 0 0 0 grid-tick pms
+                           (alsapcmstate-frames-played st)
+                           (fx+ (alsapcmstate-periods-elapsed st) due)
+                           (fx+ (alsapcmstate-xrun-count st) 1) (alsapcmstate-xrun-recoveries st)
+                           (alsapcmstate-service-id st) (alsapcmstate-cap-grant-id st)
+                           (alsapcmstate-cap-session-epoch st) (alsapcmstate-cap-focus-epoch st)
+                           (alsapcmstate-cap-active st) (alsapcmstate-muted st)
+                           (alsapcmstate-revoked-barrier-gen st) (alsapcmstate-revoked-count st)
+                           (alsapcmstate-session-gen st) (alsapcmstate-obj-gen st))))
+                (make-AlsaStepResult nil (ALSA-ERR-XRUN) st1 silence 0 nil "")))
+             ((fx< (alsapcmstate-avail-frames st) pf)
+              (let* ((take (alsapcmstate-avail-frames st))
+                     (rpos (alsapcmstate-read-pos st))
+                     ((out !u8-vec) (ring-read-loop! (alsapcmstate-ring st) (u8-vec-make (fxshl pf 2) 0)
+                                                     bf rpos 0 take))
+                     (st1 (make-AlsaPcmState
+                            (PCM-STATE-XRUN) (alsapcmstate-sample-rate st) (alsapcmstate-channels st)
+                            (alsapcmstate-format st) pf (alsapcmstate-periods st) bf
+                            (u8-vec-make (fxshl bf 2) 0) 0 0 0 grid-tick pms
+                            (fx+ (alsapcmstate-frames-played st) take)
+                            (fx+ (alsapcmstate-periods-elapsed st) due)
+                            (fx+ (alsapcmstate-xrun-count st) 1) (alsapcmstate-xrun-recoveries st)
+                            (alsapcmstate-service-id st) (alsapcmstate-cap-grant-id st)
+                            (alsapcmstate-cap-session-epoch st) (alsapcmstate-cap-focus-epoch st)
+                            (alsapcmstate-cap-active st) (alsapcmstate-muted st)
+                            (alsapcmstate-revoked-barrier-gen st) (alsapcmstate-revoked-count st)
+                            (alsapcmstate-session-gen st) (alsapcmstate-obj-gen st))))
+                (make-AlsaStepResult nil (ALSA-ERR-XRUN) st1 out take nil "")))
+             (t
+              (let* ((rpos (alsapcmstate-read-pos st))
+                     ((out !u8-vec) (ring-read-loop! (alsapcmstate-ring st) (u8-vec-make (fxshl pf 2) 0)
+                                                     bf rpos 0 pf))
+                     ((ring1 !u8-vec) (ring-zero-loop! (clone-ring (alsapcmstate-ring st)) bf rpos 0 pf))
+                     (nrpos (mod (fx+ rpos pf) bf))
+                     (navail (fx- (alsapcmstate-avail-frames st) pf))
+                     (st1 (make-AlsaPcmState
+                            (PCM-STATE-RUNNING) (alsapcmstate-sample-rate st) (alsapcmstate-channels st)
+                            (alsapcmstate-format st) pf (alsapcmstate-periods st) bf
+                            ring1 nrpos (alsapcmstate-write-pos st) navail step-tick pms
+                            (fx+ (alsapcmstate-frames-played st) pf)
+                            (fx+ (alsapcmstate-periods-elapsed st) 1)
+                            (alsapcmstate-xrun-count st) (alsapcmstate-xrun-recoveries st)
+                            (alsapcmstate-service-id st) (alsapcmstate-cap-grant-id st)
+                            (alsapcmstate-cap-session-epoch st) (alsapcmstate-cap-focus-epoch st)
+                            (alsapcmstate-cap-active st) (alsapcmstate-muted st)
+                            (alsapcmstate-revoked-barrier-gen st) (alsapcmstate-revoked-count st)
+                            (alsapcmstate-session-gen st) (alsapcmstate-obj-gen st))))
+                (make-AlsaStepResult t (ALSA-OK) st1 out pf nil "")))))))))
+
+  ;; Deterministically recover from PCM-STATE-XRUN back to PCM-STATE-PREPARED with a zeroed ring.
+  (def alsa-recover-xrun ((st AlsaPcmState)) -> AlsaStepResult
+    (cond
+      ((fx= (alsapcmstate-state st) (PCM-STATE-DISCONNECTED))
+       (make-AlsaStepResult nil (ALSA-ERR-REVOKED) st (u8-vec-make 0 0) 0 nil ""))
+      ((not (alsapcmstate-cap-active st))
+       (make-AlsaStepResult nil (ALSA-ERR-NOT-GRANTED) st (u8-vec-make 0 0) 0 nil ""))
+      ((not (fx= (alsapcmstate-state st) (PCM-STATE-XRUN)))
+       (make-AlsaStepResult nil (ALSA-ERR-BAD-STATE) st (u8-vec-make 0 0) 0 nil ""))
+      (t
+       (let* ((bf (alsapcmstate-buffer-frames st))
+              (st1 (make-AlsaPcmState
+                     (PCM-STATE-PREPARED) (alsapcmstate-sample-rate st) (alsapcmstate-channels st)
+                     (alsapcmstate-format st) (alsapcmstate-period-frames st)
+                     (alsapcmstate-periods st) bf (u8-vec-make (fxshl bf 2) 0) 0 0 0
+                     (alsapcmstate-last-tick-ms st) (alsapcmstate-period-ms st)
+                     (alsapcmstate-frames-played st) (alsapcmstate-periods-elapsed st)
+                     (alsapcmstate-xrun-count st) (fx+ (alsapcmstate-xrun-recoveries st) 1)
+                     (alsapcmstate-service-id st) (alsapcmstate-cap-grant-id st)
+                     (alsapcmstate-cap-session-epoch st) (alsapcmstate-cap-focus-epoch st)
+                     (alsapcmstate-cap-active st) (alsapcmstate-muted st)
+                     (alsapcmstate-revoked-barrier-gen st) (alsapcmstate-revoked-count st)
+                     (alsapcmstate-session-gen st) (alsapcmstate-obj-gen st))))
+         (make-AlsaStepResult t (ALSA-OK) st1 (u8-vec-make 0 0) 0 nil "")))))
+
+  ;; Execute an authority revocation barrier: immediately mute, zero the entire ring buffer,
+  ;; disconnect the stream, and emit the canonical AMHAL-1 OP-REVOKE-ACK wire frame for SVC-AUDIO.
+  (def alsa-handle-revocation-barrier ((st AlsaPcmState) (barrier-gen i64) (time-ms i64)
+                                       (event-seq i64)) -> AlsaStepResult
+    (if (or (fx<= barrier-gen (alsapcmstate-revoked-barrier-gen st))
+            (fx> barrier-gen 72057594037927935) (fx< time-ms 0) (fx> time-ms 4294967295)
+            (fx< event-seq 1) (fx> event-seq 4294967295))
+      (make-AlsaStepResult nil (ALSA-ERR-BAD-PARAMS) st (u8-vec-make 0 0) 0 nil "")
+      (let* ((bf (alsapcmstate-buffer-frames st))
+           (zring (u8-vec-make (fxshl bf 2) 0))
+           (ack (amhal/make-AmhalRevokeAck (alsapcmstate-service-id st) barrier-gen time-ms event-seq))
+           (wf (amhal/amhal-encode-frame
+                 (amhal/PORT-AUTHORITY) (amhal/OP-REVOKE-ACK) event-seq
+                 (alsapcmstate-session-gen st) (alsapcmstate-obj-gen st)
+                 (amhal/amhal-encode-revoke-ack ack)))
+           (st1 (make-AlsaPcmState
+                  (PCM-STATE-DISCONNECTED) (alsapcmstate-sample-rate st) (alsapcmstate-channels st)
+                  (alsapcmstate-format st) (alsapcmstate-period-frames st)
+                  (alsapcmstate-periods st) bf zring 0 0 0
+                  (if (fx> time-ms (alsapcmstate-last-tick-ms st)) time-ms (alsapcmstate-last-tick-ms st))
+                  (alsapcmstate-period-ms st)
+                  (alsapcmstate-frames-played st) (alsapcmstate-periods-elapsed st)
+                  (alsapcmstate-xrun-count st) (alsapcmstate-xrun-recoveries st)
+                  (alsapcmstate-service-id st) 0 0 0 nil t
+                  barrier-gen (fx+ (alsapcmstate-revoked-count st) 1)
+                  (alsapcmstate-session-gen st) (alsapcmstate-obj-gen st))))
+      (make-AlsaStepResult t (ALSA-OK) st1
+                           (u8-vec-make (fxshl (alsapcmstate-period-frames st) 2) 0)
+                           0 ack wf)))))
