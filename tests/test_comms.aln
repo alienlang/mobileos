@@ -1,0 +1,2267 @@
+#!/usr/bin/env alien-run
+;;; tests/test_comms.aln -- Mutation-resistant unit, security, authority, crypto/MAC, UI,
+;;; geometry, rendering, and Native-vs-Wasm32 parity suite for core/comms_store.aln and
+;;; apps/comms.aln (39 distinct checks):
+;;;   - Strict handle/NANP phone canonicalization (rejects 0612345678, 0000000000, Bidi/NUL)
+;;;   - Contact CRUD, edit handle dedupe, thread name re-sync, prefix-before-substring search
+;;;   - Strict outbound delivery FSM (SENT->FAILED, rejects skips & DIR-INBOUND mutations)
+;;;   - Monotonic clock bounds [0, MAX-TS-MS] across create/receive/send/set-delivery & bounds
+;;;   - HMAC-SHA256 Encrypt-then-MAC (80B multi-block CTR, direction/delivery/read/peer AAD)
+;;;   - Fail-closed MAC verification on EVERY read (thread-get, threads-list, redact-preview)
+;;;   - Key lifecycle: empty/short key reject, per-store salt, opaque key-id, rotate-key epoch
+;;;   - Fail-closed capabilities, CAP-CONTACTS-READ peer-name gating, CAP-NONE unread hiding
+;;;   - Locked store fencing, redacted locked inbound delivery, live AuthorityState isolation
+;;;   - Consent fence on touch, keyboard, AND direct app mutators (send-text, toggle-favorite)
+;;;   - Capability-filtered diagnostic hashes (unlocked CAP-NONE SMS OTP 4821 vs 9999 equal)
+;;;   - Shared clipped UiRect above status bar (60x60 guard, 360x640 touch-in, fp256 rounding)
+;;;   - Multi-line 256-byte bubble wrapping, honest LOCAL badge, UP displacement & star guard
+;;;   - Zero-import Wasm32 -O2 compilation & bit-identical 360x800 RGBA SHA-256 parity
+
+(import sh :as shcmd)
+(import str :as s)
+(import os.consent_state :as cs)
+(import core.amhal :as amhal)
+(import core.authority :as auth)
+(import core.raster :as r)
+(import core.comms_store :as store)
+(import apps.comms :as comms)
+
+;; Print one test result line and return 0 on pass or 1 on failure.
+(def- check ((name str) (ok bool)) -> i64 !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") name))
+    (if ok 0 1)))
+
+;; Build a repeated string of byte ch of exact length n for oversized and multi-block tests.
+(def- repeat-byte ((ch i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (repeat-byte ch (fx- n 1) (strbuf-push-byte! sb ch))))
+
+;; Build a string containing a single arbitrary byte b surrounded by ASCII "a" and "b".
+(def- wrap-byte ((b i64)) -> str
+  (let* (((s0 !strbuf) (strbuf-new 3))
+         ((s1 !strbuf) (strbuf-push-byte! s0 97))
+         ((s2 !strbuf) (strbuf-push-byte! s1 b))
+         ((s3 !strbuf) (strbuf-push-byte! s2 98)))
+    (strbuf-to-str s3)))
+
+;; Build a string containing the 3-byte UTF-8 RLO Bidi override (U+202E: 0xE2 0x80 0xAE).
+(def- bidi-rlo-str () -> str
+  (let* (((s0 !strbuf) (strbuf-new 5))
+         ((s1 !strbuf) (strbuf-push-byte! s0 65))
+         ((s2 !strbuf) (strbuf-push-byte! s1 226))
+         ((s3 !strbuf) (strbuf-push-byte! s2 128))
+         ((s4 !strbuf) (strbuf-push-byte! s3 174))
+         ((s5 !strbuf) (strbuf-push-byte! s4 66)))
+    (strbuf-to-str s5)))
+
+;; Flip the first hex character of a 64-char hex string for MAC/ciphertext tamper tests.
+(def- flip-first-hex ((hx str)) -> str
+  (let ((c (if (fx= (byte hx 0) 97) "b" "a")))
+    (cat c (sub hx 1 (len hx)))))
+
+;; Check whether RGBA pixel at (x, y) inside Surface sf equals (rr, gg, bb).
+(def- px-rgb? ((sf r/Surface) (x i64) (y i64) (rr i64) (gg i64) (bb i64)) -> bool
+  (let* ((w (r/surface-w sf))
+         (px (r/surface-pixels sf))
+         (off (fxshl (fx+ (fx* y w) x) 2)))
+    (and (fx= (u8-vec-ref px off) rr)
+         (fx= (u8-vec-ref px (fx+ off 1)) gg)
+         (fx= (u8-vec-ref px (fx+ off 2)) bb))))
+
+;; Tap pixel (x, y) via TOUCH-DOWN + TOUCH-UP on CommsApp.
+(def- tap ((app comms/CommsApp) (x i64) (y i64) (ts i64)) -> comms/CommsApp
+  (let ((a1 (comms/comms-app-touch app (comms/TOUCH-DOWN) x y ts)))
+    (comms/comms-app-touch a1 (comms/TOUCH-UP) x y (fx+ ts 10))))
+
+;; Tap pixel (x, y) via viewport-scoped comms-app-touch-in at (w, h).
+(def- tap-in ((app comms/CommsApp) (x i64) (y i64) (ts i64) (w i64) (h i64)) -> comms/CommsApp
+  (let ((a1 (comms/comms-app-touch-in app (comms/TOUCH-DOWN) x y ts w h)))
+    (comms/comms-app-touch-in a1 (comms/TOUCH-UP) x y (fx+ ts 10) w h)))
+
+;; Send every ASCII byte of string txt as sequential keyboard events to CommsApp.
+(def- type-str ((app comms/CommsApp) (txt str) (i i64) (ts i64)) -> comms/CommsApp
+  (if (fx>= i (len txt))
+    app
+    (type-str (comms/comms-app-key app (byte txt i) ts) txt (fx+ i 1) (fx+ ts 5))))
+
+;; Populate n unique contacts starting from index i into st using valid NANP numbers.
+(def- fill-contacts ((st store/CommsStore) (i i64) (n i64) (ts i64)) -> store/CommsStore
+  (if (fx>= i n)
+    st
+    (let* ((nm (cat "User " (str i)))
+           (hd (cat "+15552" (str (fx+ 100000 i))))
+           (r1 (store/comms-contact-create st (store/CAP-ALL) nm hd "" ts)))
+      (fill-contacts (store/commsresult-store r1) (fx+ i 1) n (fx+ ts 1)))))
+
+;; Populate n distinct message threads into st using valid NANP numbers.
+(def- fill-threads ((st store/CommsStore) (i i64) (n i64) (ts i64)) -> store/CommsStore
+  (if (fx>= i n)
+    st
+    (let* ((hd (cat "+18882" (str (fx+ 100000 i))))
+           (r1 (store/comms-message-send st (store/CAP-ALL) hd "ping" ts)))
+      (fill-threads (store/commsresult-store r1) (fx+ i 1) n (fx+ ts 1)))))
+
+;; Send n messages into a single thread for MAX-OUTBOUND-MSGS-PER-THREAD and auto-scroll testing.
+(def- fill-thread-msgs ((st store/CommsStore) (handle str) (i i64) (n i64) (ts i64)) -> store/CommsStore
+  (if (fx>= i n)
+    st
+    (let ((r1 (store/comms-message-send st (store/CAP-ALL) handle (cat "msg " (str i)) ts)))
+      (fill-thread-msgs (store/commsresult-store r1) handle (fx+ i 1) n (fx+ ts 1)))))
+
+;; Receive n inbound messages into a single thread for MAX-INBOUND-MSGS-PER-THREAD quota testing.
+(def- fill-thread-inbound-msgs ((st store/CommsStore) (handle str) (i i64) (n i64)
+                                (ts i64)) -> store/CommsStore
+  (if (fx>= i n)
+    st
+    (let ((r1 (store/comms-message-receive st (store/CAP-ALL) handle (cat "in " (str i)) ts)))
+      (fill-thread-inbound-msgs (store/commsresult-store r1) handle (fx+ i 1) n (fx+ ts 1)))))
+
+;; Rebuild CommsStore replacing thread 0 with tampered thread th1 for fail-closed integrity tests.
+(def- replace-thread0 ((st store/CommsStore) (th1 store/MessageThread)) -> store/CommsStore
+  (store/make-CommsStore
+    (store/commsstore-contacts st)
+    (vec-set (store/commsstore-threads st) 0 th1)
+    (store/commsstore-next-contact-id st)
+    (store/commsstore-next-thread-id st)
+    (store/commsstore-next-msg-id st)
+    (store/commsstore-next-nonce st)
+    (store/commsstore-last-timestamp-ms st)
+    (store/commsstore-last-contact-ts-ms st)
+    (store/commsstore-last-inbound-ts-ms st)
+    (store/commsstore-last-outbound-ts-ms st)
+    (store/commsstore-audit-seq st)
+    (store/commsstore-locked st)
+    (store/commsstore-consent-open st)
+    (store/commsstore-root-key st)
+    (store/commsstore-store-salt st)
+    (store/commsstore-key-epoch st)
+    (store/commsstore-key-valid st)))
+
+;; Replace message 0 inside thread 0 of st with tampered message m1 for integrity tests.
+(def- replace-t0-m0 ((st store/CommsStore) (m1 store/Message)) -> store/CommsStore
+  (let* ((th0 (at (store/commsstore-threads st) 0))
+         (msgs1 (vec-set (store/messagethread-messages th0) 0 m1))
+         (th1 (store/make-MessageThread
+                (store/messagethread-id th0) (store/messagethread-peer-handle th0)
+                (store/messagethread-peer-name th0) msgs1
+                (store/messagethread-unread-count th0)
+                (store/messagethread-last-timestamp-ms th0)
+                (store/messagethread-key-epoch th0)
+                (store/messagethread-thread-mac th0))))
+    (replace-thread0 st th1)))
+
+;; Compute expected MSG-SEQ digest over msgs[i..n) for test-only authenticated store builders.
+(def- test-msg-seq-loop! ((sb !strbuf) (msgs (vec store/Message)) (i i64)) -> !strbuf
+  (if (fx>= i (len msgs))
+    sb
+    (let* ((m (at msgs i))
+           ((s1 !strbuf) (strbuf-push-str! sb (str (store/message-id m))))
+           ((s2 !strbuf) (strbuf-push-byte! s1 58))
+           ((s3 !strbuf) (strbuf-push-str! s2 (store/message-cipher-tag m)))
+           ((s4 !strbuf) (strbuf-push-byte! s3 124)))
+      (test-msg-seq-loop! s4 msgs (fx+ i 1)))))
+
+;; Construct a validly MAC-authenticated DIR-INBOUND message in non-terminal DELIVERY-QUEUED state
+;; (with matching V5 thread-mac over MSG-SEQ) to specifically kill any mutant that deletes the
+;; DIR-OUTBOUND guard in comms-message-set-delivery.
+(def- make-auth-inbound-queued-store ((st store/CommsStore)) -> store/CommsStore
+  (let* ((th0 (at (store/commsstore-threads st) 0))
+         (m1 (at (store/messagethread-messages th0) 1))
+         (rk (store/commsstore-root-key st))
+         (salt (store/commsstore-store-salt st))
+         (tid (store/messagethread-id th0))
+         (peer (store/messagethread-peer-handle th0))
+         (pname (store/messagethread-peer-name th0))
+         (unr (store/messagethread-unread-count th0))
+         (lts (store/messagethread-last-timestamp-ms th0))
+         (kep (store/messagethread-key-epoch th0))
+         (mk (hmac-sha256 rk
+                          (cat "MOBILEOS-COMMS-MAC-V3|" (str (len salt)) ":" salt "|"
+                               (str tid) "|" (str kep))))
+         (ct (store/message-ciphertext m1))
+         (aad (cat "COMMS-ETM-V3|"
+                   (str (len salt)) ":" salt ";"
+                   (str tid) "|" (str (len peer)) ":" peer ";"
+                   (str (store/message-id m1)) "|" (str (store/message-nonce m1)) "|"
+                   (str (store/DIR-INBOUND)) "|" (str (store/message-timestamp-ms m1)) "|"
+                   (str (store/DELIVERY-QUEUED)) "|" (if (store/message-read m1) "1" "0") "|"
+                   (str kep) "|"
+                   (str (len (store/message-sender-handle m1))) ":" (store/message-sender-handle m1) ";"
+                   (str (len ct)) ":" ct ";"))
+         (tag (amhal/bytes-hex-str (hmac-sha256 mk aad)))
+         (mq (store/make-Message (store/message-id m1) tid (store/DIR-INBOUND)
+                                 (store/message-sender-handle m1) ""
+                                 (store/message-nonce m1) ct tag
+                                 (store/message-timestamp-ms m1) (store/DELIVERY-QUEUED)
+                                 (store/message-read m1)))
+         (msgs1 (vec-set (store/messagethread-messages th0) 1 mq))
+         (seq-s (strbuf-to-str (test-msg-seq-loop! (strbuf-push-str! (strbuf-new 256) "MSG-SEQ|") msgs1 0)))
+         (seq-dig (amhal/sha256-hex seq-s))
+         (taad (cat "COMMS-THREAD-MAC-V5|"
+                    (str (len salt)) ":" salt ";"
+                    (str tid) "|" (str (len peer)) ":" peer ";"
+                    (str (len pname)) ":" pname ";"
+                    (str unr) "|" (str lts) "|" (str (len msgs1)) "|" (str kep) "|"
+                    (str (len seq-dig)) ":" seq-dig ";"))
+         (tmac1 (amhal/bytes-hex-str (hmac-sha256 mk taad)))
+         (th1 (store/make-MessageThread tid peer pname msgs1 unr lts kep tmac1)))
+    (replace-thread0 st th1)))
+
+;; Unlock a fresh AuthorityState using public ScanoutAuthority lock/neutral frame attestations.
+(def- unlock-auth ((pin str) (tms i64) (sq i64)) -> auth/AuthorityState
+  (let* ((a0 (auth/auth-init pin))
+         (sa0 (auth/authoritystate-scanout a0))
+         (a1 (auth/auth-on-lock-frame-presented a0 (cs/scanoutauthority-fence-gen sa0)
+                                                (cs/scanoutauthority-scanout-gen sa0) tms sq))
+         (a2 (auth/auth-advance-trusted-ms a1 (fx+ tms 10)))
+         (a3 (auth/authresult-state (auth/auth-verify-pin a2 pin (fx+ tms 10))))
+         (sa1 (auth/authoritystate-scanout a3))
+         (a4 (auth/auth-on-neutral-frame-presented a3 (cs/scanoutauthority-handoff-token sa1)
+                                                   (cs/scanoutauthority-scanout-gen sa1)
+                                                   (fx+ tms 20) (fx+ sq 1))))
+    (auth/auth-advance-trusted-ms a4 (fx+ tms 20))))
+
+;; True when string x appears in list xs.
+(def- in-str? ((x str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal x (car xs)) t)
+    (t (in-str? x (cdr xs)))))
+
+;; True when all 64-char SHA-256 digests in xs are valid length and pairwise distinct.
+(def- all-distinct-sha? ((xs (list str))) -> bool
+  (cond
+    ((null xs) t)
+    ((not (fx= (len (car xs)) 64)) nil)
+    ((in-str? (car xs) (cdr xs)) nil)
+    (t (all-distinct-sha? (cdr xs)))))
+
+;; Verify every handle in xs canonicalizes to "" (rejected).
+(def- all-bad-handles? ((xs (list str))) -> bool
+  (cond
+    ((null xs) t)
+    ((not (equal (store/comms-canonicalize-handle (car xs)) "")) nil)
+    (t (all-bad-handles? (cdr xs)))))
+
+;; ---------------------------------------------------------------------------
+;; Checks 01-10: Strict NANP/Handle, CRUD, Search, Bounds, Delivery FSM, MAC
+;; ---------------------------------------------------------------------------
+
+;; Check 01: Strict handle & NANP 10-digit canonicalization (rejects +1 short/long, 0612345678, Bidi/NUL).
+(def- test-check-01 () -> bool
+  (let* ((p1 (store/comms-canonicalize-handle "  +1 (555) 234-2001  "))
+         (p2 (store/comms-canonicalize-handle "5552342001"))
+         (p3 (store/comms-canonicalize-handle "1-555-234-2001"))
+         (p4 (store/comms-canonicalize-handle "(555) 234-2001"))
+         (p5 (store/comms-canonicalize-handle "555.2345"))
+         (p6 (store/comms-canonicalize-handle "+33 6 12 34 56 78"))
+         (p7 (store/comms-canonicalize-handle "+12125551234"))
+         (h1 (store/comms-canonicalize-handle " @Alice.Dev "))
+         (e1 (store/comms-canonicalize-handle "Bob+1@Example.ORG"))
+         (bad-list (list "" "   " "12" "1234567890123456" "555+1234" "@@bad"
+                         "0612345678" "0000000000" "1555234567" "5550102001" "5551102001"
+                         "1-061-234-5678" "+10612345678" "+10000000000" "+0123456789"
+                         "+15551234" "+155512345678" "+15551234567" "+11552345678" "+1234"
+                         "user@." "a@-" "@." "()...123---" "@-a" "@a-" "@a." "@.a"
+                         "a@b." "a@.b" "a@b..c" "a@-b.com" "a@b-.com" "user@localhost"
+                         "-12345" "123--456" "(123" "123)" "123-"
+                         (cat "555" "\n" "2345") (wrap-byte 0) (wrap-byte 127)
+                         (wrap-byte 128) (bidi-rlo-str)
+                         (repeat-byte 49 49 (strbuf-new 49)))))
+    (and (equal p1 "+15552342001")
+         (equal p2 "+15552342001")
+         (equal p3 "+15552342001")
+         (equal p4 "+15552342001")
+         (equal p5 "5552345")
+         (equal p6 "+33612345678")
+         (equal p7 "+12125551234")
+         (equal h1 "@alice.dev")
+         (equal e1 "bob+1@example.org")
+         (all-bad-handles? bad-list))))
+
+;; Check 02: Contact CRUD, NANP duplicate block, edit handle dedupe & thread sync, delete revert.
+(def- test-check-02 () -> bool
+  (let* ((caps (store/CAP-ALL))
+         (s0 (store/comms-store-init))
+         (r1 (store/comms-contact-create s0 caps "Alice" "+1 (555) 234-1111" "Ops" 100))
+         (s1 (store/commsresult-store r1))
+         (r-dup (store/comms-contact-create s1 caps "Clone" "5552341111" "" 110))
+         (r2 (store/comms-contact-create s1 caps "Bob" "+15552342222" "Lab" 115))
+         (s2 (store/commsresult-store r2))
+         (r-ed-dup (store/comms-contact-edit s2 caps 1 "Alice" "555-234-2222" "Ops" 118))
+         (s3 (store/commsresult-store (store/comms-message-receive s2 caps "+15552341111" "hi" 120)))
+         (s4 (store/commsresult-store (store/comms-message-receive s3 caps "@alice.new" "yo" 125)))
+         (r-ed (store/comms-contact-edit s4 caps 1 "Alice Prime" "@alice.new" "Lead" 130))
+         (s5 (store/commsresult-store r-ed))
+         (th-old (store/comms-thread-get s5 caps 1))
+         (th-new (store/comms-thread-get s5 caps 2))
+         (r-del (store/comms-contact-delete s5 caps 1 150))
+         (s6 (store/commsresult-store r-del))
+         (th-after-del (store/comms-thread-get s6 caps 2))
+         (r-gone (store/comms-contact-get s6 caps 1)))
+    (and (store/commsresult-ok r1)
+         (not (store/commsresult-ok r-dup))
+         (fx= (store/commsresult-err-code r-dup) (store/ERR-DUPLICATE))
+         (fx= (store/comms-store-replay-hash s1) (store/comms-store-replay-hash (store/commsresult-store r-dup)))
+         (not (store/commsresult-ok r-ed-dup))
+         (fx= (store/commsresult-err-code r-ed-dup) (store/ERR-DUPLICATE))
+         (fx= (store/comms-store-replay-hash s2) (store/comms-store-replay-hash (store/commsresult-store r-ed-dup)))
+         (store/commsresult-ok r-ed)
+         (equal (store/messagethread-peer-name (store/commsresult-val th-old)) "+15552341111")
+         (equal (store/messagethread-peer-name (store/commsresult-val th-new)) "Alice Prime")
+         (store/commsresult-ok r-del)
+         (equal (store/messagethread-peer-name (store/commsresult-val th-after-del)) "@alice.new")
+         (not (store/commsresult-ok r-gone))
+         (fx= (store/commsresult-err-code r-gone) (store/ERR-NOT-FOUND)))))
+
+;; Check 03: Prefix-before-substring search ordering, favorites-first, note match, bad query guard.
+(def- test-check-03 () -> bool
+  (let* ((caps (store/CAP-ALL))
+         (s0 (store/comms-store-init))
+         (s1 (store/commsresult-store (store/comms-contact-create s0 caps "Zoe Malice" "+15552343001" "Hardware" 100)))
+         (s2 (store/commsresult-store (store/comms-contact-create s1 caps "Alice Smith" "+15552343002" "Kernel" 110)))
+         (s3 (store/commsresult-store (store/comms-contact-toggle-favorite s2 caps 2 120)))
+         (r-all (store/comms-contacts-search s3 caps ""))
+         (v-all (store/commsresult-val r-all))
+         (r-ord (store/comms-contacts-search s3 caps "ali"))
+         (v-ord (store/commsresult-val r-ord))
+         (r-note (store/comms-contacts-search s3 caps "hardware"))
+         (v-note (store/commsresult-val r-note))
+         (r-bad (store/comms-contacts-search s3 caps (cat "a" "\t" "b"))))
+    (and (store/commsresult-ok r-all)
+         (fx= (len v-all) 2)
+         (store/contact-favorite (at v-all 0))
+         (store/commsresult-ok r-ord)
+         (fx= (len v-ord) 2)
+         (equal (store/contact-name (at v-ord 0)) "Alice Smith")
+         (equal (store/contact-name (at v-ord 1)) "Zoe Malice")
+         (store/commsresult-ok r-note)
+         (fx= (len v-note) 1)
+         (equal (store/contact-name (at v-note 0)) "Zoe Malice")
+         (not (store/commsresult-ok r-bad))
+         (fx= (store/commsresult-err-code r-bad) (store/ERR-INVALID-INPUT)))))
+
+;; Check 04: Bounded contact book rejects contact 129 with ERR-CAPACITY-FULL and zero mutation.
+(def- test-check-04 () -> bool
+  (let* ((s128 (fill-contacts (store/comms-store-init) 0 128 100))
+         (h128 (store/comms-store-replay-hash s128))
+         (r129 (store/comms-contact-create s128 (store/CAP-ALL) "Overflow" "+19992000129" "" 500)))
+    (and (fx= (len (store/commsstore-contacts s128)) 128)
+         (not (store/commsresult-ok r129))
+         (fx= (store/commsresult-err-code r129) (store/ERR-CAPACITY-FULL))
+         (fx= (store/comms-store-replay-hash (store/commsresult-store r129)) h128))))
+
+;; Check 05: Timestamp bounds [0, MAX-TS-MS] & regression across create, receive, send, set-delivery, mark-read.
+(def- test-check-05 () -> bool
+  (let* ((caps (store/CAP-ALL))
+         (s0 (store/comms-store-init))
+         (big-ts (fx+ (store/MAX-TS-MS) 1))
+         ;; contact-create range & regression
+         (c-neg (store/comms-contact-create s0 caps "Neg" "+15552349001" "" -1))
+         (c-big (store/comms-contact-create s0 caps "Big" "+15552349001" "" big-ts))
+         (s1 (store/commsresult-store (store/comms-contact-create s0 caps "Ok" "+15552349001" "" 500)))
+         (c-reg (store/comms-contact-create s1 caps "Reg" "+15552349002" "" 499))
+         ;; message-receive range & inbound-domain regression
+         (m-neg (store/comms-message-receive s1 caps "+15552349001" "Neg" -1))
+         (m-big (store/comms-message-receive s1 caps "+15552349001" "Big" big-ts))
+         (r1 (store/comms-message-receive s1 caps "+15552349001" "First" 510))
+         (m-reg (store/comms-message-receive (store/commsresult-store r1) caps "+15552349001" "Reg" 509))
+         (ml-reg (store/comms-message-receive-locked (store/commsresult-store r1) caps "+15552349001" "Reg" 509))
+         (r2 (store/comms-message-receive (store/commsresult-store r1) caps "5552349001" "Second" 520))
+         (s2 (store/commsresult-store r2))
+         ;; message-send range & regression
+         (s-neg (store/comms-message-send s2 caps "+15552349001" "Neg" -1))
+         (s-big (store/comms-message-send s2 caps "+15552349001" "Big" big-ts))
+         (r3 (store/comms-message-send s2 caps "+15552349001" "Reply" 540))
+         (s3 (store/commsresult-store r3))
+         (s-reg (store/comms-message-send s3 caps "+15552349001" "Past" 539))
+         ;; set-delivery range & regression
+         (d-neg (store/comms-message-set-delivery s3 caps 1 3 (store/DELIVERY-SENT) -1))
+         (d-big (store/comms-message-set-delivery s3 caps 1 3 (store/DELIVERY-SENT) big-ts))
+         (d-reg (store/comms-message-set-delivery s3 caps 1 3 (store/DELIVERY-SENT) 539))
+         (u1 (store/comms-total-unread s3 caps))
+         (rm (store/comms-thread-mark-read s3 caps 1 560))
+         (u2 (store/comms-total-unread (store/commsresult-store rm) caps)))
+    (and (fx= (store/commsresult-err-code c-neg) (store/ERR-INVALID-INPUT))
+         (fx= (store/commsresult-err-code c-big) (store/ERR-INVALID-INPUT))
+         (fx= (store/commsresult-err-code c-reg) (store/ERR-TIMESTAMP-REGRESS))
+         (fx= (store/commsresult-err-code m-neg) (store/ERR-INVALID-INPUT))
+         (fx= (store/commsresult-err-code m-big) (store/ERR-INVALID-INPUT))
+         (fx= (store/commsresult-err-code m-reg) (store/ERR-TIMESTAMP-REGRESS))
+         (fx= (store/commsresult-err-code ml-reg) (store/ERR-TIMESTAMP-REGRESS))
+         (fx= (store/commsresult-err-code s-neg) (store/ERR-INVALID-INPUT))
+         (fx= (store/commsresult-err-code s-big) (store/ERR-INVALID-INPUT))
+         (fx= (store/commsresult-err-code s-reg) (store/ERR-TIMESTAMP-REGRESS))
+         (fx= (store/commsresult-err-code d-neg) (store/ERR-INVALID-INPUT))
+         (fx= (store/commsresult-err-code d-big) (store/ERR-INVALID-INPUT))
+         (fx= (store/commsresult-err-code d-reg) (store/ERR-TIMESTAMP-REGRESS))
+         (store/commsresult-ok r1) (fx= (store/commsresult-val r1) 1)
+         (store/commsresult-ok r2) (fx= (store/commsresult-val r2) 2)
+         (fx= (len (store/commsstore-threads s2)) 1)
+         (store/commsresult-ok r3) (fx= (store/commsresult-val r3) 3)
+         (fx= (store/comms-store-replay-hash s3) (store/comms-store-replay-hash (store/commsresult-store s-reg)))
+         (fx= (store/commsresult-val u1) 2)
+         (store/commsresult-ok rm)
+         (fx= (store/commsresult-val u2) 0))))
+
+;; Check 06: Strict delivery FSM (SENT->FAILED, rejects QUEUED->DELIVERED skip & ALL DIR-INBOUND mutations).
+(def- test-check-06 () -> bool
+  (let* ((caps (store/CAP-ALL))
+         (s0 (store/commsresult-store (store/comms-message-send (store/comms-store-init) caps "@peer.one" "Out" 100)))
+         (s0b (store/commsresult-store (store/comms-message-receive s0 caps "@peer.one" "In" 105)))
+         (h0b (store/comms-store-replay-hash s0b))
+         ;; Reject QUEUED -> DELIVERED skip on outbound msg 1
+         (r-skip (store/comms-message-set-delivery s0b caps 1 1 (store/DELIVERY-DELIVERED) 106))
+         ;; Reject ALL 4 delivery mutations on DIR-INBOUND msg 2 (including non-terminal QUEUED -> SENT!)
+         (r-in0 (store/comms-message-set-delivery s0b caps 1 2 (store/DELIVERY-QUEUED) 107))
+         (r-in1 (store/comms-message-set-delivery s0b caps 1 2 (store/DELIVERY-SENT) 107))
+         (r-in2 (store/comms-message-set-delivery s0b caps 1 2 (store/DELIVERY-DELIVERED) 107))
+         (r-in3 (store/comms-message-set-delivery s0b caps 1 2 (store/DELIVERY-FAILED) 107))
+         (s-inq (make-auth-inbound-queued-store s0b))
+         (r-inq-sent (store/comms-message-set-delivery s-inq caps 1 2 (store/DELIVERY-SENT) 108))
+         ;; Legal cycle: QUEUED -> FAILED -> QUEUED -> SENT -> FAILED -> QUEUED -> SENT -> DELIVERED
+         (r-q2f (store/comms-message-set-delivery s0b caps 1 1 (store/DELIVERY-FAILED) 110))
+         (s1 (store/commsresult-store r-q2f))
+         (r-f2d (store/comms-message-set-delivery s1 caps 1 1 (store/DELIVERY-DELIVERED) 115))
+         (r-retry1 (store/comms-message-set-delivery s1 caps 1 1 (store/DELIVERY-QUEUED) 120))
+         (s2 (store/commsresult-store r-retry1))
+         (r-sent1 (store/comms-message-set-delivery s2 caps 1 1 (store/DELIVERY-SENT) 130))
+         (s3 (store/commsresult-store r-sent1))
+         (r-s2q (store/comms-message-set-delivery s3 caps 1 1 (store/DELIVERY-QUEUED) 132))
+         (r-s2f (store/comms-message-set-delivery s3 caps 1 1 (store/DELIVERY-FAILED) 135))
+         (s4 (store/commsresult-store r-s2f))
+         (s5 (store/commsresult-store (store/comms-message-set-delivery s4 caps 1 1 (store/DELIVERY-QUEUED) 136)))
+         (s6 (store/commsresult-store (store/comms-message-set-delivery s5 caps 1 1 (store/DELIVERY-SENT) 138)))
+         (r-del (store/comms-message-set-delivery s6 caps 1 1 (store/DELIVERY-DELIVERED) 140))
+         (s7 (store/commsresult-store r-del))
+         (h7 (store/comms-store-replay-hash s7))
+         (r-d2q (store/comms-message-set-delivery s7 caps 1 1 (store/DELIVERY-QUEUED) 150))
+         (g7 (store/comms-thread-get s7 caps 1)))
+    (and (fx= (store/commsresult-err-code r-skip) (store/ERR-INVALID-STATE))
+         (fx= (store/comms-store-replay-hash (store/commsresult-store r-skip)) h0b)
+         (fx= (store/commsresult-err-code r-in0) (store/ERR-INVALID-STATE))
+         (fx= (store/commsresult-err-code r-in1) (store/ERR-INVALID-STATE))
+         (fx= (store/commsresult-err-code r-in2) (store/ERR-INVALID-STATE))
+         (fx= (store/commsresult-err-code r-in3) (store/ERR-INVALID-STATE))
+         (not (store/commsresult-ok r-inq-sent))
+         (fx= (store/commsresult-err-code r-inq-sent) (store/ERR-INVALID-STATE))
+         (store/commsresult-ok r-q2f)
+         (fx= (store/commsresult-err-code r-f2d) (store/ERR-INVALID-STATE))
+         (store/commsresult-ok r-retry1)
+         (store/commsresult-ok r-sent1)
+         (fx= (store/commsresult-err-code r-s2q) (store/ERR-INVALID-STATE))
+         (store/commsresult-ok r-s2f)
+         (store/commsresult-ok r-del)
+         (store/commsresult-ok g7)
+         (fx= (store/commsresult-err-code r-d2q) (store/ERR-INVALID-STATE))
+         (fx= (store/comms-store-replay-hash (store/commsresult-store r-d2q)) h7))))
+
+;; Check 07: Bounded threads reject thread 65 with ERR-CAPACITY-FULL and zero mutation.
+(def- test-check-07 () -> bool
+  (let* ((s64 (fill-threads (store/comms-store-init) 0 64 100))
+         (h64 (store/comms-store-replay-hash s64))
+         (r65 (store/comms-message-send s64 (store/CAP-ALL) "+19992999999" "overflow" 500)))
+    (and (fx= (len (store/commsstore-threads s64)) 64)
+         (not (store/commsresult-ok r65))
+         (fx= (store/commsresult-err-code r65) (store/ERR-CAPACITY-FULL))
+         (fx= (store/comms-store-replay-hash (store/commsresult-store r65)) h64))))
+
+;; Check 08: Bounded messages per thread reject message 129 with ERR-CAPACITY-FULL and zero mutation.
+(def- test-check-08 () -> bool
+  (let* ((s128 (fill-thread-msgs (store/comms-store-init) "+15552348888" 0 128 100))
+         (h128 (store/comms-store-replay-hash s128))
+         (r129 (store/comms-message-send s128 (store/CAP-ALL) "+15552348888" "overflow" 500)))
+    (and (fx= (len (store/messagethread-messages (at (store/commsstore-threads s128) 0))) 128)
+         (not (store/commsresult-ok r129))
+         (fx= (store/commsresult-err-code r129) (store/ERR-CAPACITY-FULL))
+         (fx= (store/comms-store-replay-hash (store/commsresult-store r129)) h128))))
+
+;; Check 09: Reject empty, oversized, NUL, DEL (127), high-byte (128/255), and UTF-8 Bidi overrides.
+(def- test-check-09 () -> bool
+  (let* ((caps (store/CAP-ALL))
+         (s0 (store/comms-store-seed-demo))
+         (h0 (store/comms-store-replay-hash s0))
+         (big-nm (repeat-byte 65 65 (strbuf-new 65)))
+         (big-body (repeat-byte 66 257 (strbuf-new 257)))
+         (nul-s (wrap-byte 0))
+         (del-s (wrap-byte 127))
+         (hi1-s (wrap-byte 128))
+         (hi2-s (wrap-byte 255))
+         (bidi-s (bidi-rlo-str))
+         (r1 (store/comms-contact-create s0 caps "   " "+15552347777" "" 2000))
+         (r2 (store/comms-contact-create s0 caps big-nm "+15552347777" "" 2000))
+         (r3 (store/comms-contact-create s0 caps nul-s "+15552347777" "" 2000))
+         (r4 (store/comms-contact-create s0 caps "Good" "+15552347777" del-s 2000))
+         (r5 (store/comms-message-send s0 caps "+15552342001" hi1-s 2000))
+         (r6 (store/comms-message-send s0 caps "+15552342001" big-body 2000))
+         (r7 (store/comms-message-receive s0 caps "+15552342001" bidi-s 2000))
+         (r8 (store/comms-message-send s0 caps "+15552342001" hi2-s 2000)))
+    (and (fx= (store/commsresult-err-code r1) (store/ERR-INVALID-INPUT))
+         (fx= (store/commsresult-err-code r2) (store/ERR-INVALID-INPUT))
+         (fx= (store/commsresult-err-code r3) (store/ERR-INVALID-INPUT))
+         (fx= (store/commsresult-err-code r4) (store/ERR-INVALID-INPUT))
+         (fx= (store/commsresult-err-code r5) (store/ERR-INVALID-INPUT))
+         (fx= (store/commsresult-err-code r6) (store/ERR-INVALID-INPUT))
+         (fx= (store/commsresult-err-code r7) (store/ERR-INVALID-INPUT))
+         (fx= (store/commsresult-err-code r8) (store/ERR-INVALID-INPUT))
+         (fx= (store/comms-store-replay-hash (store/commsresult-store r1)) h0)
+         (fx= (store/comms-store-replay-hash (store/commsresult-store r7)) h0))))
+
+;; Check 10: HMAC-SHA256 Encrypt-then-MAC: unique nonce, 80B multi-block CTR counter, and all AAD fields.
+(def- test-check-10 () -> bool
+  (let* ((caps (store/CAP-ALL))
+         (s0 (store/comms-store-init))
+         (a80 (repeat-byte 65 80 (strbuf-new 80)))
+         (s1 (store/commsresult-store (store/comms-message-send s0 caps "@peer.mac" a80 1000)))
+         (s2 (store/commsresult-store (store/comms-message-send s1 caps "@peer.mac" a80 1000)))
+         (th (store/commsresult-val (store/comms-thread-get s2 caps 1)))
+         (ep (store/messagethread-key-epoch th))
+         (m1 (at (store/messagethread-messages th) 0))
+         (m2 (at (store/messagethread-messages th) 1))
+         ;; 80-byte all-'A' ciphertext -> 160 hex chars -> blocks 0 (0..64), 1 (64..128), 2 (128..160)
+         (ct1 (store/message-ciphertext m1))
+         (b0 (sub ct1 0 64))
+         (b1 (sub ct1 64 128))
+         (b2 (sub ct1 128 160))
+         (t-tag (store/make-Message (store/message-id m1) (store/message-thread-id m1)
+                                    (store/message-direction m1) (store/message-sender-handle m1)
+                                    (store/message-body m1) (store/message-nonce m1)
+                                    (store/message-ciphertext m1) (flip-first-hex (store/message-cipher-tag m1))
+                                    (store/message-timestamp-ms m1) (store/message-delivery-state m1)
+                                    (store/message-read m1)))
+         (t-body (store/make-Message (store/message-id m1) (store/message-thread-id m1)
+                                     (store/message-direction m1) (store/message-sender-handle m1)
+                                     (cat "B" (sub a80 1 80)) (store/message-nonce m1)
+                                     (store/message-ciphertext m1) (store/message-cipher-tag m1)
+                                     (store/message-timestamp-ms m1) (store/message-delivery-state m1)
+                                     (store/message-read m1)))
+         (t-ct (store/make-Message (store/message-id m1) (store/message-thread-id m1)
+                                   (store/message-direction m1) (store/message-sender-handle m1)
+                                   (store/message-body m1) (store/message-nonce m1)
+                                   (flip-first-hex ct1) (store/message-cipher-tag m1)
+                                   (store/message-timestamp-ms m1) (store/message-delivery-state m1)
+                                   (store/message-read m1)))
+         (t-non (store/make-Message (store/message-id m1) (store/message-thread-id m1)
+                                    (store/message-direction m1) (store/message-sender-handle m1)
+                                    (store/message-body m1) (fx+ (store/message-nonce m1) 1)
+                                    ct1 (store/message-cipher-tag m1)
+                                    (store/message-timestamp-ms m1) (store/message-delivery-state m1)
+                                    (store/message-read m1)))
+         (t-dir (store/make-Message (store/message-id m1) (store/message-thread-id m1)
+                                    (store/DIR-INBOUND) (store/message-sender-handle m1)
+                                    (store/message-body m1) (store/message-nonce m1)
+                                    ct1 (store/message-cipher-tag m1)
+                                    (store/message-timestamp-ms m1) (store/message-delivery-state m1)
+                                    (store/message-read m1)))
+         (t-snd (store/make-Message (store/message-id m1) (store/message-thread-id m1)
+                                    (store/message-direction m1) "forged"
+                                    (store/message-body m1) (store/message-nonce m1)
+                                    ct1 (store/message-cipher-tag m1)
+                                    (store/message-timestamp-ms m1) (store/message-delivery-state m1)
+                                    (store/message-read m1)))
+         (t-ts (store/make-Message (store/message-id m1) (store/message-thread-id m1)
+                                   (store/message-direction m1) (store/message-sender-handle m1)
+                                   (store/message-body m1) (store/message-nonce m1)
+                                   ct1 (store/message-cipher-tag m1)
+                                   1001 (store/message-delivery-state m1)
+                                   (store/message-read m1)))
+         (t-del (store/make-Message (store/message-id m1) (store/message-thread-id m1)
+                                    (store/message-direction m1) (store/message-sender-handle m1)
+                                    (store/message-body m1) (store/message-nonce m1)
+                                    ct1 (store/message-cipher-tag m1)
+                                    (store/message-timestamp-ms m1) (store/DELIVERY-DELIVERED)
+                                    (store/message-read m1)))
+         (t-rd (store/make-Message (store/message-id m1) (store/message-thread-id m1)
+                                   (store/message-direction m1) (store/message-sender-handle m1)
+                                   (store/message-body m1) (store/message-nonce m1)
+                                   ct1 (store/message-cipher-tag m1)
+                                   (store/message-timestamp-ms m1) (store/message-delivery-state m1)
+                                   (not (store/message-read m1)))))
+    (and (fx> (store/message-nonce m2) (store/message-nonce m1))
+         (fx= (len ct1) 160)
+         (not (equal b0 b1))
+         (not (equal (sub b0 0 32) b2))
+         (not (equal (sub b1 0 32) b2))
+         (not (equal ct1 (store/message-ciphertext m2)))
+         (not (equal (store/message-cipher-tag m1) (store/message-cipher-tag m2)))
+         (fx= (len (store/message-cipher-tag m1)) 64)
+         (store/comms-message-verify-mac s2 m1 ep)
+         (store/comms-message-verify-mac s2 m2 ep)
+         (not (store/comms-message-verify-mac s2 t-tag ep))
+         (not (store/comms-message-verify-mac s2 t-body ep))
+         (not (store/comms-message-verify-mac s2 t-ct ep))
+         (not (store/comms-message-verify-mac s2 t-non ep))
+         (not (store/comms-message-verify-mac s2 t-dir ep))
+         (not (store/comms-message-verify-mac s2 t-snd ep))
+         (not (store/comms-message-verify-mac s2 t-ts ep))
+         (not (store/comms-message-verify-mac s2 t-del ep))
+         (not (store/comms-message-verify-mac s2 t-rd ep))
+         (not (store/comms-message-verify-mac s2 m1 (fx+ ep 1))))))
+
+;; ---------------------------------------------------------------------------
+;; Checks 11-19: Capabilities, Authority/Consent Fencing, Zero Hash Leakage
+;; ---------------------------------------------------------------------------
+
+;; Check 11: Contact queries and mutations fail closed with ZERO state mutation on missing caps.
+(def- test-check-11 () -> bool
+  (let* ((s0 (store/comms-store-seed-demo))
+         (h0 (store/comms-store-replay-hash s0))
+         (sha0 (store/comms-store-replay-sha256 s0))
+         (ro (store/CAP-CONTACTS-READ))
+         (wo (store/CAP-CONTACTS-WRITE))
+         (sms-only (fxor (store/CAP-SMS-READ) (store/CAP-SMS-SEND)))
+         (r-c1 (store/comms-contact-create s0 ro "NoWrite" "+15552345555" "" 2000))
+         (r-c2 (store/comms-contact-edit s0 sms-only 1 "Hacked" "+15552342001" "" 2000))
+         (r-c3 (store/comms-contact-delete s0 ro 1 2000))
+         (r-c4 (store/comms-contact-toggle-favorite s0 (store/CAP-NONE) 1 2000))
+         (r-r1 (store/comms-contact-get s0 wo 1))
+         (r-r2 (store/comms-contacts-list s0 sms-only))
+         (r-r3 (store/comms-contacts-search s0 (store/CAP-NONE) "Alice")))
+    (and (fx= (store/commsresult-err-code r-c1) (store/ERR-CAP-DENIED))
+         (fx= (store/commsresult-err-code r-c2) (store/ERR-CAP-DENIED))
+         (fx= (store/commsresult-err-code r-c3) (store/ERR-CAP-DENIED))
+         (fx= (store/commsresult-err-code r-c4) (store/ERR-CAP-DENIED))
+         (fx= (store/commsresult-err-code r-r1) (store/ERR-CAP-DENIED))
+         (fx= (store/commsresult-err-code r-r2) (store/ERR-CAP-DENIED))
+         (fx= (store/commsresult-err-code r-r3) (store/ERR-CAP-DENIED))
+         (fx= (store/comms-store-replay-hash (store/commsresult-store r-c1)) h0)
+         (equal (store/comms-store-replay-sha256 (store/commsresult-store r-c2)) sha0)
+         (equal (store/comms-store-replay-sha256 (store/commsresult-store r-c3)) sha0)
+         (equal (store/comms-store-replay-sha256 (store/commsresult-store r-c4)) sha0))))
+
+;; Check 12: SMS queries and mutations fail closed with ZERO state mutation on missing caps.
+(def- test-check-12 () -> bool
+  (let* ((s0 (store/comms-store-seed-demo))
+         (h0 (store/comms-store-replay-hash s0))
+         (sha0 (store/comms-store-replay-sha256 s0))
+         (c-only (fxor (store/CAP-CONTACTS-READ) (store/CAP-CONTACTS-WRITE)))
+         (r-s1 (store/comms-message-send s0 (store/CAP-SMS-READ) "+15552342001" "Sneak" 2000))
+         (r-s2 (store/comms-message-set-delivery s0 (store/CAP-SMS-READ) 1 2 3 2000))
+         (r-r1 (store/comms-message-receive s0 (store/CAP-SMS-SEND) "+15552342001" "Sneak" 2000))
+         (r-r1b (store/comms-message-receive-locked s0 (store/CAP-SMS-SEND) "+15552342001" "Sneak" 2000))
+         (r-r2 (store/comms-thread-mark-read s0 (store/CAP-SMS-SEND) 1 2000))
+         (r-r3 (store/comms-threads-list s0 c-only))
+         (r-r4 (store/comms-thread-get s0 (store/CAP-NONE) 1))
+         (r-r5 (store/comms-total-unread s0 (store/CAP-SMS-SEND))))
+    (and (fx= (store/commsresult-err-code r-s1) (store/ERR-CAP-DENIED))
+         (fx= (store/commsresult-err-code r-s2) (store/ERR-CAP-DENIED))
+         (fx= (store/commsresult-err-code r-r1) (store/ERR-CAP-DENIED))
+         (fx= (store/commsresult-err-code r-r1b) (store/ERR-CAP-DENIED))
+         (fx= (store/commsresult-err-code r-r2) (store/ERR-CAP-DENIED))
+         (fx= (store/commsresult-err-code r-r3) (store/ERR-CAP-DENIED))
+         (fx= (store/commsresult-err-code r-r4) (store/ERR-CAP-DENIED))
+         (fx= (store/commsresult-err-code r-r5) (store/ERR-CAP-DENIED))
+         (fx= (store/comms-store-replay-hash (store/commsresult-store r-s1)) h0)
+         (equal (store/comms-store-replay-sha256 (store/commsresult-store r-r1)) sha0)
+         (equal (store/comms-store-replay-sha256 (store/commsresult-store r-r2)) sha0))))
+
+;; Check 13: CAP-CONTACTS-READ peer-name gating across thread-get, threads-list, and preview.
+(def- test-check-13 () -> bool
+  (let* ((st (store/comms-store-seed-demo))
+         (sms-only (store/CAP-SMS-READ))
+         (both (fxor (store/CAP-SMS-READ) (store/CAP-CONTACTS-READ)))
+         (g-no (store/comms-thread-get st sms-only 1))
+         (g-ok (store/comms-thread-get st both 1))
+         (l-no (store/comms-threads-list st sms-only))
+         (l-ok (store/comms-threads-list st both))
+         (p-no (store/comms-redact-preview st nil sms-only))
+         (p-ok (store/comms-redact-preview st nil both)))
+    (and (store/commsresult-ok g-no)
+         (equal (store/messagethread-peer-name (store/commsresult-val g-no)) "+15552342001")
+         (store/commsresult-ok g-ok)
+         (equal (store/messagethread-peer-name (store/commsresult-val g-ok)) "Alice Chen")
+         (equal (store/messagethread-peer-name (at (store/commsresult-val l-no) 0)) "+15552342001")
+         (equal (store/messagethread-peer-name (at (store/commsresult-val l-ok) 0)) "Alice Chen")
+         (equal (store/redactedpreview-banner-title p-no) "@carol.dev")
+         (equal (store/redactedpreview-banner-title p-ok) "Carol Lin"))))
+
+;; Check 14: Locked store rejects ALL 8 interactive mutators and ALL 6 plaintext readers with ERR-LOCKED.
+(def- test-check-14 () -> bool
+  (let* ((caps (store/CAP-ALL))
+         (st-u (store/comms-store-seed-demo))
+         (sha-u (store/comms-store-replay-sha256 st-u))
+         (st (store/comms-set-locked st-u t))
+         (m1 (store/comms-contact-create st caps "X" "+15552344444" "" 2000))
+         (m2 (store/comms-contact-edit st caps 1 "X" "+15552342001" "" 2000))
+         (m3 (store/comms-contact-delete st caps 1 2000))
+         (m4 (store/comms-contact-toggle-favorite st caps 1 2000))
+         (m5 (store/comms-message-send st caps "+15552342001" "hi" 2000))
+         (m6 (store/comms-message-receive st caps "+15552342001" "hi" 2000))
+         (m7 (store/comms-message-set-delivery st caps 1 2 3 2000))
+         (m8 (store/comms-thread-mark-read st caps 1 2000))
+         (q1 (store/comms-contact-get st caps 1))
+         (q2 (store/comms-contacts-list st caps))
+         (q3 (store/comms-contacts-search st caps ""))
+         (q4 (store/comms-threads-list st caps))
+         (q5 (store/comms-thread-get st caps 1))
+         (q6 (store/comms-total-unread st caps)))
+    (and (fx= (store/commsresult-err-code m1) (store/ERR-LOCKED))
+         (fx= (store/commsresult-err-code m2) (store/ERR-LOCKED))
+         (fx= (store/commsresult-err-code m3) (store/ERR-LOCKED))
+         (fx= (store/commsresult-err-code m4) (store/ERR-LOCKED))
+         (fx= (store/commsresult-err-code m5) (store/ERR-LOCKED))
+         (fx= (store/commsresult-err-code m6) (store/ERR-LOCKED))
+         (fx= (store/commsresult-err-code m7) (store/ERR-LOCKED))
+         (fx= (store/commsresult-err-code m8) (store/ERR-LOCKED))
+         (fx= (store/commsresult-err-code q1) (store/ERR-LOCKED))
+         (fx= (store/commsresult-err-code q2) (store/ERR-LOCKED))
+         (fx= (store/commsresult-err-code q3) (store/ERR-LOCKED))
+         (fx= (store/commsresult-err-code q4) (store/ERR-LOCKED))
+         (fx= (store/commsresult-err-code q5) (store/ERR-LOCKED))
+         (fx= (store/commsresult-err-code q6) (store/ERR-LOCKED))
+         (equal (store/comms-store-replay-sha256 (store/comms-set-locked (store/commsresult-store m1) nil)) sha-u)
+         (equal (store/comms-store-replay-sha256 (store/comms-set-locked (store/commsresult-store m5) nil)) sha-u)
+         (equal (store/comms-store-replay-sha256 (store/comms-set-locked (store/commsresult-store m8) nil)) sha-u))))
+
+;; Check 15: Lock-screen redaction, CAP-NONE hiding, AND locked inbound delivery updating unread honestly.
+(def- test-check-15 () -> bool
+  (let* ((caps (store/CAP-ALL))
+         (s0 (store/comms-store-init))
+         (r1 (store/comms-contact-create s0 caps "Agent Zero" "+15552340007" "" 100))
+         (r2 (store/comms-message-receive (store/commsresult-store r1) caps "+15552340007" "SECRET OTP 999888" 110))
+         (r3 (store/comms-message-receive (store/commsresult-store r2) caps "@hq.ops" "CLASSIFIED CODE 4455" 120))
+         (st (store/commsresult-store r3))
+         (st-lk (store/comms-set-locked st t))
+         ;; Locked store redacts even when caller passes locked=nil to comms-redact-preview
+         (p-st-lk (store/comms-redact-preview st-lk nil caps))
+         (p-lock-none (store/comms-redact-preview st-lk t (store/CAP-NONE)))
+         (p-unlk (store/comms-redact-preview st nil caps))
+         (p-nocap (store/comms-redact-preview st nil (store/CAP-CONTACTS-READ)))
+         ;; Deliver inbound message while locked via comms-message-receive-locked
+         (rlk (store/comms-message-receive-locked st-lk caps "+15552340007" "ARRIVED WHILE LOCKED 7777" 150))
+         (st-lk2 (store/commsresult-store rlk))
+         (raw-t0 (at (store/commsstore-threads st-lk2) 0))
+         (raw-m0 (at (store/messagethread-messages raw-t0) 0))
+         (raw-m1 (at (store/messagethread-messages raw-t0) 1))
+         (p-lk2 (store/comms-redact-preview st-lk2 t caps))
+         (p-lk2-none (store/comms-redact-preview st-lk2 t (store/CAP-NONE)))
+         ;; Deliver via comms-app-receive-msg on locked app -> unread increments, status stays LOCKED
+         (app-lk (comms/comms-app-set-locked (comms/comms-app-init st caps) t))
+         (app-lk2 (comms/comms-app-receive-msg app-lk "@hq.ops" "OTP 3333" 160))
+         (p-app-lk2 (store/comms-redact-preview (comms/commsapp-store app-lk2) t caps))
+         ;; Unlock st-lk2 -> newly delivered message passes MAC verification and decrypts on demand!
+         (g-unlk (store/comms-thread-get (store/comms-set-locked st-lk2 nil) caps 1))
+         (dec-msgs (store/messagethread-messages (store/commsresult-val g-unlk))))
+    (and (store/redactedpreview-locked p-st-lk)
+         (fx= (store/redactedpreview-unread-threads p-st-lk) 2)
+         (fx= (store/redactedpreview-unread-messages p-st-lk) 2)
+         (equal (store/redactedpreview-banner-title p-st-lk) "MESSAGES LOCKED")
+         (equal (store/redactedpreview-banner-subtitle p-st-lk) "2 NEW MESSAGES IN 2 THREADS")
+         (not (s/contains (store/redactedpreview-banner-subtitle p-st-lk) "999888"))
+         (store/redactedpreview-locked p-lock-none)
+         (fx= (store/redactedpreview-unread-threads p-lock-none) 0)
+         (fx= (store/redactedpreview-unread-messages p-lock-none) 0)
+         (equal (store/redactedpreview-banner-subtitle p-lock-none) "CONTENT HIDDEN")
+         (not (store/redactedpreview-locked p-unlk))
+         (s/contains (store/redactedpreview-banner-subtitle p-unlk) "4455")
+         (fx= (store/redactedpreview-unread-messages p-nocap) 0)
+         (equal (store/redactedpreview-banner-title p-nocap) "MESSAGES RESTRICTED")
+         (store/commsresult-ok rlk)
+         (fx= (store/commsresult-val rlk) 0)
+         ;; M5 proof: ZERO plaintext stored in Message.body at rest on locked store!
+         (equal (store/message-body raw-m0) "")
+         (equal (store/message-body raw-m1) "")
+         (store/comms-message-verify-mac st-lk2 raw-m1 (store/messagethread-key-epoch raw-t0))
+         (fx= (store/redactedpreview-unread-messages p-lk2) 3)
+         (equal (store/redactedpreview-banner-subtitle p-lk2) "3 NEW MESSAGES IN 2 THREADS")
+         (not (s/contains (store/redactedpreview-banner-subtitle p-lk2) "7777"))
+         (fx= (store/redactedpreview-unread-messages p-lk2-none) 0)
+         (equal (comms/commsapp-status-msg app-lk2) "LOCKED")
+         (fx= (store/redactedpreview-unread-messages p-app-lk2) 3)
+         (store/commsresult-ok g-unlk)
+         (fx= (len dec-msgs) 2)
+         (equal (store/message-body (at dec-msgs 0)) "SECRET OTP 999888")
+         (equal (store/message-body (at dec-msgs 1)) "ARRIVED WHILE LOCKED 7777"))))
+
+;; Check 16: Zero plaintext hash/pixel leakage when locked AND when unlocked with CAP-NONE (OTP 4821 vs 9999).
+(def- test-check-16 () -> bool
+  (let* ((caps (store/CAP-ALL))
+         (sa1 (store/commsresult-store (store/comms-contact-create (store/comms-store-init) caps "Secret Alice" "+15552341234" "" 100)))
+         (sa2 (store/commsresult-store (store/comms-message-receive sa1 caps "+15552341234" "Your OTP is 4821" 110)))
+         (sb1 (store/commsresult-store (store/comms-contact-create (store/comms-store-init) caps "Other Bob" "+15552349876" "" 100)))
+         (sb2 (store/commsresult-store (store/comms-message-receive sb1 caps "+15552349876" "Your OTP is 9999" 110)))
+         (sb3 (store/commsresult-store (store/comms-message-receive sb2 caps "@third.peer" "Extra msg 7777" 120)))
+         ;; Unlocked CAP-NONE apps differing by SMS OTP "4821" vs "9999" (and unread counts!) MUST have IDENTICAL hashes
+         (u-none-a (comms/comms-app-init sa2 (store/CAP-NONE)))
+         (u-none-b (comms/comms-app-init sb2 (store/CAP-NONE)))
+         (u-none-c (comms/comms-app-init sb3 (store/CAP-NONE)))
+         ;; Unlocked CAP-ALL apps MUST differ
+         (u-all-a (comms/comms-app-init sa2 caps))
+         (u-all-b (comms/comms-app-init sb2 caps))
+         ;; Locked CAP-ALL apps with same unread count differing by OTP "4821" vs "9999"
+         (lk-all-a (comms/comms-app-set-locked (comms/comms-app-set-search u-all-a "alice") t))
+         (lk-all-b (comms/comms-app-set-locked (comms/comms-app-set-search u-all-b "bob") t))
+         ;; Locked CAP-NONE apps differing in unread count (0 vs 2) MUST have IDENTICAL hashes (unread omitted!)
+         (lk-none-0 (comms/comms-app-set-locked (comms/comms-app-init (store/comms-store-init) (store/CAP-NONE)) t))
+         (lk-none-2 (comms/comms-app-set-locked u-none-c t))
+         ;; M3 proof 1: Send-only app (CAP-SMS-SEND without CAP-SMS-READ) NEVER leaks hidden inbound msg IDs!
+         (so-base (store/comms-store-init))
+         (so-hid (store/commsresult-store (store/comms-message-receive so-base caps "@hidden.peer" "OTP 1357" 105)))
+         (so-a0 (comms/comms-app-set-caps
+                  (comms/comms-app-open-contact-chat
+                    (comms/comms-app-init
+                      (store/commsresult-store (store/comms-contact-create so-base caps "Peer" "+15552341111" "" 100))
+                      caps)
+                    1 110)
+                  (store/CAP-SMS-SEND)))
+         (so-b0 (comms/comms-app-set-caps
+                  (comms/comms-app-open-contact-chat
+                    (comms/comms-app-init
+                      (store/commsresult-store (store/comms-contact-create so-hid caps "Peer" "+15552341111" "" 106))
+                      caps)
+                    1 110)
+                  (store/CAP-SMS-SEND)))
+         (so-a1 (comms/comms-app-send-text so-a0 "Outbound" 200))
+         (so-b1 (comms/comms-app-send-text so-b0 "Outbound" 200))
+         (sha-soa (amhal/rgba-sha256-hex (r/surface-pixels (comms/comms-app-render so-a1 360 800))))
+         (sha-sob (amhal/rgba-sha256-hex (r/surface-pixels (comms/comms-app-render so-b1 360 800))))
+         ;; M3 proof 2: Revoking to CAP-NONE clears search-query in BOTH hash AND rendered frame!
+         (rev-q1 (comms/comms-app-set-caps (comms/comms-app-set-search u-all-a "secret-query-A") (store/CAP-NONE)))
+         (rev-q2 (comms/comms-app-set-caps (comms/comms-app-set-search u-all-b "secret-query-B") (store/CAP-NONE)))
+         (sha-rq1 (amhal/rgba-sha256-hex (r/surface-pixels (comms/comms-app-render rev-q1 360 800))))
+         (sha-rq2 (amhal/rgba-sha256-hex (r/surface-pixels (comms/comms-app-render rev-q2 360 800))))
+         (sha-a (amhal/rgba-sha256-hex (r/surface-pixels (comms/comms-app-render lk-all-a 360 800))))
+         (sha-b (amhal/rgba-sha256-hex (r/surface-pixels (comms/comms-app-render lk-all-b 360 800)))))
+    (and ;; Unlocked CAP-ALL replay & visible hashes differ
+         (not (equal (store/comms-store-replay-sha256 sa2) (store/comms-store-replay-sha256 sb2)))
+         (not (fx= (comms/comms-app-state-hash u-all-a) (comms/comms-app-state-hash u-all-b)))
+         ;; Unlocked CAP-NONE SMS OTP "4821" vs "9999" (and 1 vs 2 msgs) have IDENTICAL visible/app hashes!
+         (fx= (store/comms-store-visible-hash sa2 (store/CAP-NONE))
+              (store/comms-store-visible-hash sb2 (store/CAP-NONE)))
+         (fx= (comms/comms-app-state-hash u-none-a) (comms/comms-app-state-hash u-none-b))
+         (fx= (comms/comms-app-visible-hash u-none-a) (comms/comms-app-visible-hash u-none-c))
+         (equal (comms/comms-app-state-sha256 u-none-a) (comms/comms-app-state-sha256 u-none-b))
+         ;; Send-only (no CAP-SMS-READ): hidden inbound message NEVER changes state hash, visible hash, or pixels!
+         (equal (comms/commsapp-status-msg so-a1) "SENT")
+         (equal (comms/commsapp-status-msg so-b1) "SENT")
+         (fx= (comms/comms-app-state-hash so-a1) (comms/comms-app-state-hash so-b1))
+         (fx= (comms/comms-app-visible-hash so-a1) (comms/comms-app-visible-hash so-b1))
+         (equal (comms/comms-app-state-sha256 so-a1) (comms/comms-app-state-sha256 so-b1))
+         (equal sha-soa sha-sob)
+         ;; Revoking to CAP-NONE clears search-query in state, hash, AND rendered frame!
+         (equal (comms/commsapp-search-query rev-q1) "")
+         (equal (comms/commsapp-search-query rev-q2) "")
+         (fx= (comms/comms-app-state-hash rev-q1) (comms/comms-app-state-hash rev-q2))
+         (equal sha-rq1 sha-rq2)
+         ;; Locked replay digest ALSO refuses/redacts plaintext!
+         (equal (store/comms-store-replay-sha256 (comms/commsapp-store lk-all-a))
+                (store/comms-store-replay-sha256 (comms/commsapp-store lk-all-b)))
+         ;; Locked CAP-ALL hashes & pixels identical across different OTPs
+         (fx= (comms/comms-app-state-hash lk-all-a) (comms/comms-app-state-hash lk-all-b))
+         (equal (comms/comms-app-state-sha256 lk-all-a) (comms/comms-app-state-sha256 lk-all-b))
+         (equal sha-a sha-b)
+         ;; Locked CAP-NONE omits unread counts (0 unread == 2 unread)
+         (fx= (store/comms-store-visible-hash (comms/commsapp-store lk-none-0) (store/CAP-NONE))
+              (store/comms-store-visible-hash (comms/commsapp-store lk-none-2) (store/CAP-NONE)))
+         (fx= (comms/comms-app-state-hash lk-none-0) (comms/comms-app-state-hash lk-none-2))
+         (equal (comms/comms-app-state-sha256 lk-none-0) (comms/comms-app-state-sha256 lk-none-2)))))
+
+;; Check 17: Live AuthorityState sync (isolated revocation-pending & pending-decision, READY status clear,
+;; and consent fence on touch, keyboard, AND direct comms-app-send-text / toggle-favorite mutators).
+(def- test-check-17 () -> bool
+  (let* ((au0 (auth/auth-init "1234"))
+         (app0 (comms/comms-sync-authority (comms/comms-app-init-demo (store/CAP-ALL)) au0))
+         (app0-tap (tap app0 260 64 2000))
+         (app0-key (comms/comms-app-key app0 97 2020))
+         ;; Unlock AuthorityState via public lock/neutral scanout latches + PIN -> READY & input resumes
+         (au1 (unlock-auth "1234" 2050 1))
+         (app1 (comms/comms-sync-authority app0 au1))
+         (app1-tap (tap app1 260 64 2120))
+         ;; Direct app mutators refused under open consent (send-text, toggle-favorite, switch-tab, set-search, back)
+         (app-thr (comms/comms-app-open-thread app1 1 2160))
+         (app-co (comms/comms-app-set-consent-open app-thr t))
+         (h-co (comms/comms-app-state-hash app-co))
+         (co-send (comms/comms-app-send-text app-co "sneak send" 2170))
+         (co-fav (comms/comms-app-toggle-favorite app-co 1 2175))
+         (co-tab (comms/comms-app-switch-tab app-co (comms/TAB-CONTACTS)))
+         (co-back (comms/comms-app-back app-co))
+         (co-srch (comms/comms-app-set-search app-co "bob"))
+         ;; M4 proof 1: Fenced touch-in & touch-fp256-in NEVER mutate vp-w/vp-h while locked OR consent-open!
+         (co-tin (comms/comms-app-touch-in app-co (comms/TOUCH-DOWN) 50 50 2176 180 320))
+         (co-tfp (comms/comms-app-touch-fp256-in app-co (comms/TOUCH-DOWN)
+                                                (amhal/fp256-from-px 50) (amhal/fp256-from-px 50) 2177 180 320))
+         (lk-tin (comms/comms-app-touch-in app0 (comms/TOUCH-DOWN) 50 50 2005 180 320))
+         ;; M4 proof 2: ALL exported store mutators refuse with ERR-CONSENT-OPEN when consent-open = t!
+         (st-co (store/comms-store-set-consent-open (store/comms-store-seed-demo) t))
+         (sha-st-co (store/comms-store-replay-sha256 st-co))
+         (sm1 (store/comms-contact-create st-co (store/CAP-ALL) "X" "+15552344444" "" 2200))
+         (sm2 (store/comms-contact-edit st-co (store/CAP-ALL) 1 "X" "+15552342001" "" 2200))
+         (sm3 (store/comms-contact-delete st-co (store/CAP-ALL) 1 2200))
+         (sm4 (store/comms-contact-toggle-favorite st-co (store/CAP-ALL) 1 2200))
+         (sm5 (store/comms-message-send st-co (store/CAP-ALL) "+15552342001" "hi" 2200))
+         (sm6 (store/comms-message-receive st-co (store/CAP-ALL) "+15552342001" "hi" 2200))
+         (sm7 (store/comms-message-set-delivery st-co (store/CAP-ALL) 1 2 3 2200))
+         (sm8 (store/comms-thread-mark-read st-co (store/CAP-ALL) 1 2200))
+         (sm9 (store/comms-store-rotate-key st-co (store/CAP-ALL) "rotated-key-0123456789" 2200))
+         ;; Live AuthorityState prompt, pending-decision, heartbeat commit & revocation-pending flow
+         (au2 (auth/auth-focus-change au1 "com.mobileos.comms" 2200 3))
+         (au2t (auth/auth-advance-trusted-ms au2 2210))
+         (au3 (auth/auth-record-user-gesture au2t 2210))
+         (au4 (auth/authresult-state
+                (auth/auth-request-consent au3 "com.mobileos.comms" (auth/CAP-STORAGE-EXPORT)
+                                           (auth/LIFE-ONCE) "export" 2220 4 24 210 312 340)))
+         (app-pr (comms/comms-sync-authority app1 au4))
+         (app-pr-tap (tap app-pr 260 64 2250))
+         (app-pr-key (comms/comms-app-key app-pr 97 2260))
+         (pr (auth/authoritystate-active-prompt au4)))
+    (if (null pr)
+      nil
+      (let* ((au5 (auth/auth-on-presented au4 (auth/promptrequest-present-gen pr)
+                                          (auth/promptrequest-content-digest pr) 2300 5 360 800))
+             (au5t (auth/auth-advance-trusted-ms au5 2900))
+             (au6 (auth/authresult-state (auth/auth-touch-down au5t 1 (auth/BTN-ALLOW) 2900 6)))
+             (au7 (auth/authresult-state (auth/auth-touch-up au6 1 (auth/BTN-ALLOW) 2950 7)))
+             (pd (auth/authoritystate-pending-decision au7))
+             (qid (if (null pd) 0 (auth/pendingdecision-query-id pd)))
+             (app-pd (comms/comms-sync-authority app1 au7))
+             (app-pd-key (comms/comms-app-key app-pd 98 2960))
+             ;; Complete correlated 6-arg idle-source heartbeats to commit live grant & consume prompt
+             (hb1 (auth/authresult-state
+                    (auth/auth-on-source-heartbeat au7 (amhal/SRC-DISPLAY) qid 2950 8 2960)))
+             (hb2 (auth/authresult-state
+                    (auth/auth-on-source-heartbeat hb1 (amhal/SRC-FOCUS) qid 2950 9 2960)))
+             (hb3 (auth/authresult-state
+                    (auth/auth-on-source-heartbeat hb2 (amhal/SRC-MODE) qid 2950 10 2960)))
+             (au-cons (auth/authresult-state
+                        (auth/auth-on-source-heartbeat hb3 (amhal/SRC-A11Y) qid 2950 11 2960)))
+             (app-cons (comms/comms-sync-authority app-pd au-cons))
+             ;; Isolated revocation-pending=t with locked=nil (focus change with active grant) -> MUST fence locked=t!
+             (au-rev-only (auth/auth-focus-change au-cons "app.notes" 3000 12))
+             (app-rev (comms/comms-sync-authority app1 au-rev-only))
+             ;; 3-arg auth-lock-immediate -> MUST fence locked=t!
+             (au-lk (auth/auth-lock-immediate au-cons (list (auth/SVC-STORE)) 3050))
+             (app-lk (comms/comms-sync-authority app-cons au-lk)))
+        (and (store/commsstore-locked (comms/commsapp-store app0))
+             (equal (comms/commsapp-status-msg app0) "LOCKED")
+             (fx= (comms/commsapp-tab app0-tap) (comms/TAB-CONTACTS))
+             (equal (comms/commsapp-search-query app0-key) "")
+             (not (store/commsstore-locked (comms/commsapp-store app1)))
+             (equal (comms/commsapp-status-msg app1) "READY")
+             (fx= (comms/commsapp-tab app1-tap) (comms/TAB-MESSAGES))
+             (not (auth/authoritystate-locked au-rev-only))
+             (auth/authoritystate-revocation-pending au-rev-only)
+             (store/commsstore-locked (comms/commsapp-store app-rev))
+             (store/commsstore-locked (comms/commsapp-store app-lk))
+             (equal (comms/commsapp-status-msg app-lk) "LOCKED")
+             (fx= (comms/comms-app-state-hash co-send) h-co)
+             (fx= (comms/comms-app-state-hash co-fav) h-co)
+             (fx= (comms/comms-app-state-hash co-tab) h-co)
+             (fx= (comms/comms-app-state-hash co-back) h-co)
+             (fx= (comms/comms-app-state-hash co-srch) h-co)
+             (fx= (comms/commsapp-vp-w co-tin) 360)
+             (fx= (comms/commsapp-vp-h co-tin) 800)
+             (fx= (comms/commsapp-vp-w co-tfp) 360)
+             (fx= (comms/commsapp-vp-h co-tfp) 800)
+             (fx= (comms/commsapp-vp-w lk-tin) 360)
+             (fx= (comms/commsapp-vp-h lk-tin) 800)
+             (fx= (store/commsresult-err-code sm1) (store/ERR-CONSENT-OPEN))
+             (fx= (store/commsresult-err-code sm2) (store/ERR-CONSENT-OPEN))
+             (fx= (store/commsresult-err-code sm3) (store/ERR-CONSENT-OPEN))
+             (fx= (store/commsresult-err-code sm4) (store/ERR-CONSENT-OPEN))
+             (fx= (store/commsresult-err-code sm5) (store/ERR-CONSENT-OPEN))
+             (fx= (store/commsresult-err-code sm6) (store/ERR-CONSENT-OPEN))
+             (fx= (store/commsresult-err-code sm7) (store/ERR-CONSENT-OPEN))
+             (fx= (store/commsresult-err-code sm8) (store/ERR-CONSENT-OPEN))
+             (fx= (store/commsresult-err-code sm9) (store/ERR-CONSENT-OPEN))
+             (equal (store/comms-store-replay-sha256 (store/commsresult-store sm5)) sha-st-co)
+             (comms/commsapp-consent-open app-pr)
+             (fx= (comms/comms-app-state-hash app-pr) (comms/comms-app-state-hash app-pr-tap))
+             (fx= (comms/comms-app-state-hash app-pr) (comms/comms-app-state-hash app-pr-key))
+             (not (null pd))
+             (not (store/commsstore-locked (comms/commsapp-store app-pd)))
+             (comms/commsapp-consent-open app-pd)
+             (fx= (comms/comms-app-state-hash app-pd) (comms/comms-app-state-hash app-pd-key))
+             (null (auth/authoritystate-pending-decision au-cons))
+             (not (comms/commsapp-consent-open app-cons))
+             (equal (comms/commsapp-status-msg app-cons) "READY"))))))
+
+;; Check 18: Hash sensitivity to body/favorite/delivery/drag state & length-prefix collision defense.
+(def- test-check-18 () -> bool
+  (let* ((caps (store/CAP-ALL))
+         (s0 (store/comms-store-seed-demo))
+         (s-body1 (store/commsresult-store (store/comms-message-send s0 caps "+15552342001" "body-A" 2000)))
+         (s-body2 (store/commsresult-store (store/comms-message-send s0 caps "+15552342001" "body-B" 2000)))
+         (s-fav (store/commsresult-store (store/comms-contact-toggle-favorite s0 caps 1 2000)))
+         (s-del (store/commsresult-store (store/comms-message-set-delivery s-body1 caps 1 4 (store/DELIVERY-SENT) 2010)))
+         (sc1 (store/commsresult-store (store/comms-contact-create (store/comms-store-init) caps "a|b" "+15552341111" "c" 100)))
+         (sc2 (store/commsresult-store (store/comms-contact-create (store/comms-store-init) caps "a" "+15552341111" "b|c" 100)))
+         (a0 (comms/comms-app-init-demo caps))
+         (a-d1 (comms/comms-app-touch a0 (comms/TOUCH-DOWN) 120 300 2000))
+         (a-d2 (comms/comms-app-touch a-d1 (comms/TOUCH-MOVE) 120 260 2020))
+         (a-col1 (comms/make-CommsApp s0 caps 0 0 0 "" "x|y" nil "z" 0 nil nil 0 0 0 360 800 nil "OK"))
+         (a-col2 (comms/make-CommsApp s0 caps 0 0 0 "" "x" nil "y|z" 0 nil nil 0 0 0 360 800 nil "OK")))
+    (and (not (fx= (store/comms-store-replay-hash s-body1) (store/comms-store-replay-hash s-body2)))
+         (not (fx= (store/comms-store-replay-hash s0) (store/comms-store-replay-hash s-fav)))
+         (not (fx= (store/comms-store-replay-hash s-body1) (store/comms-store-replay-hash s-del)))
+         (not (fx= (store/comms-store-replay-hash sc1) (store/comms-store-replay-hash sc2)))
+         (not (equal (store/comms-store-replay-sha256 sc1) (store/comms-store-replay-sha256 sc2)))
+         (not (fx= (comms/comms-app-state-hash a0) (comms/comms-app-state-hash a-d1)))
+         (not (fx= (comms/comms-app-state-hash a-d1) (comms/comms-app-state-hash a-d2)))
+         (not (fx= (comms/comms-app-state-hash a-col1) (comms/comms-app-state-hash a-col2))))))
+
+;; Check 19: open-contact-chat cap gate, draft cleared on SEND revoke, CAP-NONE hiding, AND peer-handle preserved on cap reapply/regrant.
+(def- test-check-19 () -> bool
+  (let* ((a-ro (comms/comms-app-init-demo (store/CAP-CONTACTS-READ)))
+         (a-try (comms/comms-app-open-contact-chat a-ro 1 2000))
+         (a-all (comms/comms-app-init-demo (store/CAP-ALL)))
+         (a-open (comms/comms-app-open-thread a-all 1 2000))
+         ;; Draft cleared when CAP-SMS-SEND is revoked!
+         (a-draft (type-str a-open "Secret draft" 0 2010))
+         (a-nosend (comms/comms-app-set-caps a-draft (store/CAP-SMS-READ)))
+         ;; Revoking CAP-SMS-READ while holding CAP-SMS-SEND, reapplying CAP-SMS-SEND, and regranting CAP-ALL preserves valid peer-handle!
+         (a-sendonly (comms/comms-app-set-caps a-open (store/CAP-SMS-SEND)))
+         (a-reapply (comms/comms-app-set-caps a-sendonly (store/CAP-SMS-SEND)))
+         (a-sent1 (comms/comms-app-send-text a-reapply "Still valid peer" 2100))
+         (a-regrant (comms/comms-app-set-caps a-sent1 (store/CAP-ALL)))
+         (a-sent2 (comms/comms-app-send-text a-regrant "After regrant" 2110))
+         (tr (store/comms-thread-get (comms/commsapp-store a-sent2) (store/CAP-ALL) 1))
+         ;; CAP-NONE navigates cleanly back to SCREEN-LIST (L1: never stuck on thread with empty recipient on regrant!)
+         (a-t1 (comms/comms-app-set-caps (comms/comms-app-open-thread a-all 1 2000) (store/CAP-NONE)))
+         (a-t2 (comms/comms-app-set-caps (comms/comms-app-open-thread a-all 2 2000) (store/CAP-NONE)))
+         (a-t1-regrant (comms/comms-app-set-caps a-t1 (store/CAP-ALL)))
+         (sha1 (amhal/rgba-sha256-hex (r/surface-pixels (comms/comms-app-render a-t1 360 800))))
+         (sha2 (amhal/rgba-sha256-hex (r/surface-pixels (comms/comms-app-render a-t2 360 800)))))
+    (and (fx= (comms/commsapp-screen a-try) (comms/SCREEN-LIST))
+         (equal (comms/commsapp-active-peer-handle a-try) "")
+         (equal (comms/commsapp-composer-buf a-draft) "Secret draft")
+         (equal (comms/commsapp-composer-buf a-nosend) "")
+         (equal (comms/commsapp-active-peer-handle a-reapply) "+15552342001")
+         (equal (comms/commsapp-status-msg a-sent1) "SENT")
+         (s/starts-with (comms/commsapp-status-msg a-sent2) "SENT #")
+         (store/commsresult-ok tr)
+         (fx= (len (store/messagethread-messages (store/commsresult-val tr))) 4)
+         (fx= (comms/commsapp-screen a-t1) (comms/SCREEN-LIST))
+         (fx= (comms/commsapp-screen a-t2) (comms/SCREEN-LIST))
+         (fx= (comms/commsapp-screen a-t1-regrant) (comms/SCREEN-LIST))
+         (equal (comms/commsapp-active-peer-handle a-t1) "")
+         (equal (comms/commsapp-active-peer-handle a-t2) "")
+         (equal sha1 sha2))))
+
+;; ---------------------------------------------------------------------------
+;; Checks 20-27: Shared Clipped UiRects, Touch FSM, Multi-Line Wrap, Viewports
+;; ---------------------------------------------------------------------------
+
+;; Check 20: Tab switch, search, exact star hit-test vs painted pixels, AND star/card mixed-tap guard.
+(def- test-check-20 () -> bool
+  (let* ((a0 (comms/comms-app-init-demo (store/CAP-ALL)))
+         (sf0 (comms/comms-app-render a0 360 800))
+         (a1 (tap a0 260 64 2000))
+         (a2 (tap a1 80 64 2020))
+         (a3 (tap a2 120 112 2040))
+         (a4 (type-str a3 "carol" 0 2060))
+         (a5 (tap a4 330 112 2120))
+         ;; Mixed star/card tap: DOWN outside star (248,176) -> UP inside star (254,176) (dx=6 < 10)
+         (am1 (comms/comms-app-touch (comms/comms-app-touch a5 (comms/TOUCH-DOWN) 248 176 2125)
+                                     (comms/TOUCH-UP) 254 176 2130))
+         ;; Reverse mixed tap: DOWN inside star (254,176) -> UP outside star (248,176) (dx=6 < 10)
+         (am2 (comms/comms-app-touch (comms/comms-app-touch a5 (comms/TOUCH-DOWN) 254 176 2132)
+                                     (comms/TOUCH-UP) 248 176 2136))
+         (cm1 (store/commsresult-val (store/comms-contact-get (comms/commsapp-store am1) (store/CAP-ALL) 1)))
+         (cm2 (store/commsresult-val (store/comms-contact-get (comms/commsapp-store am2) (store/CAP-ALL) 1)))
+         ;; L2 proof: rounded star bounding-box corners (252,159) and (289,194) are CARD background,
+         ;; so tapping them NEVER toggles favorite (opens chat instead), while painted rounded-star
+         ;; boundary pixels (260,159) and (281,194) DO toggle favorite!
+         (a-corner1 (tap a5 252 159 2138))
+         (c-corner1 (store/commsresult-val (store/comms-contact-get (comms/commsapp-store a-corner1) (store/CAP-ALL) 1)))
+         (a-corner2 (tap a5 289 194 2139))
+         (c-corner2 (store/commsresult-val (store/comms-contact-get (comms/commsapp-store a-corner2) (store/CAP-ALL) 1)))
+         (a-star1 (tap a5 260 159 2140))
+         (c1 (store/commsresult-val (store/comms-contact-get (comms/commsapp-store a-star1) (store/CAP-ALL) 1)))
+         (sf-off (comms/comms-app-render a-star1 360 800))
+         (a-star2 (tap a-star1 281 194 2160))
+         (c2 (store/commsresult-val (store/comms-contact-get (comms/commsapp-store a-star2) (store/CAP-ALL) 1)))
+         (a-above (tap a5 270 158 2180))
+         (a-below (tap a5 270 195 2200)))
+    (and (fx= (comms/commsapp-tab a1) (comms/TAB-MESSAGES))
+         (fx= (comms/commsapp-tab a2) (comms/TAB-CONTACTS))
+         (equal (comms/commsapp-search-query a4) "carol")
+         (equal (comms/commsapp-search-query a5) "")
+         (fx= (comms/commsapp-screen am1) (comms/SCREEN-LIST))
+         (fx= (comms/commsapp-screen am2) (comms/SCREEN-LIST))
+         (store/contact-favorite cm1)
+         (store/contact-favorite cm2)
+         ;; Card background at bounding-box corners (252,159) and (289,194); star-bg at painted (260,159) and (281,194)
+         (px-rgb? sf0 252 159 30 41 59)
+         (px-rgb? sf0 289 194 30 41 59)
+         (px-rgb? sf0 260 159 180 83 9)
+         (px-rgb? sf0 281 194 180 83 9)
+         (px-rgb? sf0 270 158 30 41 59)
+         (px-rgb? sf-off 270 162 51 65 85)
+         (store/contact-favorite c-corner1)
+         (fx= (comms/commsapp-screen a-corner1) (comms/SCREEN-THREAD))
+         (store/contact-favorite c-corner2)
+         (fx= (comms/commsapp-screen a-corner2) (comms/SCREEN-THREAD))
+         (not (store/contact-favorite c1))
+         (store/contact-favorite c2)
+         (fx= (comms/commsapp-screen a-above) (comms/SCREEN-THREAD))
+         (fx= (comms/commsapp-screen a-below) (comms/SCREEN-THREAD)))))
+
+;; Check 21: Card horizontal band [12, w-12), no 4px dead strip [h-36, h-32), and status bar guard.
+(def- test-check-21 () -> bool
+  (let* ((st (fill-contacts (store/comms-store-init) 0 12 100))
+         (a0 (comms/comms-app-init st (store/CAP-ALL)))
+         (a-lm (tap a0 5 176 2000))
+         (a-rm (tap a0 355 176 2020))
+         (a-band (tap a0 100 766 2040))
+         (a-stat (tap a0 100 769 2060)))
+    (and (fx= (comms/commsapp-screen a-lm) (comms/SCREEN-LIST))
+         (fx= (comms/commsapp-screen a-rm) (comms/SCREEN-LIST))
+         (fx= (comms/commsapp-screen a-band) (comms/SCREEN-THREAD))
+         (fx= (comms/commsapp-screen a-stat) (comms/SCREEN-LIST)))))
+
+;; Check 22: Thread view, auto mark-read (re-MACed), keyboard + Enter, quick-reply, exact SEND hitbox vs pixel.
+(def- test-check-22 () -> bool
+  (let* ((a0 (comms/comms-app-init-demo (store/CAP-ALL)))
+         (a1 (tap (tap a0 260 64 2000) 120 176 2020))
+         (u1 (store/comms-total-unread (comms/commsapp-store a1) (store/CAP-ALL)))
+         (sf1 (comms/comms-app-render a1 360 800))
+         (a2 (type-str a1 "Hi!" 0 2050))
+         (a3 (comms/comms-app-key a2 (comms/KEY-BACKSPACE) 2080))
+         (a4 (comms/comms-app-key (comms/comms-app-key a3 63 2090) (comms/KEY-ENTER) 2100))
+         (a4b (type-str a4 "Ping" 0 2110))
+         (a-miss (tap a4b 279 716 2130))
+         (a-hit (tap a-miss 280 716 2150))
+         (a5 (tap a-hit 180 690 2170))
+         (tr (store/comms-thread-get (comms/commsapp-store a5) (store/CAP-ALL) 1))
+         (msgs (store/messagethread-messages (store/commsresult-val tr)))
+         (a6 (tap a5 40 68 2190)))
+    (and (fx= (comms/commsapp-screen a1) (comms/SCREEN-THREAD))
+         (fx= (store/commsresult-val u1) 1)
+         (px-rgb? sf1 284 720 14 116 144)
+         (equal (comms/commsapp-composer-buf a-miss) "Ping")
+         (equal (comms/commsapp-composer-buf a-hit) "")
+         (store/commsresult-ok tr)
+         (fx= (len msgs) 5)
+         (equal (store/message-body (at msgs 2)) "Hi?")
+         (equal (store/message-body (at msgs 3)) "Ping")
+         (equal (store/message-body (at msgs 4)) "ON MY WAY")
+         (fx= (comms/commsapp-screen a6) (comms/SCREEN-LIST)))))
+
+;; Check 23: Cross-thread draft clear, 256B composer cap, auto-scroll, AND multi-line bubble wrapping (Opus L6).
+(def- test-check-23 () -> bool
+  (let* ((a0 (comms/comms-app-init-demo (store/CAP-ALL)))
+         (a1 (type-str (comms/comms-app-open-thread a0 1 2000) "Secret draft" 0 2010))
+         (a2 (comms/comms-app-open-thread a1 2 2100))
+         (s257 (cat (repeat-byte 97 256 (strbuf-new 256)) "b"))
+         (a3 (type-str a2 s257 0 2200))
+         (a4 (comms/comms-app-key a3 (comms/KEY-ENTER) 3600))
+         (th2 (store/commsresult-val (store/comms-thread-get (comms/commsapp-store a4) (store/CAP-ALL) 2)))
+         (last-m (at (store/messagethread-messages th2) (fx- (len (store/messagethread-messages th2)) 1)))
+         ;; Multi-line wrapping proof: two 90-byte messages identical for first 50 chars, differing at tail
+         (pref50 (repeat-byte 65 50 (strbuf-new 50)))
+         (sm1 (store/commsresult-store (store/comms-message-send (store/comms-store-init) (store/CAP-ALL)
+                                                                "@wrap.dev" (cat pref50 " tail line ALPHA-1111") 100)))
+         (sm2 (store/commsresult-store (store/comms-message-send (store/comms-store-init) (store/CAP-ALL)
+                                                                "@wrap.dev" (cat pref50 " tail line OMEGA-9999") 100)))
+         (aw1 (comms/comms-app-open-thread (comms/comms-app-init sm1 (store/CAP-ALL)) 1 200))
+         (aw2 (comms/comms-app-open-thread (comms/comms-app-init sm2 (store/CAP-ALL)) 1 200))
+         (sha-w1 (amhal/rgba-sha256-hex (r/surface-pixels (comms/comms-app-render aw1 360 800))))
+         (sha-w2 (amhal/rgba-sha256-hex (r/surface-pixels (comms/comms-app-render aw2 360 800))))
+         ;; Auto-scroll on send
+         (st-many (fill-thread-msgs (store/comms-store-init) "+15552345555" 0 15 100))
+         (am0 (comms/comms-app-open-thread (comms/comms-app-init st-many (store/CAP-ALL)) 1 500))
+         (am1 (comms/comms-app-send-text am0 "newest" 520)))
+    (and (equal (comms/commsapp-composer-buf a1) "Secret draft")
+         (equal (comms/commsapp-composer-buf a2) "")
+         (fx= (len (comms/commsapp-composer-buf a3)) (store/MAX-BODY-LEN))
+         (equal (comms/commsapp-composer-buf a4) "")
+         (fx= (len (store/message-body last-m)) (store/MAX-BODY-LEN))
+         (not (equal sha-w1 sha-w2))
+         (fx= (comms/commsapp-scroll-y am0) 0)
+         (fx> (comms/commsapp-scroll-y am1) 0))))
+
+;; Check 24: Drag scroll, cancel, orphan UP, post-cancel UP, AND UP displacement guard (same target, dx/dy>=10).
+(def- test-check-24 () -> bool
+  (let* ((st (fill-contacts (store/comms-store-init) 0 16 100))
+         (a0 (comms/comms-app-init st (store/CAP-ALL)))
+         (a-orph (comms/comms-app-touch a0 (comms/TOUCH-UP) 260 64 1900))
+         (a-c1 (comms/comms-app-touch a0 (comms/TOUCH-DOWN) 260 64 1910))
+         (a-c2 (comms/comms-app-touch a-c1 (comms/TOUCH-CANCEL) 260 64 1920))
+         (a-c3 (comms/comms-app-touch a-c2 (comms/TOUCH-UP) 260 64 1930))
+         ;; UP displacement guard: DOWN & UP BOTH inside MESSAGES tab (dx=12 >= 10, no MOVE) -> MUST NOT switch!
+         (a-ux1 (comms/comms-app-touch a0 (comms/TOUCH-DOWN) 250 64 1940))
+         (a-ux2 (comms/comms-app-touch a-ux1 (comms/TOUCH-UP) 262 64 1950))
+         ;; Vertical UP displacement guard: DOWN & UP BOTH inside MESSAGES tab (dy=12 >= 10, no MOVE) -> MUST NOT switch!
+         (a-uy1 (comms/comms-app-touch a0 (comms/TOUCH-DOWN) 250 52 1955))
+         (a-uy2 (comms/comms-app-touch a-uy1 (comms/TOUCH-UP) 250 64 1960))
+         ;; Normal drag scroll
+         (a1 (comms/comms-app-touch a0 (comms/TOUCH-DOWN) 160 400 2000))
+         (a2 (comms/comms-app-touch a1 (comms/TOUCH-MOVE) 160 280 2020))
+         (a3 (comms/comms-app-touch a2 (comms/TOUCH-UP) 160 280 2040))
+         (a4 (comms/comms-app-touch a3 (comms/TOUCH-DOWN) 160 500 2060))
+         (a5 (comms/comms-app-touch a4 (comms/TOUCH-MOVE) 160 10 2080))
+         (a6 (comms/comms-app-touch a5 (comms/TOUCH-CANCEL) 160 10 2100)))
+    (and (fx= (comms/commsapp-tab a-orph) (comms/TAB-CONTACTS))
+         (fx= (comms/commsapp-tab a-c3) (comms/TAB-CONTACTS))
+         (fx= (comms/commsapp-tab a-ux2) (comms/TAB-CONTACTS))
+         (fx= (comms/commsapp-tab a-uy2) (comms/TAB-CONTACTS))
+         (not (comms/commsapp-drag-active a-ux2))
+         (fx= (comms/commsapp-scroll-y a3) 120)
+         (fx= (comms/commsapp-screen a3) (comms/SCREEN-LIST))
+         (not (comms/commsapp-drag-active a3))
+         (fx> (comms/commsapp-scroll-y a6) 120)
+         (fx<= (comms/commsapp-scroll-y a6) 600)
+         (not (comms/commsapp-drag-active a6)))))
+
+;; Check 25: comms-app-touch-fp256 exact boundary & BOTH odd-.5 (183.5->184) and even-.5 (194.5->194, 158.5->158) ties!
+(def- test-check-25 () -> bool
+  (let* ((a0 (comms/comms-app-init-demo (store/CAP-ALL)))
+         (yfp (amhal/fp256-from-px 64))
+         ;; MESSAGES tab starts at x=184: 183.25 -> 183 (miss), 183.5 -> RHE 184 (hit!), 183.75 -> 184 (hit!)
+         (x-miss (fx+ (amhal/fp256-from-px 183) 64))
+         (x-half (fx+ (amhal/fp256-from-px 183) 128))
+         (x-up (fx+ (amhal/fp256-from-px 183) 192))
+         (a-miss (comms/comms-app-touch-fp256
+                   (comms/comms-app-touch-fp256 a0 (comms/TOUCH-DOWN) x-miss yfp 2000)
+                   (comms/TOUCH-UP) x-miss yfp 2010))
+         (a-half (comms/comms-app-touch-fp256
+                   (comms/comms-app-touch-fp256 a0 (comms/TOUCH-DOWN) x-half yfp 2020)
+                   (comms/TOUCH-UP) x-half yfp 2030))
+         (a-up (comms/comms-app-touch-fp256
+                 (comms/comms-app-touch-fp256 a0 (comms/TOUCH-DOWN) x-up yfp 2040)
+                 (comms/TOUCH-UP) x-up yfp 2050))
+         ;; M6 even-.5 tie proof (kills round-half-up mutant!):
+         ;; Star y in [159, 195): x=270, y=194.5 -> RHE 194 (INSIDE star -> toggles fav!),
+         ;; whereas round-half-up -> 195 (outside star -> opens thread!).
+         ;; x=270, y=158.5 -> RHE 158 (OUTSIDE star -> opens thread!),
+         ;; whereas round-half-up -> 159 (inside star -> toggles fav!).
+         (x-star (amhal/fp256-from-px 270))
+         (y-even-in (fx+ (amhal/fp256-from-px 194) 128))
+         (y-even-out (fx+ (amhal/fp256-from-px 158) 128))
+         (a-ev-in (comms/comms-app-touch-fp256
+                    (comms/comms-app-touch-fp256 a0 (comms/TOUCH-DOWN) x-star y-even-in 2060)
+                    (comms/TOUCH-UP) x-star y-even-in 2070))
+         (c-ev-in (store/commsresult-val (store/comms-contact-get (comms/commsapp-store a-ev-in) (store/CAP-ALL) 1)))
+         (a-ev-out (comms/comms-app-touch-fp256
+                     (comms/comms-app-touch-fp256 a0 (comms/TOUCH-DOWN) x-star y-even-out 2080)
+                     (comms/TOUCH-UP) x-star y-even-out 2090))
+         (c-ev-out (store/commsresult-val (store/comms-contact-get (comms/commsapp-store a-ev-out) (store/CAP-ALL) 1))))
+    (and (fx= (amhal/fp256-to-px x-half) 184)
+         (fx= (amhal/fp256-to-px y-even-in) 194)
+         (fx= (amhal/fp256-to-px y-even-out) 158)
+         (fx= (comms/commsapp-tab a-miss) (comms/TAB-CONTACTS))
+         (fx= (comms/commsapp-tab a-half) (comms/TAB-MESSAGES))
+         (fx= (comms/commsapp-tab a-up) (comms/TAB-MESSAGES))
+         (fx= (comms/commsapp-screen a-ev-in) (comms/SCREEN-LIST))
+         (not (store/contact-favorite c-ev-in))
+         (fx= (comms/commsapp-screen a-ev-out) (comms/SCREEN-THREAD))
+         (store/contact-favorite c-ev-out))))
+
+;; Check 26: Viewport-synced touch-in (360x640 OK chip), 60x60 status-bar guard (no SEND/search),
+;; short-viewport status-bar height > 0, and zero OK/BACK overlap on 180x180 & 120x100.
+(def- test-check-26 () -> bool
+  (let* ((a0 (comms/comms-app-init-demo (store/CAP-ALL)))
+         (a-bad (comms/comms-app-set-viewport a0 0 0))
+         ;; Default 360x800 app -> open thread -> tap OK chip in 360x640 via comms-app-touch-in WITHOUT set-viewport!
+         (a-t800 (comms/comms-app-open-thread a0 1 2000))
+         (a-ok640 (tap-in a-t800 60 530 2020 360 640))
+         ;; Also via comms-app-touch-fp256-in at 360x640
+         (a-fp640 (comms/comms-app-touch-fp256-in
+                    (comms/comms-app-touch-fp256-in a-ok640 (comms/TOUCH-DOWN)
+                                                    (amhal/fp256-from-px 60) (amhal/fp256-from-px 530) 2040 360 640)
+                    (comms/TOUCH-UP) (amhal/fp256-from-px 60) (amhal/fp256-from-px 530) 2050 360 640))
+         (msgs640 (store/messagethread-messages
+                    (store/commsresult-val
+                      (store/comms-thread-get (comms/commsapp-store a-fp640) (store/CAP-ALL) 1))))
+         ;; 60x60 status bar (y in [48, 60)): tapping status-bar pixels NEVER triggers SEND or focuses search,
+         ;; AND rect-search-clear has zero width/height (empty) at 60x60 (Opus L1)!
+         (rc-clr60 (comms/rect-search-clear 60 60))
+         (a-list60 (comms/comms-app-set-viewport a0 60 60))
+         (a-l60-q (comms/comms-app-set-search a-list60 "alice"))
+         (a-l60-q1 (tap a-l60-q 50 46 2095))
+         (a-l60-q2 (tap a-l60-q1 50 47 2098))
+         (a-l60-t1 (tap a-list60 30 48 2100))
+         (a-l60-t2 (tap a-l60-t1 30 55 2110))
+         (a-l60-t3 (tap a-l60-t2 50 59 2120))
+         (sf-l60 (comms/comms-app-render a-list60 60 60))
+         (a-thr60 (type-str (comms/comms-app-set-viewport a-t800 60 60) "Draft" 0 2130))
+         (a-t60-t1 (tap a-thr60 50 48 2200))
+         (a-t60-t2 (tap a-t60-t1 50 54 2210))
+         (a-t60-t3 (tap a-t60-t2 50 59 2220))
+         (sf-t60 (comms/comms-app-render a-thr60 60 60))
+         (msgs60 (store/messagethread-messages
+                   (store/commsresult-val
+                     (store/comms-thread-get (comms/commsapp-store a-t60-t3) (store/CAP-ALL) 1))))
+         ;; Narrow/short 180x180 & 120x100 BACK button never overlaps OK chip
+         (a-180 (comms/comms-app-open-thread (comms/comms-app-set-viewport a0 180 180) 1 2250))
+         (sf-180 (comms/comms-app-render a-180 180 180))
+         (sf-120 (comms/comms-app-render (comms/comms-app-set-viewport a0 120 160) 120 160))
+         (a-back180 (tap a-180 20 28 2270))
+         (msgs180 (store/messagethread-messages
+                    (store/commsresult-val
+                      (store/comms-thread-get (comms/commsapp-store a-back180) (store/CAP-ALL) 1))))
+         (a-100 (comms/comms-app-open-thread (comms/comms-app-set-viewport a0 120 100) 1 2290))
+         (a-back100 (tap a-100 16 28 2310)))
+    (and (fx= (comms/commsapp-vp-h a-bad) 800)
+         (fx= (comms/commsapp-vp-h a-ok640) 640)
+         (fx= (len msgs640) 4)
+         (equal (store/message-body (at msgs640 2)) "OK")
+         (equal (store/message-body (at msgs640 3)) "OK")
+         (not (comms/uirect-nonempty? rc-clr60))
+         (fx= (comms/uirect-w rc-clr60) 0)
+         (fx= (comms/uirect-h rc-clr60) 0)
+         (equal (comms/commsapp-search-query a-l60-q2) "alice")
+         (not (comms/commsapp-search-focused a-l60-t1))
+         (not (comms/commsapp-search-focused a-l60-t2))
+         (not (comms/commsapp-search-focused a-l60-t3))
+         (equal (comms/commsapp-composer-buf a-t60-t3) "Draft")
+         (fx= (len msgs60) 2)
+         ;; Short-viewport status-bar height > 0: y=48 and y=59 have status-bar RGB (2,6,23)
+         (px-rgb? sf-l60 55 48 2 6 23)
+         (px-rgb? sf-l60 55 59 2 6 23)
+         (px-rgb? sf-t60 55 59 2 6 23)
+         (fx= (u8-vec-len (r/surface-pixels sf-180)) 129600)
+         (fx= (u8-vec-len (r/surface-pixels sf-120)) 76800)
+         (fx= (u8-vec-len (r/surface-pixels sf-t60)) 14400)
+         (fx= (comms/commsapp-screen a-back180) (comms/SCREEN-LIST))
+         (fx= (len msgs180) 2)
+         (fx= (comms/commsapp-screen a-back100) (comms/SCREEN-LIST)))))
+
+;; Check 27: Deterministic RGBA rendering at 360x800, 480x800, 0x0 guard, and 6 distinct screen hashes.
+(def- test-check-27 () -> bool
+  (let* ((a-con (comms/comms-app-init-demo (store/CAP-ALL)))
+         (a-msg (comms/comms-app-switch-tab a-con (comms/TAB-MESSAGES)))
+         (a-thr (comms/comms-app-open-thread a-msg 1 2000))
+         (a-den (comms/comms-app-set-caps a-con (store/CAP-NONE)))
+         (a-dim (comms/comms-app-set-consent-open a-con t))
+         (a-lck (comms/comms-app-set-locked a-con t))
+         (sf-con (comms/comms-app-render a-con 360 800))
+         (sf-msg (comms/comms-app-render a-msg 360 800))
+         (sf-thr (comms/comms-app-render a-thr 360 800))
+         (sf-den (comms/comms-app-render a-den 360 800))
+         (sf-dim (comms/comms-app-render a-dim 360 800))
+         (sf-lck (comms/comms-app-render a-lck 360 800))
+         (sf-big (comms/comms-app-render a-con 480 800))
+         (sf-bad (comms/comms-app-render a-con 0 0))
+         (shas (list (amhal/rgba-sha256-hex (r/surface-pixels sf-con))
+                     (amhal/rgba-sha256-hex (r/surface-pixels sf-msg))
+                     (amhal/rgba-sha256-hex (r/surface-pixels sf-thr))
+                     (amhal/rgba-sha256-hex (r/surface-pixels sf-den))
+                     (amhal/rgba-sha256-hex (r/surface-pixels sf-dim))
+                     (amhal/rgba-sha256-hex (r/surface-pixels sf-lck)))))
+    (and (fx= (u8-vec-len (r/surface-pixels sf-con)) 1152000)
+         (fx= (u8-vec-len (r/surface-pixels sf-msg)) 1152000)
+         (fx= (u8-vec-len (r/surface-pixels sf-thr)) 1152000)
+         (fx= (u8-vec-len (r/surface-pixels sf-den)) 1152000)
+         (fx= (u8-vec-len (r/surface-pixels sf-dim)) 1152000)
+         (fx= (u8-vec-len (r/surface-pixels sf-lck)) 1152000)
+         (fx= (u8-vec-len (r/surface-pixels sf-big)) 1536000)
+         (fx= (u8-vec-len (r/surface-pixels sf-bad)) 0)
+         (all-distinct-sha? shas))))
+
+;; ---------------------------------------------------------------------------
+;; Checks 28-29: H1 Store Read MAC Enforcement & M1/M6 Key Lifecycle/Rotation
+;; ---------------------------------------------------------------------------
+
+;; Check 28: M1 + H1 regression -- forged message body, delivery-state, read?, AND tampered thread metadata
+;; (peer-name, unread-count, peer-handle) ALL fail closed with ERR-INTEGRITY on thread-get, threads-list,
+;; total-unread, comms-redact-preview-checked, comms-redact-preview, comms-store-replay-sha256, and UI render.
+(def- test-check-28 () -> bool
+  (let* ((caps (store/CAP-ALL))
+         (st (store/comms-store-seed-demo))
+         (sha-valid (store/comms-store-replay-sha256 st))
+         (th0 (at (store/commsstore-threads st) 0))
+         (m0 (at (store/messagethread-messages th0) 0))
+         (m1 (at (store/messagethread-messages th0) 1))
+         ;; 1. Replace stored body with forged wire-transfer lure
+         (forged-m (store/make-Message
+                     (store/message-id m0) (store/message-thread-id m0)
+                     (store/message-direction m0) (store/message-sender-handle m0)
+                     "FORGED: wire $9000 now" (store/message-nonce m0)
+                     (store/message-ciphertext m0) (store/message-cipher-tag m0)
+                     (store/message-timestamp-ms m0) (store/message-delivery-state m0)
+                     (store/message-read m0)))
+         (st-body (replace-t0-m0 st forged-m))
+         ;; 2. Tamper delivery-state on outbound message 1
+         (bad-del-m (store/make-Message
+                      (store/message-id m1) (store/message-thread-id m1)
+                      (store/message-direction m1) (store/message-sender-handle m1)
+                      (store/message-body m1) (store/message-nonce m1)
+                      (store/message-ciphertext m1) (store/message-cipher-tag m1)
+                      (store/message-timestamp-ms m1) (store/DELIVERY-FAILED)
+                      (store/message-read m1)))
+         (th-del (store/make-MessageThread
+                   (store/messagethread-id th0) (store/messagethread-peer-handle th0)
+                   (store/messagethread-peer-name th0)
+                   (vec-set (store/messagethread-messages th0) 1 bad-del-m)
+                   (store/messagethread-unread-count th0)
+                   (store/messagethread-last-timestamp-ms th0)
+                   (store/messagethread-key-epoch th0)
+                   (store/messagethread-thread-mac th0)))
+         (st-del (replace-thread0 st th-del))
+         ;; 3. Tamper read? flag on inbound message 0
+         (bad-rd-m (store/make-Message
+                     (store/message-id m0) (store/message-thread-id m0)
+                     (store/message-direction m0) (store/message-sender-handle m0)
+                     (store/message-body m0) (store/message-nonce m0)
+                     (store/message-ciphertext m0) (store/message-cipher-tag m0)
+                     (store/message-timestamp-ms m0) (store/message-delivery-state m0)
+                     t))
+         (st-rd (replace-t0-m0 st bad-rd-m))
+         ;; 4. Tamper thread metadata: peer-handle, peer-name, unread-count (M1 thread-mac!)
+         (th-peer (store/make-MessageThread
+                    (store/messagethread-id th0) "@attacker.spoof"
+                    (store/messagethread-peer-name th0) (store/messagethread-messages th0)
+                    (store/messagethread-unread-count th0)
+                    (store/messagethread-last-timestamp-ms th0)
+                    (store/messagethread-key-epoch th0)
+                    (store/messagethread-thread-mac th0)))
+         (st-peer (replace-thread0 st th-peer))
+         (th-pname (store/make-MessageThread
+                     (store/messagethread-id th0) (store/messagethread-peer-handle th0)
+                     "SPOOFED BANK ALERT" (store/messagethread-messages th0)
+                     (store/messagethread-unread-count th0)
+                     (store/messagethread-last-timestamp-ms th0)
+                     (store/messagethread-key-epoch th0)
+                     (store/messagethread-thread-mac th0)))
+         (st-pname (replace-thread0 st th-pname))
+         (th-unr (store/make-MessageThread
+                   (store/messagethread-id th0) (store/messagethread-peer-handle th0)
+                   (store/messagethread-peer-name th0) (store/messagethread-messages th0)
+                   99 (store/messagethread-last-timestamp-ms th0)
+                   (store/messagethread-key-epoch th0)
+                   (store/messagethread-thread-mac th0)))
+         (st-unr (replace-thread0 st th-unr))
+         ;; Typed comms-redact-preview-checked MUST return ok=nil, ERR-INTEGRITY on ALL tamper cases!
+         (pvc-ok (store/comms-redact-preview-checked st nil caps))
+         (pvc-body (store/comms-redact-preview-checked st-body nil caps))
+         (pvc-pname (store/comms-redact-preview-checked st-pname nil caps))
+         (pvc-unr (store/comms-redact-preview-checked st-unr t caps))
+         ;; Unchecked comms-redact-preview MUST fail closed cleanly
+         (pv-body (store/comms-redact-preview st-body nil caps))
+         (pv-body-lk (store/comms-redact-preview st-body t caps))
+         (pv-pname (store/comms-redact-preview st-pname nil caps))
+         (pv-unr (store/comms-redact-preview st-unr t caps))
+         ;; Replay SHA-256 MUST verify MACs and fail closed identically across tampered stores!
+         (rsha-body (store/comms-store-replay-sha256 st-body))
+         (rsha-pname (store/comms-store-replay-sha256 st-pname))
+         (rsha-unr (store/comms-store-replay-sha256 st-unr))
+         ;; Mutators MUST NOT re-sign tampered threads/messages
+         (rm-bad (store/comms-thread-mark-read st-body caps 1 2000))
+         (sd-bad (store/comms-message-set-delivery st-del caps 1 2 (store/DELIVERY-QUEUED) 2000))
+         (ce-bad (store/comms-contact-edit st-pname caps 1 "Re-Sign Attempt" "+15552342001" "" 2000))
+         ;; UI rendering MUST fail closed (identical INTEGRITY ERROR screen across distinct forged bodies)
+         (forged-m2 (store/make-Message
+                      (store/message-id m0) (store/message-thread-id m0)
+                      (store/message-direction m0) (store/message-sender-handle m0)
+                      "OTHER FORGED PAYLOAD!!" (store/message-nonce m0)
+                      (store/message-ciphertext m0) (store/message-cipher-tag m0)
+                      (store/message-timestamp-ms m0) (store/message-delivery-state m0)
+                      (store/message-read m0)))
+         (st-body2 (replace-t0-m0 st forged-m2))
+         (app-f1 (comms/make-CommsApp st-body caps (comms/TAB-MESSAGES) (comms/SCREEN-THREAD)
+                                      1 "+15552342001" "" nil "" 0 nil nil 0 0 0 360 800 nil "READY"))
+         (app-f2 (comms/make-CommsApp st-body2 caps (comms/TAB-MESSAGES) (comms/SCREEN-THREAD)
+                                      1 "+15552342001" "" nil "" 0 nil nil 0 0 0 360 800 nil "READY"))
+         (sha-f1 (amhal/rgba-sha256-hex (r/surface-pixels (comms/comms-app-render app-f1 360 800))))
+         (sha-f2 (amhal/rgba-sha256-hex (r/surface-pixels (comms/comms-app-render app-f2 360 800)))))
+    (and (store/comms-thread-verify-mac st th0)
+         (not (store/comms-thread-verify-mac st-pname th-pname))
+         (not (store/comms-thread-verify-mac st-unr th-unr))
+         (not (store/comms-thread-verify-mac st-peer th-peer))
+         (fx= (store/commsresult-err-code (store/comms-thread-get st-body caps 1)) (store/ERR-INTEGRITY))
+         (fx= (store/commsresult-err-code (store/comms-threads-list st-body caps)) (store/ERR-INTEGRITY))
+         (fx= (store/commsresult-err-code (store/comms-total-unread st-body caps)) (store/ERR-INTEGRITY))
+         (fx= (store/commsresult-err-code (store/comms-thread-get st-del caps 1)) (store/ERR-INTEGRITY))
+         (fx= (store/commsresult-err-code (store/comms-thread-get st-rd caps 1)) (store/ERR-INTEGRITY))
+         (fx= (store/commsresult-err-code (store/comms-thread-get st-peer caps 1)) (store/ERR-INTEGRITY))
+         (fx= (store/commsresult-err-code (store/comms-thread-get st-pname caps 1)) (store/ERR-INTEGRITY))
+         (fx= (store/commsresult-err-code (store/comms-threads-list st-pname caps)) (store/ERR-INTEGRITY))
+         (fx= (store/commsresult-err-code (store/comms-thread-get st-unr caps 1)) (store/ERR-INTEGRITY))
+         (fx= (store/commsresult-err-code (store/comms-threads-list st-unr caps)) (store/ERR-INTEGRITY))
+         (fx= (store/commsresult-err-code (store/comms-total-unread st-unr caps)) (store/ERR-INTEGRITY))
+         (not (store/comms-message-verify-mac st-peer m0 (store/messagethread-key-epoch th0)))
+         (store/commsresult-ok pvc-ok)
+         (not (store/commsresult-ok pvc-body))
+         (fx= (store/commsresult-err-code pvc-body) (store/ERR-INTEGRITY))
+         (fx= (store/commsresult-err-code pvc-pname) (store/ERR-INTEGRITY))
+         (fx= (store/commsresult-err-code pvc-unr) (store/ERR-INTEGRITY))
+         (equal (store/redactedpreview-banner-title pv-body) "INTEGRITY ERROR")
+         (not (s/contains (store/redactedpreview-banner-subtitle pv-body) "9000"))
+         (equal (store/redactedpreview-banner-title pv-body-lk) "INTEGRITY ERROR")
+         (equal (store/redactedpreview-banner-title pv-pname) "INTEGRITY ERROR")
+         (equal (store/redactedpreview-banner-title pv-unr) "INTEGRITY ERROR")
+         (not (equal rsha-body sha-valid))
+         (equal rsha-body rsha-pname)
+         (equal rsha-body rsha-unr)
+         (fx= (store/commsresult-err-code rm-bad) (store/ERR-INTEGRITY))
+         (fx= (store/commsresult-err-code sd-bad) (store/ERR-INTEGRITY))
+         (fx= (store/commsresult-err-code ce-bad) (store/ERR-INTEGRITY))
+         (equal sha-f1 sha-f2))))
+
+;; Check 29: Keychain/key-epoch lifecycle & M2 fail-closed key-valid store:
+;; bad/short keys return key-valid=nil, locked=t permanently refusing unlock & ALL mutators with ERR-BAD-KEY;
+;; valid keys have distinct opaque key-id, distinct per-salt keystreams, and rotate-key re-authenticates.
+(def- test-check-29 () -> bool
+  (let* ((caps (store/CAP-ALL))
+         (bad-empty (store/comms-store-init-with-key ""))
+         (bad-short (store/comms-store-init-with-key "short-15-bytes!"))
+         (bad-salt (store/comms-store-init-with-key-salt "valid-root-key-16bytes" "short"))
+         (st-bad (store/commsresult-store bad-empty))
+         ;; M2 proof: permanently uninitialized store refuses unlock, set-locked(nil), sync-authority, & ALL mutators!
+         (au-unlk (unlock-auth "1234" 100 1))
+         (st-bad-slk (store/comms-set-locked st-bad nil))
+         (st-bad-sync (store/comms-sync-authority st-bad au-unlk))
+         (bk-unlk (store/comms-store-unlock st-bad))
+         (bk-cc (store/comms-contact-create st-bad caps "A" "+15552341111" "" 100))
+         (bk-ce (store/comms-contact-edit st-bad caps 1 "A" "+15552341111" "" 100))
+         (bk-cd (store/comms-contact-delete st-bad caps 1 100))
+         (bk-cf (store/comms-contact-toggle-favorite st-bad caps 1 100))
+         (bk-ms (store/comms-message-send st-bad caps "+15552341111" "hi" 100))
+         (bk-mr (store/comms-message-receive st-bad caps "+15552341111" "hi" 100))
+         (bk-mrl (store/comms-message-receive-locked st-bad caps "+15552341111" "hi" 100))
+         (bk-md (store/comms-message-set-delivery st-bad caps 1 1 1 100))
+         (bk-tmr (store/comms-thread-mark-read st-bad caps 1 100))
+         (bk-rot (store/comms-store-rotate-key st-bad caps "valid-new-root-key-0123456" 100))
+         (bk-pv (store/comms-redact-preview-checked st-bad nil caps))
+         (ra (store/comms-store-init-with-key "key-alpha-1234567890-secret"))
+         (rb (store/comms-store-init-with-key "key-bravo-1234567890-secret"))
+         (sa (store/commsresult-store ra))
+         (sb (store/commsresult-store rb))
+         (canon-a (store/comms-store-state-canon sa))
+         ;; Same key with different store salts MUST produce distinct ciphertexts/MACs
+         (rs1 (store/comms-store-init-with-key-salt "shared-root-key-0123456789" "salt-domain-alpha"))
+         (rs2 (store/comms-store-init-with-key-salt "shared-root-key-0123456789" "salt-domain-bravo"))
+         (ms1 (store/commsresult-store (store/comms-message-send (store/commsresult-store rs1) caps "@salt.test" "hello" 100)))
+         (ms2 (store/commsresult-store (store/comms-message-send (store/commsresult-store rs2) caps "@salt.test" "hello" 100)))
+         (ct-s1 (store/message-ciphertext (at (store/messagethread-messages (at (store/commsstore-threads ms1) 0)) 0)))
+         (ct-s2 (store/message-ciphertext (at (store/messagethread-messages (at (store/commsstore-threads ms2) 0)) 0)))
+         ;; Key rotation advances key-epoch 1 -> 2, re-encrypts & re-authenticates all messages + thread-mac
+         (m-pre (at (store/messagethread-messages (at (store/commsstore-threads ms1) 0)) 0))
+         (rot-bad-cap (store/comms-store-rotate-key ms1 (store/CAP-SMS-READ) "rotated-root-key-9876543210" 200))
+         (rot-bad-key (store/comms-store-rotate-key ms1 caps "short" 200))
+         (rot-bad-lk (store/comms-store-rotate-key (store/comms-set-locked ms1 t) caps "rotated-root-key-9876543210" 200))
+         (rot-bad-ts (store/comms-store-rotate-key ms1 caps "rotated-root-key-9876543210" 99))
+         (forged-ms (replace-t0-m0 ms1
+                                   (store/make-Message
+                                     (store/message-id m-pre) (store/message-thread-id m-pre)
+                                     (store/message-direction m-pre) (store/message-sender-handle m-pre)
+                                     "FORGED BEFORE ROTATE" (store/message-nonce m-pre)
+                                     (store/message-ciphertext m-pre) (store/message-cipher-tag m-pre)
+                                     (store/message-timestamp-ms m-pre) (store/message-delivery-state m-pre)
+                                     (store/message-read m-pre))))
+         (rot-bad-int (store/comms-store-rotate-key forged-ms caps "rotated-root-key-9876543210" 200))
+         (rot-ok (store/comms-store-rotate-key ms1 caps "rotated-root-key-9876543210" 200))
+         (ms-rot (store/commsresult-store rot-ok))
+         (th-rot (store/comms-thread-get ms-rot caps 1))
+         (m-post (at (store/messagethread-messages (store/commsresult-val th-rot)) 0)))
+    (and (not (store/commsresult-ok bad-empty))
+         (fx= (store/commsresult-err-code bad-empty) (store/ERR-BAD-KEY))
+         (not (store/commsstore-key-valid st-bad))
+         (store/commsstore-locked st-bad)
+         (store/commsstore-locked st-bad-slk)
+         (not (auth/authoritystate-locked au-unlk))
+         (store/commsstore-locked st-bad-sync)
+         (fx= (store/commsresult-err-code bk-unlk) (store/ERR-BAD-KEY))
+         (fx= (store/commsresult-err-code bk-cc) (store/ERR-BAD-KEY))
+         (fx= (store/commsresult-err-code bk-ce) (store/ERR-BAD-KEY))
+         (fx= (store/commsresult-err-code bk-cd) (store/ERR-BAD-KEY))
+         (fx= (store/commsresult-err-code bk-cf) (store/ERR-BAD-KEY))
+         (fx= (store/commsresult-err-code bk-ms) (store/ERR-BAD-KEY))
+         (fx= (store/commsresult-err-code bk-mr) (store/ERR-BAD-KEY))
+         (fx= (store/commsresult-err-code bk-mrl) (store/ERR-BAD-KEY))
+         (fx= (store/commsresult-err-code bk-md) (store/ERR-BAD-KEY))
+         (fx= (store/commsresult-err-code bk-tmr) (store/ERR-BAD-KEY))
+         (fx= (store/commsresult-err-code bk-rot) (store/ERR-BAD-KEY))
+         (fx= (store/commsresult-err-code bk-pv) (store/ERR-BAD-KEY))
+         (not (store/commsresult-ok bad-short))
+         (fx= (store/commsresult-err-code bad-short) (store/ERR-BAD-KEY))
+         (not (store/commsresult-ok bad-salt))
+         (fx= (store/commsresult-err-code bad-salt) (store/ERR-BAD-KEY))
+         (store/commsresult-ok ra)
+         (store/commsresult-ok rb)
+         (store/commsstore-key-valid sa)
+         (store/commsresult-ok (store/comms-store-unlock (store/comms-set-locked sa t)))
+         (fx= (len (store/comms-store-key-id sa)) 16)
+         (not (equal (store/comms-store-key-id sa) (store/comms-store-key-id sb)))
+         (not (equal (store/comms-store-state-sha256 sa) (store/comms-store-state-sha256 sb)))
+         (not (s/contains canon-a "key-alpha"))
+         (not (equal ct-s1 ct-s2))
+         (fx= (store/commsresult-err-code rot-bad-cap) (store/ERR-CAP-DENIED))
+         (fx= (store/commsresult-err-code rot-bad-key) (store/ERR-BAD-KEY))
+         (fx= (store/commsresult-err-code rot-bad-lk) (store/ERR-LOCKED))
+         (fx= (store/commsresult-err-code rot-bad-ts) (store/ERR-TIMESTAMP-REGRESS))
+         (fx= (store/commsresult-err-code rot-bad-int) (store/ERR-INTEGRITY))
+         (store/commsresult-ok rot-ok)
+         (fx= (store/commsresult-val rot-ok) 2)
+         (fx= (store/commsstore-key-epoch ms-rot) 2)
+         (store/commsresult-ok th-rot)
+         (equal (store/message-body m-post) "hello")
+         (fx= (store/messagethread-key-epoch (store/commsresult-val th-rot)) 2)
+         (fx> (store/message-nonce m-post) (store/message-nonce m-pre))
+         (not (equal (store/message-ciphertext m-post) (store/message-ciphertext m-pre)))
+         (not (equal (store/message-cipher-tag m-post) (store/message-cipher-tag m-pre)))
+         (store/comms-message-verify-mac ms-rot m-post 2)
+         (not (store/comms-message-verify-mac ms-rot m-post 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Checks 32-35: Round 5 Surgical Closures & Mutant Killers
+;; ---------------------------------------------------------------------------
+
+;; Helper: attempt n distinct inbound receives from n distinct peers and return (list store ok-count).
+(def- fill-inbound-threads ((st store/CommsStore) (i i64) (n i64) (ts i64) (ok-cnt i64)) -> (list any)
+  (if (fx>= i n)
+    (list st ok-cnt)
+    (let* ((hd (cat "+17772" (str (fx+ 100000 i))))
+           (r1 (store/comms-message-receive st (store/CAP-ALL) hd "hidden-in" ts)))
+      (fill-inbound-threads (store/commsresult-store r1) (fx+ i 1) n (fx+ ts 1)
+                            (if (store/commsresult-ok r1) (fx+ ok-cnt 1) ok-cnt)))))
+
+;; Check 32 (Opus M1 + GPT M4): thread-mac blanked on projected views and omitted from visible canon;
+;; renaming contact "Alice" -> "Bobby" leaves comms-store-visible-sha256 AND comms-app-state-hash
+;; IDENTICAL under CAP-SMS-READ alone.
+(def- test-check-32 () -> bool
+  (let* ((all (store/CAP-ALL))
+         (sread (store/CAP-SMS-READ))
+         (s0 (store/comms-store-init))
+         (s1 (store/commsresult-store (store/comms-contact-create s0 all "Alice" "+15552341111" "" 100)))
+         (s-alice (store/commsresult-store (store/comms-message-receive s1 all "+15552341111" "Hello" 110)))
+         (s-bobby (store/commsresult-store (store/comms-contact-edit s-alice all 1 "Bobby" "+15552341111" "" 120)))
+         (ga-sr (store/comms-thread-get s-alice sread 1))
+         (gb-sr (store/comms-thread-get s-bobby sread 1))
+         (la-sr (store/comms-threads-list s-alice sread))
+         (ga-all (store/comms-thread-get s-alice all 1))
+         (raw-th-a (at (store/commsstore-threads s-alice) 0))
+         (raw-th-b (at (store/commsstore-threads s-bobby) 0))
+         (app-a (comms/comms-app-init s-alice sread))
+         (app-b (comms/comms-app-init s-bobby sread)))
+    (and (store/commsresult-ok ga-sr)
+         (store/commsresult-ok gb-sr)
+         (store/commsresult-ok la-sr)
+         (store/commsresult-ok ga-all)
+         ;; Projected views ALWAYS blank thread-mac to "" (even under CAP-ALL!), while stored MAC is 64-hex
+         (equal (store/messagethread-thread-mac (store/commsresult-val ga-sr)) "")
+         (equal (store/messagethread-thread-mac (store/commsresult-val gb-sr)) "")
+         (equal (store/messagethread-thread-mac (at (store/commsresult-val la-sr) 0)) "")
+         (equal (store/messagethread-thread-mac (store/commsresult-val ga-all)) "")
+         (fx= (len (store/messagethread-thread-mac raw-th-a)) 64)
+         (not (equal (store/messagethread-thread-mac raw-th-a) (store/messagethread-thread-mac raw-th-b)))
+         (equal (store/messagethread-peer-name (store/commsresult-val ga-sr)) "+15552341111")
+         (equal (store/messagethread-peer-name (store/commsresult-val gb-sr)) "+15552341111")
+         ;; Under CAP-SMS-READ alone, BOTH visible SHA-256 AND app state hash are IDENTICAL across rename!
+         (equal (store/comms-store-visible-sha256 s-alice sread)
+                (store/comms-store-visible-sha256 s-bobby sread))
+         (fx= (comms/comms-app-state-hash app-a) (comms/comms-app-state-hash app-b))
+         (equal (comms/comms-app-visible-sha256 app-a) (comms/comms-app-visible-sha256 app-b))
+         ;; Privileged replay SHA-256 still differentiates the rename
+         (not (equal (store/comms-store-replay-sha256 s-alice)
+                     (store/comms-store-replay-sha256 s-bobby))))))
+
+;; Check 33 (GPT M1 + Opus L1 + Opus L2 + GPT L1): ordered msg-seq-digest in thread-mac rejects
+;; message swap & message duplication, authenticates last-timestamp-ms, and independently binds
+;; msg-count and key-epoch inside the COMMS-THREAD-MAC-V5 AAD (verified directly against exact V5
+;; digest as well as count-omitted / epoch-mutated AAD digests with identical mk and seq-dig).
+(def- test-check-33 () -> bool
+  (let* ((caps (store/CAP-ALL))
+         (s0 (store/comms-store-init))
+         (s1 (store/commsresult-store (store/comms-message-receive s0 caps "+15552342001" "Msg one" 100)))
+         (st (store/commsresult-store (store/comms-message-send s1 caps "+15552342001" "Msg two" 110)))
+         (th0 (at (store/commsstore-threads st) 0))
+         (m0 (at (store/messagethread-messages th0) 0))
+         (m1 (at (store/messagethread-messages th0) 1))
+         ;; Independent V5 AAD mutant killers for msg-count & key-epoch (holding mk and seq-dig fixed!)
+         (rk (store/commsstore-root-key st))
+         (salt (store/commsstore-store-salt st))
+         (tid (store/messagethread-id th0))
+         (peer (store/messagethread-peer-handle th0))
+         (pname (store/messagethread-peer-name th0))
+         (unr (store/messagethread-unread-count th0))
+         (lts (store/messagethread-last-timestamp-ms th0))
+         (kep (store/messagethread-key-epoch th0))
+         (msgs0 (store/messagethread-messages th0))
+         (mk (hmac-sha256 rk (cat "MOBILEOS-COMMS-MAC-V3|" (str (len salt)) ":" salt "|"
+                                  (str tid) "|" (str kep))))
+         (seq-s (strbuf-to-str (test-msg-seq-loop! (strbuf-push-str! (strbuf-new 256) "MSG-SEQ|") msgs0 0)))
+         (seq-dig (amhal/sha256-hex seq-s))
+         (aad-pref (cat "COMMS-THREAD-MAC-V5|" (str (len salt)) ":" salt ";"
+                        (str tid) "|" (str (len peer)) ":" peer ";"
+                        (str (len pname)) ":" pname ";"
+                        (str unr) "|" (str lts) "|"))
+         (aad-suf (cat "|" (str (len seq-dig)) ":" seq-dig ";"))
+         (exp-v5-mac (amhal/bytes-hex-str (hmac-sha256 mk (cat aad-pref (str (len msgs0)) "|" (str kep) aad-suf))))
+         (mac-bad-cnt (amhal/bytes-hex-str (hmac-sha256 mk (cat aad-pref "99|" (str kep) aad-suf))))
+         (mac-no-cnt (amhal/bytes-hex-str (hmac-sha256 mk (cat aad-pref (str kep) aad-suf))))
+         (mac-bad-kep (amhal/bytes-hex-str (hmac-sha256 mk (cat aad-pref (str (len msgs0)) "|99" aad-suf))))
+         (mac-no-kep (amhal/bytes-hex-str (hmac-sha256 mk (cat aad-pref (str (len msgs0)) aad-suf))))
+         ;; 1. Swap [m0, m1] -> [m1, m0]
+         (th-swap (store/make-MessageThread
+                    tid peer pname (vec m1 m0) unr lts kep (store/messagethread-thread-mac th0)))
+         (st-swap (replace-thread0 st th-swap))
+         ;; 2. Duplicate [m0, m1] -> [m0, m0]
+         (th-dup (store/make-MessageThread
+                   tid peer pname (vec m0 m0) unr lts kep (store/messagethread-thread-mac th0)))
+         (st-dup (replace-thread0 st th-dup))
+         ;; 3. Tamper last-timestamp-ms, truncate messages, and bump key-epoch
+         (th-lts (store/make-MessageThread
+                   tid peer pname msgs0 unr 9999 kep (store/messagethread-thread-mac th0)))
+         (st-lts (replace-thread0 st th-lts))
+         (th-cnt (store/make-MessageThread
+                   tid peer pname (vec m0) unr lts kep (store/messagethread-thread-mac th0)))
+         (st-cnt (replace-thread0 st th-cnt))
+         (th-kep (store/make-MessageThread
+                   tid peer pname msgs0 unr lts 2 (store/messagethread-thread-mac th0)))
+         (st-kep (replace-thread0 st th-kep)))
+    (and (equal (store/messagethread-thread-mac th0) exp-v5-mac)
+         (not (equal (store/messagethread-thread-mac th0) mac-bad-cnt))
+         (not (equal (store/messagethread-thread-mac th0) mac-no-cnt))
+         (not (equal (store/messagethread-thread-mac th0) mac-bad-kep))
+         (not (equal (store/messagethread-thread-mac th0) mac-no-kep))
+         (not (store/comms-thread-verify-mac st-swap th-swap))
+         (not (store/comms-thread-verify-mac st-dup th-dup))
+         (not (store/comms-thread-verify-mac st-lts th-lts))
+         (not (store/comms-thread-verify-mac st-cnt th-cnt))
+         (not (store/comms-thread-verify-mac st-kep th-kep))
+         (fx= (store/commsresult-err-code (store/comms-thread-get st-swap caps 1)) (store/ERR-INTEGRITY))
+         (fx= (store/commsresult-err-code (store/comms-threads-list st-swap caps)) (store/ERR-INTEGRITY))
+         (fx= (store/commsresult-err-code (store/comms-redact-preview-checked st-swap nil caps)) (store/ERR-INTEGRITY))
+         (fx= (store/commsresult-err-code (store/comms-thread-get st-dup caps 1)) (store/ERR-INTEGRITY))
+         (fx= (store/commsresult-err-code (store/comms-threads-list st-dup caps)) (store/ERR-INTEGRITY))
+         (fx= (store/commsresult-err-code (store/comms-redact-preview-checked st-dup nil caps)) (store/ERR-INTEGRITY))
+         (fx= (store/commsresult-err-code (store/comms-thread-get st-lts caps 1)) (store/ERR-INTEGRITY))
+         (fx= (store/commsresult-err-code (store/comms-thread-get st-cnt caps 1)) (store/ERR-INTEGRITY))
+         (fx= (store/commsresult-err-code (store/comms-thread-get st-kep caps 1)) (store/ERR-INTEGRITY)))))
+
+;; Check 34 (GPT M5 + Opus M2 + Opus L3): strictly empty Message.body == "" on stored records
+;; (rejecting decrypted view stuffed back into locked receive), send-only set-delivery uniform
+;; ERR-CAP-DENIED (requires CAP-SMS-READ for raw ID addressing), store-level msg-id=0 redaction,
+;; and DELIVERY-DELIVERED on both receives.
+(def- test-check-34 () -> bool
+  (let* ((all (store/CAP-ALL))
+         (ssend (store/CAP-SMS-SEND))
+         (srw (fxor (store/CAP-SMS-SEND) (store/CAP-SMS-READ)))
+         (s0 (store/comms-store-init))
+         (s1 (store/commsresult-store (store/comms-message-receive s0 all "+15552342001" "Secret OTP 4242" 100)))
+         ;; Store-level msg-id == 0 redaction when CAP-SMS-READ is absent (Opus L3)
+         (r-so-send (store/comms-message-send s1 ssend "+15552342001" "Out reply" 110))
+         (s2 (store/commsresult-store r-so-send))
+         ;; Initial inbound delivery state == DELIVERY-DELIVERED on BOTH receive & receive-locked (Opus L3)
+         (s2-lk (store/comms-set-locked s2 t))
+         (r-lk-in (store/comms-message-receive-locked s2-lk all "+15552342001" "Locked in" 120))
+         (s3 (store/comms-set-locked (store/commsresult-store r-lk-in) nil))
+         (th-raw (at (store/commsstore-threads s3) 0))
+         (m-in-raw (at (store/messagethread-messages th-raw) 0))
+         (m-lk-raw (at (store/messagethread-messages th-raw) 2))
+         ;; GPT M5 repro: take decrypted read view (non-empty plaintext body!), restore stored thread-mac,
+         ;; stuff into locked store, and call comms-message-receive-locked -> MUST fail with ERR-INTEGRITY!
+         (th-dec (store/commsresult-val (store/comms-thread-get s3 all 1)))
+         (m-dec0 (at (store/messagethread-messages th-dec) 0))
+         (th-stuffed (store/make-MessageThread
+                       (store/messagethread-id th-dec) (store/messagethread-peer-handle th-dec)
+                       (store/messagethread-peer-name th-dec) (store/messagethread-messages th-dec)
+                       (store/messagethread-unread-count th-dec)
+                       (store/messagethread-last-timestamp-ms th-dec)
+                       (store/messagethread-key-epoch th-dec)
+                       (store/messagethread-thread-mac th-raw)))
+         (st-stuffed (store/comms-set-locked (replace-thread0 s3 th-stuffed) t))
+         (r-stuffed-lk (store/comms-message-receive-locked st-stuffed all "+15552342001" "New msg" 130))
+         ;; Opus M2: CAP-SMS-SEND alone returns uniform ERR-CAP-DENIED for ALL raw (tid, mid) calls!
+         (p-nothr (store/comms-message-set-delivery s3 ssend 999 1 (store/DELIVERY-QUEUED) 140))
+         (p-nomsg (store/comms-message-set-delivery s3 ssend 1 999 (store/DELIVERY-QUEUED) 140))
+         (p-in0 (store/comms-message-set-delivery s3 ssend 1 1 (store/DELIVERY-QUEUED) 140))
+         (p-in1 (store/comms-message-set-delivery s3 ssend 1 1 (store/DELIVERY-SENT) 140))
+         (p-out-so (store/comms-message-set-delivery s3 ssend 1 2 (store/DELIVERY-SENT) 140))
+         ;; Genuine outbound msg 2 STILL transitions legally when BOTH CAP-SMS-SEND and CAP-SMS-READ are held!
+         (p-out-ok (store/comms-message-set-delivery s3 srw 1 2 (store/DELIVERY-SENT) 145))
+         (g-post (store/comms-thread-get (store/commsresult-store p-out-ok) all 1)))
+    (and (store/commsresult-ok r-so-send)
+         (fx= (store/commsresult-val r-so-send) 0)
+         (store/commsresult-ok r-lk-in)
+         (fx= (store/message-delivery-state m-in-raw) (store/DELIVERY-DELIVERED))
+         (fx= (store/message-delivery-state m-lk-raw) (store/DELIVERY-DELIVERED))
+         (store/comms-message-verify-stored-mac s3 m-in-raw 1)
+         (not (store/comms-message-verify-stored-mac s3 m-dec0 1))
+         (store/comms-message-verify-mac s3 m-dec0 1)
+         (not (store/commsresult-ok r-stuffed-lk))
+         (fx= (store/commsresult-err-code r-stuffed-lk) (store/ERR-INTEGRITY))
+         ;; Send-only raw ID calls return IDENTICAL ERR-CAP-DENIED and uniform message!
+         (fx= (store/commsresult-err-code p-nothr) (store/ERR-CAP-DENIED))
+         (fx= (store/commsresult-err-code p-nomsg) (store/ERR-CAP-DENIED))
+         (fx= (store/commsresult-err-code p-in0) (store/ERR-CAP-DENIED))
+         (fx= (store/commsresult-err-code p-in1) (store/ERR-CAP-DENIED))
+         (fx= (store/commsresult-err-code p-out-so) (store/ERR-CAP-DENIED))
+         (equal (store/commsresult-err-msg p-nothr) (store/commsresult-err-msg p-out-so))
+         (equal (store/commsresult-err-msg p-nomsg) (store/commsresult-err-msg p-out-so))
+         (equal (store/commsresult-err-msg p-in0) (store/commsresult-err-msg p-out-so))
+         (equal (store/commsresult-err-msg p-in1) (store/commsresult-err-msg p-out-so))
+         (store/commsresult-ok p-out-ok)
+         (store/commsresult-ok g-post))))
+
+;; Check 35 (Opus M3 + GPT M3): consent-open inbound delivery preserved with identical status/hash/frame,
+;; send-only comms-app-receive-msg pure NO-OP, and GPT's 64-slot hidden inbound thread capacity probe.
+(def- test-check-35 () -> bool
+  (let* ((all (store/CAP-ALL))
+         (ssend (store/CAP-SMS-SEND))
+         ;; 1. Consent-open inbound preservation (never dropped, zero status/hash/frame mutation while open!)
+         (app0 (comms/comms-app-init-demo all))
+         (app-co (comms/comms-app-set-consent-open app0 t))
+         (h-co0 (comms/comms-app-state-hash app-co))
+         (vsha-co0 (comms/comms-app-visible-sha256 app-co))
+         (fsha-co0 (amhal/rgba-sha256-hex (r/surface-pixels (comms/comms-app-render app-co 360 800))))
+         (app-co2 (comms/comms-app-receive-msg app-co "+15552342001" "Arrived under consent!" 2500))
+         (fsha-co2 (amhal/rgba-sha256-hex (r/surface-pixels (comms/comms-app-render app-co2 360 800))))
+         (app-resumed (comms/comms-app-set-consent-open app-co2 nil))
+         (th-res (store/comms-thread-get (comms/commsapp-store app-resumed) all 1))
+         (msgs-res (store/messagethread-messages (store/commsresult-val th-res)))
+         ;; 2. Unlocked without CAP-SMS-READ: denied comms-app-receive-msg is a pure NO-OP!
+         (app-so (comms/comms-app-init (store/comms-store-init) ssend))
+         (h-so0 (comms/comms-app-state-hash app-so))
+         (fsha-so0 (amhal/rgba-sha256-hex (r/surface-pixels (comms/comms-app-render app-so 360 800))))
+         (app-so2 (comms/comms-app-receive-msg app-so "@peer.hidden" "Sneak in" 2600))
+         (fsha-so2 (amhal/rgba-sha256-hex (r/surface-pixels (comms/comms-app-render app-so2 360 800))))
+         ;; 3. GPT's exact 64-slot probe: 64 hidden inbound attempts cap at 56 inbound-only threads,
+         ;;    never turning send-only comms-app-send-text from "SENT" into ERR-CAPACITY-FULL!
+         (st-empty (store/commsresult-store (store/comms-contact-create (store/comms-store-init) all "OutPeer" "+15552349999" "" 100)))
+         (in-pair (fill-inbound-threads st-empty 0 64 200 0))
+         (st-hid (at in-pair 0))
+         (in-ok-cnt (at in-pair 1))
+         (a-clean0 (comms/comms-app-set-caps
+                     (comms/comms-app-open-contact-chat (comms/comms-app-init st-empty all) 1 500)
+                     ssend))
+         (a-hid0 (comms/comms-app-set-caps
+                   (comms/comms-app-open-contact-chat (comms/comms-app-init st-hid all) 1 500)
+                   ssend))
+         (a-clean1 (comms/comms-app-send-text a-clean0 "Hello out" 600))
+         (a-hid1 (comms/comms-app-send-text a-hid0 "Hello out" 600))
+         (fsha-cl1 (amhal/rgba-sha256-hex (r/surface-pixels (comms/comms-app-render a-clean1 360 800))))
+         (fsha-hd1 (amhal/rgba-sha256-hex (r/surface-pixels (comms/comms-app-render a-hid1 360 800))))
+         ;; Independent outbound capacity: ALL 64 outbound peers succeed on st-hid, 65th fails (even on hidden inbound peer!)
+         (st-hid64 (fill-threads st-hid 0 64 700))
+         (r-out65-new (store/comms-message-send st-hid64 ssend "+19992888888" "over" 900))
+         (r-out65-hid (store/comms-message-send st-hid64 ssend "+17772100000" "probe-hidden" 901)))
+    (and (equal (comms/commsapp-status-msg app-co2) "CONSENT OPEN")
+         (fx= (comms/comms-app-state-hash app-co2) h-co0)
+         (equal (comms/comms-app-visible-sha256 app-co2) vsha-co0)
+         (equal fsha-co2 fsha-co0)
+         (store/commsresult-ok th-res)
+         (fx= (len msgs-res) 3)
+         (equal (store/message-body (at msgs-res 2)) "Arrived under consent!")
+         (equal (comms/commsapp-status-msg app-so2) "READY")
+         (fx= (comms/comms-app-state-hash app-so2) h-so0)
+         (equal fsha-so2 fsha-so0)
+         (fx= in-ok-cnt (store/MAX-INBOUND-ONLY-THREADS))
+         (equal (comms/commsapp-status-msg a-clean1) "SENT")
+         (equal (comms/commsapp-status-msg a-hid1) "SENT")
+         (fx= (comms/comms-app-state-hash a-clean1) (comms/comms-app-state-hash a-hid1))
+         (equal (comms/comms-app-visible-sha256 a-clean1) (comms/comms-app-visible-sha256 a-hid1))
+         (equal fsha-cl1 fsha-hd1)
+         (fx= (len (store/commsstore-threads st-hid64)) 120)
+         (fx= (store/commsresult-err-code r-out65-new) (store/ERR-CAPACITY-FULL))
+         (fx= (store/commsresult-err-code r-out65-hid) (store/ERR-CAPACITY-FULL)))))
+
+;; ---------------------------------------------------------------------------
+;; Checks 36-39: Round 6 Final Surgical Closures
+;; ---------------------------------------------------------------------------
+
+;; Check 36 (Opus M1 + GPT M1): separate per-thread inbound/outbound quotas (128 inbound + 128 outbound
+;; <= 256) AND separate monotonic timestamps (last-outbound-ts-ms vs last-inbound-ts-ms).
+(def- test-check-36 () -> bool
+  (let* ((all (store/CAP-ALL))
+         (ssend (store/CAP-SMS-SEND))
+         (peer "+15552349999")
+         ;; (a) 128 hidden inbound messages on peer thread + send-only send matches clean store identically!
+         (st-clean (store/commsresult-store (store/comms-contact-create (store/comms-store-init) all "Peer" peer "" 100)))
+         (st-in128 (fill-thread-inbound-msgs st-clean peer 0 128 200))
+         (r-in129 (store/comms-message-receive st-in128 all peer "inbound overflow" 400))
+         (r-cl-s (store/comms-message-send st-clean ssend peer "Reply" 500))
+         (r-hd-s (store/comms-message-send st-in128 ssend peer "Reply" 500))
+         (a-cl0 (comms/comms-app-set-caps
+                  (comms/comms-app-open-contact-chat (comms/comms-app-init st-clean all) 1 550)
+                  ssend))
+         (a-hd0 (comms/comms-app-set-caps
+                  (comms/comms-app-open-contact-chat (comms/comms-app-init st-in128 all) 1 550)
+                  ssend))
+         (a-cl1 (comms/comms-app-send-text a-cl0 "Reply" 600))
+         (a-hd1 (comms/comms-app-send-text a-hd0 "Reply" 600))
+         (fsha-cl (amhal/rgba-sha256-hex (r/surface-pixels (comms/comms-app-render a-cl1 360 800))))
+         (fsha-hd (amhal/rgba-sha256-hex (r/surface-pixels (comms/comms-app-render a-hd1 360 800))))
+         ;; Verify all 128 outbound fit alongside 128 inbound (total 256) and 129th outbound fails!
+         (st-both (fill-thread-msgs st-in128 peer 0 128 700))
+         (r-out129 (store/comms-message-send st-both ssend peer "outbound overflow" 900))
+         ;; (b) Newer hidden inbound message (t=5000) + send-only send (t=3000) succeeds identically to clean!
+         (st-ts-hid (store/commsresult-store (store/comms-message-receive st-clean all "@other.peer" "Later in" 5000)))
+         (r-ts-cl (store/comms-message-send st-clean ssend peer "Out at 3000" 3000))
+         (r-ts-hd (store/comms-message-send st-ts-hid ssend peer "Out at 3000" 3000))
+         (r-ts-oreg (store/comms-message-send (store/commsresult-store r-ts-hd) ssend peer "Regress" 2999))
+         (r-ts-ireg (store/comms-message-receive (store/commsresult-store r-ts-hd) all "@other.peer" "Regress" 4999))
+         (at-cl0 (comms/comms-app-set-caps
+                   (comms/comms-app-open-contact-chat (comms/comms-app-init st-clean all) 1 550)
+                   ssend))
+         (at-hd0 (comms/comms-app-set-caps
+                   (comms/comms-app-open-contact-chat (comms/comms-app-init st-ts-hid all) 1 550)
+                   ssend))
+         (at-cl1 (comms/comms-app-send-text at-cl0 "Out at 3000" 3000))
+         (at-hd1 (comms/comms-app-send-text at-hd0 "Out at 3000" 3000))
+         (fsha-tcl (amhal/rgba-sha256-hex (r/surface-pixels (comms/comms-app-render at-cl1 360 800))))
+         (fsha-thd (amhal/rgba-sha256-hex (r/surface-pixels (comms/comms-app-render at-hd1 360 800)))))
+    (and (fx= (store/commsresult-err-code r-in129) (store/ERR-CAPACITY-FULL))
+         (store/commsresult-ok r-cl-s)
+         (store/commsresult-ok r-hd-s)
+         (fx= (store/commsresult-val r-cl-s) 0)
+         (fx= (store/commsresult-val r-hd-s) 0)
+         (equal (comms/commsapp-status-msg a-cl1) "SENT")
+         (equal (comms/commsapp-status-msg a-hd1) "SENT")
+         (fx= (comms/comms-app-state-hash a-cl1) (comms/comms-app-state-hash a-hd1))
+         (equal (comms/comms-app-visible-sha256 a-cl1) (comms/comms-app-visible-sha256 a-hd1))
+         (equal fsha-cl fsha-hd)
+         (fx= (len (store/messagethread-messages (at (store/commsstore-threads st-both) 0))) 256)
+         (fx= (store/commsresult-err-code r-out129) (store/ERR-CAPACITY-FULL))
+         (store/commsresult-ok r-ts-cl)
+         (store/commsresult-ok r-ts-hd)
+         (fx= (store/commsresult-val r-ts-cl) 0)
+         (fx= (store/commsresult-val r-ts-hd) 0)
+         (fx= (store/commsresult-err-code r-ts-oreg) (store/ERR-TIMESTAMP-REGRESS))
+         (fx= (store/commsresult-err-code r-ts-ireg) (store/ERR-TIMESTAMP-REGRESS))
+         (equal (comms/commsapp-status-msg at-cl1) "SENT")
+         (equal (comms/commsapp-status-msg at-hd1) "SENT")
+         (fx= (comms/comms-app-state-hash at-cl1) (comms/comms-app-state-hash at-hd1))
+         (equal (comms/comms-app-visible-sha256 at-cl1) (comms/comms-app-visible-sha256 at-hd1))
+         (equal fsha-tcl fsha-thd))))
+
+;; Helper: verify send-only set-delivery returns uniform ERR-CAP-DENIED across all (tid, mid) probes.
+(def- probe-delivery-grid ((st store/CommsStore) (tid i64) (mid i64) (max-t i64) (max-m i64)
+                            (exp-msg str)) -> bool
+  (cond
+    ((fx> tid max-t) t)
+    ((fx> mid max-m) (probe-delivery-grid st (fx+ tid 1) 1 max-t max-m exp-msg))
+    (t
+     (let ((r (store/comms-message-set-delivery st (store/CAP-SMS-SEND) tid mid
+                                                (store/DELIVERY-SENT) 900)))
+       (if (and (not (store/commsresult-ok r))
+                (fx= (store/commsresult-err-code r) (store/ERR-CAP-DENIED))
+                (equal (store/commsresult-err-msg r) exp-msg))
+         (probe-delivery-grid st tid (fx+ mid 1) max-t max-m exp-msg)
+         nil)))))
+
+;; Check 37 (Opus M2): Opus's exact raw-ID gap probe across clean vs 5-hidden-inbound vs
+;; 3-hidden-thread stores -- send-only comms-message-set-delivery returns identical ERR-CAP-DENIED.
+(def- test-check-37 () -> bool
+  (let* ((all (store/CAP-ALL))
+         (ssend (store/CAP-SMS-SEND))
+         (srw (fxor (store/CAP-SMS-SEND) (store/CAP-SMS-READ)))
+         (peer "+15552348001")
+         ;; Store A: clean store + 1 outbound send (raw tid=1, mid=1)
+         (sa (store/commsresult-store (store/comms-message-send (store/comms-store-init) ssend peer "Out" 500)))
+         ;; Store B: 5 hidden inbound messages on peer + 1 outbound send (raw tid=1, mid=6)
+         (sb0 (fill-thread-inbound-msgs (store/comms-store-init) peer 0 5 100))
+         (sb (store/commsresult-store (store/comms-message-send sb0 ssend peer "Out" 500)))
+         ;; Store C: 3 hidden inbound threads + 1 outbound send (raw tid=4, mid=4)
+         (sc0 (at (fill-inbound-threads (store/comms-store-init) 0 3 100 0) 0))
+         (sc (store/commsresult-store (store/comms-message-send sc0 ssend peer "Out" 500)))
+         (r0 (store/comms-message-set-delivery sa ssend 1 1 (store/DELIVERY-SENT) 900))
+         (exp-msg (store/commsresult-err-msg r0))
+         ;; With CAP-SMS-SEND | CAP-SMS-READ, genuine outbound messages still transition legally!
+         (ok-a (store/comms-message-set-delivery sa srw 1 1 (store/DELIVERY-SENT) 900))
+         (ok-b (store/comms-message-set-delivery sb srw 1 6 (store/DELIVERY-SENT) 900))
+         (ok-c (store/comms-message-set-delivery sc srw 4 4 (store/DELIVERY-SENT) 900)))
+    (and (fx= (store/commsresult-err-code r0) (store/ERR-CAP-DENIED))
+         (probe-delivery-grid sa 1 1 4 7 exp-msg)
+         (probe-delivery-grid sb 1 1 4 7 exp-msg)
+         (probe-delivery-grid sc 1 1 4 7 exp-msg)
+         (store/commsresult-ok ok-a)
+         (store/commsresult-ok ok-b)
+         (store/commsresult-ok ok-c))))
+
+;; Check 38 (GPT M2 + Opus L1): consent-open precedence over locked (locked=t + consent-open=t
+;; arrival hash & RGBA invariance), full-inbox consent arrival reporting ERR-CAPACITY-FULL via
+;; comms-app-receive-msg-result, and Opus L1 msg-id==0 on unlocked+consent-open receive-locked.
+(def- test-check-38 () -> bool
+  (let* ((all (store/CAP-ALL))
+         ;; (a) locked=t + consent-open=t: inbound arrival keeps store/app hashes AND RGBA bit-identical!
+         (a0 (comms/comms-app-set-consent-open (comms/comms-app-set-locked (comms/comms-app-init-demo all) t) t))
+         (sv0 (store/comms-store-visible-sha256 (comms/commsapp-store a0) all))
+         (ah0 (comms/comms-app-state-hash a0))
+         (av0 (comms/comms-app-visible-sha256 a0))
+         (af0 (amhal/rgba-sha256-hex (r/surface-pixels (comms/comms-app-render a0 360 800))))
+         (rr1 (comms/comms-app-receive-msg-result a0 "+15552342001" "Locked+Consent OTP 5555" 2500))
+         (a1 (comms/commsappreceiveresult-app rr1))
+         (sv1 (store/comms-store-visible-sha256 (comms/commsapp-store a1) all))
+         (ah1 (comms/comms-app-state-hash a1))
+         (av1 (comms/comms-app-visible-sha256 a1))
+         (af1 (amhal/rgba-sha256-hex (r/surface-pixels (comms/comms-app-render a1 360 800))))
+         (a-unlk (comms/comms-app-set-locked (comms/comms-app-set-consent-open a1 nil) nil))
+         (th-u (store/comms-thread-get (comms/commsapp-store a-unlk) all 1))
+         (msgs-u (store/messagethread-messages (store/commsresult-val th-u)))
+         ;; (b) Full-inbox consent arrival via comms-app-receive-msg-result -> ok=nil, ERR-CAPACITY-FULL!
+         (st-full (fill-thread-inbound-msgs (store/comms-store-init) "+15552347001" 0 128 100))
+         (afull0 (comms/comms-app-set-consent-open (comms/comms-app-init st-full all) t))
+         (hf0 (comms/comms-app-state-hash afull0))
+         (ff0 (amhal/rgba-sha256-hex (r/surface-pixels (comms/comms-app-render afull0 360 800))))
+         (rr-full (comms/comms-app-receive-msg-result afull0 "+15552347001" "Over 128!" 500))
+         (afull1 (comms/commsappreceiveresult-app rr-full))
+         (ff1 (amhal/rgba-sha256-hex (r/surface-pixels (comms/comms-app-render afull1 360 800))))
+         ;; Also full inbound-only threads (56) during consent -> ok=nil, ERR-CAPACITY-FULL!
+         (st-tfull (at (fill-inbound-threads (store/comms-store-init) 0 56 100 0) 0))
+         (atfull0 (comms/comms-app-set-consent-open (comms/comms-app-init st-tfull all) t))
+         (rr-tfull (comms/comms-app-receive-msg-result atfull0 "@peer.57th" "Over 56!" 500))
+         ;; (c) Opus L1: unlocked + consent-open comms-message-receive-locked returns val == 0;
+         ;;     unlocked + consent-open=nil returns non-zero msg-id!
+         (st-uco (store/comms-store-set-consent-open (store/comms-store-seed-demo) t))
+         (r-uco (store/comms-message-receive-locked st-uco all "+15552342001" "Consent direct" 2600))
+         (r-uopen (store/comms-message-receive-locked (store/comms-store-seed-demo) all "+15552342001" "Open" 2600)))
+    (and (comms/commsappreceiveresult-ok rr1)
+         (fx= (comms/commsappreceiveresult-err-code rr1) (store/ERR-OK))
+         (equal sv0 sv1)
+         (fx= ah0 ah1)
+         (equal av0 av1)
+         (equal af0 af1)
+         (store/commsresult-ok th-u)
+         (fx= (len msgs-u) 3)
+         (equal (store/message-body (at msgs-u 2)) "Locked+Consent OTP 5555")
+         (not (comms/commsappreceiveresult-ok rr-full))
+         (fx= (comms/commsappreceiveresult-err-code rr-full) (store/ERR-CAPACITY-FULL))
+         (fx> (len (comms/commsappreceiveresult-err-msg rr-full)) 0)
+         (fx= (comms/comms-app-state-hash afull1) hf0)
+         (equal ff0 ff1)
+         (not (comms/commsappreceiveresult-ok rr-tfull))
+         (fx= (comms/commsappreceiveresult-err-code rr-tfull) (store/ERR-CAPACITY-FULL))
+         (store/commsresult-ok r-uco)
+         (fx= (store/commsresult-val r-uco) 0)
+         (store/commsresult-ok r-uopen)
+         (fx> (store/commsresult-val r-uopen) 0))))
+
+;; Check 39 (GPT M3): store-wide verify-all-threads rejects a reinserted decrypted view on peer A
+;; with ERR-INTEGRITY even when receiving or mutating for a DIFFERENT peer B or brand-new peer C.
+(def- test-check-39 () -> bool
+  (let* ((all (store/CAP-ALL))
+         (s0 (store/comms-store-init))
+         (s1 (store/commsresult-store (store/comms-message-receive s0 all "+15552342001" "Peer A secret" 100)))
+         (s2 (store/commsresult-store (store/comms-message-send s1 all "@peer.bravo" "Peer B out" 110)))
+         (th-a-raw (at (store/commsstore-threads s2) 0))
+         (th-a-dec (store/commsresult-val (store/comms-thread-get s2 all 1)))
+         (th-a-stuffed (store/make-MessageThread
+                         (store/messagethread-id th-a-dec) (store/messagethread-peer-handle th-a-dec)
+                         (store/messagethread-peer-name th-a-dec) (store/messagethread-messages th-a-dec)
+                         (store/messagethread-unread-count th-a-dec)
+                         (store/messagethread-last-timestamp-ms th-a-dec)
+                         (store/messagethread-key-epoch th-a-dec)
+                         (store/messagethread-thread-mac th-a-raw)))
+         (st-unlk-bad (replace-thread0 s2 th-a-stuffed))
+         (st-lk-bad (store/comms-set-locked st-unlk-bad t))
+         ;; GPT's exact cross-peer repro: locked receive on peer B (existing) & peer C (new) -> ERR-INTEGRITY!
+         (r-lk-b (store/comms-message-receive-locked st-lk-bad all "@peer.bravo" "New B" 200))
+         (r-lk-c (store/comms-message-receive-locked st-lk-bad all "@peer.charlie" "New C" 200))
+         ;; Unlocked mutators targeting DIFFERENT peer B / unrelated contact also fail closed with ERR-INTEGRITY!
+         (r-rx-b (store/comms-message-receive st-unlk-bad all "@peer.bravo" "New B" 200))
+         (r-tx-b (store/comms-message-send st-unlk-bad all "@peer.bravo" "Out B" 200))
+         (r-dl-b (store/comms-message-set-delivery st-unlk-bad all 2 2 (store/DELIVERY-SENT) 200))
+         (r-mr-b (store/comms-thread-mark-read st-unlk-bad all 2 200))
+         (r-cc (store/comms-contact-create st-unlk-bad all "Unrelated" "+15552346666" "" 200)))
+    (and (fx= (store/commsresult-err-code r-lk-b) (store/ERR-INTEGRITY))
+         (fx= (store/commsresult-err-code r-lk-c) (store/ERR-INTEGRITY))
+         (fx= (store/commsresult-err-code r-rx-b) (store/ERR-INTEGRITY))
+         (fx= (store/commsresult-err-code r-tx-b) (store/ERR-INTEGRITY))
+         (fx= (store/commsresult-err-code r-dl-b) (store/ERR-INTEGRITY))
+         (fx= (store/commsresult-err-code r-mr-b) (store/ERR-INTEGRITY))
+         (fx= (store/commsresult-err-code r-cc) (store/ERR-INTEGRITY)))))
+
+;; ---------------------------------------------------------------------------
+;; Checks 30-31: Zero-Import Wasm32 Compilation & Bit-Identical 360x800 Parity
+;; ---------------------------------------------------------------------------
+
+;; Format "state_hash:fb_hash:raw_1152000B_sha256" for native-vs-Wasm32 checkpoint comparison.
+(def- checkpoint-triple ((app comms/CommsApp)) -> str
+  (let* ((sf (comms/comms-app-render app 360 800))
+         (px (r/surface-pixels sf))
+         (shv (comms/comms-app-state-hash app))
+         (fh (amhal/rgba-fnv1a-56 px))
+         (sha (amhal/rgba-sha256-hex px)))
+    (cat (str shv) ":" (str fh) ":" sha)))
+
+;; Temporary zero-import Wasm32 entry source bridging core.comms_store and apps.comms;
+;; explicitly calls comms-app-set-viewport inside w-init(w, h).
+(def- wasm-entry-source () -> str
+  (cat
+    "(import core.amhal :as amhal)\n"
+    "(import core.raster :as r)\n"
+    "(import core.comms_store :as store)\n"
+    "(import apps.comms :as comms)\n"
+    "(struct Host (app comms/CommsApp) (w i64) (h i64) (ptr i64) (blen i64) (fh i64))\n"
+    "(def- do-render ((st Host)) -> i64 !ffi\n"
+    "  (let* ((sf (comms/comms-app-render (host-app st) (host-w st) (host-h st)))\n"
+    "         (px (r/surface-pixels sf))\n"
+    "         (fh (amhal/rgba-fnv1a-56 px)))\n"
+    "    (if (not (fx= (u8-vec-len px) (host-blen st))) -1\n"
+    "      (progn (ffi-write-bytes (host-ptr st) (host-blen st) px)\n"
+    "             (ffi-state-set (make-Host (host-app st) (host-w st) (host-h st)\n"
+    "                                       (host-ptr st) (host-blen st) fh))\n"
+    "             (host-blen st)))))\n"
+    "(def- w-init ((w i64) (h i64)) -> i64 !ffi\n"
+    "  (let* ((blen (fxshl (fx* w h) 2)) (ptr (ffi-alloc-buf blen)))\n"
+    "    (if (fx<= ptr 0) -1\n"
+    "      (let* ((a0 (comms/comms-app-set-viewport (comms/comms-app-init-demo (store/CAP-ALL)) w h))\n"
+    "             (st (make-Host a0 w h ptr blen 0)))\n"
+    "        (if (fx> (do-render st) 0) 0 -1)))))\n"
+    "(def- w-touch ((ph i64) (x i64) (y i64) (ts i64)) -> i64 !ffi\n"
+    "  (let ((st (ffi-state-get)))\n"
+    "    (if (not (host-p st)) -1\n"
+    "      (let ((a1 (comms/comms-app-touch (host-app st) ph x y ts)))\n"
+    "        (ffi-state-set (make-Host a1 (host-w st) (host-h st) (host-ptr st) (host-blen st) (host-fh st)))\n"
+    "        0))))\n"
+    "(def- w-key ((kc i64) (ts i64)) -> i64 !ffi\n"
+    "  (let ((st (ffi-state-get)))\n"
+    "    (if (not (host-p st)) -1\n"
+    "      (let ((a1 (comms/comms-app-key (host-app st) kc ts)))\n"
+    "        (ffi-state-set (make-Host a1 (host-w st) (host-h st) (host-ptr st) (host-blen st) (host-fh st)))\n"
+    "        0))))\n"
+    "(def- w-lock ((lk i64)) -> i64 !ffi\n"
+    "  (let ((st (ffi-state-get)))\n"
+    "    (if (not (host-p st)) -1\n"
+    "      (let ((a1 (comms/comms-app-set-locked (host-app st) (not (fx= lk 0)))))\n"
+    "        (ffi-state-set (make-Host a1 (host-w st) (host-h st) (host-ptr st) (host-blen st) (host-fh st)))\n"
+    "        0))))\n"
+    "(def- w-render () -> i64 !ffi (let ((st (ffi-state-get))) (if (host-p st) (do-render st) -1)))\n"
+    "(def- w-fb-ptr () -> i64 !ffi (let ((st (ffi-state-get))) (if (host-p st) (host-ptr st) 0)))\n"
+    "(def- w-fb-hash () -> i64 !ffi (let ((st (ffi-state-get))) (if (host-p st) (host-fh st) 0)))\n"
+    "(def- w-state-hash () -> i64 !ffi\n"
+    "  (let ((st (ffi-state-get))) (if (host-p st) (comms/comms-app-state-hash (host-app st)) 0)))\n"
+    "(export-c \"init\" w-init ((w i32) (h i32)) -> i32)\n"
+    "(export-c \"touch\" w-touch ((ph i32) (x i32) (y i32) (ts i64)) -> i32)\n"
+    "(export-c \"key\" w-key ((kc i32) (ts i64)) -> i32)\n"
+    "(export-c \"set_locked\" w-lock ((lk i32)) -> i32)\n"
+    "(export-c \"render\" w-render () -> i32)\n"
+    "(export-c \"fb_ptr\" w-fb-ptr () -> i32)\n"
+    "(export-c \"fb_hash\" w-fb-hash () -> i64)\n"
+    "(export-c \"state_hash\" w-state-hash () -> i64)\n"))
+
+;; Node.js script verifying 0 Wasm imports and replaying the exact 5-checkpoint 360x800 trace.
+(def- node-parity-script ((wasm-path str)) -> str
+  (cat
+    "const fs = require('fs');\n"
+    "const crypto = require('crypto');\n"
+    "(async () => {\n"
+    "  const bytes = fs.readFileSync('" wasm-path "');\n"
+    "  const mod = await WebAssembly.compile(bytes);\n"
+    "  const imps = WebAssembly.Module.imports(mod);\n"
+    "  if (imps.length !== 0) { console.error('IMPORTS=' + imps.length); process.exit(10); }\n"
+    "  const inst = await WebAssembly.instantiate(mod, {});\n"
+    "  const w = inst.exports;\n"
+    "  if (w.init(360, 800) !== 0) process.exit(2);\n"
+    "  const tap = (x, y, ts) => { w.touch(1, x, y, ts); w.touch(3, x, y, ts + 10n); };\n"
+    "  const cp = () => {\n"
+    "    const len = w.render();\n"
+    "    if (len !== 1152000) process.exit(3);\n"
+    "    const raw = new Uint8Array(w.memory.buffer, w.fb_ptr() >>> 0, len);\n"
+    "    const sha = crypto.createHash('sha256').update(raw).digest('hex');\n"
+    "    return `${w.state_hash()}:${w.fb_hash()}:${sha}`;\n"
+    "  };\n"
+    "  const out = [];\n"
+    "  out.push(cp());\n"
+    "  tap(120, 112, 2000n);\n"
+    "  w.key(98, 2020n); w.key(111, 2025n);\n"
+    "  tap(270, 176, 2040n);\n"
+    "  out.push(cp());\n"
+    "  tap(330, 112, 2060n);\n"
+    "  tap(260, 64, 2080n);\n"
+    "  out.push(cp());\n"
+    "  tap(120, 176, 2100n);\n"
+    "  w.key(71, 2120n); w.key(111, 2125n); w.key(13, 2130n);\n"
+    "  tap(60, 690, 2150n);\n"
+    "  out.push(cp());\n"
+    "  w.set_locked(1);\n"
+    "  out.push(cp());\n"
+    "  console.log('IMPORTS=0|' + out.join('|'));\n"
+    "})().catch((e) => { console.error(e); process.exit(1); });\n"))
+
+;; Resolve ALIEN_HOME strictly from environment or relative ../alien (no hardcoded /tmp fallback).
+(def- resolve-alien-home () -> str !exec
+  (let ((env (shcmd/getenv "ALIEN_HOME")))
+    (if (and (not (null env)) (not (equal env ""))) env "../alien")))
+
+;; Run the 5-checkpoint 360x800 trace natively and compare against zero-import Wasm32 in Node.js.
+(def- run-wasm-parity () -> (list bool) (!io !exec)
+  (let* ((a0 (comms/comms-app-set-viewport (comms/comms-app-init-demo (store/CAP-ALL)) 360 800))
+         (c0 (checkpoint-triple a0))
+         (a1 (tap (type-str (tap a0 120 112 2000) "bo" 0 2020) 270 176 2040))
+         (c1 (checkpoint-triple a1))
+         (a2 (tap (tap a1 330 112 2060) 260 64 2080))
+         (c2 (checkpoint-triple a2))
+         (a3a (tap a2 120 176 2100))
+         (a3b (comms/comms-app-key (type-str a3a "Go" 0 2120) 13 2130))
+         (a3 (tap a3b 60 690 2150))
+         (c3 (checkpoint-triple a3))
+         (a4 (comms/comms-app-set-locked a3 t))
+         (c4 (checkpoint-triple a4))
+         (native-line (cat "IMPORTS=0|" c0 "|" c1 "|" c2 "|" c3 "|" c4))
+         (ah (resolve-alien-home))
+         (mk (shcmd/exec-cmd (list "mktemp" "-d") nil))
+         (td (if (fx= (at mk 0) 0) (s/trim (at mk 1)) "")))
+    (if (equal td "")
+      (list nil nil)
+      (let* ((ep (cat td "/comms_wasm_entry.aln"))
+             (wp (cat td "/comms_test.wasm"))
+             (wr (shcmd/exec-cmd (list "sh" "-c" "cat > \"$1\"" "_" ep) (wasm-entry-source)))
+             (comp (if (fx= (at wr 0) 0)
+                     (shcmd/exec-cmd
+                       (list "env" "ALIEN_POOL_MAX_WORKERS=1" "ALIEN_PAR_WORKERS=1"
+                             (cat ah "/build/alien")
+                             "--target" "wasm32-unknown-unknown" "--lib" "-O2"
+                             "--wasm-no-eh" "--wasm-no-tail-call" "--wasm-strip"
+                             "--wasm-min-pages" "64"
+                             "--lib-dir" (cat ah "/lib") "--lib-dir" "."
+                             "--file" ep "--out-obj" wp)
+                       nil)
+                     (vec 1 "" "write failed")))
+             (nres (if (fx= (at comp 0) 0)
+                     (shcmd/exec-cmd (list "node" "-e" (node-parity-script wp)) nil)
+                     (vec 1 "" (cat "compile failed: " (at comp 1) (at comp 2)))))
+             (wasm-line (s/trim (at nres 1)))
+             (zero-imp-ok (and (fx= (at comp 0) 0) (fx= (at nres 0) 0)
+                               (s/starts-with wasm-line "IMPORTS=0|")))
+             (parity-ok (and zero-imp-ok (equal native-line wasm-line))))
+        (shcmd/exec-cmd (list "rm" "-rf" td) nil)
+        (if (not parity-ok)
+          (progn
+            (print (cat "[DEBUG] comp rc=" (str (at comp 0)) " node rc=" (str (at nres 0)) " err=" (at nres 2)))
+            (print (cat "[DEBUG] native: " native-line))
+            (print (cat "[DEBUG] wasm32: " wasm-line)))
+          nil)
+        (list zero-imp-ok parity-ok)))))
+
+;; Run all 39 unit, security, authority, crypto/MAC, geometry, rendering, and Wasm32 parity checks.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let* ((wp (run-wasm-parity))
+         (g1 (+ (+ (+ (check "01 strict NANP/phone/handle canonicalizer & degenerate/Bidi/NUL block" (test-check-01))
+                      (check "02 contact CRUD, NANP dedup, edit dedup, thread sync & delete revert" (test-check-02)))
+                   (+ (check "03 contact search prefix-before-substring ordering & favorites-first" (test-check-03))
+                      (check "04 contact book bound (max 128) rejects overflow cleanly" (test-check-04))))
+                (+ (+ (check "05 timestamp bounds & regression across create/receive/send/set-delivery" (test-check-05))
+                      (check "06 strict delivery FSM (SENT->FAILED, rejects skips & DIR-INBOUND)" (test-check-06)))
+                   (+ (check "07 message thread bound (max 64) rejects overflow cleanly" (test-check-07))
+                      (check "08 per-thread message bound (max 128) rejects overflow cleanly" (test-check-08))))))
+         (g2 (+ (+ (+ (check "09 empty, oversized, NUL, DEL, high-byte & UTF-8 Bidi text rejection" (test-check-09))
+                      (check "10 HMAC-SHA256 EtM: 80B multi-block CTR & direction/delivery/read AAD" (test-check-10)))
+                   (+ (check "11 CAP-CONTACTS-READ/WRITE fail-closed zero-mutation proof" (test-check-11))
+                      (check "12 CAP-SMS-READ/SEND fail-closed zero-mutation proof" (test-check-12))))
+                (+ (+ (check "13 CAP-CONTACTS-READ peer-name gating across list/get/preview" (test-check-13))
+                      (check "14 locked store rejects all 8 interactive mutators and 6 plaintext readers" (test-check-14)))
+                   (+ (check "15 lock-screen redaction, CAP-NONE hiding & locked inbound delivery" (test-check-15))
+                      (check "16 zero locked & unlocked CAP-NONE hash/pixel leak (OTP 4821 vs 9999)" (test-check-16))))))
+         (g3 (+ (+ (+ (check "17 live AuthorityState isolation, READY clear & consent fence on mutators" (test-check-17))
+                      (check "18 hash sensitivity (body/fav/delivery/drag) & delimiter collision defense" (test-check-18)))
+                   (+ (check "19 cap gates, draft clear on SEND revoke & peer-handle preserved on regrant" (test-check-19))
+                      (check "20 tab switch, search, exact star hit-test & star/card mixed-tap guard" (test-check-20))))
+                (+ (+ (check "21 card horizontal band [12, w-12) & zero bottom dead strip" (test-check-21))
+                      (check "22 thread view, re-MACed mark-read, composer, chips & SEND hitbox vs pixel" (test-check-22)))
+                   (+ (check "23 draft clear, 256B composer cap, auto-scroll & multi-line bubble wrap" (test-check-23))
+                      (check "24 drag scroll, cancel, orphan UP & UP displacement guard (dx/dy>=10)" (test-check-24))))))
+         (g4 (+ (+ (+ (check "25 comms-app-touch-fp256 boundary & round-half-even rounding proof" (test-check-25))
+                      (check "26 360x640 touch-in OK chip, 60x60 status-bar guard & short viewports" (test-check-26)))
+                   (+ (check "27 deterministic RGBA rendering (360x800, 480x800, 0x0, 6 screens)" (test-check-27))
+                      (check "28 H1 fail-closed MAC enforcement on thread-get/list/preview/UI render" (test-check-28))))
+                (+ (check "29 key lifecycle: short-key reject, opaque key-id, salt & rotate-key epoch" (test-check-29))
+                   (+ (check "30 zero-import Wasm32 compilation verification (0 imports)" (at wp 0))
+                      (check "31 Native x86-64 vs Wasm32 5-checkpoint state & 1152000B RGBA SHA-256 parity" (at wp 1))))))
+         (g5 (+ (+ (check "32 thread-mac blanked & Alice->Bobby rename hash invariance under CAP-SMS-READ" (test-check-32))
+                   (check "33 thread-mac ordered msg-seq-digest & independent msg-count/key-epoch killers" (test-check-33)))
+                (+ (check "34 stored body==\"\" fail-closed, send-only CAP-DENIED & DELIVERED check" (test-check-34))
+                   (check "35 consent-open inbound preserve, send-only recv no-op & 64-slot probe" (test-check-35)))))
+         (g6 (+ (+ (check "36 separate per-thread in/out quotas (128+128) & separate in/out timestamps" (test-check-36))
+                   (check "37 Opus M2 raw-ID gap probe: uniform ERR-CAP-DENIED across clean/5in/3thr" (test-check-37)))
+                (+ (check "38 consent>locked invariance, receive-msg-result ERR-CAPACITY-FULL & val==0" (test-check-38))
+                   (check "39 GPT M3 cross-peer store-wide verify-all-threads on locked recv & mutators" (test-check-39)))))
+         (bad (+ (+ (+ g1 g2) (+ g3 g4)) (+ g5 g6))))
+    (if (= bad 0)
+      (progn (print "[PASS] test_comms (39/39 checks passed, Native == zero-import Wasm32)") 0)
+      (progn (print (cat "[FAIL] test_comms (" (str bad) " failed)")) 1))))
