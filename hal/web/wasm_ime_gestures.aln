@@ -1,0 +1,371 @@
+;;; hal/web/wasm_ime_gestures.aln -- Zero-import Wasm32 -O2 parity entry module covering
+;;; both core.ime (layout, fp256 hit-testing, private-field session binding, suppression,
+;;; canonical state hashing, and 32-bit RGBA software rendering) and core.gestures
+;;; (multi-touch recognition, stale-velocity expiry, tick-rate-invariant momentum,
+;;; contact-overflow latch/resync, monotonic time/seq guards, and canonical state hashing).
+
+(import core.amhal :as amhal)
+(import core.raster :as r)
+(import core.ime :as ime)
+(import core.gestures :as g)
+
+;; Persistent host state bridging core.ime and core.gestures to Wasm32 linear memory.
+(struct WasmIgState
+  (ime ime/ImeState)
+  (last-act ime/ImeAction)
+  (gest g/GestureState)
+  (last-ev g/GestureEvent)
+  (w i64)
+  (h i64)
+  (ptr i64)
+  (blen i64)
+  (fb-hash i64))
+
+;; Construct a zeroed initial ImeAction sentinel.
+(def- init-act () -> ime/ImeAction
+  (ime/make-ImeAction (ime/IME-ACT-NONE) 0 "" 0 0 nil))
+
+;; Construct a zeroed initial GestureEvent sentinel.
+(def- init-ev () -> g/GestureEvent
+  (g/make-GestureEvent (g/GEST-NONE) 0 0 0 0 0 0 (g/FP256-ONE) 0))
+
+;; Rebuild WasmIgState with an updated ImeState and ImeAction.
+(def- set-ime ((st WasmIgState) (im ime/ImeState) (act ime/ImeAction)) -> WasmIgState
+  (make-WasmIgState im act (wasmigstate-gest st) (wasmigstate-last-ev st)
+                    (wasmigstate-w st) (wasmigstate-h st) (wasmigstate-ptr st)
+                    (wasmigstate-blen st) (wasmigstate-fb-hash st)))
+
+;; Rebuild WasmIgState with an updated GestureState and GestureEvent.
+(def- set-gest ((st WasmIgState) (gs g/GestureState) (ev g/GestureEvent)) -> WasmIgState
+  (make-WasmIgState (wasmigstate-ime st) (wasmigstate-last-act st) gs ev
+                    (wasmigstate-w st) (wasmigstate-h st) (wasmigstate-ptr st)
+                    (wasmigstate-blen st) (wasmigstate-fb-hash st)))
+
+;; Maximum supported framebuffer width in pixels (matches wasm_entry.aln 1080x2400 bound).
+(def- IG-MAX-W () -> i64 1080)
+
+;; Maximum supported framebuffer height in pixels (matches wasm_entry.aln 1080x2400 bound).
+(def- IG-MAX-H () -> i64 2400)
+
+;; True when (w, h) lies within the safe Wasm32 framebuffer dimension bounds [1..1080] x [1..2400].
+(def- dims-ok? ((w i64) (h i64)) -> bool
+  (and (fx> w 0) (fx<= w (IG-MAX-W))
+       (fx> h 0) (fx<= h (IG-MAX-H))))
+
+;; True when trusted lifecycle stamp (ft, fseq) carries non-negative monotonic values.
+(def- stamp-ok? ((ft i64) (fseq i64)) -> bool
+  (and (fx>= ft 0) (fx>= fseq 0)))
+
+;; Allocate or reuse a linear-memory RGBA buffer of exact size w * h * 4 bytes, freeing old on swap.
+;; Returns the new pointer (<= 0 on failure, leaving old buffer untouched).
+(def- swap-fb ((old-ptr i64) (old-blen i64) (need i64)) -> i64 !ffi
+  (let* ((has-old? (fx> old-ptr 0))
+         (reuse? (and has-old? (fx= old-blen need)))
+         (ptr (if reuse? old-ptr (ffi-alloc-buf need))))
+    (if (fx<= ptr 0)
+      -1
+      (progn
+        (if (and has-old? (not reuse?)) (ffi-free-buf old-ptr old-blen) nil)
+        ptr))))
+
+;; Initialize IME, gesture recognizer, and bounded linear-memory RGBA scratch framebuffer.
+;; Rejects dimensions <= 0 or > 1080x2400 with -1 without allocating or trapping.
+(def- wig-init ((w i64) (h i64) (mode-epoch i64)) -> i64 !ffi
+  (if (not (dims-ok? w h))
+    -1
+    (let* ((need (fxshl (fx* w h) 2))
+           (prev (ffi-state-get))
+           (old-ptr (if (wasmigstate-p prev) (wasmigstate-ptr prev) 0))
+           (old-blen (if (wasmigstate-p prev) (wasmigstate-blen prev) 0))
+           (ptr (swap-fb old-ptr old-blen need)))
+      (if (fx<= ptr 0)
+        -1
+        (progn
+          (ffi-state-set
+            (make-WasmIgState (ime/ime-init w h mode-epoch) (init-act)
+                              (g/gesture-init mode-epoch) (init-ev)
+                              w h ptr need 0))
+          0)))))
+
+;; Resize framebuffer to w * h * 4 bytes and advance BOTH IME and Gesture mode epochs at (ft, fseq).
+;; Rejects dimensions outside [1..1080]x[1..2400] or negative stamps with -1 without changing state.
+(def- wig-resize ((w i64) (h i64) (mode-epoch i64) (ft i64) (fseq i64)) -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (or (not (wasmigstate-p st)) (not (dims-ok? w h)) (not (stamp-ok? ft fseq)))
+      -1
+      (let* ((need (fxshl (fx* w h) 2))
+             (ptr (swap-fb (wasmigstate-ptr st) (wasmigstate-blen st) need)))
+        (if (fx<= ptr 0)
+          -1
+          (let* ((im1 (ime/ime-set-mode-at (wasmigstate-ime st) mode-epoch w h ft fseq))
+                 (gstep (g/gesture-on-mode-change-at (wasmigstate-gest st) mode-epoch ft fseq)))
+            (ffi-state-set
+              (make-WasmIgState im1 (init-act)
+                                (g/gesturestep-state gstep) (g/gesturestep-event gstep)
+                                w h ptr need 0))
+            0))))))
+
+;; Open a focused IME session (private when priv != 0) at a trusted (ft, fseq) lifecycle fence.
+;; Advances BOTH IME and Gesture fences atomically (canceling active gestures) so pre-open
+;; input cannot replay into Gestures; rejects negative lifecycle stamps with -1 without modifying state.
+(def- wig-ime-open ((sid i64) (priv i64) (ft i64) (fseq i64)) -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (or (not (wasmigstate-p st)) (not (stamp-ok? ft fseq)))
+      -1
+      (let* ((im1 (ime/ime-open-at (wasmigstate-ime st) sid (not (fx= priv 0)) ft fseq))
+             (g0 (wasmigstate-gest st))
+             (gstep (g/gesture-on-mode-change-at g0 (g/gesturestate-mode-epoch g0) ft fseq)))
+        (ffi-state-set
+          (make-WasmIgState im1 (init-act)
+                            (g/gesturestep-state gstep) (g/gesturestep-event gstep)
+                            (wasmigstate-w st) (wasmigstate-h st) (wasmigstate-ptr st)
+                            (wasmigstate-blen st) (wasmigstate-fb-hash st)))
+        (ime/ime-state-hash im1)))))
+
+;; Update consent-modal suppression on BOTH IME and Gestures at a trusted (ft, fseq) fence.
+;; Rejects negative lifecycle stamps with -1 without modifying existing state.
+(def- wig-set-consent ((active i64) (ft i64) (fseq i64)) -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (or (not (wasmigstate-p st)) (not (stamp-ok? ft fseq)))
+      -1
+      (let* ((on? (not (fx= active 0)))
+             (im1 (ime/ime-set-consent-at (wasmigstate-ime st) on? ft fseq))
+             (gstep (g/gesture-set-consent-at (wasmigstate-gest st) on? ft fseq))
+             (gev (g/gesturestep-event gstep)))
+        (ffi-state-set
+          (make-WasmIgState im1 (init-act) (g/gesturestep-state gstep) gev
+                            (wasmigstate-w st) (wasmigstate-h st) (wasmigstate-ptr st)
+                            (wasmigstate-blen st) (wasmigstate-fb-hash st)))
+        (g/gestureevent-kind gev)))))
+
+;; Update lock-screen suppression on BOTH IME and Gestures at a trusted (ft, fseq) fence.
+;; Rejects negative lifecycle stamps with -1 without modifying existing state.
+(def- wig-set-locked ((locked i64) (ft i64) (fseq i64)) -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (or (not (wasmigstate-p st)) (not (stamp-ok? ft fseq)))
+      -1
+      (let* ((on? (not (fx= locked 0)))
+             (im1 (ime/ime-set-locked-at (wasmigstate-ime st) on? ft fseq))
+             (gstep (g/gesture-set-locked-at (wasmigstate-gest st) on? ft fseq))
+             (gev (g/gesturestep-event gstep)))
+        (ffi-state-set
+          (make-WasmIgState im1 (init-act) (g/gesturestep-state gstep) gev
+                            (wasmigstate-w st) (wasmigstate-h st) (wasmigstate-ptr st)
+                            (wasmigstate-blen st) (wasmigstate-fb-hash st)))
+        (g/gestureevent-kind gev)))))
+
+;; Advance BOTH IME and Gesture mode epochs at (ft, fseq), supporting 0x0 IME hide or valid resize.
+;; Rejects invalid dimensions or negative lifecycle stamps with -1 without changing state.
+(def- wig-set-mode ((epoch i64) (w i64) (h i64) (ft i64) (fseq i64)) -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (cond
+      ((or (not (wasmigstate-p st)) (not (stamp-ok? ft fseq))) -1)
+      ((and (fx= w 0) (fx= h 0))
+       (let* ((im1 (ime/ime-set-mode-at (wasmigstate-ime st) epoch 0 0 ft fseq))
+              (gstep (g/gesture-on-mode-change-at (wasmigstate-gest st) epoch ft fseq)))
+         (ffi-state-set
+           (make-WasmIgState im1 (init-act)
+                             (g/gesturestep-state gstep) (g/gesturestep-event gstep)
+                             (wasmigstate-w st) (wasmigstate-h st) (wasmigstate-ptr st)
+                             (wasmigstate-blen st) (wasmigstate-fb-hash st)))
+         (ime/ime-state-hash im1)))
+      ((dims-ok? w h)
+       (let* ((need (fxshl (fx* w h) 2))
+              (ptr (swap-fb (wasmigstate-ptr st) (wasmigstate-blen st) need)))
+         (if (fx<= ptr 0)
+           -1
+           (let* ((im1 (ime/ime-set-mode-at (wasmigstate-ime st) epoch w h ft fseq))
+                  (gstep (g/gesture-on-mode-change-at (wasmigstate-gest st) epoch ft fseq)))
+             (ffi-state-set
+               (make-WasmIgState im1 (init-act)
+                                 (g/gesturestep-state gstep) (g/gesturestep-event gstep)
+                                 w h ptr need 0))
+             (ime/ime-state-hash im1)))))
+      (t -1))))
+
+;; Return the fp256 center X coordinate of key index idx in the active IME layout.
+(def- wig-ime-key-cx ((idx i64)) -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (not (wasmigstate-p st))
+      -1
+      (let ((im (wasmigstate-ime st)))
+        (at (ime/ime-key-center-fp256 (ime/imestate-vp-w im) (ime/imestate-vp-h im)
+                                      (ime/imestate-layer im) idx)
+            0)))))
+
+;; Return the fp256 center Y coordinate of key index idx in the active IME layout.
+(def- wig-ime-key-cy ((idx i64)) -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (not (wasmigstate-p st))
+      -1
+      (let ((im (wasmigstate-ime st)))
+        (at (ime/ime-key-center-fp256 (ime/imestate-vp-w im) (ime/imestate-vp-h im)
+                                      (ime/imestate-layer im) idx)
+            1)))))
+
+;; Step core.ime on one AMHAL-1 touch frame and return the emitted ImeAction kind.
+(def- wig-ime-touch ((seq i64) (cid i64) (xfp i64) (yfp i64)
+                     (phase i64) (tms i64) (mep i64)) -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (not (wasmigstate-p st))
+      -1
+      (let* ((ev (amhal/make-AmhalTouch seq cid xfp yfp phase tms mep))
+             (step (ime/ime-step-touch (wasmigstate-ime st) ev))
+             (act (ime/imestep-action step)))
+        (ffi-state-set (set-ime st (ime/imestep-state step) act))
+        (ime/imeaction-kind act)))))
+
+;; Return the char-code of the last emitted ImeAction.
+(def- wig-ime-last-code () -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (wasmigstate-p st) (ime/imeaction-char-code (wasmigstate-last-act st)) -1)))
+
+;; Return the session-id of the last emitted ImeAction.
+(def- wig-ime-last-sid () -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (wasmigstate-p st) (ime/imeaction-session-id (wasmigstate-last-act st)) -1)))
+
+;; Return 1 if the last emitted ImeAction carries private-field=t, else 0.
+(def- wig-ime-last-priv () -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (and (wasmigstate-p st) (ime/imeaction-private-field (wasmigstate-last-act st))) 1 0)))
+
+;; Return the canonical 56-bit ime-state-hash of the active ImeState.
+(def- wig-ime-hash () -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (wasmigstate-p st) (ime/ime-state-hash (wasmigstate-ime st)) 0)))
+
+;; Render the active ImeState onto a fresh RGBA surface, copy to linear memory, and return length.
+(def- wig-ime-render () -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (not (wasmigstate-p st))
+      -1
+      (let* ((w (wasmigstate-w st))
+             (h (wasmigstate-h st))
+             (ptr (wasmigstate-ptr st))
+             (blen (wasmigstate-blen st))
+             ((b0 !u8-vec) (r/surface-alloc w h (r/rgba 15 23 42 255)))
+             ((b1 !u8-vec) (ime/ime-render! b0 w h (wasmigstate-ime st)))
+             (surf (r/make-Surface w h b1))
+             (px (r/surface-pixels surf))
+             (hv (amhal/rgba-fnv1a-56 px)))
+        (if (or (fx<= ptr 0) (not (fx= (u8-vec-len px) blen)))
+          -1
+          (progn
+            (ffi-write-bytes ptr blen px)
+            (ffi-state-set
+              (make-WasmIgState (wasmigstate-ime st) (wasmigstate-last-act st)
+                                (wasmigstate-gest st) (wasmigstate-last-ev st)
+                                w h ptr blen hv))
+            blen))))))
+
+;; Return the linear-memory pointer of the rendered IME RGBA buffer.
+(def- wig-fb-ptr () -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (wasmigstate-p st) (wasmigstate-ptr st) 0)))
+
+;; Return the exact byte length (w * h * 4) of the persistent linear-memory RGBA buffer.
+(def- wig-fb-len () -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (wasmigstate-p st) (wasmigstate-blen st) 0)))
+
+;; Return the 56-bit FNV-1a hash of the last rendered IME RGBA buffer.
+(def- wig-fb-hash () -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (wasmigstate-p st) (wasmigstate-fb-hash st) 0)))
+
+;; Step core.gestures on one AMHAL-1 touch frame and return the emitted GestureEvent kind.
+(def- wig-gest-touch ((seq i64) (cid i64) (xfp i64) (yfp i64)
+                      (phase i64) (tms i64) (mep i64)) -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (not (wasmigstate-p st))
+      -1
+      (let* ((ev (amhal/make-AmhalTouch seq cid xfp yfp phase tms mep))
+             (step (g/gesture-step-touch (wasmigstate-gest st) ev))
+             (gev (g/gesturestep-event step)))
+        (ffi-state-set (set-gest st (g/gesturestep-state step) gev))
+        (g/gestureevent-kind gev)))))
+
+;; Advance monotonic gesture clock tick and return the emitted GestureEvent kind.
+(def- wig-gest-tick ((tms i64)) -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (not (wasmigstate-p st))
+      -1
+      (let* ((step (g/gesture-step-tick (wasmigstate-gest st) tms))
+             (gev (g/gesturestep-event step)))
+        (ffi-state-set (set-gest st (g/gesturestep-state step) gev))
+        (g/gestureevent-kind gev)))))
+
+;; Advance tick-rate-invariant momentum by dt-ms and return the emitted GestureEvent kind.
+(def- wig-gest-mom ((dt-ms i64) (tms i64)) -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (not (wasmigstate-p st))
+      -1
+      (let* ((step (g/gesture-momentum-tick (wasmigstate-gest st) dt-ms tms))
+             (gev (g/gesturestep-event step)))
+        (ffi-state-set (set-gest st (g/gesturestep-state step) gev))
+        (g/gestureevent-kind gev)))))
+
+;; Step gesture-resync and return the emitted GestureEvent kind.
+(def- wig-gest-resync ((tms i64)) -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (not (wasmigstate-p st))
+      -1
+      (let* ((step (g/gesture-resync (wasmigstate-gest st) tms))
+             (gev (g/gesturestep-event step)))
+        (ffi-state-set (set-gest st (g/gesturestep-state step) gev))
+        (g/gestureevent-kind gev)))))
+
+;; Return dy-fp256 of the last emitted GestureEvent.
+(def- wig-gest-dy () -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (wasmigstate-p st) (g/gestureevent-dy-fp256 (wasmigstate-last-ev st)) 0)))
+
+;; Return vy-fp256-ms of the last emitted GestureEvent.
+(def- wig-gest-vy () -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (wasmigstate-p st) (g/gestureevent-vy-fp256-ms (wasmigstate-last-ev st)) 0)))
+
+;; Return momentum-fp256 of the last emitted GestureEvent.
+(def- wig-gest-ev-mom () -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (wasmigstate-p st) (g/gestureevent-momentum-fp256 (wasmigstate-last-ev st)) 0)))
+
+;; Return scale-fp256 of the last emitted GestureEvent.
+(def- wig-gest-scale () -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (wasmigstate-p st) (g/gestureevent-scale-fp256 (wasmigstate-last-ev st)) 0)))
+
+;; Return the canonical 56-bit gesture-state-hash of the active GestureState.
+(def- wig-gest-hash () -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (wasmigstate-p st) (g/gesture-state-hash (wasmigstate-gest st)) 0)))
+
+(export-c "ig_init" wig-init ((w i32) (h i32) (mode_epoch i64)) -> i32)
+(export-c "ig_resize" wig-resize ((w i32) (h i32) (mode_epoch i64) (ft i64) (fseq i64)) -> i32)
+(export-c "ig_set_mode" wig-set-mode ((epoch i64) (w i32) (h i32) (ft i64) (fseq i64)) -> i64)
+(export-c "ig_ime_open" wig-ime-open ((sid i64) (priv i32) (ft i64) (fseq i64)) -> i64)
+(export-c "ig_set_consent" wig-set-consent ((active i32) (ft i64) (fseq i64)) -> i32)
+(export-c "ig_set_locked" wig-set-locked ((locked i32) (ft i64) (fseq i64)) -> i32)
+(export-c "ime_key_cx" wig-ime-key-cx ((idx i32)) -> i64)
+(export-c "ime_key_cy" wig-ime-key-cy ((idx i32)) -> i64)
+(export-c "ime_touch" wig-ime-touch
+          ((seq i64) (cid i64) (xfp i64) (yfp i64) (phase i32) (tms i64) (mep i64)) -> i32)
+(export-c "ime_last_code" wig-ime-last-code () -> i32)
+(export-c "ime_last_sid" wig-ime-last-sid () -> i64)
+(export-c "ime_last_priv" wig-ime-last-priv () -> i32)
+(export-c "ime_hash" wig-ime-hash () -> i64)
+(export-c "ime_render" wig-ime-render () -> i32)
+(export-c "fb_ptr" wig-fb-ptr () -> i32)
+(export-c "fb_len" wig-fb-len () -> i32)
+(export-c "fb_hash" wig-fb-hash () -> i64)
+(export-c "gest_touch" wig-gest-touch
+          ((seq i64) (cid i64) (xfp i64) (yfp i64) (phase i32) (tms i64) (mep i64)) -> i32)
+(export-c "gest_tick" wig-gest-tick ((tms i64)) -> i32)
+(export-c "gest_mom" wig-gest-mom ((dt_ms i64) (tms i64)) -> i32)
+(export-c "gest_resync" wig-gest-resync ((tms i64)) -> i32)
+(export-c "gest_dy" wig-gest-dy () -> i64)
+(export-c "gest_vy" wig-gest-vy () -> i64)
+(export-c "gest_ev_mom" wig-gest-ev-mom () -> i64)
+(export-c "gest_scale" wig-gest-scale () -> i64)
+(export-c "gest_hash" wig-gest-hash () -> i64)
