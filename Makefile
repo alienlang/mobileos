@@ -68,7 +68,12 @@ check-sources:
 	done < "$$tree"; \
 	(cd "$$snap" && \
 		find . -type f \( -name '*.aln' -o -name '*.als' \) -print0 | xargs -0 -r "$$ah/build/alien-fmt" --check && \
-		find . -type f -name '*.aln' -print0 | xargs -0 -r -n1 "$$ah/build/alien" --lib-dir "$$ah/lib" --lib-dir . --check-only --file && \
+		find . -type f -name '*.aln' -print0 | xargs -0 -r sh -c 'set -e; ah="$$1"; shift; for f in "$$@"; do \
+			case "$$f" in \
+				./hal/web/*) "$$ah/build/alien" --target wasm32-unknown-unknown --lib --lib-dir "$$ah/lib" --lib-dir . --check-only --file "$$f" ;; \
+				./core/*|./apps/*) "$$ah/build/alien" --caps none --lib-dir "$$ah/lib" --lib-dir . --check-only --file "$$f" ;; \
+				*) "$$ah/build/alien" --lib-dir "$$ah/lib" --lib-dir . --check-only --file "$$f" ;; \
+			esac; done' _ "$$ah" && \
 		find . -type f -name '*.als' -print0 | xargs -0 -r sh -c 'set -e; ah="$$1"; obj="$$2"; shift 2; for f in "$$@"; do \
 			"$$ah/build/alien" --target aarch64-none --alien-s --file "$$f" --out-obj "$$obj"; done' _ "$$ah" "$$obj")
 
