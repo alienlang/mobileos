@@ -1,0 +1,1331 @@
+#!/usr/bin/env alien-run
+;;; tests/test_terminal.aln -- Deterministic verification suite for apps/terminal.aln:
+;;;   - Built-in mobile shell commands (help, uname, status, grants, clear, echo, uptime, ver, history)
+;;;   - Bounded 256x44 scrollback ring wraparound and 44-column line wrapping
+;;;   - ANSI/VT100 CSI/SGR parser subset (2J, H, row;colH, SGR 30..37/0/1, CR/LF/BS/TAB, chunked & malformed)
+;;;   - Bounded command history navigation (Up/Down, draft restore, 64-entry cap) and line editor (128-byte cap)
+;;;   - Scroll bounds via keys and touch drag (clamped to [0, max-scroll])
+;;;   - Deterministic core/raster SHA-256 rendering into a reused framebuffer without per-frame allocation
+;;;   - Canonical terminal-state-digest SHA-256 determinism and single-field sensitivity
+
+(import str :as s)
+(import core.amhal :as amhal)
+(import core.raster :as r)
+(import apps.terminal :as term)
+
+;; Print one test result line and return 0 on pass or 1 on failure.
+(def- check ((name str) (ok bool)) -> i64 !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") name))
+    (if ok 0 1)))
+
+;; Construct a single-byte string from ASCII code b for explicit control/escape vectors.
+(def- byte-str ((b i64)) -> str
+  (let* (((sb0 !strbuf) (strbuf-new 1))
+         ((sb1 !strbuf) (strbuf-push-byte! sb0 b)))
+    (strbuf-to-str sb1)))
+
+;; Construct a single ESC (0x1B) byte string for readable ANSI test vectors.
+(def- esc () -> str
+  (byte-str 27))
+
+;; Repeat single ASCII byte b n times into a string for bounded test vectors.
+(def- rep-byte-loop ((sb !strbuf) (b i64) (n i64)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (rep-byte-loop (strbuf-push-byte! sb b) b (fx- n 1))))
+
+;; Build a string of n copies of ASCII byte b.
+(def- rep-byte ((b i64) (n i64)) -> str
+  (if (fx<= n 0) "" (rep-byte-loop (strbuf-new n) b n)))
+
+;; True when every byte of s[i..n) is printable ASCII (32..126).
+(def- printable-ascii-loop? ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((or (fx< (byte s i) 32) (fx> (byte s i) 126)) nil)
+    (t (printable-ascii-loop? s (fx+ i 1) n))))
+
+;; True when every byte of s is printable ASCII (32..126).
+(def- printable-ascii? ((s str)) -> bool
+  (printable-ascii-loop? s 0 (len s)))
+
+;; True when every grant entry in gs[i..n) is <= 64 bytes and strictly printable ASCII.
+(def- grants-valid-loop? ((gs (vec str)) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((or (fx> (len (at gs i)) (term/TERM-MAX-GRANT-LEN))
+         (not (printable-ascii? (at gs i))))
+     nil)
+    (t (grants-valid-loop? gs (fx+ i 1) n))))
+
+;; Build n oversized hostile grant entries containing ESC/CSI/CR escapes (>64 bytes each).
+(def- build-hostile-grants ((i i64) (n i64) (acc (vec str))) -> (vec str)
+  (if (fx>= i n)
+    acc
+    (let ((g (cat "cap." (str i) ":" (esc) "[2J" (byte-str 13) "SPOOF:" (rep-byte 65 80))))
+      (build-hostile-grants (fx+ i 1) n (vec-push acc g)))))
+
+;; Count pixels in row y inside [rx, rx+rw) matching RGBA (cr, cg, cb, ca).
+(def- count-color-row ((buf u8-vec) (w i64) (x i64) (end-x i64) (y i64)
+                       (cr i64) (cg i64) (cb i64) (ca i64) (acc i64)) -> i64
+  (if (fx>= x end-x)
+    acc
+    (let* ((off (fxshl (fx+ (fx* y w) x) 2))
+           (hit (if (and (fx= (u8-vec-ref buf off) cr)
+                         (fx= (u8-vec-ref buf (fx+ off 1)) cg)
+                         (fx= (u8-vec-ref buf (fx+ off 2)) cb)
+                         (fx= (u8-vec-ref buf (fx+ off 3)) ca))
+                  1
+                  0)))
+      (count-color-row buf w (fx+ x 1) end-x y cr cg cb ca (fx+ acc hit)))))
+
+;; Count pixels in sub-rect [rx, rx+rw) x [ry, ry+rh) matching RGBA (cr, cg, cb, ca).
+(def- count-color-rect ((buf u8-vec) (w i64) (rx i64) (ry i64) (rw i64) (rh i64)
+                        (cr i64) (cg i64) (cb i64) (ca i64) (acc i64)) -> i64
+  (if (fx<= rh 0)
+    acc
+    (let ((row-hits (count-color-row buf w rx (fx+ rx rw) ry cr cg cb ca 0)))
+      (count-color-rect buf w rx (fx+ ry 1) rw (fx- rh 1) cr cg cb ca (fx+ acc row-hits)))))
+
+;; Count pixels in row y outside [vx, vx+vw) x [vy, vy+vh) whose RGBA differs from sentinel (sr,sg,sb,sa).
+(def- leaks-row-loop ((buf u8-vec) (w i64) (vx i64) (vy i64) (vw i64) (vh i64)
+                      (x i64) (y i64) (sr i64) (sg i64) (sb i64) (sa i64) (acc i64)) -> i64
+  (if (fx>= x w)
+    acc
+    (let* ((inside? (and (fx>= x vx) (fx< x (fx+ vx vw)) (fx>= y vy) (fx< y (fx+ vy vh))))
+           (leaked (if inside?
+                     0
+                     (let ((off (fxshl (fx+ (fx* y w) x) 2)))
+                       (if (and (fx= (u8-vec-ref buf off) sr)
+                                (fx= (u8-vec-ref buf (fx+ off 1)) sg)
+                                (fx= (u8-vec-ref buf (fx+ off 2)) sb)
+                                (fx= (u8-vec-ref buf (fx+ off 3)) sa))
+                         0
+                         1)))))
+      (leaks-row-loop buf w vx vy vw vh (fx+ x 1) y sr sg sb sa (fx+ acc leaked)))))
+
+;; Count all pixels in [0..w)x[0..h) outside sub-rect [vx..vx+vw)x[vy..vy+vh) that differ from sentinel.
+(def- count-outside-leaks ((buf u8-vec) (w i64) (h i64) (vx i64) (vy i64) (vw i64) (vh i64)
+                           (y i64) (sr i64) (sg i64) (sb i64) (sa i64) (acc i64)) -> i64
+  (if (fx>= y h)
+    acc
+    (let ((row-leaks (leaks-row-loop buf w vx vy vw vh 0 y sr sg sb sa 0)))
+      (count-outside-leaks buf w h vx vy vw vh (fx+ y 1) sr sg sb sa (fx+ acc row-leaks)))))
+
+;; True when every pixel in row y inside [rx, rx+rw) has identical RGBA bytes in a and b.
+(def- row-pixels-equal? ((a u8-vec) (b u8-vec) (w i64) (x i64) (end-x i64) (y i64)) -> bool
+  (if (fx>= x end-x)
+    t
+    (let ((off (fxshl (fx+ (fx* y w) x) 2)))
+      (if (and (fx= (u8-vec-ref a off) (u8-vec-ref b off))
+               (fx= (u8-vec-ref a (fx+ off 1)) (u8-vec-ref b (fx+ off 1)))
+               (fx= (u8-vec-ref a (fx+ off 2)) (u8-vec-ref b (fx+ off 2)))
+               (fx= (u8-vec-ref a (fx+ off 3)) (u8-vec-ref b (fx+ off 3))))
+        (row-pixels-equal? a b w (fx+ x 1) end-x y)
+        nil))))
+
+;; True when sub-rectangle [rx, rx+rw) x [ry, ry+rh) has identical RGBA pixels in a and b.
+(def- rects-equal? ((a u8-vec) (b u8-vec) (w i64) (rx i64) (ry i64) (rw i64) (rh i64)) -> bool
+  (cond
+    ((fx<= rh 0) t)
+    ((row-pixels-equal? a b w rx (fx+ rx rw) ry)
+     (rects-equal? a b w rx (fx+ ry 1) rw (fx- rh 1)))
+    (t nil)))
+
+;; True when logical lines i..end-1 in st equal "ROW<i>" for every i in [i, end).
+(def- rows-intact? ((st term/TerminalState) (i i64) (end i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (equal (term/terminal-line-text-at st i) (cat "ROW" (str i)))) nil)
+    (t (rows-intact? st (fx+ i 1) end))))
+
+;; True when any logical line in TerminalState contains substring needle.
+(def- lines-contain-loop ((st term/TerminalState) (needle str) (i i64) (cnt i64)) -> bool
+  (cond
+    ((fx>= i cnt) nil)
+    ((s/contains (term/terminal-line-text-at st i) needle) t)
+    (t (lines-contain-loop st needle (fx+ i 1) cnt))))
+
+;; Search all retained scrollback lines in st for substring needle.
+(def- has-output? ((st term/TerminalState) (needle str)) -> bool
+  (lines-contain-loop st needle 0 (term/terminal-line-count st)))
+
+;; Write numbered lines i..end-1 ("L000", "L001", ...) into st to exercise ring wraparound.
+(def- write-n-lines ((st term/TerminalState) (i i64) (end i64)) -> term/TerminalState
+  (if (fx>= i end)
+    st
+    (write-n-lines (term/terminal-write-line st (cat "L" (str i))) (fx+ i 1) end)))
+
+;; Execute n distinct echo commands ("echo C0", "echo C1", ...) to test history wraparound.
+(def- exec-n-cmds ((st term/TerminalState) (i i64) (end i64)) -> term/TerminalState
+  (if (fx>= i end)
+    st
+    (exec-n-cmds (term/terminal-exec-cmd st (cat "echo C" (str i))) (fx+ i 1) end)))
+
+;; Feed every ASCII byte of string txt through terminal-on-key.
+(def- type-str-loop ((st term/TerminalState) (txt str) (i i64) (n i64)) -> term/TerminalState
+  (if (fx>= i n)
+    st
+    (type-str-loop (term/terminal-on-key st (byte txt i)) txt (fx+ i 1) n)))
+
+;; Type an ASCII string into the terminal line editor via terminal-on-key.
+(def- type-str ((st term/TerminalState) (txt str)) -> term/TerminalState
+  (type-str-loop st txt 0 (len txt)))
+
+;; True when string x appears in list xs.
+(def- in-str-list? ((x str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal x (car xs)) t)
+    (t (in-str-list? x (cdr xs)))))
+
+;; True when every string in xs is a valid 64-byte lowercase hex string and all are pairwise distinct.
+(def- all-distinct-sha256? ((xs (list str))) -> bool
+  (cond
+    ((null xs) t)
+    ((not (fx= (len (car xs)) 64)) nil)
+    ((in-str-list? (car xs) (cdr xs)) nil)
+    (t (all-distinct-sha256? (cdr xs)))))
+
+;; True when every visible line in active screen [top..cnt-1] is empty.
+(def- active-screen-blank-loop ((st term/TerminalState) (i i64) (cnt i64)) -> bool
+  (cond
+    ((fx>= i cnt) t)
+    ((not (equal (term/terminal-line-text-at st i) "")) nil)
+    (t (active-screen-blank-loop st (fx+ i 1) cnt))))
+
+;; Verify all built-in shell commands (help, uname, status, grants, clear, echo, uptime, ver, history).
+(def- test-commands () -> i64 !io
+  (let* ((s0 (term/terminal-set-context (term/terminal-init) 3 3661500))
+         (s-help (term/terminal-exec-cmd s0 "help"))
+         (s-uname (term/terminal-exec-cmd s0 "uname"))
+         (s-uname-a (term/terminal-exec-cmd s0 "uname -a"))
+         (s-ver (term/terminal-exec-cmd s0 "ver"))
+         (s-up (term/terminal-exec-cmd s0 "uptime"))
+         (s-stat (term/terminal-exec-cmd s0 "status"))
+         (s-gr0 (term/terminal-exec-cmd s0 "grants"))
+         (s-gr1 (term/terminal-exec-cmd
+                  (term/terminal-set-grants s0 (vec "store.private:rw" "display.surface:once"))
+                  "grants"))
+         (s-echo (term/terminal-exec-cmd s0 "echo hello   mobileos"))
+         (s-echo0 (term/terminal-exec-cmd s0 "echo"))
+         (s-unk (term/terminal-exec-cmd s0 "nosuchcmd"))
+         (s-ws (term/terminal-exec-cmd s0 "    "))
+         (s-hist (term/terminal-exec-cmd
+                   (term/terminal-exec-cmd (term/terminal-exec-cmd s0 "ver") "uname")
+                   "history"))
+         (s-clr (term/terminal-exec-cmd s-help "clear"))
+         (clr-cnt (term/terminal-line-count s-clr))
+         (clr-stop (term/terminalstate-screen-top s-clr))
+         (clr-ok (and (fx= (term/terminalstate-cursor-row s-clr) 0)
+                      (fx= (term/terminalstate-cursor-col s-clr) 0)
+                      (fx= (term/terminalstate-scroll-offset s-clr) 0)
+                      (fx= clr-stop clr-cnt)
+                      (active-screen-blank-loop s-clr clr-stop clr-cnt)
+                      (has-output? s-clr "Built-in commands:")))
+         (help-ok (and (has-output? s-help "Built-in commands:")
+                       (has-output? s-help "history")
+                       (has-output? s-help "grants")))
+         (uname-ok (and (has-output? s-uname "AlienMobileOS 0.1.0-m1a pure-aln")
+                        (has-output? s-uname-a "AMHAL-1 wasm32")))
+         (ver-ok (has-output? s-ver "AlienMobile OS M1a Terminal v1.0"))
+         (up-ok (has-output? s-up "up 0d 01:01:01 (3661500 ms)"))
+         (stat-ok (and (has-output? s-stat "caps:     none")
+                       (has-output? s-stat "epoch 3")
+                       (has-output? s-stat "44x32")))
+         (grants-ok (and (has-output? s-gr0 "Active grants: 0")
+                         (has-output? s-gr1 "Active grants: 2")
+                         (has-output? s-gr1 "store.private:rw")))
+         (echo-ok (and (has-output? s-echo "hello   mobileos")
+                       (fx> (term/terminal-line-count s-echo0) (term/terminal-line-count s0))))
+         (unk-ok (has-output? s-unk "unknown command: nosuchcmd"))
+         (ws-ok (fx= (len (term/terminalstate-history s-ws)) 0))
+         (hist-ok (and (has-output? s-hist "1  ver")
+                       (has-output? s-hist "2  uname")
+                       (has-output? s-hist "3  history"))))
+    (+ (+ (+ (+ (check "cmd: help lists built-in commands" help-ok)
+                (check "cmd: uname and uname -a deterministic output" uname-ok))
+             (+ (check "cmd: ver and uptime (pure monotonic ms)" (and ver-ok up-ok))
+                (check "cmd: status reports pure caps, epoch, and 44x32 grid" stat-ok)))
+          (+ (+ (check "cmd: grants reports empty and active capability grants" grants-ok)
+                (check "cmd: echo preserves argument text and handles empty args" echo-ok))
+             (+ (check "cmd: unknown command error and whitespace-only ignored in history" (and unk-ok ws-ok))
+                (check "cmd: history prints numbered entries" hist-ok))))
+       (check "cmd: clear blanks active screen and homes cursor to (0,0)" clr-ok))))
+
+;; Verify bounded 256-line x 44-col ring buffer wraparound and zero unbounded growth.
+(def- test-ring-buffer () -> i64 !io
+  (let* ((s0 (term/terminal-init-blank))
+         ;; Write 320 lines ("L0" .. "L319") each followed by '\n' (321 total lines produced).
+         (s1 (write-n-lines s0 0 320))
+         (cnt (term/terminal-line-count s1))
+         (phys-len (len (term/terminalstate-ring s1)))
+         ;; Retained 256 lines: logical 0 = "L65", logical 254 = "L319", logical 255 = "" (trailing newline).
+         (oldest (term/terminal-line-text-at s1 0))
+         (newest-nonempty (term/terminal-line-text-at s1 254))
+         (tail-blank (term/terminal-line-text-at s1 255))
+         (wrap-ok (and (fx= cnt 256)
+                       (fx= phys-len 256)
+                       (fx= (term/terminalstate-total-lines s1) 321)
+                       (equal oldest "L65")
+                       (equal newest-nonempty "L319")
+                       (equal tail-blank "")))
+         ;; 44-column line wrap: write 50 'A's -> line 0 has 44 'A's, line 1 has 6 'A's.
+         (fifty "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+         (sw (term/terminal-write-str (term/terminal-init-blank) fifty))
+         (col-ok (and (fx= (term/terminal-line-count sw) 2)
+                      (fx= (len (term/terminal-line-text-at sw 0)) 44)
+                      (fx= (len (term/terminal-line-text-at sw 1)) 6)
+                      (equal (term/terminal-line-text-at sw 1) "AAAAAA")
+                      (fx= (term/terminalstate-cursor-row sw) 1)
+                      (fx= (term/terminalstate-cursor-col sw) 6))))
+    (+ (check "ring: 320 writes bounded strictly at 256 lines with exact FIFO eviction" wrap-ok)
+       (check "ring: 44-column auto-wrap splits 50-char write into 44 + 6" col-ok))))
+
+;; Verify ANSI/VT100 CSI/SGR parsing, CR/LF/BS/TAB controls, split sequences, and malformed escapes.
+(def- test-ansi-parser () -> i64 !io
+  (let* ((e (esc))
+         ;; SGR colors 30..37, bold 1, reset 0, and multi-param 1;32
+         (s-sgr (term/terminal-write-str (term/terminal-init-blank)
+                  (cat e "[31mR" e "[32mG" e "[37mW" e "[0mD" e "[1;36mB" e "[0m")))
+         (sgr-txt (term/terminal-line-text-at s-sgr 0))
+         (sgr-ats (term/terminal-line-attrs-at s-sgr 0))
+         ;; Expected attrs: 31->66('B'), 32->67('C'), 37->72('H'), reset->64('@'), bold+36->79('O')
+         (sgr-ok (and (equal sgr-txt "RGWDB")
+                      (fx= (byte sgr-ats 0) 66)
+                      (fx= (byte sgr-ats 1) 67)
+                      (fx= (byte sgr-ats 2) 72)
+                      (fx= (byte sgr-ats 3) 64)
+                      (fx= (byte sgr-ats 4) 79)
+                      (fx= (term/terminalstate-fg-color s-sgr) 0)
+                      (not (term/terminalstate-bold s-sgr))))
+         ;; CR overwrites from col 0, BS moves left 1, TAB jumps to next 8-col stop
+         (s-ctl (term/terminal-write-str (term/terminal-init-blank)
+                  (cat "abcd" (byte-str 13) "X" (byte-str 9) "Y" (byte-str 8) "Z")))
+         ;; "abcd" -> col 4; \r -> col 0; 'X' -> "Xbcd" col 1; \t -> col 8 ("Xbcd    "); 'Y' -> col 9; \b -> col 8; 'Z' -> "Xbcd    Z"
+         (ctl-ok (and (equal (term/terminal-line-text-at s-ctl 0) "Xbcd    Z")
+                      (fx= (term/terminalstate-cursor-col s-ctl) 9)))
+         ;; CSI 2J erases visible screen in place + CSI H cursor home + CSI row;colH positioning
+         (s-csi0 (term/terminal-write-str (term/terminal-init-blank) "line0\nline1\nline2"))
+         (s-csi1 (term/terminal-write-str s-csi0 (cat e "[2J" e "[HTOP" e "[3;5HMID")))
+         (csi-stop (term/terminalstate-screen-top s-csi1))
+         (csi-ok (and (fx= csi-stop 0)
+                      (not (has-output? s-csi1 "line0"))
+                      (not (has-output? s-csi1 "line2"))
+                      (equal (term/terminal-line-text-at s-csi1 0) "TOP")
+                      (equal (term/terminal-line-text-at s-csi1 1) "")
+                      (equal (term/terminal-line-text-at s-csi1 2) "    MID")
+                      (fx= (term/terminalstate-cursor-row s-csi1) 2)
+                      (fx= (term/terminalstate-cursor-col s-csi1) 7)))
+         ;; Chunked escape across multiple write calls
+         (s-chk0 (term/terminal-write-str (term/terminal-init-blank) (cat e "[3")))
+         (s-chk1 (term/terminal-write-str s-chk0 "3mYEL"))
+         (chk-ok (and (fx= (term/terminalstate-esc-state s-chk0) (term/ESC-CSI))
+                      (fx= (term/terminalstate-esc-state s-chk1) (term/ESC-NONE))
+                      (equal (term/terminal-line-text-at s-chk1 0) "YEL")
+                      (fx= (byte (term/terminal-line-attrs-at s-chk1 0) 0) 68)))
+         ;; Malformed, truncated, overlong (>64 params), OSC, DCS, ESC-interm, CSI-interm, private DEC
+         (s-mal (term/terminal-write-str (term/terminal-init-blank)
+                  (cat e "X"
+                       e "[?25l"
+                       e "[999999;999999H"
+                       e "[H"
+                       e "[" (rep-byte 49 70) "m"
+                       e "[2 q"
+                       e "]0;SPOOFED" (byte-str 7)
+                       e "]2;TITLE_ST" e "\\"
+                       e "P1$r0m" e "\\"
+                       e "(B"
+                       e "[42Z"
+                       "SAFE"
+                       e)))
+         (mal-ok (and (equal (term/terminal-line-text-at s-mal 0) "SAFE")
+                      (fx= (term/terminalstate-esc-state s-mal) (term/ESC-SEEN))
+                      (fx<= (len (term/terminalstate-esc-buf s-mal)) (term/TERM-ESC-MAX))
+                      ;; Recover cleanly after trailing truncated ESC with exact equal
+                      (let ((s-rec (term/terminal-write-str s-mal "[32mOK")))
+                        (and (fx= (term/terminalstate-esc-state s-rec) (term/ESC-NONE))
+                             (equal (term/terminal-line-text-at s-rec 0) "SAFEOK")))))
+         ;; Bounded drain cap on unterminated overlong OSC (> TERM-DRAIN-MAX) recovers cleanly
+         (s-osc-cap (term/terminal-write-str (term/terminal-init-blank)
+                      (cat e "]0;" (rep-byte 88 260))))
+         (osc-cap-ok (and (fx= (term/terminalstate-esc-state s-osc-cap) (term/ESC-NONE))
+                          (fx= (len (term/terminalstate-esc-buf s-osc-cap)) 0))))
+    (+ (+ (+ (check "ansi: SGR 30..37, bold, multi-param, and reset 0" sgr-ok)
+             (check "ansi: CR overwrite, TAB 8-col stop, and BS cursor left" ctl-ok))
+          (+ (check "ansi: CSI 2J clear screen, CSI H home, and CSI row;colH" csi-ok)
+             (check "ansi: chunked escape sequences across write calls" chk-ok)))
+       (+ (check "ansi: overlong CSI, OSC, DCS, ESC/CSI-interm leak zero bytes (exact equal)" mal-ok)
+          (check "ansi: unterminated overlong OSC hits bounded drain cap cleanly" osc-cap-ok)))))
+
+;; Verify history Up/Down navigation, draft preservation, 64-entry cap, and bounded line editor.
+(def- test-history-and-editor () -> i64 !io
+  (let* ((s0 (term/terminal-init-blank))
+         (s1 (term/terminal-exec-cmd (term/terminal-exec-cmd s0 "ver") "uname"))
+         ;; Type a draft "ec", press Up -> "uname", Up -> "ver", Up again -> clamped at "ver"
+         (s-dr (type-str s1 "ec"))
+         (s-u1 (term/terminal-on-key s-dr (term/TERM-KEY-UP)))
+         (s-u2 (term/terminal-on-key s-u1 (term/TERM-KEY-UP)))
+         (s-u3 (term/terminal-on-key s-u2 (term/TERM-KEY-UP)))
+         ;; Down -> "uname", Down -> restores draft "ec", Down again -> stays "ec"
+         (s-d1 (term/terminal-on-key s-u3 (term/TERM-KEY-DOWN)))
+         (s-d2 (term/terminal-on-key s-d1 (term/TERM-KEY-DOWN)))
+         (s-d3 (term/terminal-on-key s-d2 (term/TERM-KEY-DOWN)))
+         (nav-ok (and (equal (term/terminalstate-input-buf s-u1) "uname")
+                      (equal (term/terminalstate-input-buf s-u2) "ver")
+                      (equal (term/terminalstate-input-buf s-u3) "ver")
+                      (equal (term/terminalstate-input-buf s-d1) "uname")
+                      (equal (term/terminalstate-input-buf s-d2) "ec")
+                      (fx= (term/terminalstate-hist-pos s-d2) -1)
+                      (equal (term/terminalstate-input-buf s-d3) "ec")))
+         ;; Line editor: insert, left, mid-line insert, backspace, home/end, and 128-byte cap
+         (se0 (type-str s0 "ac"))
+         (se1 (term/terminal-on-key se0 (term/TERM-KEY-LEFT)))
+         (se2 (term/terminal-on-key se1 98)) ;; insert 'b' -> "abc"
+         (se3 (term/terminal-on-key se2 (term/TERM-KEY-END)))
+         (se4 (term/terminal-on-key se3 (term/TERM-KEY-BS))) ;; delete 'c' -> "ab"
+         (se5 (term/terminal-on-key se4 (term/TERM-KEY-HOME)))
+         (se6 (term/terminal-on-key se5 120)) ;; insert 'x' at 0 -> "xab"
+         (long200 (cat "01234567890123456789012345678901234567890123456789"
+                       "01234567890123456789012345678901234567890123456789"
+                       "01234567890123456789012345678901234567890123456789"
+                       "01234567890123456789012345678901234567890123456789"))
+         (se-cap (type-str s0 long200))
+         (ed-ok (and (equal (term/terminalstate-input-buf se2) "abc")
+                     (equal (term/terminalstate-input-buf se4) "ab")
+                     (equal (term/terminalstate-input-buf se6) "xab")
+                     (fx= (len (term/terminalstate-input-buf se-cap)) (term/TERM-MAX-INPUT))))
+         ;; History bounded at 64 entries after 80 commands (oldest evicted: 0..15 gone, 16..79 kept)
+         (sh80 (exec-n-cmds s0 0 80))
+         (hv (term/terminalstate-history sh80))
+         (hcap-ok (and (fx= (len hv) (term/TERM-MAX-HISTORY))
+                       (equal (at hv 0) "echo C16")
+                       (equal (at hv 63) "echo C79"))))
+    (+ (+ (check "history: Up/Down navigation clamps at ends and restores draft" nav-ok)
+          (check "editor: insert, mid-line edit, backspace, home/end, and 128-byte cap" ed-ok))
+       (check "history: 80 commands strictly capped at 64 entries (FIFO eviction)" hcap-ok))))
+
+;; Verify scrollback bounds via scroll-up, scroll-down, touch drag, and PgUp/PgDn keys.
+(def- test-scroll-bounds () -> i64 !io
+  (let* ((s-blank (term/terminal-init-blank))
+         (s-short (term/terminal-init))
+         ;; Blank and short 3-line init (view-rows=32) both clamp max-scroll and scroll-up to 0.
+         (s-blank-up (term/terminal-scroll-up s-blank 10))
+         (s-short-up (term/terminal-scroll-up s-short 10))
+         (short-ok (and (fx= (term/terminal-max-scroll s-blank) 0)
+                        (fx= (term/terminalstate-scroll-offset s-blank-up) 0)
+                        (fx= (term/terminal-max-scroll s-short) 0)
+                        (fx= (term/terminal-max-scroll-for s-short 32) 0)
+                        (fx= (term/terminal-max-scroll-for s-short 1) 2)
+                        (fx= (term/terminalstate-scroll-offset s-short-up) 0)))
+         ;; With 100 newlines (101 lines, view-rows=32, screen-top=69, cursor-row=31):
+         ;; max-scroll == max-scroll-for(32) == 69; max-scroll-for(21) == 80.
+         (s-many (write-n-lines (term/terminal-init-blank) 0 100))
+         (mx (term/terminal-max-scroll s-many))
+         (mx32 (term/terminal-max-scroll-for s-many 32))
+         (mx21 (term/terminal-max-scroll-for s-many 21))
+         (s-up1 (term/terminal-scroll-up s-many 10))
+         (s-up-over (term/terminal-scroll-up s-many 999))
+         (s-dn1 (term/terminal-scroll-down s-up-over 15))
+         (s-dn-over (term/terminal-scroll-down s-dn1 999))
+         (s-touch-up (term/terminal-on-touch-scroll s-many 80))   ;; +80px -> 5 lines up
+         (s-touch-dn (term/terminal-on-touch-scroll s-touch-up -48)) ;; -48px -> 3 lines down -> offset 2
+         (s-pgup (term/terminal-on-key s-many (term/TERM-KEY-PGUP)))
+         (s-pgdn (term/terminal-on-key s-pgup (term/TERM-KEY-PGDN)))
+         (s-bot (term/terminal-scroll-to-bottom s-up-over))
+         ;; Typing a key snaps scroll-offset back to live bottom (0)
+         (s-snap (term/terminal-on-key s-up1 97))
+         (bounds-ok (and (fx= mx 69)
+                         (fx= mx32 69)
+                         (fx= mx21 80)
+                         (fx= (term/terminalstate-scroll-offset s-up1) 10)
+                         (fx= (term/terminalstate-scroll-offset s-up-over) 69)
+                         (fx= (term/terminalstate-scroll-offset s-dn1) 54)
+                         (fx= (term/terminalstate-scroll-offset s-dn-over) 0)
+                         (fx= (term/terminalstate-scroll-offset s-touch-up) 5)
+                         (fx= (term/terminalstate-scroll-offset s-touch-dn) 2)
+                         (fx= (term/terminalstate-scroll-offset s-pgup) 8)
+                         (fx= (term/terminalstate-scroll-offset s-pgdn) 0)
+                         (fx= (term/terminalstate-scroll-offset s-bot) 0)
+                         (fx= (term/terminalstate-scroll-offset s-snap) 0))))
+    (+ (check "scroll: blank/short buffer max-scroll and max-scroll-for(32) bounds" short-ok)
+       (check "scroll: scroll-up/down, touch drag, PgUp/PgDn, and input snap bounds" bounds-ok))))
+
+;; Verify deterministic RGBA SHA-256 rendering, zero-allocation buffer reuse, and distinct frames.
+(def- test-rendering () -> i64 !io
+  (let* ((s0 (term/terminal-init))
+         (s-cmd (type-str (term/terminal-exec-cmd s0 "help") "uname"))
+         (s-mono (term/terminal-set-monochrome s-cmd t))
+         (s-many (write-n-lines s0 0 60))
+         (s-scr (term/terminal-scroll-up s-many 15))
+         ;; 1. Fresh Surface render determinism (360x800 -> 1,152,000 bytes)
+         (sf-a (term/terminal-render-surface s-cmd 360 800))
+         (sf-b (term/terminal-render-surface s-cmd 360 800))
+         (sha-a (amhal/rgba-sha256-hex (r/surface-pixels sf-a)))
+         (sha-b (amhal/rgba-sha256-hex (r/surface-pixels sf-b)))
+         (det-ok (and (fx= (u8-vec-len (r/surface-pixels sf-a)) 1152000)
+                      (fx= (len sha-a) 64)
+                      (equal sha-a sha-b)))
+         ;; 2. Zero-allocation reuse of ONE existing !u8-vec across 3 distinct states:
+         ;;    render s-many -> render s-scr -> render s-cmd into the SAME buffer and match fresh Surface SHA-256!
+         ((reuse0 !u8-vec) (r/surface-alloc 360 800 (r/rgba 255 0 255 255)))
+         ((reuse1 !u8-vec) (term/terminal-render! reuse0 360 800 s-many))
+         ((reuse2 !u8-vec) (term/terminal-render! reuse1 360 800 s-scr))
+         ((reuse3 !u8-vec) (term/terminal-render! reuse2 360 800 s-cmd))
+         (sha-reuse (amhal/rgba-sha256-hex reuse3))
+         (reuse-ok (equal sha-reuse sha-a))
+         ;; 3. Distinct visual frames produce pairwise distinct RGBA SHA-256 digests
+         (sha-init (amhal/rgba-sha256-hex (r/surface-pixels (term/terminal-render-surface s0 360 800))))
+         (sha-mono (amhal/rgba-sha256-hex (r/surface-pixels (term/terminal-render-surface s-mono 360 800))))
+         (sha-many (amhal/rgba-sha256-hex (r/surface-pixels (term/terminal-render-surface s-many 360 800))))
+         (sha-scr (amhal/rgba-sha256-hex (r/surface-pixels (term/terminal-render-surface s-scr 360 800))))
+         (distinct-ok (all-distinct-sha256? (list sha-init sha-a sha-mono sha-many sha-scr)))
+         ;; 4. OOB dimensions return empty Surface without trapping
+         (sf-oob (term/terminal-render-surface s0 5000 800))
+         (oob-ok (and (fx= (r/surface-w sf-oob) 0) (fx= (u8-vec-len (r/surface-pixels sf-oob)) 0))))
+    (print (cat "[INFO] terminal render SHA-256 (360x800): " sha-a))
+    (+ (+ (+ (check "render: deterministic 360x800 RGBA SHA-256 across repeated renders" det-ok)
+             (check "render: reused !u8-vec matches fresh Surface byte-for-byte (zero per-frame alloc)" reuse-ok))
+          (check "render: init, ANSI cmd, monochrome, scrollback, and scrolled frames have distinct SHA-256" distinct-ok))
+       (check "render: OOB surface dimensions safely return empty Surface" oob-ok))))
+
+;; Verify canonical terminal-state-digest determinism and sensitivity to every state field.
+(def- test-canonical-digest () -> i64 !io
+  (let* ((e (esc))
+         (base (write-n-lines (term/terminal-exec-cmd (term/terminal-init) "ver") 0 40))
+         (d-base1 (term/terminal-state-digest base))
+         (d-base2 (term/terminal-state-digest
+                    (write-n-lines (term/terminal-exec-cmd (term/terminal-init) "ver") 0 40)))
+         ;; Single-field perturbations
+         (d-text (term/terminal-state-digest (term/terminal-write-str base "x")))
+         (d-color (term/terminal-state-digest (term/terminal-write-str base (cat e "[32m"))))
+         (d-esc (term/terminal-state-digest (term/terminal-write-str base (cat e "[3"))))
+         (d-cur (term/terminal-state-digest (term/terminal-write-str base (cat e "[1;1H"))))
+         (d-scr (term/terminal-state-digest (term/terminal-scroll-up base 1)))
+         (d-in (term/terminal-state-digest (term/terminal-input-char base 97)))
+         (d-icur (term/terminal-state-digest
+                   (term/terminal-on-key (term/terminal-input-char base 97) (term/TERM-KEY-LEFT))))
+         (d-hpos (term/terminal-state-digest (term/terminal-history-up base)))
+         (d-tick (term/terminal-state-digest (term/terminal-on-tick base 1)))
+         (d-ep (term/terminal-state-digest (term/terminal-set-context base 2 0)))
+         (d-gr (term/terminal-state-digest (term/terminal-set-grants base (vec "cap.a"))))
+         (d-mono (term/terminal-state-digest (term/terminal-set-monochrome base t)))
+         (d-stop (term/terminal-state-digest (term/terminal-clear base)))
+         (det-ok (and (fx= (len d-base1) 64)
+                      (equal d-base1 d-base2)
+                      (fx= (term/terminal-state-hash base)
+                           (term/terminal-state-hash
+                             (write-n-lines (term/terminal-exec-cmd (term/terminal-init) "ver") 0 40)))))
+         (sens-ok (all-distinct-sha256?
+                    (list d-base1 d-text d-color d-esc d-cur d-scr d-in d-icur
+                          d-hpos d-tick d-ep d-gr d-mono d-stop))))
+    (print (cat "[INFO] terminal canonical digest: " d-base1))
+    (+ (check "digest: deterministic replay produces identical 64-char SHA-256 and 56-bit hash" det-ok)
+       (check "digest: sensitive to all 13 single-field state perturbations (incl. screen-top)" sens-ok))))
+
+;; Verify escape-injection defenses, literal writers, and bounded grant/cmd sanitization.
+(def- test-escape-injection () -> i64 !io
+  (let* ((e (esc))
+         (cr (byte-str 13))
+         (bel (byte-str 7))
+         (base (term/terminal-write-line (term/terminal-init-blank) "KEEP_THIS_LINE"))
+         ;; 1. echo with CSI 3J / CR cannot clear scrollback or spoof output
+         (s-echo (term/terminal-exec-cmd base (cat "echo " e "[3Jhello" cr "SPOOF")))
+         (echo-ok (and (equal (term/terminal-line-text-at s-echo 0) "KEEP_THIS_LINE")
+                       (equal (term/terminal-line-text-at s-echo 1) "$ echo [3JhelloSPOOF")
+                       (equal (term/terminal-line-text-at s-echo 2) "[3JhelloSPOOF")
+                       (printable-ascii? (at (term/terminalstate-history s-echo) 0))))
+         ;; 2. grants with CSI 2J / OSC / CR cannot clear screen or execute escapes, capped at 16x64B
+         (hostile-gs (build-hostile-grants 0 20 (vec)))
+         (s-gs0 (term/terminal-set-grants base hostile-gs))
+         (gs-vec (term/terminalstate-grants s-gs0))
+         (s-gs1 (term/terminal-exec-cmd s-gs0 "grants"))
+         (grants-ok (and (fx= (len gs-vec) (term/TERM-MAX-GRANTS))
+                         (grants-valid-loop? gs-vec 0 (len gs-vec))
+                         (equal (term/terminal-line-text-at s-gs1 0) "KEEP_THIS_LINE")
+                         (has-output? s-gs1 "Active grants: 16")
+                         (has-output? s-gs1 "cap.0:[2JSPOOF:")))
+         ;; 3. unknown command and history output never interpret escapes
+         (s-unk (term/terminal-exec-cmd base (cat "bad" e "[2J" cr "x")))
+         (s-hist (term/terminal-exec-cmd s-unk "history"))
+         (unk-ok (and (equal (term/terminal-line-text-at s-unk 0) "KEEP_THIS_LINE")
+                      (has-output? s-unk "unknown command: bad[2Jx")
+                      (equal (term/terminal-line-text-at s-hist 0) "KEEP_THIS_LINE")
+                      (has-output? s-hist "1  bad[2Jx")))
+         ;; 4. Direct terminal-write-literal / literal-line ignores ESC/CSI/OSC/CR completely
+         (s-lit (term/terminal-write-literal-line (term/terminal-init-blank)
+                  (cat e "[31mRED" cr "OVR" e "]0;TTL" bel)))
+         (lit-ok (and (equal (term/terminal-line-text-at s-lit 0) "[31mREDOVR]0;TTL")
+                      (fx= (term/terminalstate-fg-color s-lit) 0)
+                      (not (term/terminalstate-bold s-lit))
+                      (fx= (term/terminalstate-esc-state s-lit) (term/ESC-NONE))
+                      (fx= (term/terminal-line-count s-lit) 2))))
+    (+ (+ (check "sec: echo and prompt sanitize input and block CSI 3J / CR injection" echo-ok)
+          (check "sec: grants cap at 16x64B printable ASCII and block CSI 2J injection" grants-ok))
+       (+ (check "sec: unknown-cmd and history render literally without escape execution" unk-ok)
+          (check "sec: terminal-write-literal never parses ESC, CSI, OSC, or CR" lit-ok)))))
+
+;; Verify CSI 3J/0J/0K/2K/A/B/C/D/f, pending-wrap C/TAB, SGR 22/39, 38/48 skipping, and 90..97 isolation.
+(def- test-csi-sgr-hardening () -> i64 !io
+  (let* ((e (esc))
+         ;; 1. CSI 0J past EOF is a no-op (does not wipe last line); mid-line 0J truncates + clears below
+         (s3 (term/terminal-write-str (term/terminal-init-blank) "L0\nL1abcd\nL2xyz"))
+         (s-0j-eof (term/terminal-write-str s3 (cat e "[11;1H" e "[0J")))
+         (s-0j-mid (term/terminal-write-str s3 (cat e "[2;3H" e "[0J")))
+         (j0-ok (and (equal (term/terminal-line-text-at s-0j-eof 0) "L0")
+                     (equal (term/terminal-line-text-at s-0j-eof 1) "L1abcd")
+                     (equal (term/terminal-line-text-at s-0j-eof 2) "L2xyz")
+                     (equal (term/terminal-line-text-at s-0j-mid 0) "L0")
+                     (equal (term/terminal-line-text-at s-0j-mid 1) "L1")
+                     (equal (term/terminal-line-text-at s-0j-mid 2) "")))
+         ;; 2. CSI 3J wipes entire scrollback ring back to 1 blank line at (0,0)
+         (s-3j (term/terminal-write-str (write-n-lines (term/terminal-init-blank) 0 40) (cat e "[3J")))
+         (j3-ok (and (fx= (term/terminal-line-count s-3j) 1)
+                     (equal (term/terminal-line-text-at s-3j 0) "")
+                     (fx= (term/terminalstate-cursor-row s-3j) 0)
+                     (fx= (term/terminalstate-cursor-col s-3j) 0)
+                     (fx= (term/terminalstate-scroll-offset s-3j) 0)))
+         ;; 3. CSI 0K / 2K / A / B / C / D / f
+         (s-k0 (term/terminal-write-str (term/terminal-init-blank) (cat "abcdef" e "[1;3H" e "[0K")))
+         (s-k2 (term/terminal-write-str (term/terminal-init-blank) (cat "abcdef" e "[2K")))
+         (s-mv (term/terminal-write-str (term/terminal-init-blank)
+                 (cat e "[4;6f" e "[2A" e "[1B" e "[3C" e "[2D")))
+         (mv-ok (and (equal (term/terminal-line-text-at s-k0 0) "ab")
+                     (equal (term/terminal-line-text-at s-k2 0) "")
+                     (fx= (term/terminalstate-cursor-row s-mv) 2)
+                     (fx= (term/terminalstate-cursor-col s-mv) 6)))
+         ;; 4. Pending-wrap col (cursor-col == TERM-COLS): CSI C & TAB stay at 44; BS & CSI D land on 42
+         (s-col44 (term/terminal-write-str (term/terminal-init-blank) (rep-byte 65 44)))
+         (s-col44-c (term/terminal-write-str s-col44 (cat e "[C")))
+         (s-col44-t (term/terminal-write-str s-col44 (byte-str 9)))
+         (s-col44-bs (term/terminal-write-str s-col44 (byte-str 8)))
+         (s-col44-bsx (term/terminal-write-str s-col44-bs "X"))
+         (s-col44-d (term/terminal-write-str s-col44 (cat e "[D")))
+         (s-col44-dy (term/terminal-write-str s-col44-d "Y"))
+         (s-col44-d3 (term/terminal-write-str s-col44 (cat e "[3D")))
+         (wrap-col-ok (and (fx= (term/terminalstate-cursor-col s-col44) (term/TERM-COLS))
+                           (fx= (term/terminalstate-cursor-col s-col44-c) (term/TERM-COLS))
+                           (fx= (term/terminalstate-cursor-col s-col44-t) (term/TERM-COLS))
+                           (fx= (term/terminalstate-cursor-col s-col44-bs) 42)
+                           (equal (term/terminal-line-text-at s-col44-bsx 0)
+                                  (cat (rep-byte 65 42) "XA"))
+                           (fx= (term/terminalstate-cursor-col s-col44-d) 42)
+                           (equal (term/terminal-line-text-at s-col44-dy 0)
+                                  (cat (rep-byte 65 42) "YA"))
+                           (fx= (term/terminalstate-cursor-col s-col44-d3) 40)))
+         ;; 5. SGR 38;5 / 48;5 / 38;2 / 48;2 skipping + >16-byte 24-bit combined SGR (TERM-ESC-MAX=64)
+         (s-ext (term/terminal-write-str (term/terminal-init-blank)
+                  (cat e "[38;5;1;32mA"
+                       e "[38;2;1;31;0;34mB"
+                       e "[48;5;31;33mC"
+                       e "[48;2;1;31;0;35mD"
+                       e "[1;38;2;0;0;0mE"
+                       e "[0;38;2;255;255;255mW"
+                       e "[0;38;2;255;255;255;32mG")))
+         (ext-ats (term/terminal-line-attrs-at s-ext 0))
+         ;; A: 32->67, B: 34->69, C: 33->68, D: 35->70, E: bold+35->78, W: reset->64, G: green->67
+         (ext-ok (and (fx= (term/TERM-ESC-MAX) 64)
+                      (equal (term/terminal-line-text-at s-ext 0) "ABCDEWG")
+                      (fx= (byte ext-ats 0) 67)
+                      (fx= (byte ext-ats 1) 69)
+                      (fx= (byte ext-ats 2) 68)
+                      (fx= (byte ext-ats 3) 70)
+                      (fx= (byte ext-ats 4) 78)
+                      (fx= (byte ext-ats 5) 64)
+                      (fx= (byte ext-ats 6) 67)
+                      (not (term/terminalstate-bold s-ext))))
+         ;; 6. C0 controls (LF, CR) and DEL (127) inside CSI never drop out or leak parameter bytes
+         (s-c0-lf (term/terminal-write-str (term/terminal-init-blank)
+                    (cat e "[3" (byte-str 10) "1mX")))
+         (s-c0-del (term/terminal-write-str (term/terminal-init-blank)
+                     (cat e "[3" (byte-str 127) "1mY")))
+         (s-c0-cr (term/terminal-write-str (term/terminal-init-blank)
+                    (cat "ab" e "[3" (byte-str 13) "2mZ")))
+         (s-c0-ign (term/terminal-write-str (term/terminal-init-blank)
+                     (cat e "[" (rep-byte 49 70) (byte-str 10) "1mQ")))
+         (c0-csi-ok (and (equal (term/terminal-line-text-at s-c0-lf 0) "")
+                         (equal (term/terminal-line-text-at s-c0-lf 1) "X")
+                         (fx= (byte (term/terminal-line-attrs-at s-c0-lf 1) 0) 66)
+                         (fx= (term/terminalstate-esc-state s-c0-lf) (term/ESC-NONE))
+                         (equal (term/terminal-line-text-at s-c0-del 0) "Y")
+                         (fx= (byte (term/terminal-line-attrs-at s-c0-del 0) 0) 66)
+                         (equal (term/terminal-line-text-at s-c0-cr 0) "Zb")
+                         (fx= (byte (term/terminal-line-attrs-at s-c0-cr 0) 0) 67)
+                         (equal (term/terminal-line-text-at s-c0-ign 0) "")
+                         (equal (term/terminal-line-text-at s-c0-ign 1) "Q")
+                         (fx= (term/terminalstate-esc-state s-c0-ign) (term/ESC-NONE))))
+         ;; 7. Bright 90..97 isolated from bold + SGR 22 / 39
+         (s-br (term/terminal-write-str (term/terminal-init-blank)
+                 (cat e "[91mR" e "[32mG" e "[91mX" e "[39mD" e "[1;32mB" e "[22mN" e "[39mZ")))
+         (br-ats (term/terminal-line-attrs-at s-br 0))
+         ;; R: bright red 74, G: normal green 67 (NOT 75!), X: 74, D: default 64 (NOT 81!),
+         ;; B: bold green 75, N: normal green 67, Z: default 64
+         (br-ok (and (equal (term/terminal-line-text-at s-br 0) "RGXDBNZ")
+                     (fx= (byte br-ats 0) 74)
+                     (fx= (byte br-ats 1) 67)
+                     (fx= (byte br-ats 2) 74)
+                     (fx= (byte br-ats 3) 64)
+                     (fx= (byte br-ats 4) 75)
+                     (fx= (byte br-ats 5) 67)
+                     (fx= (byte br-ats 6) 64)
+                     (not (term/terminalstate-bold s-br))
+                     (fx= (term/terminalstate-fg-color s-br) 0))))
+    (+ (+ (+ (check "csi: 0J past EOF is no-op and mid-line 0J truncates cleanly" j0-ok)
+             (check "csi: 3J resets entire scrollback ring and cursor" j3-ok))
+          (+ (check "csi: 0K, 2K, A, B, C, D, and f cursor operations" mv-ok)
+             (check "csi: pending-wrap col 44 keeps C/TAB at 44 and lands BS/CSI-D on col 42" wrap-col-ok)))
+       (+ (+ (check "sgr: 38/48 skipping and 24-bit combined SGR (>16B, TERM-ESC-MAX=64)" ext-ok)
+             (check "csi: C0 controls (LF/CR) and DEL inside CSI never leak param bytes" c0-csi-ok))
+          (check "sgr: 90..97 bright colors do not leak bold, and 22/39 reset properly" br-ok)))))
+
+;; Verify overflow-safe scroll/tick/context, view-rows, 360x400 visibility, col-44, and sub-rect clip.
+(def- test-bounds-and-clipping () -> i64 !io
+  (let* ((huge 1152921504606846970)
+         (s-many (write-n-lines (term/terminal-init-blank) 0 100))
+         (s-up10 (term/terminal-scroll-up s-many 10))
+         (s-up-huge (term/terminal-scroll-up s-up10 huge))
+         (s-dn-huge (term/terminal-scroll-down s-up-huge huge))
+         (s-up-neg (term/terminal-scroll-up s-up10 -50))
+         (s-dn-neg (term/terminal-scroll-down s-up10 -50))
+         (ovf-ok (and (fx= (term/terminalstate-scroll-offset s-up-huge) 69)
+                      (fx= (term/terminalstate-scroll-offset s-dn-huge) 0)
+                      (fx= (term/terminalstate-scroll-offset s-up-neg) 10)
+                      (fx= (term/terminalstate-scroll-offset s-dn-neg) 10)))
+         ;; Tick monotonic non-regression and 2^56 / negative bounds + set-context clamping
+         (t0 (term/terminal-on-tick (term/terminal-init-blank) 1000))
+         (t1 (term/terminal-on-tick t0 2500))
+         (t-reg (term/terminal-on-tick t1 1500))
+         (t-neg (term/terminal-on-tick t1 -99))
+         (t-hi (term/terminal-on-tick t1 (fx+ (term/TERM-MAX-TIMESTAMP-MS) 1)))
+         (c-neg (term/terminal-set-context t0 -7 -42))
+         (c-hi (term/terminal-set-context t0 (fx+ (term/TERM-MAX-TIMESTAMP-MS) 100)
+                                          (fx+ (term/TERM-MAX-TIMESTAMP-MS) 100)))
+         (tick-ok (and (fx= (term/terminalstate-uptime-ms t1) 2500)
+                       (fx= (term/terminalstate-uptime-ms t-reg) 2500)
+                       (fx= (term/terminalstate-uptime-ms t-neg) 2500)
+                       (fx= (term/terminalstate-uptime-ms t-hi) 2500)
+                       (fx= (term/terminalstate-uptime-ms c-neg) 0)
+                       (fx= (term/terminalstate-session-epoch c-neg) 0)
+                       (fx= (term/terminalstate-uptime-ms c-hi) (term/TERM-MAX-TIMESTAMP-MS))
+                       (fx= (term/terminalstate-session-epoch c-hi) (term/TERM-MAX-TIMESTAMP-MS))))
+         ;; terminal-set-view-rows clamping 1..32 and 360x400 short-viewport top-cursor visibility
+         (vr-lo (term/terminal-set-view-rows s-many 0))
+         (vr-hi (term/terminal-set-view-rows s-many 99))
+         (vr-18 (term/terminal-set-view-rows (term/terminal-scroll-up s-many 60) 18))
+         (s-30 (term/terminal-exec-cmd (write-n-lines (term/terminal-init-blank) 0 29) "clear"))
+         (s-30-top (term/terminal-write-str s-30 "TOP_VISIBLE"))
+         (sha-400-blank (amhal/rgba-sha256-hex
+                          (r/surface-pixels (term/terminal-render-surface s-30 360 400))))
+         (sha-400-top (amhal/rgba-sha256-hex
+                        (r/surface-pixels (term/terminal-render-surface s-30-top 360 400))))
+         (short-vp-ok (and (fx= (term/terminalstate-view-rows vr-lo) 1)
+                           (fx= (term/terminalstate-view-rows vr-hi) (term/TERM-DEFAULT-ROWS))
+                           (fx= (term/terminalstate-view-rows vr-18) 18)
+                           (fx<= (term/terminalstate-scroll-offset vr-18)
+                                 (term/terminal-max-scroll vr-18))
+                           (not (equal sha-400-blank sha-400-top))))
+         ;; 360x800 column-44 render difference check (43 'A's + 'X' vs 43 'A's + 'Y')
+         (s-c44-x (term/terminal-write-str (term/terminal-init-blank) (cat (rep-byte 65 43) "X")))
+         (s-c44-y (term/terminal-write-str (term/terminal-init-blank) (cat (rep-byte 65 43) "Y")))
+         (sha-c44-x (amhal/rgba-sha256-hex
+                      (r/surface-pixels (term/terminal-render-surface s-c44-x 360 800))))
+         (sha-c44-y (amhal/rgba-sha256-hex
+                      (r/surface-pixels (term/terminal-render-surface s-c44-y 360 800))))
+         (col44-ok (not (equal sha-c44-x sha-c44-y)))
+         ;; Sub-rect pixel leak check at (10,10,80,80) and (10,10,64,80) + vh<80 rejection
+         (s-wide0 (type-str (term/terminal-write-str (term/terminal-init-blank) (rep-byte 65 44))
+                            "long_input_string"))
+         (s-wide-scr (term/terminal-scroll-up
+                       (type-str (term/terminal-write-line s-many (rep-byte 65 44))
+                                 "long_input_string")
+                       3))
+         ((fb80-0 !u8-vec) (r/surface-alloc 120 120 (r/rgba 255 0 255 255)))
+         ((fb80-1 !u8-vec) (term/terminal-render-in! fb80-0 120 120 10 10 80 80 s-wide0))
+         (leaks-80a (count-outside-leaks fb80-1 120 120 10 10 80 80 0 255 0 255 255 0))
+         ((fb80b-0 !u8-vec) (r/surface-alloc 120 120 (r/rgba 255 0 255 255)))
+         ((fb80b-1 !u8-vec) (term/terminal-render-in! fb80b-0 120 120 10 10 80 80 s-wide-scr))
+         (leaks-80b (count-outside-leaks fb80b-1 120 120 10 10 80 80 0 255 0 255 255 0))
+         ((fb64-0 !u8-vec) (r/surface-alloc 120 120 (r/rgba 255 0 255 255)))
+         ((fb64-1 !u8-vec) (term/terminal-render-in! fb64-0 120 120 10 10 64 80 s-wide0))
+         (leaks-64 (count-outside-leaks fb64-1 120 120 10 10 64 80 0 255 0 255 255 0))
+         ((fb72-0 !u8-vec) (r/surface-alloc 120 120 (r/rgba 255 0 255 255)))
+         ((fb72-1 !u8-vec) (term/terminal-render-in! fb72-0 120 120 10 10 80 72 s-wide0))
+         (leaks-72 (count-outside-leaks fb72-1 120 120 0 0 0 0 0 255 0 255 255 0))
+         (clip-ok (and (fx= leaks-80a 0) (fx= leaks-80b 0) (fx= leaks-64 0) (fx= leaks-72 0))))
+    (+ (+ (+ (check "bounds: huge/negative scroll deltas never overflow 61-bit i64" ovf-ok)
+             (check "bounds: on-tick non-regression and 2^56 / negative bounds" tick-ok))
+          (check "viewport: set-view-rows 1..32 and 360x400 top-cursor visibility" short-vp-ok))
+       (+ (check "render: 360x800 renders full 44th column (col-44 SHA-256 diff)" col44-ok)
+          (check "render: sub-rect (10,10,80,80) & (10,10,64,80) leak 0 pixels; vh<80 rejected" clip-ok)))))
+
+;; Write numbered lines i..end-1 ("ROW0", "ROW1", ...) without a trailing newline on the last row.
+(def- write-n-rows ((st term/TerminalState) (i i64) (end i64)) -> term/TerminalState
+  (if (fx>= i end)
+    st
+    (let ((s1 (term/terminal-write-str st (cat "ROW" (str i)))))
+      (if (fx< (fx+ i 1) end)
+        (write-n-rows (term/terminal-write-str s1 "\n") (fx+ i 1) end)
+        s1))))
+
+;; Verify clear->output->shrink->grow->cmd logical-line preservation and header-badge overlap guard.
+(def- test-resize-and-header-guard () -> i64 !io
+  (let* (;; 1. Clear after 50 lines (cnt=52, screen-top=52, cur-li=52) -> write 2 lines (cur-li=54)
+         ;;    -> shrink to 18 (keeps screen-top=52, crow=2, cur-li=54)
+         ;;    -> grow to 32 (keeps screen-top=52, crow=2, cur-li=54, never reveals scrollback!)
+         ;;    -> exec cmd on line 54!
+         (s-clr (term/terminal-exec-cmd (write-n-lines (term/terminal-init-blank) 0 50) "clear"))
+         (s-clr-shk (term/terminal-set-view-rows s-clr 18))
+         (s-out (term/terminal-write-str s-clr "ALPHA\nBETA\n"))
+         (s-shk (term/terminal-set-view-rows s-out 18))
+         (shk-stop (term/terminalstate-screen-top s-shk))
+         (shk-li (fx+ shk-stop (term/terminalstate-cursor-row s-shk)))
+         (s-grw (term/terminal-set-view-rows s-shk 32))
+         (grw-stop (term/terminalstate-screen-top s-grw))
+         (grw-li (fx+ grw-stop (term/terminalstate-cursor-row s-grw)))
+         (s-cmd (term/terminal-exec-cmd s-grw "echo AFTER_RESIZE"))
+         ;; Verify 360x400 rendered visibility at both shrunk and post-command states
+         (sha-clr-shk (amhal/rgba-sha256-hex
+                        (r/surface-pixels (term/terminal-render-surface s-clr-shk 360 400))))
+         (sha-shk (amhal/rgba-sha256-hex
+                    (r/surface-pixels (term/terminal-render-surface s-shk 360 400))))
+         (sha-grw (amhal/rgba-sha256-hex
+                    (r/surface-pixels (term/terminal-render-surface s-grw 360 400))))
+         (sha-cmd (amhal/rgba-sha256-hex
+                    (r/surface-pixels (term/terminal-render-surface s-cmd 360 400))))
+         (resize-ok (and (fx= shk-stop 52)
+                         (fx= (term/terminalstate-cursor-row s-shk) 2)
+                         (fx= shk-li 54)
+                         (fx= grw-stop 52)
+                         (fx= (term/terminalstate-cursor-row s-grw) 2)
+                         (fx= grw-li 54)
+                         (equal (term/terminal-line-text-at s-cmd 52) "ALPHA")
+                         (equal (term/terminal-line-text-at s-cmd 53) "BETA")
+                         (equal (term/terminal-line-text-at s-cmd 54) "$ echo AFTER_RESIZE")
+                         (equal (term/terminal-line-text-at s-cmd 55) "AFTER_RESIZE")
+                         (equal (term/terminal-line-text-at s-cmd 0) "L0")
+                         (equal (term/terminal-line-text-at s-cmd 49) "L49")
+                         (fx= (term/terminalstate-cursor-row s-cmd) 4)
+                         (not (equal sha-clr-shk sha-shk))
+                         (not (equal sha-grw sha-cmd))))
+         ;; 2. Header-badge narrow-width overlap guard:
+         ;;    "TERMINAL" ends at vx+72 (+8 gap => 80); "1/256" and "UP +3" are 40px wide (+8 right => 48).
+         ;;    At vw=100 (badge-x=52 overlaps title!) and vw=127 (badge-x=79 < 80): badge MUST be hidden (0 px).
+         ;;    At vw=128 (badge-x=80 >= 80): badge MUST render (>0 px).
+         (s-b0 (term/terminal-init-blank))
+         (s-bscr (term/terminal-scroll-up
+                   (term/terminal-set-viewport (write-n-lines (term/terminal-init-blank) 0 40) 128 80)
+                   3))
+         ((hb100-0 !u8-vec) (r/surface-alloc 160 100 (r/rgba 0 0 0 255)))
+         ((hb100-1 !u8-vec) (term/terminal-render-in! hb100-0 160 100 0 0 100 80 s-b0))
+         (muted-100 (count-color-rect hb100-1 160 0 0 100 27 148 163 184 255 0))
+         ((hb127-0 !u8-vec) (r/surface-alloc 160 100 (r/rgba 0 0 0 255)))
+         ((hb127-1 !u8-vec) (term/terminal-render-in! hb127-0 160 100 0 0 127 80 s-b0))
+         (muted-127 (count-color-rect hb127-1 160 0 0 127 27 148 163 184 255 0))
+         ((hb128-0 !u8-vec) (r/surface-alloc 160 100 (r/rgba 0 0 0 255)))
+         ((hb128-1 !u8-vec) (term/terminal-render-in! hb128-0 160 100 0 0 128 80 s-b0))
+         (muted-128 (count-color-rect hb128-1 160 0 0 128 27 148 163 184 255 0))
+         ((hs100-0 !u8-vec) (r/surface-alloc 160 100 (r/rgba 0 0 0 255)))
+         ((hs100-1 !u8-vec) (term/terminal-render-in! hs100-0 160 100 0 0 100 80 s-bscr))
+         (yel-100 (count-color-rect hs100-1 160 0 0 100 27 250 204 21 255 0))
+         ((hs127-0 !u8-vec) (r/surface-alloc 160 100 (r/rgba 0 0 0 255)))
+         ((hs127-1 !u8-vec) (term/terminal-render-in! hs127-0 160 100 0 0 127 80 s-bscr))
+         (yel-127 (count-color-rect hs127-1 160 0 0 127 27 250 204 21 255 0))
+         ((hs128-0 !u8-vec) (r/surface-alloc 160 100 (r/rgba 0 0 0 255)))
+         ((hs128-1 !u8-vec) (term/terminal-render-in! hs128-0 160 100 0 0 128 80 s-bscr))
+         (yel-128 (count-color-rect hs128-1 160 0 0 128 27 250 204 21 255 0))
+         (badge-ok (and (fx= muted-100 0) (fx= muted-127 0) (fx> muted-128 0)
+                        (fx= yel-100 0) (fx= yel-127 0) (fx> yel-128 0))))
+    (+ (check "resize: clear->output->shrink(18)->grow(32)->cmd preserves logical line, cursor, 360x400 visibility" resize-ok)
+       (check "render: header badge hides on narrow widths (vw=100,127) and renders at exact fit (vw=128)" badge-ok))))
+
+;; Verify resize cursor anchor, clear-shrink blank screen, unchanged no-op, sparse LF scroll, and CSI A/B wrap clear.
+(def- test-cursor-resize-edge-cases () -> i64 !io
+  (let* ((e (esc))
+         ;; 1. 50 nonblank rows (ROW0..ROW49, cnt=50, stop=18) + CSI H (cur-li=18) + shrink 32->18 + "X"
+         ;;    Must keep all 50 lines intact and stay anchored on ROW18 ("XOW18"), NOT ROW32!
+         (s50 (write-n-rows (term/terminal-init-blank) 0 50))
+         (s50-home (term/terminal-write-str s50 (cat e "[H")))
+         (s50-shk (term/terminal-set-view-rows s50-home 18))
+         (s50-x (term/terminal-write-str s50-shk "X"))
+         (anchor-ok (and (fx= (term/terminal-line-count s50-shk) 50)
+                         (fx= (term/terminalstate-screen-top s50-shk) 18)
+                         (fx= (term/terminalstate-cursor-row s50-shk) 0)
+                         (fx= (term/terminalstate-cursor-col s50-shk) 0)
+                         (equal (term/terminal-line-text-at s50-x 18) "XOW18")
+                         (equal (term/terminal-line-text-at s50-x 32) "ROW32")
+                         (equal (term/terminal-line-text-at s50-x 35) "ROW35")
+                         (equal (term/terminal-line-text-at s50-x 49) "ROW49")
+                         (fx= (term/terminalstate-cursor-row s50-x) 0)
+                         (fx= (term/terminalstate-cursor-col s50-x) 1)))
+         ;; 2. clear + shrink 32->18 + grow 18->32 keeps blank cleared screen (never reveals scrollback)
+         (s-clr (term/terminal-exec-cmd (write-n-lines (term/terminal-init-blank) 0 50) "clear"))
+         (s-clr-shk (term/terminal-set-view-rows s-clr 18))
+         (s-clr-grw (term/terminal-set-view-rows s-clr-shk 32))
+         (clr-shk-ok (and (fx= (term/terminal-line-count s-clr-shk) 52)
+                          (fx= (term/terminalstate-screen-top s-clr-shk) 52)
+                          (fx= (term/terminalstate-view-rows s-clr-shk) 18)
+                          (fx= (term/terminalstate-cursor-row s-clr-shk) 0)
+                          (fx= (term/terminalstate-screen-top s-clr-grw) 52)
+                          (fx= (term/terminalstate-view-rows s-clr-grw) 32)
+                          (fx= (term/terminalstate-cursor-row s-clr-grw) 0)
+                          (equal (term/terminal-line-text-at s-clr-grw 0) "L0")
+                          (equal (term/terminal-line-text-at s-clr-grw 49) "L49")))
+         ;; 3. clear + set-view-rows 32 is an exact no-op
+         (s-clr-noop (term/terminal-set-view-rows s-clr 32))
+         (noop-ok (and (fx= (term/terminal-line-count s-clr-noop) 52)
+                       (fx= (term/terminalstate-view-rows s-clr-noop) 32)
+                       (equal (term/terminal-state-digest s-clr-noop)
+                              (term/terminal-state-digest s-clr))))
+         ;; 4. LF at bottom of sparse screen scrolls TOP into scrollback and writes X on new top row 1
+         (s-lf (term/terminal-write-str (term/terminal-init-blank)
+                 (cat "TOP" e "[32;1H\n" e "[HX")))
+         (sparse-lf-ok (and (fx= (term/terminal-line-count s-lf) 33)
+                            (fx= (term/terminal-max-scroll s-lf) 1)
+                            (equal (term/terminal-line-text-at s-lf 0) "TOP")
+                            (equal (term/terminal-line-text-at s-lf 1) "X")
+                            (fx= (term/terminalstate-cursor-row s-lf) 0)
+                            (fx= (term/terminalstate-cursor-col s-lf) 1)))
+         ;; 5. CSI A and CSI B clear pending-wrap (col 44 -> 43) so next char lands on destination row
+         (s-wrap-r1 (term/terminal-write-str (term/terminal-init-blank)
+                      (cat "ROW0\n" (rep-byte 65 44))))
+         (s-up (term/terminal-write-str s-wrap-r1 (cat e "[A")))
+         (s-up-x (term/terminal-write-str s-up "X"))
+         (s-wrap-r0 (term/terminal-write-str (term/terminal-init-blank) (rep-byte 65 44)))
+         (s-dn (term/terminal-write-str s-wrap-r0 (cat e "[B")))
+         (s-dn-y (term/terminal-write-str s-dn "Y"))
+         (ab-wrap-ok (and (fx= (term/terminalstate-cursor-row s-up) 0)
+                          (fx= (term/terminalstate-cursor-col s-up) 43)
+                          (fx= (term/terminal-line-count s-up-x) 2)
+                          (equal (term/terminal-line-text-at s-up-x 0)
+                                 (cat "ROW0" (rep-byte 32 39) "X"))
+                          (equal (term/terminal-line-text-at s-up-x 1) (rep-byte 65 44))
+                          (fx= (term/terminalstate-cursor-row s-up-x) 0)
+                          (fx= (term/terminalstate-cursor-col s-up-x) 44)
+                          (fx= (term/terminalstate-cursor-row s-dn) 1)
+                          (fx= (term/terminalstate-cursor-col s-dn) 43)
+                          (fx= (term/terminal-line-count s-dn-y) 2)
+                          (equal (term/terminal-line-text-at s-dn-y 0) (rep-byte 65 44))
+                          (equal (term/terminal-line-text-at s-dn-y 1)
+                                 (cat (rep-byte 32 43) "Y"))
+                          (fx= (term/terminalstate-cursor-row s-dn-y) 1)
+                          (fx= (term/terminalstate-cursor-col s-dn-y) 44))))
+    (+ (+ (+ (check "resize: 50 rows + CSI H + shrink(18) + X stays anchored on ROW18 (not ROW32)" anchor-ok)
+             (check "resize: clear + shrink(18) preserves blank screen without revealing scrollback" clr-shk-ok))
+          (check "resize: clear + set-view-rows(32) is an exact no-op" noop-ok))
+       (+ (check "lf: sparse bottom-row LF scrolls TOP into scrollback and homes X on row 1" sparse-lf-ok)
+          (check "csi: CSI A and CSI B clear pending-wrap col 44 to 43 on destination row" ab-wrap-ok)))))
+
+;; Verify explicit screen-top regressions (M1 non-destructive resize, M2 sparse shrink, L1 scroll-up, full-ring clear).
+(def- test-screen-top-regressions () -> i64 !io
+  (let* ((e (esc))
+         ;; [M1] Write ROW0..ROW49, CSI H, resize 32 -> 18 -> 32 without writing -> ROW0..ROW49 ALL intact!
+         (s50 (write-n-rows (term/terminal-init-blank) 0 50))
+         (s50-h (term/terminal-write-str s50 (cat e "[H")))
+         (s50-18 (term/terminal-set-view-rows s50-h 18))
+         (s50-32 (term/terminal-set-view-rows s50-18 32))
+         (m1-ok (and (fx= (term/terminal-line-count s50-18) 50)
+                     (fx= (term/terminalstate-screen-top s50-18) 18)
+                     (fx= (term/terminalstate-cursor-row s50-18) 0)
+                     (fx= (term/terminal-line-count s50-32) 50)
+                     (fx= (term/terminalstate-screen-top s50-32) 18)
+                     (fx= (term/terminalstate-cursor-row s50-32) 0)
+                     (rows-intact? s50-32 0 50)))
+         ;; [M2] Write TOP, CSI 30;1H, shrink to 1 row, write X -> line 0 still TOP, line 29 is X!
+         (s-m2-0 (term/terminal-write-str (term/terminal-init-blank) (cat "TOP" e "[30;1H")))
+         (s-m2-1 (term/terminal-set-view-rows s-m2-0 1))
+         (s-m2-x (term/terminal-write-str s-m2-1 "X"))
+         (m2-ok (and (fx= (term/terminalstate-view-rows s-m2-1) 1)
+                     (fx= (term/terminalstate-screen-top s-m2-1) 29)
+                     (fx= (term/terminalstate-cursor-row s-m2-1) 0)
+                     (fx= (term/terminal-line-count s-m2-x) 30)
+                     (fx= (term/terminalstate-screen-top s-m2-x) 29)
+                     (fx= (term/terminalstate-cursor-row s-m2-x) 0)
+                     (fx= (term/terminalstate-cursor-col s-m2-x) 1)
+                     (equal (term/terminal-line-text-at s-m2-x 0) "TOP")
+                     (equal (term/terminal-line-text-at s-m2-x 28) "")
+                     (equal (term/terminal-line-text-at s-m2-x 29) "X")))
+         ;; [L1] Write ROW0..ROW49, CSI H, render 360x400 at scroll-offset=0 vs scroll-offset=1:
+         ;;      top visible row MUST move strictly older (ROW18 -> ROW17), pixel-verified (NOT ROW28)!
+         (s-l1-0 s50-h)
+         (s-l1-1 (term/terminal-scroll-up s-l1-0 1))
+         (px-l1-0 (r/surface-pixels (term/terminal-render-surface s-l1-0 360 400)))
+         (px-l1-1 (r/surface-pixels (term/terminal-render-surface s-l1-1 360 400)))
+         (px-ref18 (r/surface-pixels
+                     (term/terminal-render-surface
+                       (term/terminal-write-str (term/terminal-init-blank) "ROW18") 360 400)))
+         (px-ref17 (r/surface-pixels
+                     (term/terminal-render-surface
+                       (term/terminal-write-str (term/terminal-init-blank) "ROW17") 360 400)))
+         (px-ref28 (r/surface-pixels
+                     (term/terminal-render-surface
+                       (term/terminal-write-str (term/terminal-init-blank) "ROW28") 360 400)))
+         (l1-ok (and (fx= (term/terminalstate-screen-top s-l1-0) 18)
+                     (fx= (term/terminal-max-scroll s-l1-0) 18)
+                     (fx= (term/terminalstate-scroll-offset s-l1-1) 1)
+                     (rects-equal? px-l1-0 px-ref18 360 2 30 48 14)
+                     (rects-equal? px-l1-1 px-ref17 360 2 30 48 14)
+                     (not (rects-equal? px-l1-1 px-ref28 360 2 30 48 14))
+                     (not (rects-equal? px-l1-0 px-l1-1 360 2 30 48 14))))
+         ;; Full-ring eviction (256 lines) + clear + write keeps screen-top anchored cleanly
+         (s-full (write-n-lines (term/terminal-init-blank) 0 300))
+         (s-fclr (term/terminal-clear s-full))
+         (s-fnew (term/terminal-write-str s-fclr "FRESH"))
+         (evict-ok (and (fx= (term/terminal-line-count s-fclr) 256)
+                        (fx= (term/terminalstate-screen-top s-fclr) 256)
+                        (fx= (term/terminal-line-count s-fnew) 256)
+                        (fx= (term/terminalstate-screen-top s-fnew) 255)
+                        (equal (term/terminal-line-text-at s-fnew 255) "FRESH")
+                        (equal (term/terminal-line-text-at s-fnew 253) "L299"))))
+    (+ (+ (check "m1: 50 rows + CSI H + resize 32->18->32 preserves ROW0..ROW49 (incl. ROW36..ROW49)" m1-ok)
+          (check "m2: TOP + CSI 30;1H + shrink(1) + X keeps TOP on line 0 and writes X on line 29" m2-ok))
+       (+ (check "l1: 360x400 scroll-offset 0->1 moves top row strictly older (ROW18->ROW17, pixel-verified)" l1-ok)
+          (check "ring: full 256-line ring + clear + write evicts cleanly and anchors screen-top at 255" evict-ok)))))
+
+;; Verify Round 6 regressions: M1 non-evicting virtual resize, M2 short-render live-top, M3 ECMA-48 CSI 2J.
+(def- test-round6-regressions () -> i64 !io
+  (let* ((e (esc))
+         ;; [R6 M1] Fill ROW0..ROW255, clear (and separately CSI 2J) + CSI 30;1H, resize 32->1 without writing:
+         ;;         ROW0..ROW28 MUST stay intact and total-lines MUST remain 256!
+         (s256 (write-n-rows (term/terminal-init-blank) 0 256))
+         (s-m1-clr (term/terminal-set-view-rows
+                     (term/terminal-write-str (term/terminal-clear s256) (cat e "[30;1H"))
+                     1))
+         (s-m1-clr-w (term/terminal-write-str s-m1-clr "Z"))
+         (s-m1-2j (term/terminal-set-view-rows
+                    (term/terminal-write-str s256 (cat e "[2J" e "[30;1H"))
+                    1))
+         (s-m1-cmd0 (term/terminal-exec-cmd s256 "clear"))
+         (s-m1-cmd1 (term/terminal-set-view-rows
+                      (term/terminal-write-str s-m1-cmd0 (cat e "[30;1H"))
+                      1))
+         (r6-m1-ok (and (fx= (term/terminal-line-count s-m1-clr) 256)
+                        (fx= (term/terminalstate-total-lines s-m1-clr) 256)
+                        (fx= (term/terminalstate-view-rows s-m1-clr) 1)
+                        (fx= (term/terminalstate-screen-top s-m1-clr) 285)
+                        (fx= (term/terminalstate-cursor-row s-m1-clr) 0)
+                        (rows-intact? s-m1-clr 0 256)
+                        (fx= (term/terminal-line-count s-m1-clr-w) 256)
+                        (fx= (term/terminalstate-total-lines s-m1-clr-w) 286)
+                        (equal (term/terminal-line-text-at s-m1-clr-w 0) "ROW30")
+                        (equal (term/terminal-line-text-at s-m1-clr-w 255) "Z")
+                        (fx= (term/terminal-line-count s-m1-2j) 256)
+                        (fx= (term/terminalstate-total-lines s-m1-2j) 256)
+                        (fx= (term/terminalstate-view-rows s-m1-2j) 1)
+                        (fx= (term/terminalstate-screen-top s-m1-2j) 253)
+                        (rows-intact? s-m1-2j 0 29)
+                        (fx= (term/terminalstate-total-lines s-m1-cmd1)
+                             (term/terminalstate-total-lines s-m1-cmd0))
+                        (equal (term/terminal-line-text-at s-m1-cmd1 0) "ROW1")))
+         ;; [R6 M2] ROW0..ROW49 rendered at 360x400 (grid-rows=21):
+         ;;   Case A (cursor at ROW49): scroll-offset=0 shows ROW29..ROW49 + cursor; scroll-offset=1 shows ROW28.
+         ;;   Case B (+ CSI H, cursor at ROW18): scroll-offset=0 shows ROW18 + cursor; scroll-offset=1 shows ROW17.
+         (s50 (write-n-rows (term/terminal-init-blank) 0 50))
+         (s50-s1 (term/terminal-scroll-up s50 1))
+         (s50-h (term/terminal-write-str s50 (cat e "[H")))
+         (s50-h-s1 (term/terminal-scroll-up s50-h 1))
+         (px-a0 (r/surface-pixels (term/terminal-render-surface s50 360 400)))
+         (px-a1 (r/surface-pixels (term/terminal-render-surface s50-s1 360 400)))
+         (px-b0 (r/surface-pixels (term/terminal-render-surface s50-h 360 400)))
+         (px-b1 (r/surface-pixels (term/terminal-render-surface s50-h-s1 360 400)))
+         (px-ref29 (r/surface-pixels
+                     (term/terminal-render-surface
+                       (term/terminal-write-str (term/terminal-init-blank) "ROW29") 360 400)))
+         (px-ref28 (r/surface-pixels
+                     (term/terminal-render-surface
+                       (term/terminal-write-str (term/terminal-init-blank) "ROW28") 360 400)))
+         (px-ref49 (r/surface-pixels
+                     (term/terminal-render-surface
+                       (term/terminal-write-str (term/terminal-init-blank) (cat e "[21;1HROW49"))
+                       360 400)))
+         (px-ref18 (r/surface-pixels
+                     (term/terminal-render-surface
+                       (term/terminal-write-str (term/terminal-init-blank) "ROW18") 360 400)))
+         (px-ref17 (r/surface-pixels
+                     (term/terminal-render-surface
+                       (term/terminal-write-str (term/terminal-init-blank) "ROW17") 360 400)))
+         (cur-a0-px (count-color-rect px-a0 360 42 364 8 2 56 189 248 255 0))
+         (cur-b0-px (count-color-rect px-b0 360 2 44 8 2 56 189 248 255 0))
+         (r6-m2-ok (and (rects-equal? px-a0 px-ref29 360 2 30 48 14)
+                        (rects-equal? px-a0 px-ref49 360 2 350 48 14)
+                        (fx= cur-a0-px 16)
+                        (rects-equal? px-a1 px-ref28 360 2 30 48 14)
+                        (rects-equal? px-b0 px-ref18 360 2 30 48 14)
+                        (fx= cur-b0-px 16)
+                        (rects-equal? px-b1 px-ref17 360 2 30 48 14)))
+         ;; [R6 M3] Separate ECMA-48 CSI 2J (in-place erase, cursor unchanged) from shell clear (scrollback archive).
+         (s-2j-pre (term/terminal-write-str (term/terminal-init-blank) (cat "ABC\nDEF" e "[2J")))
+         (s-2j-x (term/terminal-write-str s-2j-pre "X"))
+         (s-sh-clr (term/terminal-exec-cmd
+                     (term/terminal-write-str (term/terminal-init-blank) "ABC\nDEF\n")
+                     "clear"))
+         (r6-m3-ok (and (fx= (term/terminalstate-cursor-row s-2j-pre) 1)
+                        (fx= (term/terminalstate-cursor-col s-2j-pre) 3)
+                        (fx= (term/terminalstate-screen-top s-2j-pre) 0)
+                        (fx= (term/terminal-line-count s-2j-pre) 2)
+                        (equal (term/terminal-line-text-at s-2j-pre 0) "")
+                        (equal (term/terminal-line-text-at s-2j-pre 1) "")
+                        (not (has-output? s-2j-pre "ABC"))
+                        (not (has-output? s-2j-pre "DEF"))
+                        (equal (term/terminal-line-text-at s-2j-x 0) "")
+                        (equal (term/terminal-line-text-at s-2j-x 1) "   X")
+                        (fx= (term/terminalstate-cursor-row s-2j-x) 1)
+                        (fx= (term/terminalstate-cursor-col s-2j-x) 4)
+                        (not (has-output? s-2j-x "ABC"))
+                        (not (has-output? s-2j-x "DEF"))
+                        (fx= (term/terminalstate-cursor-row s-sh-clr) 0)
+                        (fx= (term/terminalstate-cursor-col s-sh-clr) 0)
+                        (fx= (term/terminalstate-scroll-offset s-sh-clr) 0)
+                        (fx= (term/terminalstate-screen-top s-sh-clr)
+                             (term/terminal-line-count s-sh-clr))
+                        (has-output? s-sh-clr "ABC")
+                        (has-output? s-sh-clr "DEF"))))
+    (+ (+ (check "r6-m1: ROW0..255 + clear/CSI-2J + CSI 30;1H + resize 32->1 keeps ROW0..28 and total-lines=256" r6-m1-ok)
+          (check "r6-m2: 360x400 renders ROW49+cursor at bottom and monotonic scroll-up for bottom & CSI H" r6-m2-ok))
+       (check "r6-m3: CSI 2J erases in place keeping cursor (1,3) & '   X'; shell clear archives scrollback" r6-m3-ok))))
+
+;; Repeat (CSI 30;1H -> resize 1 -> resize 32) n times to advance virtual screen-top without writing.
+(def- repeat-sparse-resize ((st term/TerminalState) (n i64)) -> term/TerminalState
+  (if (fx<= n 0)
+    st
+    (let* ((s1 (term/terminal-write-str st (cat (esc) "[30;1H")))
+           (s2 (term/terminal-set-view-rows s1 1))
+           (s3 (term/terminal-set-view-rows s2 32)))
+      (repeat-sparse-resize s3 (fx- n 1)))))
+
+;; Verify Round 7 regressions: M1 repeated virtual resize + O(256) bulk write; M2 ROW0 reachability at 360x400.
+(def- test-round7-regressions () -> i64 !io
+  (let* ((e (esc))
+         ;; [R7 M1] Fill ROW0..ROW255, clear, CSI 30;1H, 32->1->32, CSI 30;1H, 32->1 without writing:
+         ;;         cur-li == 314, ROW0..ROW255 all preserved, total-lines == 256!
+         (s256 (write-n-rows (term/terminal-init-blank) 0 256))
+         (s-r1 (term/terminal-set-view-rows
+                 (term/terminal-write-str (term/terminal-clear s256) (cat e "[30;1H"))
+                 1))
+         (s-r2 (term/terminal-set-view-rows s-r1 32))
+         (s-r3 (term/terminal-set-view-rows
+                 (term/terminal-write-str s-r2 (cat e "[30;1H"))
+                 1))
+         (r3-li (fx+ (term/terminalstate-screen-top s-r3) (term/terminalstate-cursor-row s-r3)))
+         ;; Bulk O(TERM-MAX-LINES) materialization path when virtual gap >= 256 lines:
+         ;; 15 rounds of (CSI 30;1H -> 32->1->32) advance screen-top by 15*29 = 435 -> 256+435 = 691.
+         (s-far (repeat-sparse-resize (term/terminal-clear s256) 15))
+         (s-far-w (term/terminal-write-str s-far "W"))
+         (r7-m1-ok (and (fx= (term/terminalstate-screen-top s-r3) 314)
+                        (fx= (term/terminalstate-cursor-row s-r3) 0)
+                        (fx= r3-li 314)
+                        (fx= (term/terminal-line-count s-r3) 256)
+                        (fx= (term/terminalstate-total-lines s-r3) 256)
+                        (rows-intact? s-r3 0 256)
+                        (fx= (term/terminalstate-screen-top s-far) 691)
+                        (fx= (term/terminalstate-total-lines s-far) 256)
+                        (rows-intact? s-far 0 256)
+                        (fx= (term/terminal-line-count s-far-w) 256)
+                        (fx= (term/terminalstate-total-lines s-far-w) 692)
+                        (fx= (term/terminalstate-screen-top s-far-w) 255)
+                        (fx= (term/terminalstate-cursor-row s-far-w) 0)
+                        (active-screen-blank-loop s-far-w 0 255)
+                        (equal (term/terminal-line-text-at s-far-w 255) "W")))
+         ;; [R7 M2] ROW0..ROW49 at 360x400 (view-rows=21) and CSI H (view-rows=32):
+         ;;   - terminal-scroll-up to max-scroll (29) reaches ROW0 (NOT stuck at ROW11!)
+         ;;   - scroll-down 1 from saturated top moves immediately from ROW0 -> ROW1
+         ;;   - CSI H + scroll-up 1 still moves ROW18 -> ROW17
+         (s50 (write-n-rows (term/terminal-init-blank) 0 50))
+         (s50-21 (term/terminal-set-view-rows s50 21))
+         (s50-21-max (term/terminal-scroll-up s50-21 (term/terminal-max-scroll s50-21)))
+         (s50-21-dn (term/terminal-scroll-down s50-21-max 1))
+         (s50-h (term/terminal-write-str s50 (cat e "[H")))
+         (s50-h-s1 (term/terminal-scroll-up s50-h 1))
+         (px-max (r/surface-pixels (term/terminal-render-surface s50-21-max 360 400)))
+         (px-dn (r/surface-pixels (term/terminal-render-surface s50-21-dn 360 400)))
+         (px-h0 (r/surface-pixels (term/terminal-render-surface s50-h 360 400)))
+         (px-h1 (r/surface-pixels (term/terminal-render-surface s50-h-s1 360 400)))
+         (px-ref0 (r/surface-pixels
+                    (term/terminal-render-surface
+                      (term/terminal-write-str (term/terminal-init-blank) "ROW0") 360 400)))
+         (px-ref1 (r/surface-pixels
+                    (term/terminal-render-surface
+                      (term/terminal-write-str (term/terminal-init-blank) "ROW1") 360 400)))
+         (px-ref11 (r/surface-pixels
+                     (term/terminal-render-surface
+                       (term/terminal-write-str (term/terminal-init-blank) "ROW11") 360 400)))
+         (px-ref18 (r/surface-pixels
+                     (term/terminal-render-surface
+                       (term/terminal-write-str (term/terminal-init-blank) "ROW18") 360 400)))
+         (px-ref17 (r/surface-pixels
+                     (term/terminal-render-surface
+                       (term/terminal-write-str (term/terminal-init-blank) "ROW17") 360 400)))
+         (r7-m2-ok (and (fx= (term/terminal-max-scroll s50) 18)
+                        (fx= (term/terminal-max-scroll-for s50 21) 29)
+                        (fx= (term/terminal-max-scroll-for s50 32) 18)
+                        (fx= (term/terminal-max-scroll s50-21) 29)
+                        (fx= (term/terminalstate-scroll-offset s50-21-max) 29)
+                        (fx= (term/terminalstate-scroll-offset s50-21-dn) 28)
+                        (rects-equal? px-max px-ref0 360 2 30 48 14)
+                        (not (rects-equal? px-max px-ref11 360 2 30 48 14))
+                        (rects-equal? px-dn px-ref1 360 2 30 48 14)
+                        (rects-equal? px-h0 px-ref18 360 2 30 48 14)
+                        (rects-equal? px-h1 px-ref17 360 2 30 48 14))))
+    (+ (check "r7-m1: repeated sparse resize preserves cur-li=314 & ROW0..255 + O(256) bulk write" r7-m1-ok)
+       (check "r7-m2: 360x400 scroll-up reaches ROW0 (not ROW11), max-scroll(21)=29, CSI H 18->17" r7-m2-ok))))
+
+;; Feed the same virtual key code through terminal-on-key n times.
+(def- repeat-key ((st term/TerminalState) (key i64) (n i64)) -> term/TerminalState
+  (if (fx<= n 0)
+    st
+    (repeat-key (term/terminal-on-key st key) key (fx- n 1))))
+
+;; Verify Round 8 M1 regression: zero reverse-scroll stall after saturating at top via public input at 360x400.
+(def- test-round8-regressions () -> i64 !io
+  (let* ((s50 (write-n-rows (term/terminal-init-blank) 0 50))
+         (s50-21 (term/terminal-set-view-rows s50 21))
+         ;; Saturate at top via 7x public PageUp (56 lines -> clamped to 29, NOT 49).
+         (s-top (repeat-key s50-21 (term/TERM-KEY-PGUP) 7))
+         (s-dn1 (term/terminal-scroll-down s-top 1))
+         (s-drag1 (term/terminal-on-touch-scroll s-top -16))
+         (s-pgdn1 (term/terminal-on-key s-top (term/TERM-KEY-PGDN)))
+         ;; Also saturate via huge upward touch drag (+1600px = +100 lines -> clamped to 29) then drag -16px.
+         (s-touch-top (term/terminal-on-touch-scroll s50-21 1600))
+         (s-touch-dn1 (term/terminal-on-touch-scroll s-touch-top -16))
+         (px-top (r/surface-pixels (term/terminal-render-surface s-top 360 400)))
+         (px-dn1 (r/surface-pixels (term/terminal-render-surface s-dn1 360 400)))
+         (px-drag1 (r/surface-pixels (term/terminal-render-surface s-drag1 360 400)))
+         (px-pgdn1 (r/surface-pixels (term/terminal-render-surface s-pgdn1 360 400)))
+         (px-tdn1 (r/surface-pixels (term/terminal-render-surface s-touch-dn1 360 400)))
+         (px-ref0 (r/surface-pixels
+                    (term/terminal-render-surface
+                      (term/terminal-write-str (term/terminal-init-blank) "ROW0") 360 400)))
+         (px-ref1 (r/surface-pixels
+                    (term/terminal-render-surface
+                      (term/terminal-write-str (term/terminal-init-blank) "ROW1") 360 400)))
+         (px-ref8 (r/surface-pixels
+                    (term/terminal-render-surface
+                      (term/terminal-write-str (term/terminal-init-blank) "ROW8") 360 400)))
+         (sha-top (amhal/rgba-sha256-hex px-top))
+         (sha-dn1 (amhal/rgba-sha256-hex px-dn1))
+         (sha-drag1 (amhal/rgba-sha256-hex px-drag1))
+         (sha-pgdn1 (amhal/rgba-sha256-hex px-pgdn1))
+         (r8-m1-ok (and (fx= (term/terminal-max-scroll s50-21) 29)
+                        (fx= (term/terminalstate-scroll-offset s-top) 29)
+                        (fx= (term/terminalstate-scroll-offset s-dn1) 28)
+                        (fx= (term/terminalstate-scroll-offset s-drag1) 28)
+                        (fx= (term/terminalstate-scroll-offset s-pgdn1) 21)
+                        (fx= (term/terminalstate-scroll-offset s-touch-top) 29)
+                        (fx= (term/terminalstate-scroll-offset s-touch-dn1) 28)
+                        (rects-equal? px-top px-ref0 360 2 30 48 14)
+                        (rects-equal? px-dn1 px-ref1 360 2 30 48 14)
+                        (rects-equal? px-drag1 px-ref1 360 2 30 48 14)
+                        (rects-equal? px-tdn1 px-ref1 360 2 30 48 14)
+                        (rects-equal? px-pgdn1 px-ref8 360 2 30 48 14)
+                        (not (rects-equal? px-dn1 px-top 360 2 30 48 14))
+                        (not (rects-equal? px-drag1 px-top 360 2 30 48 14))
+                        (not (rects-equal? px-pgdn1 px-top 360 2 30 48 14))
+                        (not (equal sha-dn1 sha-top))
+                        (not (equal sha-drag1 sha-top))
+                        (not (equal sha-pgdn1 sha-top)))))
+    (check "r8-m1: 360x400 7x PageUp saturates at 29 (ROW0) and 1-line down/touch/PageDown reverses immediately"
+           r8-m1-ok)))
+
+;; Verify Round 9 M1 regression: default view-rows=32 at 360x400 reaches ROW0 via 7x PageUp without
+;; calling terminal-set-view-rows, and viewport-aware key/touch helpers reach ROW0 on a 28-row buffer.
+(def- test-round9-regressions () -> i64 !io
+  (let* (;; 1. Default view-rows=32 + 50 rows (ROW0..ROW49) + 7x PageUp WITHOUT terminal-set-view-rows
+         (s50-def (write-n-rows (term/terminal-init-blank) 0 50))
+         (s50-top (repeat-key s50-def (term/TERM-KEY-PGUP) 7))
+         (s50-dn1 (term/terminal-scroll-down s50-top 1))
+         (s50-drag1 (term/terminal-on-touch-scroll s50-top -16))
+         (s50-pgdn1 (term/terminal-on-key s50-top (term/TERM-KEY-PGDN)))
+         (s50-exp (repeat-key (term/terminal-set-view-rows s50-def 21) (term/TERM-KEY-PGUP) 7))
+         (px-def-top (r/surface-pixels (term/terminal-render-surface s50-top 360 400)))
+         (px-exp-top (r/surface-pixels (term/terminal-render-surface s50-exp 360 400)))
+         (px-def-dn1 (r/surface-pixels (term/terminal-render-surface s50-dn1 360 400)))
+         (px-def-drag1 (r/surface-pixels (term/terminal-render-surface s50-drag1 360 400)))
+         (px-def-pgdn1 (r/surface-pixels (term/terminal-render-surface s50-pgdn1 360 400)))
+         (px-ref0 (r/surface-pixels
+                    (term/terminal-render-surface
+                      (term/terminal-write-str (term/terminal-init-blank) "ROW0") 360 400)))
+         (px-ref2 (r/surface-pixels
+                    (term/terminal-render-surface
+                      (term/terminal-write-str (term/terminal-init-blank) "ROW2") 360 400)))
+         (px-ref11 (r/surface-pixels
+                     (term/terminal-render-surface
+                       (term/terminal-write-str (term/terminal-init-blank) "ROW11") 360 400)))
+         (sha-def-top (amhal/rgba-sha256-hex px-def-top))
+         (sha-exp-top (amhal/rgba-sha256-hex px-exp-top))
+         (sha-def-dn1 (amhal/rgba-sha256-hex px-def-dn1))
+         (sha-def-pgdn1 (amhal/rgba-sha256-hex px-def-pgdn1))
+         ;; Also test default terminal-init (welcome banner) + 50 rows + 7x PageUp at 360x400
+         (si50-def (write-n-rows (term/terminal-init) 0 50))
+         (si50-top (repeat-key si50-def (term/TERM-KEY-PGUP) 7))
+         (si50-exp (repeat-key (term/terminal-set-viewport si50-def 360 400) (term/TERM-KEY-PGUP) 7))
+         (sha-init-def (amhal/rgba-sha256-hex
+                         (r/surface-pixels (term/terminal-render-surface si50-top 360 400))))
+         (sha-init-exp (amhal/rgba-sha256-hex
+                         (r/surface-pixels (term/terminal-render-surface si50-exp 360 400))))
+         (def-ok (and (fx= (term/terminalstate-view-rows s50-top) 32)
+                      (fx= (term/terminalstate-scroll-offset s50-top) 18)
+                      (rects-equal? px-def-top px-ref0 360 2 30 48 14)
+                      (not (rects-equal? px-def-top px-ref11 360 2 30 48 14))
+                      (equal sha-def-top sha-exp-top)
+                      (equal sha-init-def sha-init-exp)
+                      (rects-equal? px-def-dn1 px-ref2 360 2 30 48 14)
+                      (rects-equal? px-def-drag1 px-ref2 360 2 30 48 14)
+                      (not (equal sha-def-dn1 sha-def-top))
+                      (not (equal sha-def-pgdn1 sha-def-top))))
+         ;; 2. 28-row buffer (21 < total <= 32, unsynced max-scroll==0) at 360x400 via viewport helpers
+         (s28 (write-n-rows (term/terminal-init-blank) 0 28))
+         (s28-top (term/terminal-on-key-viewport s28 (term/TERM-KEY-PGUP) 360 400))
+         (s28-dn1 (term/terminal-on-touch-scroll-viewport s28-top -16 360 400))
+         (s28-bot (term/terminal-on-key-viewport s28-top (term/TERM-KEY-PGDN) 360 400))
+         (s28-tch (term/terminal-on-touch-scroll-viewport s28 1600 360 400))
+         (px-28-top (r/surface-pixels (term/terminal-render-surface s28-top 360 400)))
+         (px-28-dn1 (r/surface-pixels (term/terminal-render-surface s28-dn1 360 400)))
+         (px-28-bot (r/surface-pixels (term/terminal-render-surface s28-bot 360 400)))
+         (px-28-tch (r/surface-pixels (term/terminal-render-surface s28-tch 360 400)))
+         (px-ref1 (r/surface-pixels
+                    (term/terminal-render-surface
+                      (term/terminal-write-str (term/terminal-init-blank) "ROW1") 360 400)))
+         (px-ref7 (r/surface-pixels
+                    (term/terminal-render-surface
+                      (term/terminal-write-str (term/terminal-init-blank) "ROW7") 360 400)))
+         ;; Verify terminal-visible-rows clamping and invalid-dim terminal-set-viewport no-op
+         (vp-inv0 (term/terminal-set-viewport s28 0 0))
+         (vp-invw (term/terminal-set-viewport s28 63 400))
+         (vp-invh (term/terminal-set-viewport s28 360 79))
+         (vp28-ok (and (fx= (term/terminal-visible-rows -10) 1)
+                       (fx= (term/terminal-visible-rows 80) 1)
+                       (fx= (term/terminal-visible-rows 400) 21)
+                       (fx= (term/terminal-visible-rows 800) 32)
+                       (fx= (term/terminal-visible-rows 5000) 32)
+                       (fx= (term/terminalstate-view-rows vp-inv0) 32)
+                       (fx= (term/terminalstate-view-rows vp-invw) 32)
+                       (fx= (term/terminalstate-view-rows vp-invh) 32)
+                       (fx= (term/terminal-max-scroll s28) 0)
+                       (fx= (term/terminalstate-view-rows s28-top) 21)
+                       (fx= (term/terminalstate-scroll-offset s28-top) 7)
+                       (fx= (term/terminalstate-scroll-offset s28-dn1) 6)
+                       (fx= (term/terminalstate-scroll-offset s28-bot) 0)
+                       (fx= (term/terminalstate-scroll-offset s28-tch) 7)
+                       (rects-equal? px-28-top px-ref0 360 2 30 48 14)
+                       (rects-equal? px-28-tch px-ref0 360 2 30 48 14)
+                       (rects-equal? px-28-dn1 px-ref1 360 2 30 48 14)
+                       (rects-equal? px-28-bot px-ref7 360 2 30 48 14))))
+    (+ (check "r9-m1a: default view-rows=32 + 50 rows + 7x PageUp at 360x400 reaches ROW0 (exact SHA-256 match) and reverses immediately"
+              def-ok)
+       (check "r9-m1b: viewport-aware key/touch helpers reach ROW0 on 28-row buffer at 360x400 and guard invalid dims"
+              vp28-ok))))
+
+;; Run all deterministic Mobile Terminal verification suites.
+(def xa-cli-main () -> i64 !io
+  (let ((bad (+ (+ (+ (+ (test-commands) (test-ring-buffer))
+                      (+ (test-ansi-parser) (test-history-and-editor)))
+                   (+ (+ (test-scroll-bounds) (test-rendering))
+                      (+ (test-canonical-digest) (test-escape-injection))))
+                (+ (+ (+ (test-csi-sgr-hardening) (test-bounds-and-clipping))
+                      (+ (test-resize-and-header-guard) (test-cursor-resize-edge-cases)))
+                   (+ (+ (test-screen-top-regressions) (test-round6-regressions))
+                      (+ (test-round7-regressions)
+                         (+ (test-round8-regressions) (test-round9-regressions))))))))
+    (if (= bad 0)
+      (progn (print "[PASS] test_terminal") 0)
+      (progn (print (cat "[FAIL] test_terminal (" (str bad) " failed)")) 1))))
