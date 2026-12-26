@@ -2,18 +2,43 @@
 
 A capability-secure mobile operating system written in [Alien](https://github.com/alienlang/alien).
 
-**Status: design stage.** Nothing here boots yet. The [architecture](docs/ARCHITECTURE.md) is the current deliverable.
+**Status: Milestone 1a foundation preview.** The pure-Alien (`--caps none`) mobile core, AMHAL-1 protocol codec,
+authority and consent adapter (reusing upstream `os.consent_state` and `os.ui_access`), 32-bit RGBA software compositor
+(reusing upstream `os.ui_font`), bundled starter apps (Clock, Calculator, Notes, Settings), Backend W Wasm32 browser
+preview, and P1-P4 verification gates are working. Remaining Milestone 1a deliverables are Terminal, AlienBrowser
+integration, the on-screen system keyboard, and multi-touch shell gestures. See the
+[architecture](docs/ARCHITECTURE.md) for the full multi-host plan.
 
 ## The idea
 
 One phone userspace, written in pure Alien, on three hosts:
 
-- **Bare metal:** the AlienOS microkernel, with no Linux. First target: QEMU AArch64.
-- **Real phones:** a Linux kernel for drivers and process isolation, with no Android userspace.
-- **Browser:** the same code compiled to WebAssembly, for development and demos.
+- **Bare metal (Backend A):** the AlienOS microkernel, with no Linux. First target: QEMU AArch64.
+- **Real phones (Backend B):** a Linux kernel for drivers and process isolation, with no Android userspace.
+- **Browser (Backend W):** the same userspace compiled to WebAssembly (`wasm32-unknown-unknown`, zero imports).
 
-Apps start with no ambient authority. Network, contacts, camera and similar access need a grant from the user. Apps
-cannot cover the system prompt, and a fake one grants nothing.
+Apps start with no ambient authority. Capability access requires an attested, dwell-checked user consent decision bound
+to focus and session epochs, `present-gen`, SHA-256 `content-digest`, and atomic per-source completeness watermarks.
+Apps cannot cover the system status strip or forge a prompt.
+
+## Milestone 1a foundation layout
+
+- `core/amhal.aln`: AMHAL-1 canonical little-endian framing and per-opcode decoders, overflow-safe `1/256`
+  round-half-even touch coordinates, atomic `(time, seq)` per-source completeness watermarks with idle-source
+  heartbeat, `0xFF202020` pixel-buffer masking, and deterministic RGBA surface hashing.
+- `core/authority.aln`: Thin MobileOS authority and consent adapter reusing upstream `os.consent_state` and
+  `os.ui_access` with salted SHA-256 PIN verification and retry lockout, grant-derived multi-service revocation
+  barriers bound to `barrier-gen`, prompt-scoped SHA-256 `content-digest` and `present-gen`, `PendingDecision`
+  heartbeat completion, `LIFE-ONCE` atomic consumption, and authenticated `accessible-activate`.
+- `core/raster.aln`: Pure-Alien 32-bit RGBA software rasterizer with explicit bounds guards reusing upstream
+  `os.ui_font`.
+- `core/shell.aln`: Pure `shell-step`, `shell-step-wire`, and `shell-render` with isolated PIN contact ownership,
+  replay recording off by default, static prompt pixels, and complete canonical replay state hashing.
+- `apps/`: Pure `--caps none` bundled starter apps (`clock.aln`, `calc.aln`, `notes.aln`, `settings.aln`).
+- `hal/web/`: Zero-import Wasm32 entry (`wasm_entry.aln`) exposing `ShellCmd` queues and minimal browser preview host
+  (`index.html`, `app.mjs`, `style.css`).
+- `tests/`: P1 frame-cost and determinism/codec tests, P2 render/mask tests, P3 authority/lock-fence tests, P4
+  consent exact-code and property tests, and full 1,152,000-byte native-vs-Wasm32 RGBA SHA-256 parity test.
 
 ## Plan
 
@@ -28,13 +53,25 @@ See the [architecture](docs/ARCHITECTURE.md) for details, risks and test gates.
 You need an Alien checkout built at the commit in `ALIEN_REV`:
 
 ```sh
+make test ALIEN_HOME=/path/to/alien
+make build-web ALIEN_HOME=/path/to/alien
+make serve ALIEN_HOME=/path/to/alien
 make check ALIEN_HOME=/path/to/alien
+make test-gate ALIEN_HOME=/path/to/alien
 make install-hooks ALIEN_HOME=/path/to/alien
 ```
 
-`make check` verifies the commits you have not pushed (or the whole history when nothing is ahead of `origin/main`).
-`make install-hooks` installs immutable trusted Git `pre-commit` and `pre-push` hooks (with pinned Alien toolchain binaries) outside the working tree under `<git-common-dir>/alien-trusted-hooks.d/v-*`.
-Run `make test-gate ALIEN_HOME=/path/to/alien` to run the gate's integration regression suite.
+- `make build-web` compiles `hal/web/wasm_entry.aln` to `build/web/mobileos.wasm` and copies the browser preview files
+  into `build/web/`. Run `make serve` (or serve `build/web/` with any static HTTP server) and unlock with preview demo
+  PIN `1234`. Run `make clean` to remove `build/`.
+- `make test` runs P1 frame-cost (360 x 800 native and headless Wasm32), P1-P4 verification gates, the full
+  1,152,000-byte native-vs-Wasm32 RGBA SHA-256 parity check, and the hygiene gate integration regression suite.
+- `make check` verifies the commits you have not pushed (or the whole history when nothing is ahead of `origin/main`),
+  enforcing formatting, `--caps none` compilation on `core/` and `apps/`, Wasm32 library compilation on
+  `hal/web/*.aln`, full compilation on all `.aln` and `.als` sources, and the commit hygiene gate.
+- `make install-hooks` installs immutable trusted Git `pre-commit` and `pre-push` hooks (with pinned Alien toolchain
+  binaries) outside the working tree under `<git-common-dir>/alien-trusted-hooks.d/v-*`.
+- `make test-gate` runs the hygiene gate's integration regression suite directly.
 
 ## License
 

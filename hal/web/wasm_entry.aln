@@ -1,0 +1,1023 @@
+;;; hal/web/wasm_entry.aln -- Backend W Wasm32 entry module for AlienMobile OS preview.
+;;; Bridges the pure --caps none core/shell reducer, AMHAL-1 wire codec, and software
+;;; DisplayList compositor directly to Wasm linear memory via zero-import export-c functions:
+;;;   - Single persistent pre-allocated linear-memory framebuffer (reallocated ONLY on (w, h)
+;;;     change; zero per-frame framebuffer allocation and zero per-frame host-record churn)
+;;;   - Pre-allocated wire input buffer (wire_buf_ptr/wire_buf_cap) validated before any FFI
+;;;     memory read so out-of-range spans return -2 cleanly without Wasm traps
+;;;   - Sealed untrusted ingress: step_wire and step_event reject privileged display,
+;;;     system-a11y, heartbeat-reply, and service revocation/teardown kinds; privileged
+;;;     events enter ONLY through dedicated trusted host-channel exports (in Backend W
+;;;     browser preview these host channels are simulated in JS, whereas Backend A
+;;;     microkernel IPC and Backend B Linux kernel/compositor bind real host channels)
+;;;   - Coalesced singleton slots for CMD-PRESENT, CMD-QUERY-IDLE-HEARTBEAT,
+;;;     CMD-REVOKE-SERVICES, CMD-PRESENT-LOCK, and CMD-PRESENT-NEUTRAL so live revocation
+;;;     generations and scanout latch requests can never be dropped
+
+(import os.ui_font :as font)
+(import core.amhal :as amhal)
+(import core.authority :as auth)
+(import core.raster :as r)
+(import core.shell :as sh)
+
+;; Fixed byte capacity of the pre-allocated linear-memory wire input buffer.
+(def- WIRE-BUF-CAP () -> i64 512)
+
+;; Fixed byte capacity of the pre-allocated linear-memory prompt digest buffer.
+(def- DIG-BUF-CAP () -> i64 64)
+
+;; Host state persisted across synchronous Wasm32 calls in ffi-state.
+(struct WasmHostState
+  (shell sh/ShellState)
+  (w i64)
+  (h i64)
+  (ptr i64)
+  (byte-len i64)
+  (hash-ptr i64)
+  (wire-ptr i64)
+  (wire-cap i64)
+  (dig-ptr i64)
+  (dig-cap i64)
+  (cmds (vec sh/ShellCmd)))
+
+;; Find the index of an existing ShellCmd with kind k in v, or -1 if absent.
+(def- find-cmd-kind ((v (vec sh/ShellCmd)) (k i64) (i i64)) -> i64
+  (cond
+    ((fx>= i (len v)) -1)
+    ((fx= (sh/shellcmd-kind (at v i)) k) i)
+    (t (find-cmd-kind v k (fx+ i 1)))))
+
+;; Find the index of an existing CMD-FORCE-KILL-SERVICE (kind=4) slot for service-id, or -1 if absent.
+(def- find-force-kill-slot ((v (vec sh/ShellCmd)) (svc-id i64) (i i64)) -> i64
+  (cond
+    ((fx>= i (len v)) -1)
+    ((and (fx= (sh/shellcmd-kind (at v i)) 4) (fx= (sh/shellcmd-a (at v i)) svc-id)) i)
+    (t (find-force-kill-slot v svc-id (fx+ i 1)))))
+
+;; True when command kind k uses a reserved coalesced singleton slot (never dropped at queue capacity).
+(def- singleton-cmd? ((k i64)) -> bool
+  (or (fx= k 1) (fx= k 2) (fx= k 3) (fx= k 5) (fx= k 6)))
+
+;; True when command kind k uses a reserved slot (singleton OR per-service CMD-FORCE-KILL-SERVICE).
+(def- reserved-cmd? ((k i64)) -> bool
+  (or (singleton-cmd? k) (fx= k 4)))
+
+;; Count non-reserved queued commands so reserved singleton + per-service force-kill slots never drop.
+(def- count-other-cmds ((v (vec sh/ShellCmd)) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len v))
+    acc
+    (let ((k (sh/shellcmd-kind (at v i))))
+      (count-other-cmds v (fx+ i 1) (if (reserved-cmd? k) acc (fx+ acc 1))))))
+
+;; Append outgoing ShellCmd list items onto bounded command vector, coalescing singleton kinds
+;; (CMD-PRESENT, CMD-QUERY-IDLE-HEARTBEAT, CMD-REVOKE-SERVICES, CMD-PRESENT-LOCK, CMD-PRESENT-NEUTRAL)
+;; by kind AND coalescing CMD-FORCE-KILL-SERVICE (kind=4) into dedicated reserved per-service slots
+;; keyed by service-id (keeping newest live barrier-gen so duplicate timeouts never drop another service).
+(def- push-cmds ((v (vec sh/ShellCmd)) (xs (list sh/ShellCmd))) -> (vec sh/ShellCmd)
+  (if (null xs)
+    v
+    (let* ((cmd (car xs))
+           (k (sh/shellcmd-kind cmd)))
+      (cond
+        ((fx= k 4)
+         (let* ((svc (sh/shellcmd-a cmd))
+                (idx (find-force-kill-slot v svc 0)))
+           (if (fx>= idx 0)
+             (if (fx>= (sh/shellcmd-b cmd) (sh/shellcmd-b (at v idx)))
+               (push-cmds (vec-set v idx cmd) (cdr xs))
+               (push-cmds v (cdr xs)))
+             (push-cmds (vec-push v cmd) (cdr xs)))))
+        ((singleton-cmd? k)
+         (let ((idx (find-cmd-kind v k 0)))
+           (if (fx>= idx 0)
+             (push-cmds (vec-set v idx cmd) (cdr xs))
+             (push-cmds (vec-push v cmd) (cdr xs)))))
+        ((fx>= (count-other-cmds v 0 0) 52) (push-cmds v (cdr xs)))
+        (t (push-cmds (vec-push v cmd) (cdr xs)))))))
+
+;; ---------------------------------------------------------------------------
+;; Zero-allocation persistent linear-memory DisplayList rasterizer (bit-exact
+;; parity with core/raster dl-exec-u8! over the same shared DisplayList)
+;; ---------------------------------------------------------------------------
+
+;; Binary-doubling in-place fill of linear memory [ptr..ptr+total) from seeded prefix [ptr..ptr+made).
+(def- lin-double-fill! ((ptr i64) (made i64) (total i64)) -> i64 !ffi
+  (if (fx>= made total)
+    0
+    (let* ((rem (fx- total made))
+           (take (if (fx< made rem) made rem)))
+      (ffi-memcpy (ffi-ptr-add ptr made) ptr take)
+      (lin-double-fill! ptr (fx+ made take) total))))
+
+;; Convert packed 0xRRGGBBAA color c into signed 32-bit little-endian RGBA i32 for ffi-write-i32.
+(def- color-le-i32 ((c i64)) -> i64
+  (let ((u (r/color-le-u32 c)))
+    (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+;; Clear persistent linear-memory framebuffer to opaque RGBA color bg (zero allocations).
+(def- lin-clear! ((ptr i64) (w i64) (h i64) (bg i64)) -> i64 !ffi
+  (let ((total (fxshl (fx* w h) 2)))
+    (ffi-write-i32 ptr 0 (color-le-i32 bg))
+    (lin-double-fill! ptr 4 total)))
+
+;; Copy an 8-row full-width block across rows y..y1-1 directly into linear memory.
+(def- lin-fill-blocks! ((ptr i64) (w i64) (y i64) (y1 i64)
+                        (row str) (rlen i64) (blk8 str) (blen8 i64)) -> i64 !ffi
+  (cond
+    ((fx>= y y1) 0)
+    ((fx<= (fx+ y 8) y1)
+     (progn
+       (ffi-write-bytes (ffi-ptr-add ptr (fxshl (fx* y w) 2)) blen8 blk8)
+       (lin-fill-blocks! ptr w (fx+ y 8) y1 row rlen blk8 blen8)))
+    (t
+     (progn
+       (ffi-write-bytes (ffi-ptr-add ptr (fxshl (fx* y w) 2)) rlen row)
+       (lin-fill-blocks! ptr w (fx+ y 1) y1 row rlen blk8 blen8)))))
+
+;; Copy a prebuilt opaque row string across rows y..y1-1 at horizontal offset x0 into linear memory.
+(def- lin-fill-rows! ((ptr i64) (w i64) (x0 i64) (y i64) (y1 i64) (row str) (rlen i64)) -> i64 !ffi
+  (if (fx>= y y1)
+    0
+    (progn
+      (ffi-write-bytes (ffi-ptr-add ptr (fxshl (fx+ (fx* y w) x0) 2)) rlen row)
+      (lin-fill-rows! ptr w x0 (fx+ y 1) y1 row rlen))))
+
+;; Alpha-blend one horizontal span x..x1-1 on row y directly in linear memory.
+(def- lin-blend-span! ((ptr i64) (w i64) (y i64) (x i64) (x1 i64)
+                       (sr i64) (sg i64) (sb i64) (sa i64) (inv i64)) -> i64 !ffi
+  (if (fx>= x x1)
+    0
+    (let* ((off (fxshl (fx+ (fx* y w) x) 2))
+           (dr (ffi-read-u8 ptr off))
+           (dg (ffi-read-u8 ptr (fx+ off 1)))
+           (db (ffi-read-u8 ptr (fx+ off 2)))
+           (nr (fxshr (fx+ (fx+ (fx* sr sa) (fx* dr inv)) 128) 8))
+           (ng (fxshr (fx+ (fx+ (fx* sg sa) (fx* dg inv)) 128) 8))
+           (nb (fxshr (fx+ (fx+ (fx* sb sa) (fx* db inv)) 128) 8)))
+      (ffi-write-u8 ptr off nr)
+      (ffi-write-u8 ptr (fx+ off 1) ng)
+      (ffi-write-u8 ptr (fx+ off 2) nb)
+      (ffi-write-u8 ptr (fx+ off 3) 255)
+      (lin-blend-span! ptr w y (fx+ x 1) x1 sr sg sb sa inv))))
+
+;; Alpha-blend rows y..y1-1 over horizontal span x0..x1-1 directly in linear memory.
+(def- lin-blend-rows! ((ptr i64) (w i64) (x0 i64) (x1 i64) (y i64) (y1 i64)
+                       (sr i64) (sg i64) (sb i64) (sa i64)) -> i64 !ffi
+  (if (fx>= y y1)
+    0
+    (progn
+      (lin-blend-span! ptr w y x0 x1 sr sg sb sa (fx- 255 sa))
+      (lin-blend-rows! ptr w x0 x1 (fx+ y 1) y1 sr sg sb sa))))
+
+;; Fill a clipped rectangle (x, y, rw, rh) directly in persistent linear memory.
+(def- lin-fill-rect! ((ptr i64) (w i64) (h i64) (x i64) (y i64) (rw i64) (rh i64) (c i64)) -> i64 !ffi
+  (let* ((x0 (r/clampi x 0 w))
+         (y0 (r/clampi y 0 h))
+         (x1 (r/clampi (fx+ x rw) 0 w))
+         (y1 (r/clampi (fx+ y rh) 0 h))
+         (sa (fxand c 255)))
+    (cond
+      ((or (fx>= x0 x1) (fx>= y0 y1) (fx= sa 0)) 0)
+      ((fx= sa 255)
+       (let* ((span (fx- x1 x0))
+              (row (r/repeat-px (r/color-px c) span))
+              (rlen (fxshl span 2)))
+         (if (and (fx= x0 0) (fx= span w) (fx>= (fx- y1 y0) 8))
+           (let* ((r2 (cat row row)) (r4 (cat r2 r2)) (blk8 (cat r4 r4)))
+             (lin-fill-blocks! ptr w y0 y1 row rlen blk8 (fxshl rlen 3)))
+           (lin-fill-rows! ptr w x0 y0 y1 row rlen))))
+      (t
+       (lin-blend-rows! ptr w x0 x1 y0 y1
+                        (fxand (fxshr c 24) 255)
+                        (fxand (fxshr c 16) 255)
+                        (fxand (fxshr c 8) 255)
+                        sa)))))
+
+;; Write exactly nbytes from prefix of row into linear memory at dst (slices only when nbytes < len(row)).
+(def- lin-write-span! ((dst i64) (nbytes i64) (row str)) -> i64 !ffi
+  (let ((seg (if (fx= nbytes (len row)) row (sub row 0 nbytes))))
+    (ffi-write-bytes dst nbytes seg)))
+
+;; Draw visible opaque rounded rectangle scanlines row..row-end-1 directly into linear memory.
+(def- lin-rrect-opaque! ((ptr i64) (w i64) (x i64) (y i64) (rw i64) (rh i64)
+                        (rad i64) (row i64) (row-end i64) (full-row str)) -> i64 !ffi
+  (if (fx>= row row-end)
+    0
+    (let* ((py (fx+ y row))
+           (ins (cond
+                  ((fx< row rad) (r/corner-inset rad row))
+                  ((fx>= row (fx- rh rad)) (r/corner-inset rad (fx- (fx- rh 1) row)))
+                  (t 0)))
+           (x0 (r/clampi (fx+ x ins) 0 w))
+           (x1 (r/clampi (fx- (fx+ x rw) ins) 0 w))
+           (span (fx- x1 x0)))
+      (if (fx> span 0)
+        (lin-write-span! (ffi-ptr-add ptr (fxshl (fx+ (fx* py w) x0) 2)) (fxshl span 2) full-row)
+        0)
+      (lin-rrect-opaque! ptr w x y rw rh rad (fx+ row 1) row-end full-row))))
+
+;; Draw visible translucent rounded rectangle scanlines directly into linear memory.
+(def- lin-rrect-blend! ((ptr i64) (w i64) (h i64) (x i64) (y i64) (rw i64) (rh i64)
+                       (rad i64) (row i64) (row-end i64) (c i64)) -> i64 !ffi
+  (if (fx>= row row-end)
+    0
+    (let* ((ins (cond
+                  ((fx< row rad) (r/corner-inset rad row))
+                  ((fx>= row (fx- rh rad)) (r/corner-inset rad (fx- (fx- rh 1) row)))
+                  (t 0)))
+           (rx (fx+ x ins))
+           (rrw (fx- rw (fxshl ins 1))))
+      (if (fx> rrw 0) (lin-fill-rect! ptr w h rx (fx+ y row) rrw 1 c) 0)
+      (lin-rrect-blend! ptr w h x y rw rh rad (fx+ row 1) row-end c))))
+
+;; Fill a clipped rounded rectangle directly in persistent linear memory.
+(def- lin-fill-rrect! ((ptr i64) (w i64) (h i64) (x i64) (y i64) (rw i64) (rh i64)
+                      (rad i64) (c i64)) -> i64 !ffi
+  (if (or (fx<= rw 0) (fx<= rh 0) (fx<= (fx+ x rw) 0) (fx>= x w) (fx<= (fx+ y rh) 0) (fx>= y h))
+    0
+    (let* ((half-w (fxshr rw 1))
+           (half-h (fxshr rh 1))
+           (rmax0 (if (fx< half-w half-h) half-w half-h))
+           (rmax (if (fx> rmax0 4096) 4096 rmax0))
+           (rad1 (r/clampi rad 0 rmax))
+           (row0 (if (fx< y 0) (fx- 0 y) 0))
+           (row1 (let ((lim (fx- h y))) (if (fx< lim rh) lim rh))))
+      (cond
+        ((fx>= row0 row1) 0)
+        ((fx<= rad1 0) (lin-fill-rect! ptr w h x y rw rh c))
+        ((fx= (fxand c 255) 255)
+         (let* ((cap (if (fx< rw w) rw w))
+                (full-row (r/repeat-px (r/color-px c) cap)))
+           (lin-rrect-opaque! ptr w x y rw rh rad1 row0 row1 full-row)))
+        (t (lin-rrect-blend! ptr w h x y rw rh rad1 row0 row1 c))))))
+
+;; Draw visible rounded rectangle border scanlines directly into linear memory.
+(def- lin-stroke-rrect-loop! ((ptr i64) (w i64) (x i64) (y i64) (rw i64) (rh i64)
+                              (rad i64) (thick i64) (row i64) (row-end i64)
+                              (full-row str)) -> i64 !ffi
+  (if (fx>= row row-end)
+    0
+    (let* ((py (fx+ y row))
+           (ins (cond
+                  ((fx< row rad) (r/corner-inset rad row))
+                  ((fx>= row (fx- rh rad)) (r/corner-inset rad (fx- (fx- rh 1) row)))
+                  (t 0)))
+           (rx (fx+ x ins))
+           (rrw (fx- rw (fxshl ins 1))))
+      (cond
+        ((fx<= rrw 0) 0)
+        ((or (fx< row thick) (fx>= row (fx- rh thick)))
+         (let* ((x0 (r/clampi rx 0 w))
+                (x1 (r/clampi (fx+ rx rrw) 0 w))
+                (sp (fx- x1 x0)))
+           (if (fx> sp 0)
+             (lin-write-span! (ffi-ptr-add ptr (fxshl (fx+ (fx* py w) x0) 2)) (fxshl sp 2) full-row)
+             0)))
+        (t
+         (let* ((lx0 (r/clampi rx 0 w))
+                (lx1 (r/clampi (fx+ rx thick) 0 w))
+                (lsp (fx- lx1 lx0))
+                (rx0 (r/clampi (fx- (fx+ rx rrw) thick) 0 w))
+                (rx1 (r/clampi (fx+ rx rrw) 0 w))
+                (rsp (fx- rx1 rx0)))
+           (if (fx> lsp 0)
+             (lin-write-span! (ffi-ptr-add ptr (fxshl (fx+ (fx* py w) lx0) 2)) (fxshl lsp 2) full-row)
+             0)
+           (if (fx> rsp 0)
+             (lin-write-span! (ffi-ptr-add ptr (fxshl (fx+ (fx* py w) rx0) 2)) (fxshl rsp 2) full-row)
+             0))))
+      (lin-stroke-rrect-loop! ptr w x y rw rh rad thick (fx+ row 1) row-end full-row))))
+
+;; Stroke a clipped rounded rectangle border directly in persistent linear memory.
+(def- lin-stroke-rrect! ((ptr i64) (w i64) (h i64) (x i64) (y i64) (rw i64) (rh i64)
+                        (rad i64) (thick i64) (c i64)) -> i64 !ffi
+  (if (or (fx<= rw 0) (fx<= rh 0) (fx<= thick 0)
+          (fx<= (fx+ x rw) 0) (fx>= x w) (fx<= (fx+ y rh) 0) (fx>= y h))
+    0
+    (let* ((rmax0 (let ((hw (fxshr rw 1)) (hh (fxshr rh 1))) (if (fx< hw hh) hw hh)))
+           (rmax (if (fx> rmax0 4096) 4096 rmax0))
+           (rad1 (r/clampi rad 0 rmax))
+           (row0 (if (fx< y 0) (fx- 0 y) 0))
+           (row1 (let ((lim (fx- h y))) (if (fx< lim rh) lim rh)))
+           (rcap (if (fx< rw w) rw w))
+           (full-row (r/repeat-px (r/color-px c) rcap)))
+      (if (fx>= row0 row1)
+        0
+        (lin-stroke-rrect-loop! ptr w x y rw rh rad1 thick row0 row1 full-row)))))
+
+;; Draw visible opaque circle scanlines directly into linear memory.
+(def- lin-circle-opaque! ((ptr i64) (w i64) (cx i64) (cy i64)
+                          (rad i64) (dy i64) (dy-end i64) (drow str)) -> i64 !ffi
+  (if (fx> dy dy-end)
+    0
+    (let* ((py (fx+ cy dy))
+           (dx (r/circle-dx rad dy))
+           (x0 (r/clampi (fx- cx dx) 0 w))
+           (x1 (r/clampi (fx+ (fx+ cx dx) 1) 0 w))
+           (sp (fx- x1 x0)))
+      (if (fx> sp 0)
+        (lin-write-span! (ffi-ptr-add ptr (fxshl (fx+ (fx* py w) x0) 2)) (fxshl sp 2) drow)
+        0)
+      (lin-circle-opaque! ptr w cx cy rad (fx+ dy 1) dy-end drow))))
+
+;; Draw visible translucent circle scanlines directly into linear memory.
+(def- lin-circle-blend! ((ptr i64) (w i64) (h i64) (cx i64) (cy i64)
+                         (rad i64) (dy i64) (dy-end i64) (c i64)) -> i64 !ffi
+  (if (fx> dy dy-end)
+    0
+    (let ((dx (r/circle-dx rad dy)))
+      (lin-fill-rect! ptr w h (fx- cx dx) (fx+ cy dy) (fx+ (fxshl dx 1) 1) 1 c)
+      (lin-circle-blend! ptr w h cx cy rad (fx+ dy 1) dy-end c))))
+
+;; Fill a clipped circle directly in persistent linear memory.
+(def- lin-fill-circle! ((ptr i64) (w i64) (h i64) (cx i64) (cy i64) (rad i64) (c i64)) -> i64 !ffi
+  (if (or (fx<= rad 0) (fx> rad 4096)
+          (fx< (fx+ cx rad) 0) (fx>= (fx- cx rad) w)
+          (fx< (fx+ cy rad) 0) (fx>= (fx- cy rad) h))
+    0
+    (let* ((dy0 (let ((lo (fx- 0 cy))) (if (fx> lo (fx- 0 rad)) lo (fx- 0 rad))))
+           (dy1 (let ((hi (fx- (fx- h 1) cy))) (if (fx< hi rad) hi rad))))
+      (cond
+        ((fx> dy0 dy1) 0)
+        ((fx= (fxand c 255) 255)
+         (let* ((diam (fx+ (fxshl rad 1) 1))
+                (rcap (if (fx< diam w) diam w))
+                (drow (r/repeat-px (r/color-px c) rcap)))
+           (lin-circle-opaque! ptr w cx cy rad dy0 dy1 drow)))
+        (t (lin-circle-blend! ptr w h cx cy rad dy0 dy1 c))))))
+
+;; Dim one RGBA pixel in linear memory to 50% RGB brightness.
+(def- lin-dim-px! ((ptr i64) (off i64)) -> i64 !ffi
+  (progn
+    (ffi-write-u8 ptr off (fxshr (ffi-read-u8 ptr off) 1))
+    (ffi-write-u8 ptr (fx+ off 1) (fxshr (ffi-read-u8 ptr (fx+ off 1)) 1))
+    (ffi-write-u8 ptr (fx+ off 2) (fxshr (ffi-read-u8 ptr (fx+ off 2)) 1))
+    0))
+
+;; Dim horizontal byte span [off..end-off) in linear memory (4x unrolled).
+(def- lin-dim-span! ((ptr i64) (off i64) (end-off i64)) -> i64 !ffi
+  (cond
+    ((fx>= off end-off) 0)
+    ((fx<= (fx+ off 16) end-off)
+     (progn
+       (lin-dim-px! ptr off)
+       (lin-dim-px! ptr (fx+ off 4))
+       (lin-dim-px! ptr (fx+ off 8))
+       (lin-dim-px! ptr (fx+ off 12))
+       (lin-dim-span! ptr (fx+ off 16) end-off)))
+    (t
+     (progn
+       (lin-dim-px! ptr off)
+       (lin-dim-span! ptr (fx+ off 4) end-off)))))
+
+;; Dim rows y..y1-1 over horizontal span x0..x1-1 directly in linear memory.
+(def- lin-dim-rows! ((ptr i64) (w i64) (x0 i64) (x1 i64) (y i64) (y1 i64)) -> i64 !ffi
+  (if (fx>= y y1)
+    0
+    (progn
+      (lin-dim-span! ptr (fxshl (fx+ (fx* y w) x0) 2) (fxshl (fx+ (fx* y w) x1) 2))
+      (lin-dim-rows! ptr w x0 x1 (fx+ y 1) y1))))
+
+;; Dim a clipped rectangle directly in persistent linear memory.
+(def- lin-dim-rect! ((ptr i64) (w i64) (h i64) (x i64) (y i64) (rw i64) (rh i64)) -> i64 !ffi
+  (let ((x0 (r/clampi x 0 w)) (y0 (r/clampi y 0 h))
+        (x1 (r/clampi (fx+ x rw) 0 w)) (y1 (r/clampi (fx+ y rh) 0 h)))
+    (if (or (fx>= x0 x1) (fx>= y0 y1)) 0 (lin-dim-rows! ptr w x0 x1 y0 y1))))
+
+;; Write one opaque little-endian RGBA pixel directly into linear memory if in bounds.
+(def- lin-set-px! ((ptr i64) (w i64) (h i64) (px i64) (py i64) (le32 i64)) -> i64 !ffi
+  (if (or (fx< px 0) (fx>= px w) (fx< py 0) (fx>= py h))
+    0
+    (progn (ffi-write-i32 ptr (fxshl (fx+ (fx* py w) px) 2) le32) 0)))
+
+;; Draw one bitmap glyph column gx..7 directly into linear memory.
+(def- lin-glyph-cols! ((ptr i64) (w i64) (h i64) (x i64) (y i64)
+                       (m i64) (gx i64) (scale i64) (le32 i64)) -> i64 !ffi
+  (if (fx>= gx 8)
+    0
+    (progn
+      (if (not (fx= (fxand (fxshr m (fx- 7 gx)) 1) 0))
+        (let ((px (fx+ x (fx* gx scale))))
+          (if (fx= scale 1)
+            (lin-set-px! ptr w h px y le32)
+            (progn
+              (lin-set-px! ptr w h px y le32)
+              (lin-set-px! ptr w h (fx+ px 1) y le32)
+              (lin-set-px! ptr w h px (fx+ y 1) le32)
+              (lin-set-px! ptr w h (fx+ px 1) (fx+ y 1) le32))))
+        0)
+      (lin-glyph-cols! ptr w h x y m (fx+ gx 1) scale le32))))
+
+;; Draw all 16 glyph rows of upstream os.ui_font directly into linear memory.
+(def- lin-glyph-rows! ((ptr i64) (w i64) (h i64) (x i64) (y i64)
+                       (ch i64) (gy i64) (scale i64) (le32 i64)) -> i64 !ffi
+  (if (fx>= gy 16)
+    0
+    (let ((m (font/os-ui-font-row ch gy)))
+      (if (not (fx= m 0))
+        (lin-glyph-cols! ptr w h x (fx+ y (fx* gy scale)) m 0 scale le32)
+        0)
+      (lin-glyph-rows! ptr w h x y ch (fx+ gy 1) scale le32))))
+
+;; Render ASCII text bytes i..n-1 directly into linear memory.
+(def- lin-text-loop! ((ptr i64) (w i64) (h i64) (x i64) (y i64)
+                      (text str) (i i64) (n i64) (scale i64) (le32 i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let* ((step (fx* 8 scale))
+           (cx (fx+ x (fx* i step))))
+      (if (and (fx< cx w) (fx> (fx+ cx step) 0))
+        (lin-glyph-rows! ptr w h cx y (byte text i) 0 scale le32)
+        0)
+      (lin-text-loop! ptr w h x y text (fx+ i 1) n scale le32))))
+
+;; Execute an ordered DisplayList directly into persistent linear-memory framebuffer ptr.
+(def- lin-exec-dl! ((ptr i64) (w i64) (h i64) (ops (list r/DrawOp))) -> i64 !ffi
+  (if (null ops)
+    0
+    (let* ((op (car ops))
+           (k (r/drawop-kind op)))
+      (cond
+        ((fx= k 1) (lin-clear! ptr w h (r/drawop-a op)))
+        ((fx= k 2) (lin-fill-rect! ptr w h (r/drawop-a op) (r/drawop-b op) (r/drawop-c op) (r/drawop-d op) (r/drawop-e op)))
+        ((fx= k 3) (lin-fill-rrect! ptr w h (r/drawop-a op) (r/drawop-b op) (r/drawop-c op) (r/drawop-d op) (r/drawop-e op) (r/drawop-f op)))
+        ((fx= k 4)
+         (let ((rad (fxand (r/drawop-e op) 65535))
+               (thick (fxand (fxshr (r/drawop-e op) 16) 65535)))
+           (lin-stroke-rrect! ptr w h (r/drawop-a op) (r/drawop-b op) (r/drawop-c op) (r/drawop-d op) rad thick (r/drawop-f op))))
+        ((fx= k 5) (lin-fill-circle! ptr w h (r/drawop-a op) (r/drawop-b op) (r/drawop-c op) (r/drawop-d op)))
+        ((fx= k 6) (lin-dim-rect! ptr w h (r/drawop-a op) (r/drawop-b op) (r/drawop-c op) (r/drawop-d op)))
+        ((fx= k 7)
+         (let* ((c (r/drawop-c op))
+                (le32 (color-le-i32 (fxor (fxand c -256) 255))))
+           (lin-text-loop! ptr w h (r/drawop-a op) (r/drawop-b op) (r/drawop-text op)
+                           0 (len (r/drawop-text op)) (r/drawop-d op) le32)))
+        (t 0))
+      (lin-exec-dl! ptr w h (cdr ops)))))
+
+;; Compute exact dual-lane 56-bit pre-host RGBA FNV-1a hash directly from linear memory ptr
+;; (bit-identical to core/amhal rgba-fnv1a-56 without allocating any intermediate buffer).
+(def- lin-fnv56-loop ((ptr i64) (i i64) (n i64) (h1 i64) (h2 i64)) -> i64 !ffi
+  (if (fx>= i n)
+    (fxor (fxshl (fxand h2 16777215) 32) (fxand h1 4294967295))
+    (let* ((px (ffi-read-u32 ptr i))
+           (x1 (fxand (fx* (fxxor h1 (fxand px 65535)) 16777619) 4294967295))
+           (x1b (fxand (fx* (fxxor x1 (fxshr px 16)) 16777619) 4294967295))
+           (x2 (fxand (fx* (fxxor h2 (fxand (fx+ px i) 65535)) 16777619) 4294967295)))
+      (lin-fnv56-loop ptr (fx+ i 4) n x1b x2))))
+
+;; Render shell state directly into persistent linear-memory framebuffer ptr and update hash-ptr
+;; (zero per-frame framebuffer allocation and zero per-frame WasmHostState record churn).
+(def- render-to-linear! ((sh-st sh/ShellState) (w i64) (h i64)
+                         (ptr i64) (blen i64) (hash-ptr i64)) -> i64 !ffi
+  (if (or (fx<= ptr 0) (fx<= hash-ptr 0) (not (fx= blen (fxshl (fx* w h) 2))))
+    -1
+    (let ((hv (with-arena
+                (lin-exec-dl! ptr w h (sh/shell-display-list sh-st w h))
+                (lin-fnv56-loop ptr 0 blen 2166136261 2463534242))))
+      (ffi-write-i64 hash-ptr 0 hv)
+      blen)))
+
+;; Initialize the mobile shell at canonically clamped viewport (w, h) (defaults 360x800, max 1080x2400)
+;; with UAF-safe allocate-then-commit swap for persistent linear-memory framebuffer, hash, wire, and digest bufs.
+(def- wasm-init ((w i64) (h i64)) -> i64 !ffi
+  (let* ((vw (sh/normalize-viewport-w w 360))
+         (vh (sh/normalize-viewport-h h 800))
+         (need (fxshl (fx* vw vh) 2))
+         (wcap (WIRE-BUF-CAP))
+         (dcap (DIG-BUF-CAP))
+         (prev (ffi-state-get))
+         (has-prev? (and (wasmhoststate-p prev) (fx> (wasmhoststate-ptr prev) 0)))
+         (reuse-fb? (and has-prev? (fx= (wasmhoststate-byte-len prev) need)))
+         (reuse-h? (and has-prev? (fx> (wasmhoststate-hash-ptr prev) 0)))
+         (reuse-w? (and has-prev? (fx> (wasmhoststate-wire-ptr prev) 0)
+                        (fx= (wasmhoststate-wire-cap prev) wcap)))
+         (reuse-d? (and has-prev? (fx> (wasmhoststate-dig-ptr prev) 0)
+                        (fx= (wasmhoststate-dig-cap prev) dcap)))
+         (ptr (if reuse-fb? (wasmhoststate-ptr prev) (ffi-alloc-buf need)))
+         (hptr (if reuse-h? (wasmhoststate-hash-ptr prev) (ffi-alloc-buf 8)))
+         (wptr (if reuse-w? (wasmhoststate-wire-ptr prev) (ffi-alloc-buf wcap)))
+         (dptr (if reuse-d? (wasmhoststate-dig-ptr prev) (ffi-alloc-buf dcap))))
+    (if (or (fx<= ptr 0) (fx<= hptr 0) (fx<= wptr 0) (fx<= dptr 0))
+      (progn
+        (if (and (fx> ptr 0) (not reuse-fb?)) (ffi-free-buf ptr need) nil)
+        (if (and (fx> hptr 0) (not reuse-h?)) (ffi-free-buf hptr 8) nil)
+        (if (and (fx> wptr 0) (not reuse-w?)) (ffi-free-buf wptr wcap) nil)
+        (if (and (fx> dptr 0) (not reuse-d?)) (ffi-free-buf dptr dcap) nil)
+        -1)
+      (let* ((sh0 (sh/shell-init-with-pin-viewport "1234" "mobileos-m1a-preview-salt-v1" vw vh))
+             (cmds0 (push-cmds (vec) (sh/shell-initial-cmds sh0)))
+             (n (render-to-linear! sh0 vw vh ptr need hptr)))
+        (if (fx<= n 0)
+          (progn
+            (if (not reuse-fb?) (ffi-free-buf ptr need) nil)
+            -1)
+          (progn
+            (ffi-state-set (make-WasmHostState sh0 vw vh ptr need hptr wptr wcap dptr dcap cmds0))
+            (if (and has-prev? (not reuse-fb?))
+              (ffi-free-buf (wasmhoststate-ptr prev) (wasmhoststate-byte-len prev))
+              nil)
+            0))))))
+
+;; Commit a StepResult onto WasmHostState, reallocating the persistent framebuffer ONLY when
+;; canonical (viewport-w, viewport-h) changed on EV-MODE-CHANGE.
+(def- commit-step ((st WasmHostState) (sr sh/StepResult)) -> i64 !ffi
+  (let* ((sh1 (sh/stepresult-state sr))
+         (cmds1 (push-cmds (wasmhoststate-cmds st) (sh/stepresult-commands sr)))
+         (nw (sh/shellstate-viewport-w sh1))
+         (nh (sh/shellstate-viewport-h sh1))
+         (need (fxshl (fx* nw nh) 2))
+         (old-ptr (wasmhoststate-ptr st))
+         (old-len (wasmhoststate-byte-len st)))
+    (if (fx= need old-len)
+      (progn
+        (ffi-state-set (make-WasmHostState sh1 nw nh old-ptr old-len
+                                           (wasmhoststate-hash-ptr st)
+                                           (wasmhoststate-wire-ptr st)
+                                           (wasmhoststate-wire-cap st)
+                                           (wasmhoststate-dig-ptr st)
+                                           (wasmhoststate-dig-cap st) cmds1))
+        (sh/shellstate-last-auth-code sh1))
+      (let ((nptr (ffi-alloc-buf need)))
+        (if (fx<= nptr 0)
+          -1
+          (progn
+            (ffi-state-set (make-WasmHostState sh1 nw nh nptr need
+                                               (wasmhoststate-hash-ptr st)
+                                               (wasmhoststate-wire-ptr st)
+                                               (wasmhoststate-wire-cap st)
+                                               (wasmhoststate-dig-ptr st)
+                                               (wasmhoststate-dig-cap st) cmds1))
+            (if (fx> old-ptr 0) (ffi-free-buf old-ptr old-len) nil)
+            (sh/shellstate-last-auth-code sh1)))))))
+
+;; True when linear-memory span [ptr, ptr + n] lies strictly inside owned buffer [base, base + cap].
+(def- span-in-buf? ((ptr int) (n i64) (base i64) (cap i64)) -> bool
+  (and (not (ffi-ptr-null? ptr))
+       (fx> base 0)
+       (fx> n 0)
+       (fx<= n cap)
+       (>= ptr base)
+       (<= (- ptr base) (fx- cap n))))
+
+;; True when linear-memory span [ptr, ptr + n] lies strictly inside the pre-allocated digest OR wire buffer.
+(def- span-in-host-buf? ((st WasmHostState) (ptr int) (n i64)) -> bool
+  (or (span-in-buf? ptr n (wasmhoststate-dig-ptr st) (wasmhoststate-dig-cap st))
+      (span-in-buf? ptr n (wasmhoststate-wire-ptr st) (wasmhoststate-wire-cap st))))
+
+;; Return the linear-memory pointer of the fixed pre-allocated wire input buffer.
+(def- wasm-wire-buf-ptr () -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (wasmhoststate-p st) (wasmhoststate-wire-ptr st) 0)))
+
+;; Return the byte capacity of the fixed pre-allocated wire input buffer.
+(def- wasm-wire-buf-cap () -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (wasmhoststate-p st) (wasmhoststate-wire-cap st) 0)))
+
+;; Return the linear-memory pointer of the fixed pre-allocated 64-byte prompt digest buffer.
+(def- wasm-dig-buf-ptr () -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (wasmhoststate-p st) (wasmhoststate-dig-ptr st) 0)))
+
+;; Return the byte capacity (64) of the fixed pre-allocated prompt digest buffer.
+(def- wasm-dig-buf-cap () -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (wasmhoststate-p st) (wasmhoststate-dig-cap st) 0)))
+
+;; True when arbitrary-precision integer v fits in canonical unsigned 56-bit range [0, 2^56 - 1].
+;; Accepts full 64-bit Wasm i64 ABI values (including BigInts >= 2^60 or < -2^60) without trapping.
+(def- u56-int-ok? ((v int)) -> bool
+  (and (fixnump v) (fx>= v 0) (fx<= v (amhal/U56-MAX))))
+
+;; Narrow a validated fixnum int to i64 without trapping.
+(def- int->fx ((v int)) -> i64
+  (if (fixnump v) v 0))
+
+;; Dispatch an untrusted canonical AMHAL-1 wire frame (touch, key, clock, mode ONLY) from linear memory.
+;; Validates [frame-ptr, frame-ptr + frame-len] strictly inside [wire-ptr, wire-ptr + wire-cap] BEFORE
+;; any FFI read so out-of-range spans crossing end-of-memory return -2 cleanly without trapping.
+;; Accepts full 64-bit Wasm i64 values for min-sgen/min-ogen via `int` params (returns -2 on overflow).
+;; Rejects all privileged opcodes (OP-PRESENTED, OP-A11Y-ACTIVATE, OP-SOURCE-HEARTBEAT, OP-LOCK-NOW,
+;; OP-REVOKE-ACK, OP-QUARANTINE-SVC) with -2 and zero state change.
+(def- wasm-step-wire ((frame-ptr int) (frame-len i64) (min-sgen int) (min-ogen int)) -> i64 !ffi
+  (let* ((st (ffi-state-get))
+         (ok-st (wasmhoststate-p st)))
+    (if (or (not ok-st)
+            (fx< frame-len 20)
+            (not (u56-int-ok? min-sgen))
+            (not (u56-int-ok? min-ogen))
+            (not (span-in-buf? frame-ptr frame-len
+                               (wasmhoststate-wire-ptr st) (wasmhoststate-wire-cap st))))
+      -2
+      (let* ((wire (ffi-read-str frame-ptr frame-len))
+             (ev (sh/shell-decode-wire wire (int->fx min-sgen) (int->fx min-ogen))))
+        (if (null ev)
+          -2
+          (commit-step st (sh/shell-step (wasmhoststate-shell st) ev)))))))
+
+;; Explicit allowlist of untrusted UI event kinds permitted on step_event (Gemini H2):
+;; 1=TOUCH, 2=KEY, 3=CLOCK-TICK, 7=LOCK-NOW, 9=MODE-CHANGE, 12=CONSENT-REQUEST.
+;; Rejects 10 (EV-FOCUS-CHANGE), 11 (EV-AUTH-RESTART), 4,5,6,8,13,14,15, and all unknown kinds.
+(def- untrusted-ui-event-kind? ((kind i64)) -> bool
+  (or (fx= kind 1) (fx= kind 2) (fx= kind 3) (fx= kind 7) (fx= kind 9) (fx= kind 12)))
+
+;; Step the pure mobile shell state machine for explicit allowlisted untrusted UI events ONLY.
+;; Declares all 64-bit Wasm ABI params as `int` so full signed 64-bit values (including 2^60, 2^62,
+;; INT64_MAX, INT64_MIN) are boxed without trapping at ABI entry and validated before narrowing.
+;; Rejects disallowed kinds, out-of-fixnum payloads, and time-ms/event-seq outside [0, 2^56) with -1
+;; and zero state change. Checks signed viewport dims <= 0 BEFORE unsigned AMHAL-1 encoding.
+(def- wasm-step-event ((kind i64) (a int) (b int) (c int) (d int)
+                       (time-ms int) (event-seq int) (mode-epoch int)) -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (or (not (wasmhoststate-p st))
+            (not (untrusted-ui-event-kind? kind))
+            (not (fixnump a)) (not (fixnump b)) (not (fixnump c))
+            (not (fixnump d)) (not (fixnump mode-epoch))
+            (not (u56-int-ok? time-ms))
+            (not (u56-int-ok? event-seq)))
+      -1
+      (let* ((sh0 (wasmhoststate-shell st))
+             (af (int->fx a)) (bf (int->fx b)) (cf (int->fx c)) (df (int->fx d))
+             (tf (int->fx time-ms)) (sf (int->fx event-seq)) (mf (int->fx mode-epoch))
+             (hseq (fxand sf 4294967295)))
+        (cond
+          ((fx= kind 1)
+           (let* ((pl (amhal/amhal-encode-touch
+                        (amhal/make-AmhalTouch sf af bf cf df tf mf)))
+                  (wf (if (equal pl "") "" (amhal/amhal-encode-frame 2 32 hseq 1 1 pl)))
+                  (ev (if (equal wf "") nil (sh/shell-decode-wire wf 1 1))))
+             (if (null ev) -1 (commit-step st (sh/shell-step sh0 ev)))))
+          ((fx= kind 2)
+           (let* ((pl (amhal/amhal-encode-key
+                        (amhal/make-AmhalKey sf af tf mf)))
+                  (wf (if (equal pl "") "" (amhal/amhal-encode-frame 2 33 hseq 1 1 pl)))
+                  (ev (if (equal wf "") nil (sh/shell-decode-wire wf 1 1))))
+             (if (null ev) -1 (commit-step st (sh/shell-step sh0 ev)))))
+          ((fx= kind 3)
+           (let* ((pl (amhal/amhal-encode-clock-tick
+                        (amhal/make-AmhalClockTick sf tf)))
+                  (wf (if (equal pl "") "" (amhal/amhal-encode-frame 3 48 hseq 1 1 pl)))
+                  (ev (if (equal wf "") nil (sh/shell-decode-wire wf 1 1))))
+             (if (null ev) -1 (commit-step st (sh/shell-step sh0 ev)))))
+          ((fx= kind 9)
+           ;; Signed viewport check BEFORE unsigned wire conversion: <= 0 maps to 0 (preserve current w/h).
+           (let* ((vw (cond ((fx<= bf 0) 0) ((fx> bf 1080) 1080) (t bf)))
+                  (vh (cond ((fx<= cf 0) 0) ((fx> cf 2400) 2400) (t cf)))
+                  (pl (amhal/amhal-encode-mode-changed
+                        (amhal/make-AmhalModeChanged sf af vw vh tf)))
+                  (wf (if (equal pl "") "" (amhal/amhal-encode-frame 1 21 hseq 1 1 pl)))
+                  (ev (if (equal wf "") nil (sh/shell-decode-wire wf 1 1))))
+             (if (null ev) -1 (commit-step st (sh/shell-step sh0 ev)))))
+          (t
+           (commit-step st (sh/shell-step
+                             sh0 (sh/make-ShellEvent kind af bf cf df 0 tf sf mf "")))))))))
+
+;; ---------------------------------------------------------------------------
+;; Dedicated trusted host-channel Wasm32 entrypoints (privileged ingress ONLY)
+;; ALL trusted lifecycle exports take trusted receipt_mono_ms and advance
+;; latest-trusted-ms uniformly; all 64-bit Wasm ABI params use `int` and check
+;; [0, 2^56) / fixnum range before narrowing so no 64-bit input ever traps.
+;; Pointer-taking exports validate spans strictly inside pre-allocated host
+;; buffers and return -2 cleanly on OOB/EOF spans.
+;; NOTE: In Backend W browser preview these trusted channels are simulated in JS
+;; (hal/web/app.mjs); Backend A (microkernel IPC) and Backend B (Linux kernel/
+;; compositor channels) bind real OS/compositor transport channels.
+;; ---------------------------------------------------------------------------
+
+;; Trusted display host channel: prompt presentation attestation carrying 64-byte SHA-256 hex digest.
+(def- wasm-step-presented ((pgen int) (dig-ptr int) (dig-len i64)
+                           (time-ms int) (event-seq int) (receipt-mono-ms int)) -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (or (not (wasmhoststate-p st))
+            (not (fx= dig-len 64))
+            (not (u56-int-ok? pgen)) (not (u56-int-ok? time-ms))
+            (not (u56-int-ok? event-seq)) (not (u56-int-ok? receipt-mono-ms))
+            (not (span-in-host-buf? st dig-ptr 64)))
+      -2
+      (let* ((dig (ffi-read-str dig-ptr 64))
+             (sr (sh/shell-step-presented (wasmhoststate-shell st) (int->fx pgen) dig
+                                          (int->fx time-ms) (int->fx event-seq)
+                                          (int->fx receipt-mono-ms))))
+        (commit-step st sr)))))
+
+;; Trusted display host channel: lock-frame (frame-kind=1: fence-gen, scanout-gen) or neutral-frame
+;; (frame-kind=2: handoff-token, scanout-gen) ScanoutAuthority presentation latch attestation.
+(def- wasm-step-presented-frame ((frame-kind i64) (arg0 int) (arg1 int)
+                                 (time-ms int) (event-seq int) (receipt-mono-ms int)) -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (or (not (wasmhoststate-p st))
+            (not (u56-int-ok? arg0)) (not (u56-int-ok? arg1))
+            (not (u56-int-ok? time-ms)) (not (u56-int-ok? event-seq))
+            (not (u56-int-ok? receipt-mono-ms)))
+      -1
+      (commit-step st (sh/shell-step-presented-frame
+                        (wasmhoststate-shell st) frame-kind (int->fx arg0) (int->fx arg1)
+                        (int->fx time-ms) (int->fx event-seq) (int->fx receipt-mono-ms))))))
+
+;; Trusted system-a11y host channel: accessible-activate (unreachable from apps or generic wire).
+(def- wasm-step-a11y ((req-id int) (btn int) (pgen int) (dig-ptr int) (dig-len i64)
+                      (action-time-ms int) (action-seq int) (receipt-mono-ms int)) -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (or (not (wasmhoststate-p st))
+            (not (fx= dig-len 64))
+            (not (u56-int-ok? req-id)) (not (u56-int-ok? btn)) (not (u56-int-ok? pgen))
+            (not (u56-int-ok? action-time-ms)) (not (u56-int-ok? action-seq))
+            (not (u56-int-ok? receipt-mono-ms))
+            (not (span-in-host-buf? st dig-ptr 64)))
+      -2
+      (let* ((dig (ffi-read-str dig-ptr 64))
+             (sr (sh/shell-step-a11y (wasmhoststate-shell st) (int->fx req-id) (int->fx btn)
+                                     (int->fx pgen) dig (int->fx action-time-ms)
+                                     (int->fx action-seq) (int->fx receipt-mono-ms))))
+        (commit-step st sr)))))
+
+;; Trusted authority host channel: transport-bound source-id heartbeat reply with host receipt-mono-ms.
+(def- wasm-step-heartbeat ((channel-src int) (query-id int)
+                           (progress-time-ms int) (progress-seq int)
+                           (receipt-mono-ms int)) -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (or (not (wasmhoststate-p st))
+            (not (fixnump channel-src)) (not (u56-int-ok? query-id))
+            (not (u56-int-ok? progress-time-ms)) (not (u56-int-ok? progress-seq))
+            (not (u56-int-ok? receipt-mono-ms)))
+      -1
+      (commit-step st (sh/shell-step-heartbeat
+                        (wasmhoststate-shell st) (int->fx channel-src) (int->fx query-id)
+                        (int->fx progress-time-ms) (int->fx progress-seq)
+                        (int->fx receipt-mono-ms))))))
+
+;; Trusted authority host channel: service revocation barrier acknowledgement bound to channel-svc.
+(def- wasm-step-revoke-ack ((channel-svc int) (barrier-gen int)
+                            (time-ms int) (event-seq int) (receipt-mono-ms int)) -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (or (not (wasmhoststate-p st))
+            (not (u56-int-ok? channel-svc)) (not (u56-int-ok? barrier-gen))
+            (not (u56-int-ok? time-ms)) (not (u56-int-ok? event-seq))
+            (not (u56-int-ok? receipt-mono-ms)))
+      -1
+      (commit-step st (sh/shell-step-revoke-ack
+                        (wasmhoststate-shell st) (int->fx channel-svc) (int->fx barrier-gen)
+                        (int->fx time-ms) (int->fx event-seq) (int->fx receipt-mono-ms))))))
+
+;; Trusted authority host channel: revocation timeout quarantines pending service and emits force-kill
+;; while keeping revocation barrier fail-closed until step_service_teardown confirms disconnect.
+(def- wasm-step-quarantine-timeout ((channel-svc int) (barrier-gen int)
+                                    (time-ms int) (event-seq int) (receipt-mono-ms int)) -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (or (not (wasmhoststate-p st))
+            (not (u56-int-ok? channel-svc)) (not (u56-int-ok? barrier-gen))
+            (not (u56-int-ok? time-ms)) (not (u56-int-ok? event-seq))
+            (not (u56-int-ok? receipt-mono-ms)))
+      -1
+      (commit-step st (sh/shell-step-quarantine-timeout
+                        (wasmhoststate-shell st) (int->fx channel-svc) (int->fx barrier-gen)
+                        (int->fx time-ms) (int->fx event-seq) (int->fx receipt-mono-ms))))))
+
+;; Trusted authority host channel: confirmed teardown/disconnect removes pending (channel-svc, gen).
+(def- wasm-step-service-teardown ((channel-svc int) (barrier-gen int)
+                                  (time-ms int) (event-seq int) (receipt-mono-ms int)) -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (or (not (wasmhoststate-p st))
+            (not (u56-int-ok? channel-svc)) (not (u56-int-ok? barrier-gen))
+            (not (u56-int-ok? time-ms)) (not (u56-int-ok? event-seq))
+            (not (u56-int-ok? receipt-mono-ms)))
+      -1
+      (commit-step st (sh/shell-step-service-teardown
+                        (wasmhoststate-shell st) (int->fx channel-svc) (int->fx barrier-gen)
+                        (int->fx time-ms) (int->fx event-seq) (int->fx receipt-mono-ms))))))
+
+;; Trusted authority host channel: explicit service restart clearing quarantine for channel-svc.
+(def- wasm-step-service-restarted ((channel-svc int) (time-ms int)
+                                   (event-seq int) (receipt-mono-ms int)) -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (or (not (wasmhoststate-p st))
+            (not (u56-int-ok? channel-svc)) (not (u56-int-ok? time-ms))
+            (not (u56-int-ok? event-seq)) (not (u56-int-ok? receipt-mono-ms)))
+      -1
+      (commit-step st (sh/shell-step-service-restarted
+                        (wasmhoststate-shell st) (int->fx channel-svc)
+                        (int->fx time-ms) (int->fx event-seq) (int->fx receipt-mono-ms))))))
+
+;; Trusted focus host channel: allowlisted app-id transition with bounds check and receipt-mono-ms.
+(def- wasm-step-focus-change ((app-ptr int) (app-len i64) (time-ms int)
+                              (event-seq int) (receipt-mono-ms int)) -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (or (not (wasmhoststate-p st))
+            (fx<= app-len 0)
+            (fx> app-len 64)
+            (not (u56-int-ok? time-ms)) (not (u56-int-ok? event-seq))
+            (not (u56-int-ok? receipt-mono-ms))
+            (not (span-in-host-buf? st app-ptr app-len)))
+      -2
+      (let* ((app-id (ffi-read-str app-ptr app-len))
+             (sr (sh/shell-step-focus-change (wasmhoststate-shell st) app-id
+                                             (int->fx time-ms) (int->fx event-seq)
+                                             (int->fx receipt-mono-ms))))
+        (commit-step st sr)))))
+
+;; Trusted authority host channel: authority service restart locking shell with receipt-mono-ms.
+(def- wasm-step-auth-restart ((time-ms int) (event-seq int) (receipt-mono-ms int)) -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (or (not (wasmhoststate-p st))
+            (not (u56-int-ok? time-ms)) (not (u56-int-ok? event-seq))
+            (not (u56-int-ok? receipt-mono-ms)))
+      -1
+      (commit-step st (sh/shell-step-auth-restart
+                        (wasmhoststate-shell st) (int->fx time-ms)
+                        (int->fx event-seq) (int->fx receipt-mono-ms))))))
+
+;; Trusted host monotonic clock tick advancing latest-trusted-ms and expiring overdue PendingDecisions.
+(def- wasm-step-host-tick ((receipt-mono-ms int) (event-seq int)) -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (or (not (wasmhoststate-p st))
+            (not (u56-int-ok? receipt-mono-ms))
+            (not (u56-int-ok? event-seq)))
+      -1
+      (commit-step st (sh/shell-step-host-tick
+                        (wasmhoststate-shell st) (int->fx receipt-mono-ms) (int->fx event-seq))))))
+
+;; Render the current shell state directly into the persistent RGBA framebuffer (zero per-frame alloc/churn).
+(def- wasm-render-frame () -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (not (wasmhoststate-p st))
+      -1
+      (render-to-linear! (wasmhoststate-shell st)
+                         (wasmhoststate-w st) (wasmhoststate-h st)
+                         (wasmhoststate-ptr st) (wasmhoststate-byte-len st)
+                         (wasmhoststate-hash-ptr st)))))
+
+;; Return the linear-memory byte pointer of the RGBA framebuffer.
+(def- wasm-fb-ptr () -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (wasmhoststate-p st) (wasmhoststate-ptr st) 0)))
+
+;; Return the byte length (w * h * 4) of the RGBA framebuffer.
+(def- wasm-fb-len () -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (wasmhoststate-p st) (wasmhoststate-byte-len st) 0)))
+
+;; Return the deterministic 56-bit pre-host RGBA surface hash of the last rendered frame.
+(def- wasm-fb-hash () -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (and (wasmhoststate-p st) (fx> (wasmhoststate-hash-ptr st) 0))
+      (ffi-read-i64 (wasmhoststate-hash-ptr st) 0)
+      0)))
+
+;; Return the deterministic 56-bit canonical pure shell state hash.
+(def- wasm-state-hash () -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (wasmhoststate-p st) (sh/shell-state-hash (wasmhoststate-shell st)) 0)))
+
+;; Return the active open consent prompt's request id (or 0 when no prompt is open).
+(def- wasm-prompt-req-id () -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (not (wasmhoststate-p st))
+      0
+      (let ((pr (auth/authoritystate-active-prompt (sh/shellstate-auth (wasmhoststate-shell st)))))
+        (cond
+          ((null pr) 0)
+          ((or (auth/promptrequest-consumed pr) (auth/promptrequest-invalidated pr)) 0)
+          (t (auth/promptrequest-req-id pr)))))))
+
+;; Return the active open consent prompt's present-gen (or 0 when no prompt is open).
+(def- wasm-prompt-gen () -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (not (wasmhoststate-p st))
+      0
+      (let ((pr (auth/authoritystate-active-prompt (sh/shellstate-auth (wasmhoststate-shell st)))))
+        (cond
+          ((null pr) 0)
+          ((or (auth/promptrequest-consumed pr) (auth/promptrequest-invalidated pr)) 0)
+          (t (auth/promptrequest-present-gen pr)))))))
+
+;; Copy the active open consent prompt's 64-byte SHA-256 hex content-digest into out-ptr; returns 64, 0, or -2.
+;; Validates [out-ptr, out-ptr + 64] strictly inside pre-allocated host buffers BEFORE any FFI write (Opus L5).
+(def- wasm-prompt-digest-copy ((out-ptr int) (out-cap i64)) -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (cond
+      ((or (not (wasmhoststate-p st))
+           (fx< out-cap 64)
+           (not (span-in-host-buf? st out-ptr 64)))
+       -2)
+      (t
+       (let ((pr (auth/authoritystate-active-prompt (sh/shellstate-auth (wasmhoststate-shell st)))))
+         (cond
+           ((null pr) 0)
+           ((or (auth/promptrequest-consumed pr) (auth/promptrequest-invalidated pr)) 0)
+           (t
+            (let ((dig (auth/promptrequest-content-digest pr)))
+              (if (fx= (len dig) 64)
+                (progn (ffi-write-bytes out-ptr 64 dig) 64)
+                0)))))))))
+
+;; Return the number of queued outgoing ShellCmd items awaiting host handling.
+(def- wasm-cmd-count () -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (wasmhoststate-p st) (len (wasmhoststate-cmds st)) 0)))
+
+;; Return the kind of queued ShellCmd at index idx (or 0 if out of range).
+(def- wasm-cmd-kind ((idx i64)) -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (or (not (wasmhoststate-p st)) (fx< idx 0) (fx>= idx (len (wasmhoststate-cmds st))))
+      0
+      (sh/shellcmd-kind (at (wasmhoststate-cmds st) idx)))))
+
+;; Return field `a` of queued ShellCmd at index idx (or 0 if out of range).
+(def- wasm-cmd-arg0 ((idx i64)) -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (or (not (wasmhoststate-p st)) (fx< idx 0) (fx>= idx (len (wasmhoststate-cmds st))))
+      0
+      (sh/shellcmd-a (at (wasmhoststate-cmds st) idx)))))
+
+;; Return field `b` of queued ShellCmd at index idx (or 0 if out of range).
+(def- wasm-cmd-arg1 ((idx i64)) -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (or (not (wasmhoststate-p st)) (fx< idx 0) (fx>= idx (len (wasmhoststate-cmds st))))
+      0
+      (sh/shellcmd-b (at (wasmhoststate-cmds st) idx)))))
+
+;; Return field `c` of queued ShellCmd at index idx (or 0 if out of range).
+(def- wasm-cmd-arg2 ((idx i64)) -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (or (not (wasmhoststate-p st)) (fx< idx 0) (fx>= idx (len (wasmhoststate-cmds st))))
+      0
+      (sh/shellcmd-c (at (wasmhoststate-cmds st) idx)))))
+
+;; Return field `d` of queued ShellCmd at index idx (or 0 if out of range).
+(def- wasm-cmd-arg3 ((idx i64)) -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (or (not (wasmhoststate-p st)) (fx< idx 0) (fx>= idx (len (wasmhoststate-cmds st))))
+      0
+      (sh/shellcmd-d (at (wasmhoststate-cmds st) idx)))))
+
+;; Clear the outgoing ShellCmd queue after the host has drained it; returns 0.
+(def- wasm-cmd-clear () -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (not (wasmhoststate-p st))
+      -1
+      (progn
+        (ffi-state-set (make-WasmHostState (wasmhoststate-shell st) (wasmhoststate-w st)
+                                           (wasmhoststate-h st) (wasmhoststate-ptr st)
+                                           (wasmhoststate-byte-len st)
+                                           (wasmhoststate-hash-ptr st)
+                                           (wasmhoststate-wire-ptr st) (wasmhoststate-wire-cap st)
+                                           (wasmhoststate-dig-ptr st) (wasmhoststate-dig-cap st)
+                                           (vec)))
+        0))))
+
+(export-c "init" wasm-init ((w i32) (h i32)) -> i32)
+(export-c "wire_buf_ptr" wasm-wire-buf-ptr () -> i32)
+(export-c "wire_buf_cap" wasm-wire-buf-cap () -> i32)
+(export-c "dig_buf_ptr" wasm-dig-buf-ptr () -> i32)
+(export-c "dig_buf_cap" wasm-dig-buf-cap () -> i32)
+(export-c "step_event" wasm-step-event
+          ((kind i32) (a i64) (b i64) (c i64) (d i64)
+           (time_ms i64) (event_seq i64) (mode_epoch i64)) -> i32)
+(export-c "step_wire" wasm-step-wire
+          ((frame_ptr c-ptr) (frame_len i32) (min_sgen i64) (min_ogen i64)) -> i32)
+(export-c "step_presented" wasm-step-presented
+          ((pgen i64) (dig_ptr c-ptr) (dig_len i32)
+           (time_ms i64) (event_seq i64) (receipt_mono_ms i64)) -> i32)
+(export-c "step_presented_frame" wasm-step-presented-frame
+          ((frame_kind i32) (arg0 i64) (arg1 i64)
+           (time_ms i64) (event_seq i64) (receipt_mono_ms i64)) -> i32)
+(export-c "step_a11y" wasm-step-a11y
+          ((req_id i64) (btn i64) (pgen i64) (dig_ptr c-ptr) (dig_len i32)
+           (action_time_ms i64) (action_seq i64) (receipt_mono_ms i64)) -> i32)
+(export-c "step_heartbeat" wasm-step-heartbeat
+          ((channel_src i64) (query_id i64) (progress_time_ms i64)
+           (progress_seq i64) (receipt_mono_ms i64)) -> i32)
+(export-c "step_revoke_ack" wasm-step-revoke-ack
+          ((channel_svc i64) (barrier_gen i64)
+           (time_ms i64) (event_seq i64) (receipt_mono_ms i64)) -> i32)
+(export-c "step_quarantine_timeout" wasm-step-quarantine-timeout
+          ((channel_svc i64) (barrier_gen i64)
+           (time_ms i64) (event_seq i64) (receipt_mono_ms i64)) -> i32)
+(export-c "step_service_teardown" wasm-step-service-teardown
+          ((channel_svc i64) (barrier_gen i64)
+           (time_ms i64) (event_seq i64) (receipt_mono_ms i64)) -> i32)
+(export-c "step_service_restarted" wasm-step-service-restarted
+          ((channel_svc i64) (time_ms i64) (event_seq i64) (receipt_mono_ms i64)) -> i32)
+(export-c "step_focus_change" wasm-step-focus-change
+          ((app_ptr c-ptr) (app_len i32) (time_ms i64)
+           (event_seq i64) (receipt_mono_ms i64)) -> i32)
+(export-c "step_auth_restart" wasm-step-auth-restart
+          ((time_ms i64) (event_seq i64) (receipt_mono_ms i64)) -> i32)
+(export-c "step_host_tick" wasm-step-host-tick
+          ((receipt_mono_ms i64) (event_seq i64)) -> i32)
+(export-c "render_frame" wasm-render-frame () -> i32)
+(export-c "fb_ptr" wasm-fb-ptr () -> i32)
+(export-c "fb_len" wasm-fb-len () -> i32)
+(export-c "fb_hash" wasm-fb-hash () -> i64)
+(export-c "state_hash" wasm-state-hash () -> i64)
+(export-c "prompt_req_id" wasm-prompt-req-id () -> i64)
+(export-c "prompt_gen" wasm-prompt-gen () -> i64)
+(export-c "prompt_digest_copy" wasm-prompt-digest-copy ((out_ptr c-ptr) (out_cap i32)) -> i32)
+(export-c "cmd_count" wasm-cmd-count () -> i32)
+(export-c "cmd_kind" wasm-cmd-kind ((idx i32)) -> i32)
+(export-c "cmd_arg0" wasm-cmd-arg0 ((idx i32)) -> i64)
+(export-c "cmd_arg1" wasm-cmd-arg1 ((idx i32)) -> i64)
+(export-c "cmd_arg2" wasm-cmd-arg2 ((idx i32)) -> i64)
+(export-c "cmd_arg3" wasm-cmd-arg3 ((idx i32)) -> i64)
+(export-c "cmd_clear" wasm-cmd-clear () -> i32)

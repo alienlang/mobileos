@@ -1,0 +1,480 @@
+#!/usr/bin/env alien-run
+;;; tests/test_p1_frame_cost.aln -- Gate P1 paced 60 Hz wall-clock frame-cost, zero-growth, zero per-frame
+;;; framebuffer allocation, raster safety, and Wasm32 boundary/coalescing verification:
+;;;   - Paces all 200 frames on the actual 60 Hz release schedule (target_i = t0 + i * 16.6667 ms) with
+;;;     deadline target_i + 16.6667 ms + 0.5 ms jitter tolerance, checking ALL 200 frames AND the trace
+;;;     tail after the final unlock on BOTH native x86-64 and headless Node.js Wasm32
+;;;   - Enforces strictly missed60Hz == 0, documented p99 < 16.0 ms limit, and steadyGrowth == 0B
+;;;   - Self-checks the exact same deadline detector by injecting a real 25 ms pause both mid-trace AND
+;;;     at the trace tail (after the final unlock) and asserting missed60Hz > 0 on BOTH native and Wasm32
+;;;   - Wasm32 boundary regressions: step_event allowlist + full 64-bit ABI validation (-1n, 2^56, 2^60,
+;;;     2^62, INT64_MAX, INT64_MIN returning -1 with zero trap across all 6 allowlisted kinds), step_wire
+;;;     sealing, EOF/OOB span bounds (-2, zero trap), reserved per-service force-kill & revoke coalescing,
+;;;     neutral handoff input hold, and canonical viewport normalization + clipped prompt rejection
+;;;   - Reports honest [SKIP] for 1080x2400 phone-class board scanout and live browser GPU putImageData
+
+(import sh :as shcmd)
+(import str :as s)
+(import os.consent_state :as cs)
+(import core.amhal :as amhal)
+(import core.authority :as auth)
+(import core.raster :as r)
+(import core.shell :as sh)
+
+;; Print one test result line and return 0 on pass or 1 on failure.
+(def- check ((name str) (ok bool)) -> i64 !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") name))
+    (if ok 0 1)))
+
+;; Step one ShellEvent natively and return the next ShellState.
+(def- step1 ((st sh/ShellState) (ev sh/ShellEvent)) -> sh/ShellState
+  (sh/stepresult-state (sh/shell-step st ev)))
+
+;; Attest ScanoutAuthority lock frame presentation natively.
+(def- attest-lock ((st sh/ShellState) (tms i64) (sq i64)) -> sh/ShellState
+  (let ((sa (auth/authoritystate-scanout (sh/shellstate-auth st))))
+    (sh/stepresult-state
+      (sh/shell-step-presented-frame st 1 (cs/scanoutauthority-fence-gen sa)
+                                     (cs/scanoutauthority-scanout-gen sa) tms sq tms))))
+
+;; Attest ScanoutAuthority neutral frame presentation natively.
+(def- attest-neutral ((st sh/ShellState) (tms i64) (sq i64)) -> sh/ShellState
+  (let ((sa (auth/authoritystate-scanout (sh/shellstate-auth st))))
+    (sh/stepresult-state
+      (sh/shell-step-presented-frame st 2 (cs/scanoutauthority-handoff-token sa)
+                                     (cs/scanoutauthority-scanout-gen sa) tms sq tms))))
+
+;; Tap integer pixel (x, y) natively via AMHAL-1 touch down + up.
+(def- tap ((st sh/ShellState) (x i64) (y i64) (t0 i64) (sq i64)) -> sh/ShellState
+  (let ((s1 (step1 st (sh/ev-touch 1 (amhal/fp256-from-px x) (amhal/fp256-from-px y) 1 t0 sq 1))))
+    (step1 s1 (sh/ev-touch 1 (amhal/fp256-from-px x) (amhal/fp256-from-px y) 3 (fx+ t0 8) (fx+ sq 1) 1))))
+
+;; Unlock a locked ShellState natively (attesting lock frame -> PIN 1234 -> attesting neutral frame).
+(def- unlock ((st sh/ShellState) (t0 i64) (sq i64)) -> sh/ShellState
+  (let* ((sl (attest-lock st t0 sq))
+         (sp (step1 (step1 (step1 (step1 sl (sh/ev-key 49 (fx+ t0 5) (fx+ sq 1) 1))
+                                  (sh/ev-key 50 (fx+ t0 10) (fx+ sq 2) 1))
+                           (sh/ev-key 51 (fx+ t0 15) (fx+ sq 3) 1))
+                    (sh/ev-key 52 (fx+ t0 20) (fx+ sq 4) 1))))
+    (attest-neutral sp (fx+ t0 25) (fx+ sq 5))))
+
+;; Insert a duration in microseconds into a sorted ascending list.
+(def- insert-sorted ((x i64) (xs (list i64))) -> (list i64)
+  (cond
+    ((null xs) (list x))
+    ((fx<= x (car xs)) (cons x xs))
+    (t (cons (car xs) (insert-sorted x (cdr xs))))))
+
+;; Return the k-th element (0-indexed) of a non-empty i64 list.
+(def- nth-i64 ((xs (list i64)) (k i64)) -> i64
+  (if (or (null xs) (fx<= k 0)) (if (null xs) 0 (car xs)) (nth-i64 (cdr xs) (fx- k 1))))
+
+;; Current monotonic wall-clock timestamp in microseconds via sys-time-ns.
+(def- now-us () -> i64 !io
+  (/ (sys-time-ns) 1000))
+
+;; Busy-wait until monotonic wall clock reaches target-us and return the release timestamp.
+(def- wait-until-us ((target-us i64)) -> i64 !io
+  (let ((cur (now-us)))
+    (if (fx>= cur target-us) cur (wait-until-us target-us))))
+
+;; Busy-wait until at least dur-us wall-clock microseconds have elapsed (for miss-detector self-check).
+(def- wait-wall-us ((start-us i64) (dur-us i64)) -> i64 !io
+  (wait-until-us (fx+ start-us dur-us)))
+
+;; Scheduled 60 Hz release timestamp target_k = t0 + k * (1000000 / 60) us.
+(def- slot-target-us ((t0 i64) (k i64)) -> i64
+  (fx+ t0 (/ (fx* k 1000000) 60)))
+
+;; Scheduled 60 Hz deadline for frame k: target_k + 16.6667 ms + 0.5 ms vsync jitter tolerance.
+(def- slot-deadline-us ((t0 i64) (k i64)) -> i64
+  (fx+ (slot-target-us t0 (fx+ k 1)) 500))
+
+;; Pace release of frame k on the 60 Hz schedule and return its actual start timestamp.
+(def- paced-start ((t0 i64) (k i64)) -> i64 !io
+  (wait-until-us (slot-target-us t0 k)))
+
+;; Record frame k work duration (fin - start) and 1 iff fin exceeds target_k + 16.6667ms + 0.5ms.
+(def- paced-finish ((t0 i64) (k i64) (start-us i64) (fin-us i64)) -> (vec i64)
+  (vec (fx- fin-us start-us) (if (fx> fin-us (slot-deadline-us t0 k)) 1 0)))
+
+;; Self-check native paced 60 Hz deadline detector by injecting a real 25 ms pause BOTH mid-trace
+;; (during frame 1 after its 60 Hz release slot, also verifying final-frame tail check does NOT double-count)
+;; AND at the trace tail (after frame 1 completes on time).
+(def- native-miss-selfcheck () -> bool !io
+  (let* ((t0 (now-us))
+         (st0 (paced-start t0 0))
+         (c0 (paced-finish t0 0 st0 (now-us)))
+         (st1 (paced-start t0 1))
+         (_p1 (wait-wall-us st1 25000))
+         (c1 (paced-finish t0 1 st1 (now-us)))
+         (tail-no-dup (if (and (fx= (at c1 1) 0) (fx> (now-us) (slot-deadline-us t0 1))) 1 0))
+         (mid-ok (and (fx= (fx+ (at c0 1) (at c1 1)) 1) (fx= tail-no-dup 0)))
+         (t2 (now-us))
+         (s2a (paced-start t2 0))
+         (f2a (paced-finish t2 0 s2a (now-us)))
+         (s2b (paced-start t2 1))
+         (f2b (paced-finish t2 1 s2b (now-us)))
+         (tail-fin (wait-wall-us (now-us) 25000))
+         (tail-miss (if (and (fx= (at f2b 1) 0) (fx> tail-fin (slot-deadline-us t2 1))) 1 0)))
+    (and mid-ok (fx= (fx+ (at f2a 1) (at f2b 1)) 0) (fx= tail-miss 1))))
+
+;; Run 20 rounds (200 paced 60 Hz frames + trace-tail unlock deadline check) reusing ONE !u8-vec.
+;; Tracks last-missed so an already-late final frame is never double-counted by the post-unlock tail check.
+(def- native-bench-loop ((buf !u8-vec) (st sh/ShellState) (r i64) (t0 i64)
+                         (ts i64) (sq i64) (k i64) (times (list i64)) (missed i64) (last-missed i64)) -> (vec any) !io
+  (if (fx>= r 20)
+    (let ((tail-miss (if (and (fx= last-missed 0)
+                              (fx> (now-us) (slot-deadline-us t0 (fx- k 1))))
+                       1 0)))
+      (vec times (fx+ missed tail-miss)))
+    (let* ((p0 (paced-start t0 k))
+           (s1 (tap st 80 200 ts sq))
+           ((b1 !u8-vec) (sh/shell-render-into! buf s1 360 800))
+           (c1 (paced-finish t0 k p0 (now-us)))
+           (p1 (paced-start t0 (fx+ k 1)))
+           (s2 (step1 s1 (sh/ev-clock-tick (fx+ ts 17) (fx+ sq 2))))
+           ((b2 !u8-vec) (sh/shell-render-into! b1 s2 360 800))
+           (c2 (paced-finish t0 (fx+ k 1) p1 (now-us)))
+           (p2 (paced-start t0 (fx+ k 2)))
+           (s3 (tap (tap s2 80 760 (fx+ ts 34) (fx+ sq 3)) 240 200 (fx+ ts 50) (fx+ sq 5)))
+           ((b3 !u8-vec) (sh/shell-render-into! b2 s3 360 800))
+           (c3 (paced-finish t0 (fx+ k 2) p2 (now-us)))
+           (p3 (paced-start t0 (fx+ k 3)))
+           (s4 (tap (tap s3 80 760 (fx+ ts 67) (fx+ sq 7)) 80 380 (fx+ ts 83) (fx+ sq 9)))
+           ((b4 !u8-vec) (sh/shell-render-into! b3 s4 360 800))
+           (c4 (paced-finish t0 (fx+ k 3) p3 (now-us)))
+           (p4 (paced-start t0 (fx+ k 4)))
+           (s5 (step1 s4 (sh/ev-touch 1 (amhal/fp256-from-px 160) (amhal/fp256-from-px 150) 1 (fx+ ts 100) (fx+ sq 11) 1)))
+           ((b5 !u8-vec) (sh/shell-render-into! b4 s5 360 800))
+           (c5 (paced-finish t0 (fx+ k 4) p4 (now-us)))
+           (p5 (paced-start t0 (fx+ k 5)))
+           (s6 (step1 s5 (sh/ev-touch 1 (amhal/fp256-from-px 160) (amhal/fp256-from-px 210) 2 (fx+ ts 117) (fx+ sq 12) 1)))
+           ((b6 !u8-vec) (sh/shell-render-into! b5 s6 360 800))
+           (c6 (paced-finish t0 (fx+ k 5) p5 (now-us)))
+           (p6 (paced-start t0 (fx+ k 6)))
+           (s7 (step1 s6 (sh/ev-touch 1 (amhal/fp256-from-px 160) (amhal/fp256-from-px 270) 2 (fx+ ts 134) (fx+ sq 13) 1)))
+           ((b7 !u8-vec) (sh/shell-render-into! b6 s7 360 800))
+           (c7 (paced-finish t0 (fx+ k 6) p6 (now-us)))
+           (p7 (paced-start t0 (fx+ k 7)))
+           (s8 (step1 (step1 s7 (sh/ev-touch 1 (amhal/fp256-from-px 160) (amhal/fp256-from-px 330) 2 (fx+ ts 150) (fx+ sq 14) 1))
+                      (sh/ev-touch 1 (amhal/fp256-from-px 160) (amhal/fp256-from-px 330) 3 (fx+ ts 155) (fx+ sq 15) 1)))
+           ((b8 !u8-vec) (sh/shell-render-into! b7 s8 360 800))
+           (c8 (paced-finish t0 (fx+ k 7) p7 (now-us)))
+           (p8 (paced-start t0 (fx+ k 8)))
+           (s9 (tap s8 160 420 (fx+ ts 167) (fx+ sq 16)))
+           ((b9 !u8-vec) (sh/shell-render-into! b8 s9 360 800))
+           (c9 (paced-finish t0 (fx+ k 8) p8 (now-us)))
+           (p9 (paced-start t0 (fx+ k 9)))
+           (s10 (step1 s9 (sh/ev-lock-now 0 (fx+ ts 184) (fx+ sq 18))))
+           ((b10 !u8-vec) (sh/shell-render-into! b9 s10 360 800))
+           (c10 (paced-finish t0 (fx+ k 9) p9 (now-us)))
+           (s11 (unlock s10 (fx+ ts 200) (fx+ sq 20)))
+           (ts2 (insert-sorted (at c10 0) (insert-sorted (at c9 0) (insert-sorted (at c8 0)
+                  (insert-sorted (at c7 0) (insert-sorted (at c6 0) (insert-sorted (at c5 0)
+                    (insert-sorted (at c4 0) (insert-sorted (at c3 0)
+                      (insert-sorted (at c2 0) (insert-sorted (at c1 0) times)))))))))))
+           (m2 (+ missed (at c1 1) (at c2 1) (at c3 1) (at c4 1) (at c5 1)
+                  (at c6 1) (at c7 1) (at c8 1) (at c9 1) (at c10 1))))
+      (native-bench-loop b10 s11 (fx+ r 1) t0 (fx+ ts 260) (fx+ sq 30) (fx+ k 10) ts2 m2 (at c10 1)))))
+
+;; Node.js Wasm32 test part 1: instantiate module and define wire/frame helpers.
+(def- node-p1-prelude () -> str
+  (cat
+    "const fs = require('fs');\n"
+    "(async () => {\n"
+    "  const { instance } = await WebAssembly.instantiate(fs.readFileSync('build/web/mobileos.wasm'), {});\n"
+    "  const w = instance.exports;\n"
+    "  if (w.init(360, 800) !== 0) process.exit(2);\n"
+    "  const memBoot = w.memory.buffer.byteLength;\n"
+    "  const wPtr = w.wire_buf_ptr() >>> 0, wCap = w.wire_buf_cap();\n"
+    "  const digBuf = w.dig_buf_ptr() >>> 0, digCap = w.dig_buf_cap();\n"
+    "  if (!wPtr || wCap < 512 || !digBuf || digCap < 64) process.exit(9);\n"
+    "  const writeFrame = (port, op, seq, payload) => {\n"
+    "    const dv = new DataView(w.memory.buffer, wPtr, 20 + payload.length);\n"
+    "    dv.setUint16(0, port, true); dv.setUint16(2, op, true);\n"
+    "    dv.setUint32(4, seq, true); dv.setUint32(8, payload.length, true);\n"
+    "    dv.setUint32(12, 1, true); dv.setUint32(16, 1, true);\n"
+    "    new Uint8Array(w.memory.buffer, wPtr + 20, payload.length).set(payload);\n"
+    "    return 20 + payload.length;\n"
+    "  };\n"
+    "  const drainFrames = (ts, seq) => {\n"
+    "    const n = w.cmd_count(), items = [];\n"
+    "    for (let i = 0; i < n; i++) items.push([w.cmd_kind(i), w.cmd_arg0(i), w.cmd_arg1(i)]);\n"
+    "    w.cmd_clear();\n"
+    "    for (const [k, a0, a1] of items) {\n"
+    "      if (k === 5) w.step_presented_frame(1, a0, a1, ts, seq, ts);\n"
+    "      if (k === 6) w.step_presented_frame(2, a0, a1, ts, seq, ts);\n"
+    "    }\n"
+    "    w.cmd_clear();\n"
+    "  };\n"))
+
+;; Node.js Wasm32 test part 2: step_event allowlist, full 64-bit Wasm ABI boundary validation
+;; (-1n, 2^56, 2^60, 2^62, INT64_MAX, INT64_MIN returning -1 with zero trap across all 6 allowlisted kinds),
+;; step_wire sealing, and EOF/OOB span bounds checks on all pointer exports.
+(def- node-p1-sealing () -> str
+  (cat
+    "  const sh0 = w.state_hash();\n"
+    "  for (const k of [0, -1, 4, 5, 6, 8, 10, 11, 13, 14, 15, 99]) {\n"
+    "    if (w.step_event(k, 1n, 1n, 1n, 0n, 10n, 1n, 1n) !== -1 || w.state_hash() !== sh0) process.exit(10);\n"
+    "  }\n"
+    "  // GPT H3 + Opus L1: full 64-bit Wasm ABI validation (zero trap, returns -1, state unchanged)\n"
+    "  const bad64 = [-1n, 1n << 56n, 1n << 60n, 1n << 62n, (1n << 63n) - 1n, -(1n << 63n)];\n"
+    "  const big64 = [1n << 60n, 1n << 62n, (1n << 63n) - 1n, -(1n << 63n)];\n"
+    "  for (const k of [1, 2, 3, 7, 9, 12]) {\n"
+    "    for (const v of bad64) {\n"
+    "      if (w.step_event(k, 1n, 1n, 1n, 1n, v, 1n, 1n) !== -1 || w.state_hash() !== sh0) process.exit(10);\n"
+    "      if (w.step_event(k, 1n, 1n, 1n, 1n, 10n, v, 1n) !== -1 || w.state_hash() !== sh0) process.exit(10);\n"
+    "    }\n"
+    "    for (const v of big64) {\n"
+    "      if (w.step_event(k, v, 1n, 1n, 1n, 10n, 1n, 1n) !== -1 || w.state_hash() !== sh0) process.exit(10);\n"
+    "      if (w.step_event(k, 1n, v, 1n, 1n, 10n, 1n, 1n) !== -1 || w.state_hash() !== sh0) process.exit(10);\n"
+    "      if (w.step_event(k, 1n, 1n, v, 1n, 10n, 1n, 1n) !== -1 || w.state_hash() !== sh0) process.exit(10);\n"
+    "      if (w.step_event(k, 1n, 1n, 1n, v, 10n, 1n, 1n) !== -1 || w.state_hash() !== sh0) process.exit(10);\n"
+    "      if (w.step_event(k, 1n, 1n, 1n, 1n, 10n, 1n, v) !== -1 || w.state_hash() !== sh0) process.exit(10);\n"
+    "    }\n"
+    "  }\n"
+    "  if (w.step_auth_restart(12n, 1n, 12n) !== 0) process.exit(10);\n"
+    "  const appStr = Buffer.from('app.notes');\n"
+    "  new Uint8Array(w.memory.buffer, wPtr, appStr.length).set(appStr);\n"
+    "  if (w.step_focus_change(wPtr, appStr.length, 14n, 2n, 14n) !== 0) process.exit(10);\n"
+    "  if (w.init(360, 800) !== 0) process.exit(10);\n"
+    "  const sh0b = w.state_hash();\n"
+    "  const p88 = new Uint8Array(88); p88.fill(48, 24);\n"
+    "  const p32 = new Uint8Array(32); p32[0] = 1;\n"
+    "  for (const [port, op, pl] of [[1, 19, p88], [5, 80, p88], [6, 81, p32], [6, 97, p32]]) {\n"
+    "    const flen = writeFrame(port, op, 1, pl);\n"
+    "    if (w.step_wire(wPtr, flen, 1n, 1n) !== -2 || w.state_hash() !== sh0b) process.exit(11);\n"
+    "  }\n"
+    "  new Uint8Array(w.memory.buffer, wPtr, 24).fill(99);\n"
+    "  if (w.step_wire(wPtr, 24, 1n, 1n) !== -2 || w.state_hash() !== sh0b) process.exit(12);\n"
+    "  const eofCross = w.memory.buffer.byteLength - 8;\n"
+    "  for (const badPtr of [0, eofCross, wPtr - 4, wPtr + wCap - 8]) {\n"
+    "    if (w.step_wire(badPtr, 24, 1n, 1n) !== -2) process.exit(13);\n"
+    "    if (w.step_presented(1n, badPtr, 64, 10n, 1n, 10n) !== -2) process.exit(13);\n"
+    "    if (w.step_a11y(1n, 2n, 1n, badPtr, 64, 10n, 1n, 10n) !== -2) process.exit(13);\n"
+    "    if (w.prompt_digest_copy(badPtr, 64) !== -2) process.exit(13);\n"
+    "    if (w.step_focus_change(badPtr, 16, 10n, 1n, 10n) !== -2) process.exit(13);\n"
+    "  }\n"
+    "  const clkPl = new Uint8Array(16);\n"
+    "  new DataView(clkPl.buffer).setUint32(0, 1, true); new DataView(clkPl.buffer).setUint32(8, 5, true);\n"
+    "  if (w.step_wire(wPtr, writeFrame(3, 48, 1, clkPl), 1n, 1n) !== 0) process.exit(14);\n"))
+
+;; Node.js Wasm32 test part 3: reserved per-service force-kill & revoke coalescing + neutral handoff.
+(def- node-p1-coalesce () -> str
+  (cat
+    "  w.cmd_clear();\n"
+    "  w.step_event(7, 3n, 0n, 0n, 0n, 20n, 5n, 1n);\n"
+    "  let fkGen = 0n;\n"
+    "  for (let i = 0; i < w.cmd_count(); i++) if (w.cmd_kind(i) === 3) fkGen = w.cmd_arg0(i);\n"
+    "  w.cmd_clear();\n"
+    "  w.step_quarantine_timeout(2n, fkGen, 30n, 6n, 30n);\n"
+    "  for (let i = 1; i <= 75; i++) w.step_quarantine_timeout(1n, fkGen, BigInt(30 + i), BigInt(6 + i), BigInt(30 + i));\n"
+    "  let fk1 = 0, fk2 = 0;\n"
+    "  for (let i = 0; i < w.cmd_count(); i++) {\n"
+    "    if (w.cmd_kind(i) === 4 && w.cmd_arg0(i) === 1n && w.cmd_arg1(i) === fkGen) fk1 += 1;\n"
+    "    if (w.cmd_kind(i) === 4 && w.cmd_arg0(i) === 2n && w.cmd_arg1(i) === fkGen) fk2 += 1;\n"
+    "  }\n"
+    "  if (fk1 !== 1 || fk2 !== 1) process.exit(15);\n"
+    "  if (w.init(360, 800) !== 0) process.exit(15);\n"
+    "  w.cmd_clear();\n"
+    "  for (let i = 1; i <= 75; i++) w.step_event(7, 1n, 0n, 0n, 0n, BigInt(10 + i * 5), BigInt(10 + i), 1n);\n"
+    "  let revGen = 0n, revMask = 0n, lkFg = 0n, lkSg = 0n;\n"
+    "  for (let i = 0; i < w.cmd_count(); i++) {\n"
+    "    if (w.cmd_kind(i) === 3) { revGen = w.cmd_arg0(i); revMask = w.cmd_arg1(i); }\n"
+    "    if (w.cmd_kind(i) === 5) { lkFg = w.cmd_arg0(i); lkSg = w.cmd_arg1(i); }\n"
+    "  }\n"
+    "  w.cmd_clear();\n"
+    "  if (revGen < 75n || (revMask & 1n) === 0n || lkFg <= 0n) process.exit(15);\n"
+    "  w.step_revoke_ack(1n, revGen, 500n, 100n, 500n);\n"
+    "  w.step_presented_frame(1, lkFg, lkSg, 510n, 101n, 510n);\n"
+    "  w.render_frame(); const fhLock = w.fb_hash();\n"
+    "  w.step_event(2, 49n, 0n, 0n, 0n, 520n, 102n, 1n);\n"
+    "  w.step_event(2, 50n, 0n, 0n, 0n, 530n, 103n, 1n);\n"
+    "  w.step_event(2, 51n, 0n, 0n, 0n, 540n, 104n, 1n);\n"
+    "  if (w.step_event(2, 52n, 0n, 0n, 0n, 550n, 105n, 1n) !== 0) process.exit(16);\n"
+    "  w.render_frame(); const fhNeutral = w.fb_hash();\n"
+    "  if (fhNeutral === fhLock) process.exit(16);\n"
+    "  if (w.step_event(1, 1n, 20480n, 51200n, 1n, 555n, 106n, 1n) < 0) process.exit(16);\n"
+    "  w.step_event(1, 1n, 20480n, 51200n, 3n, 560n, 107n, 1n);\n"
+    "  w.step_event(2, 65n, 0n, 0n, 0n, 565n, 108n, 1n);\n"
+    "  w.render_frame(); if (w.fb_hash() !== fhNeutral) process.exit(16);\n"
+    "  drainFrames(570n, 109n); w.render_frame(); const fhHome = w.fb_hash();\n"
+    "  if (fhHome === fhNeutral || fhHome === fhLock) process.exit(16);\n"
+    "  const tHi = 4294967296n + 60000n, sHi = 4294967296n + 10n;\n"
+    "  if (w.step_event(1, 1n, 20480n, 97280n, 1n, -1n, sHi, 1n) !== -1) process.exit(16);\n"
+    "  if (w.step_event(1, 1n, 20480n, 97280n, 1n, tHi, sHi, 1n) !== 0) process.exit(16);\n"
+    "  if (w.step_event(1, 1n, 20480n, 97280n, 3n, tHi + 10n, sHi + 1n, 1n) !== 0) process.exit(16);\n"))
+
+;; Node.js Wasm32 test part 4: viewport normalization, mode-epoch rollback, and clipped prompt rejection.
+(def- node-p1-viewport () -> str
+  (cat
+    "  if (w.init(1200, 800) !== 0 || w.fb_len() !== 1080 * 800 * 4) process.exit(17);\n"
+    "  const sh1200 = w.state_hash(), fh1200 = w.fb_hash();\n"
+    "  if (w.init(1080, 800) !== 0 || w.fb_len() !== 1080 * 800 * 4) process.exit(17);\n"
+    "  if (w.state_hash() !== sh1200 || w.fb_hash() !== fh1200) process.exit(18);\n"
+    "  if (w.init(-1, -1) !== 0 || w.fb_len() !== 360 * 800 * 4) process.exit(18);\n"
+    "  if (w.init(360, 800) !== 0) process.exit(18);\n"
+    "  w.step_event(9, 2n, -1n, -1n, 0n, 50n, 1n, 2n);\n"
+    "  if (w.fb_len() !== 360 * 800 * 4 || w.render_frame() !== 360 * 800 * 4) process.exit(19);\n"
+    "  const shNeg = w.state_hash(), fhNeg = w.fb_hash();\n"
+    "  if (w.step_event(9, 1n, 1080n, 800n, 0n, 60n, 2n, 1n) !== 11 || w.fb_len() !== 360 * 800 * 4) process.exit(19);\n"
+    "  if (w.init(360, 800) !== 0) process.exit(19);\n"
+    "  w.step_event(9, 2n, 360n, 800n, 0n, 50n, 1n, 2n);\n"
+    "  if (w.render_frame() !== 360 * 800 * 4 || w.state_hash() !== shNeg || w.fb_hash() !== fhNeg) process.exit(19);\n"
+    "  if (w.init(360, 800) !== 0) process.exit(19);\n"
+    "  w.step_event(9, 2n, 1200n, 800n, 0n, 50n, 1n, 2n);\n"
+    "  if (w.fb_len() !== 1080 * 800 * 4 || w.render_frame() !== 1080 * 800 * 4) process.exit(19);\n"
+    "  const shMode1200 = w.state_hash(), fhMode1200 = w.fb_hash();\n"
+    "  if (w.init(360, 800) !== 0) process.exit(19);\n"
+    "  w.step_event(9, 2n, 1080n, 800n, 0n, 50n, 1n, 2n);\n"
+    "  if (w.render_frame() !== 1080 * 800 * 4 || w.state_hash() !== shMode1200 || w.fb_hash() !== fhMode1200) process.exit(20);\n"
+    "  if (w.init(200, 400) !== 0) process.exit(21);\n"
+    "  drainFrames(10n, 1n);\n"
+    "  let s = 2n, t = 100n;\n"
+    "  const k2 = (c) => w.step_event(2, BigInt(c), 0n, 0n, 0n, t += 10n, s += 1n, 1n);\n"
+    "  k2(49); k2(50); k2(51); k2(52); drainFrames(t += 10n, s += 1n);\n"
+    "  w.step_event(12, 1n, 1n, 0n, 0n, t += 10n, s += 1n, 1n);\n"
+    "  const pg = w.prompt_gen();\n"
+    "  if (pg <= 0n || w.prompt_digest_copy(digBuf, 64) !== 64) process.exit(22);\n"
+    "  w.step_presented(pg, digBuf, 64, t += 10n, s += 1n, t);\n"
+    "  if (w.prompt_gen() !== 0n) process.exit(23);\n"))
+
+;; Node.js Wasm32 test part 5: paced 60 Hz N=200 benchmark (target_i = t0 + i * 16.6667ms,
+;; deadline = target_i + 16.6667ms + 0.5ms) + mid-trace and trace-tail real 25ms pause self-checks.
+(def- node-p1-bench () -> str
+  (cat
+    "  if (w.init(360, 800) !== 0) process.exit(24);\n"
+    "  let seq = 1n, ts = 100n;\n"
+    "  const unlockW = () => {\n"
+    "    drainFrames(ts += 5n, seq += 1n);\n"
+    "    for (const c of [49n, 50n, 51n, 52n]) w.step_event(2, c, 0n, 0n, 0n, ts += 5n, seq += 1n, 1n);\n"
+    "    drainFrames(ts += 5n, seq += 1n);\n"
+    "  };\n"
+    "  const tap = (x, y) => {\n"
+    "    w.step_event(1, 1n, BigInt(x*256), BigInt(y*256), 1n, ts += 5n, seq += 1n, 1n);\n"
+    "    w.step_event(1, 1n, BigInt(x*256), BigInt(y*256), 3n, ts += 5n, seq += 1n, 1n);\n"
+    "  };\n"
+    "  for (let wu = 0; wu < 3; wu++) {\n"
+    "    w.render_frame(); unlockW(); w.render_frame();\n"
+    "    tap(80, 200); w.render_frame(); tap(80, 760); w.render_frame();\n"
+    "    tap(240, 200); w.render_frame(); tap(80, 760); w.render_frame();\n"
+    "    tap(80, 380); w.render_frame(); tap(160, 420); w.render_frame();\n"
+    "    w.step_event(7, 0n, 0n, 0n, 0n, ts += 10n, seq += 1n, 1n); w.render_frame();\n"
+    "  }\n"
+    "  unlockW(); w.cmd_clear();\n"
+    "  const memWarmup = w.memory.buffer.byteLength, fbPtrBefore = w.fb_ptr();\n"
+    "  const staging = new Uint8ClampedArray(1152000), PERIOD = 1000 / 60, JITTER = 0.5;\n"
+    "  const paceUntil = (targetMs) => {\n"
+    "    while (performance.now() < targetMs) {}\n"
+    "    return performance.now();\n"
+    "  };\n"
+    "  const checkDeadline = (t0, idx, fin) => (fin > t0 + (idx + 1) * PERIOD + JITTER ? 1 : 0);\n"
+    "  // Self-check mid-trace (non-double-counted!) AND trace-tail (post-unlock) 25 ms pauses!\n"
+    "  { const st0 = performance.now();\n"
+    "    paceUntil(st0); const m0 = checkDeadline(st0, 0, performance.now());\n"
+    "    const s1 = paceUntil(st0 + PERIOD);\n"
+    "    while (performance.now() - s1 < 25) {}\n"
+    "    const m1 = checkDeadline(st0, 1, performance.now());\n"
+    "    const m1Tail = m1 === 0 ? checkDeadline(st0, 1, performance.now()) : 0;\n"
+    "    if (m0 + m1 + m1Tail !== 1) process.exit(25);\n"
+    "    const st1 = performance.now();\n"
+    "    paceUntil(st1); const t0m = checkDeadline(st1, 0, performance.now());\n"
+    "    paceUntil(st1 + PERIOD); const t1m = checkDeadline(st1, 1, performance.now());\n"
+    "    const p2 = performance.now(); while (performance.now() - p2 < 25) {}\n"
+    "    const tailM = t1m === 0 ? checkDeadline(st1, 1, performance.now()) : 0;\n"
+    "    if (t0m + t1m !== 0 || tailM !== 1) process.exit(25); }\n"
+    "  const times = [], dragHashes = new Set();\n"
+    "  const fbView = new Uint8Array(w.memory.buffer, fbPtrBefore >>> 0, 1152000);\n"
+    "  const traceT0 = performance.now();\n"
+    "  let missed = 0, lastMissed = 0, frameIdx = 0;\n"
+    "  const runFrame = (stepFn, trackDrag) => {\n"
+    "    const start = paceUntil(traceT0 + frameIdx * PERIOD);\n"
+    "    stepFn();\n"
+    "    const len = w.render_frame();\n"
+    "    if (len !== 1152000 || w.fb_ptr() !== fbPtrBefore) process.exit(3);\n"
+    "    staging.set(w.memory.buffer === fbView.buffer ? fbView : new Uint8Array(w.memory.buffer, w.fb_ptr() >>> 0, len));\n"
+    "    const fin = performance.now();\n"
+    "    if (trackDrag) dragHashes.add(w.fb_hash());\n"
+    "    lastMissed = checkDeadline(traceT0, frameIdx, fin);\n"
+    "    missed += lastMissed;\n"
+    "    frameIdx += 1; times.push(fin - start);\n"
+    "  };\n"
+    "  for (let r = 0; r < 20; r++) {\n"
+    "    runFrame(() => tap(80, 200), false);\n"
+    "    runFrame(() => w.step_event(3, 0n, 0n, 0n, 0n, ts += 17n, seq += 1n, 1n), false);\n"
+    "    runFrame(() => { tap(80, 760); tap(240, 200); }, false);\n"
+    "    runFrame(() => { tap(80, 760); tap(80, 380); }, false);\n"
+    "    runFrame(() => w.step_event(1, 1n, BigInt(160*256), BigInt(150*256), 1n, ts += 17n, seq += 1n, 1n), r === 0);\n"
+    "    runFrame(() => w.step_event(1, 1n, BigInt(160*256), BigInt(210*256), 2n, ts += 17n, seq += 1n, 1n), r === 0);\n"
+    "    runFrame(() => w.step_event(1, 1n, BigInt(160*256), BigInt(270*256), 2n, ts += 17n, seq += 1n, 1n), r === 0);\n"
+    "    runFrame(() => {\n"
+    "      w.step_event(1, 1n, BigInt(160*256), BigInt(330*256), 2n, ts += 17n, seq += 1n, 1n);\n"
+    "      w.step_event(1, 1n, BigInt(160*256), BigInt(330*256), 3n, ts += 5n, seq += 1n, 1n);\n"
+    "    }, r === 0);\n"
+    "    runFrame(() => tap(160, 420), false);\n"
+    "    runFrame(() => w.step_event(7, 0n, 0n, 0n, 0n, ts += 17n, seq += 1n, 1n), false);\n"
+    "    unlockW();\n"
+    "  }\n"
+    "  if (lastMissed === 0) missed += checkDeadline(traceT0, frameIdx - 1, performance.now());\n"
+    "  if (dragHashes.size < 4) process.exit(26);\n"
+    "  const steadyGrowth = w.memory.buffer.byteLength - memWarmup, warmupDelta = memWarmup - memBoot;\n"
+    "  times.sort((a, b) => a - b);\n"
+    "  const p50 = times[Math.floor(times.length * 0.5)], p99 = times[Math.ceil(0.99 * times.length) - 1];\n"
+    "  console.log(`N=${times.length} e2e_p50=${p50.toFixed(2)}ms e2e_p99=${p99.toFixed(2)}ms missed60Hz=${missed} warmupPeak=${memWarmup}B (warmupDelta=${warmupDelta}B) steadyGrowth=${steadyGrowth}B dragFramesDistinct=${dragHashes.size}`);\n"
+    "  if (p99 >= 16.0 || missed !== 0 || steadyGrowth !== 0) process.exit(4);\n"
+    "})().catch((e) => { console.error(e); process.exit(1); });\n"))
+
+;; Assemble the complete headless Node.js Wasm32 P1 script from modular sections.
+(def- node-p1-script () -> str
+  (cat (cat (cat (node-p1-prelude) (node-p1-sealing))
+            (cat (node-p1-coalesce) (node-p1-viewport)))
+       (node-p1-bench)))
+
+;; Format microseconds us as "M.HHms" with 2 decimal digits.
+(def- fmt-ms ((us i64)) -> str
+  (let* ((ms (/ us 1000))
+         (hh (/ (mod us 1000) 10)))
+    (cat (str ms) "." (if (fx< hh 10) (cat "0" (str hh)) (str hh)) "ms")))
+
+;; Verify raster bounds safety, honest wall-clock 60 Hz N=200 zero-miss gate (p99 < 16.0ms) on BOTH
+;; native x86-64 and headless Node.js Wasm32, real 25ms pause miss-detector self-checks, and Wasm32 regressions.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let* ((st (sh/shell-init))
+         (oob1 (sh/shell-render st 4097 800))
+         (oob2 (sh/shell-render st 0 800))
+         (oob3 (sh/shell-render st -10 100))
+         ((sb0 !u8-vec) (r/surface-alloc 32 32 (r/rgba 0 0 0 255)))
+         ((sb1 !u8-vec) (r/fill-rrect! sb0 32 32 -1000 -1000 100000 100000 50000 (r/rgba 10 20 30 255)))
+         ((sb2 !u8-vec) (r/stroke-rrect! sb1 32 32 -1000 -1000 100000 100000 50000 50000 (r/rgba 10 20 30 255)))
+         ((sb3 !u8-vec) (r/fill-circle! sb2 32 32 16 16 50000 (r/rgba 10 20 30 255)))
+         (oob-ok (and (= (r/surface-w oob1) 0) (= (u8-vec-len (r/surface-pixels oob1)) 0)
+                      (= (r/surface-w oob2) 0) (= (u8-vec-len (r/surface-pixels oob2)) 0)
+                      (= (r/surface-w oob3) 0) (= (u8-vec-len (r/surface-pixels oob3)) 0)
+                      (= (u8-vec-len sb3) 4096)))
+         (nat-self-ok (native-miss-selfcheck))
+         ((nbuf0 !u8-vec) (u8-vec-make 1152000 0))
+         (s-u (unlock st 100 1))
+         ((nbuf1 !u8-vec) (sh/shell-render-into! nbuf0 st 360 800))
+         ((nbuf2 !u8-vec) (sh/shell-render-into! nbuf1 s-u 360 800))
+         ((nbuf3 !u8-vec) (sh/shell-render-into! nbuf2 (tap (tap s-u 80 380 200 10) 160 420 260 12) 360 800))
+         (nt0 (now-us))
+         (nres (native-bench-loop nbuf3 s-u 0 nt0 400 20 0 nil 0 0))
+         (ntimes (at nres 0))
+         (nmissed (at nres 1))
+         (np50 (nth-i64 ntimes 100))
+         (np99 (nth-i64 ntimes 197))
+         (nat-ok (and nat-self-ok (fx< np99 16000) (fx= nmissed 0)))
+         (res (shcmd/exec-cmd (list "node" "-e" (node-p1-script)) nil))
+         (rc (at res 0))
+         (out (s/trim (at res 1))))
+    (print (cat "[INFO] P1 Native x86-64 360x800 (persistent !u8-vec, paced 60Hz): N=200 p50="
+                (fmt-ms np50) " p99=" (fmt-ms np99) " missed60Hz=" (str nmissed)))
+    (print (cat "[INFO] P1 Headless Node.js Wasm32 360x800 (persistent linear-memory fb, paced 60Hz): " out))
+    (print "[SKIP] P1 1080x2400 phone-class board scanout and live browser GPU putImageData (headless host)")
+    (let ((bad (+ (+ (check "P1 raster bounds & oversized rrect/circle clipping safety (zero trap)" oob-ok)
+                     (check "P1 Native x86-64 N=200 paced 60Hz (+25ms mid & tail self-check): p99 < 16.0ms, missed60Hz == 0" nat-ok))
+                  (check "P1 Headless Node.js Wasm32 N=200 paced 60Hz (+25ms mid & tail self-check, full 64-bit ABI, steadyGrowth=0B)"
+                         (= rc 0)))))
+      (if (= bad 0) (progn (print "[PASS] test_p1_frame_cost") 0) 1))))
