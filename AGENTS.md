@@ -9,11 +9,28 @@ planned `alienlang/alien-repo-template` mirror).
 This file adds only `alienlang/mobileos`-specific boundaries and gates. Read
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) before changing code.
 
-## Upstream-first rule
+## Upstream-first and zero-duplication rules
 
+- **Reference, never copy upstream `alienlang/alien` dependencies:** Never copy, fork, vendor, or reimplement modules
+  that already exist in [`alienlang/alien`](https://github.com/alienlang/alien) (`lib/browser/*`, `lib/os/*`,
+  `lib/media_*.aln`, `lib/db_mobile/*`, `lib/ml_mobile/*`, `lib/touch/*`, and stdlib modules such as `browser.*`, `os.*`,
+  `html5`, `doc.markdown`, `crypto*`). Always import them directly via `--lib-dir "$ALIEN_HOME/lib"` and consume upstream
+  improvements by moving `ALIEN_REV` forward once merged upstream, so every upstream improvement arrives with each
+  reviewed `ALIEN_REV` bump.
+- **Upstream general, UI-free OS capabilities to `alienlang/alien`:** Any general OS capability that is not
+  mobile-specific (such as accessibility engines, notification/DND schedulers, calendar/DST/recurrence math,
+  power/thermal governors, network policy/firewall daemons, VFS, keychain/vault, package sandbox, window management,
+  IME cores, encrypted messaging stores, or terminal state machines) MUST be placed in `alienlang/alien` under
+  `lib/os/` (using nested subdirectories as needed to comply with the `<= 50` files-per-dir rule) as a UI-free
+  headless library so AlienOS Desktop and other form factors can reuse it without duplicating code. Pre-existing
+  general modules currently in `core/` (including `a11y`, `calendar_math`, `ime`, `keychain`,
+  `net_policy`, `notifications`, `pkg_sandbox`, `power_thermal`, `vfs`, and `window_mgr`) are tracked for upstream
+  migration into `alienlang/alien` `lib/os/` and are not precedent for adding new general OS libraries here.
+- **Keep `alienlang/mobileos` strictly mobile-specific:** Keep only mobile UI/UX views (`apps/*.aln`), mobile
+  shell/form-factor composition and touch gestures, and mobile HAL/hardware bindings (`core/amhal.aln`, `hal/`) in this
+  repository, composing directly over upstream `alienlang/alien/lib/` modules.
 - Upstream all general-purpose compiler, stdlib, runtime, OS kernel, UI, browser, database, audio, verification and
   tooling improvements back to [`https://github.com/alienlang/alien`](https://github.com/alienlang/alien) first.
-- Never copy or fork upstream modules here. Consume them by moving `ALIEN_REV` forward once merged upstream.
 - Cryptography changes belong upstream with its maintainers.
 
 ## MobileOS boundaries
@@ -31,15 +48,15 @@ This file adds only `alienlang/mobileos`-specific boundaries and gates. Read
 - Run `make check ALIEN_HOME=/path/to/alien` before every push.
 - Run `make test ALIEN_HOME=/path/to/alien` (or `make test-gate ALIEN_HOME=/path/to/alien`) whenever changing
   `Makefile`, `.githooks/`, CI workflows, or `tools/scripts/check_pre_push.aln`.
-- Merges into `main` via pull request rely on GitHub branch protection and required reviews alongside the base-pinned
-  `.github/workflows/pre-push-gate.yml` check.
-- Landing external contributor PRs onto `main`: maintainers land reviewed PRs either as a canonical reviewed squash
-  commit (preserving the external contributor as `Author`, with canonical maintainer `Committer`, `Co-authored-by:` bot
-  trailer, and `Reviewed-By:`) or as a canonical reviewed `--no-ff` merge commit on `main` (first-parent on `main`
-  carries canonical maintainer `Committer`, `Co-authored-by:` bot trailer, and `Reviewed-By:` including 3-LLM panel on
-  critical paths, while non-first-parent PR commits preserve contributor identity and must still pass all non-corporate
-  email, `Signed-off-by:`, IP, ASCII, format, size, and boundary checks). Direct non-maintainer commits on first-parent
-  `main` are rejected.
+- Merges into `main` via pull request rely on the active GitHub repository ruleset (`main`, enforcing linear history,
+  no branch deletion, and no force pushes) alongside the base-pinned `.github/workflows/pre-push-gate.yml` check
+  (`Pure-Alien Pre-Push Gate (Trusted Base)`) and `.github/workflows/ci.yml` (`Hygiene Gate, Source Checks, and Tests`).
+- Landing external contributor PRs onto `main`: because the active `main` ruleset enforces linear history, maintainers
+  land reviewed PRs as a canonical reviewed squash commit (preserving the external contributor as `Author`, with
+  canonical maintainer `Committer`, `Co-authored-by:` bot trailer, and `Reviewed-By:` including 3-LLM panel on critical
+  paths, while all commits must pass non-corporate email, `Signed-off-by:`, IP, ASCII, format, size, and boundary
+  checks; `--no-ff` merges are only possible for configured ruleset bypass actors). Direct non-maintainer commits on
+  first-parent `main` are rejected.
 - Bumping `ALIEN_REV`: every `ALIEN_REV` bump on `main` requires a 3-LLM `Reviewed-By:` trailer. When an `ALIEN_REV`
   toolchain bump introduces new stdlib or compiler APIs, land it locally in two steps:
   1. Land the `ALIEN_REV` bump commit first (keeping all sources compiling cleanly under both the old and new

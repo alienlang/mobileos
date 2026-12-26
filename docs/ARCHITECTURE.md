@@ -26,8 +26,18 @@ three hosts:
 
 ## 2. Starting point: what upstream provides
 
-Upstream is [`alienlang/alien`](https://github.com/alienlang/alien). This repo consumes it at the commit in
-`ALIEN_REV` and never forks it.
+Upstream is [`alienlang/alien`](https://github.com/alienlang/alien). This repo consumes it directly via
+`--lib-dir "$ALIEN_HOME/lib"` at the commit in `ALIEN_REV` and never copies, vendors, forks, or reimplements upstream
+libraries (`lib/browser/*`, `lib/os/*`, `lib/media_*.aln`, `lib/db_mobile/*`, `lib/ml_mobile/*`, `lib/touch/*`, or stdlib modules such as
+`browser.*`, `os.*`, `html5`, `doc.markdown`, and `crypto*`), so upstream improvements arrive with each reviewed `ALIEN_REV`
+bump.
+
+Any general OS capability that is not mobile-specific MUST live in `alienlang/alien` under `lib/os/` (using nested
+subdirectories as needed to comply with the `<= 50` files-per-dir rule) as a UI-free headless library so AlienOS
+Desktop and other form factors reuse it without duplicating code. Pre-existing general
+modules in `core/` are tracked for upstream migration into `alienlang/alien` `lib/os/` and are not precedent for adding
+new general OS libraries here. `alienlang/mobileos` holds only mobile-specific UI/UX views (`apps/*.aln`), mobile
+shell/touch composition, and mobile HAL bindings.
 
 Reused, with the upstream extensions listed:
 
