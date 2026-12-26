@@ -1,0 +1,1532 @@
+#!/usr/bin/env alien-run
+;;; tests/test_hal_a64.aln -- Mutation-killing verification suite for Backend A bare-metal
+;;; AArch64 AMHAL-1 HAL adapter (hal/a64/amhal_a64.aln):
+;;;   1. Full 64-bit unsigned wire codecs (no 56-bit truncation or 61-bit fixnum overflow)
+;;;   2. Damage-only RGBA8888 -> B8G8R8X8_UNORM patch & affine blit (zero O(w*h) full-surface clone)
+;;;   3. Three-fence VirtIO-GPU 2D scanout (TRANSFER + SET_SCANOUT + FLUSH), first-frame full-surface
+;;;      init, error-retirement without wedge, reset API, pending cap, and monotonicity guards
+;;;   4. VirtIO-Input mode-change held-contact cancel, separate BTN_LEFT/BTN_TOUCH, SYN_DROPPED resync
+;;;      with batch KEY_POWER scan, clamped power timestamp, bounded pending-keys, and resync guard
+;;;   5. VirtIO-Sound 4-byte controlq status vs 8-byte PCM I/O status, strict FSM, exact CAP-MIC +
+;;;      non-quarantined SVC-AUDIO, and state-aware two-phase revocation barrier
+;;;   6. Honest 5-source A64HeartbeatBridge with core/shell CMD-QUERY-IDLE-HEARTBEAT mask=23 integration
+
+(import os.consent_state :as cs)
+(import core.amhal :as amhal)
+(import core.authority :as auth)
+(import core.shell :as sh)
+(import hal.a64.amhal_a64 :as hal)
+
+;; Print one test result line and return 0 on pass or 1 on failure.
+(def- check ((name str) (ok bool)) -> i64 !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") name))
+    (if ok 0 1)))
+
+;; True when every byte in s[i..n) equals want.
+(def- all-bytes-eq? ((s str) (i i64) (n i64) (want i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (byte s i) want)) nil)
+    (t (all-bytes-eq? s (fx+ i 1) n want))))
+
+;; Set one RGBA pixel (r, g, b, a) at (x, y) inside a w-wide affine buffer.
+(def- set-rgba! ((buf !u8-vec) (w i64) (x i64) (y i64) (r i64) (g i64) (b i64) (a i64)) -> !u8-vec
+  (let* ((off (fxshl (fx+ (fx* y w) x) 2))
+         ((b1 !u8-vec) (u8-vec-set buf off r))
+         ((b2 !u8-vec) (u8-vec-set b1 (fx+ off 1) g))
+         ((b3 !u8-vec) (u8-vec-set b2 (fx+ off 2) b)))
+    (u8-vec-set b3 (fx+ off 3) a)))
+
+;; Check 4 bytes at pixel (x, y) in a w-wide u8-vec equal (e0, e1, e2, e3).
+(def- px-eq? ((buf u8-vec) (w i64) (x i64) (y i64) (e0 i64) (e1 i64) (e2 i64) (e3 i64)) -> bool
+  (let ((off (fxshl (fx+ (fx* y w) x) 2)))
+    (and (= (u8-vec-ref buf off) e0)
+         (= (u8-vec-ref buf (fx+ off 1)) e1)
+         (= (u8-vec-ref buf (fx+ off 2)) e2)
+         (= (u8-vec-ref buf (fx+ off 3)) e3))))
+
+;; Attest ScanoutAuthority lock frame presentation from current ScanoutAuthority generations.
+(def- attest-lock ((st sh/ShellState) (tms i64) (sq i64)) -> sh/ShellState
+  (let ((sa (auth/authoritystate-scanout (sh/shellstate-auth st))))
+    (sh/stepresult-state
+      (sh/shell-step-presented-frame st 1 (cs/scanoutauthority-fence-gen sa)
+                                     (cs/scanoutauthority-scanout-gen sa) tms sq tms))))
+
+;; Attest ScanoutAuthority neutral frame presentation from current ScanoutAuthority handoff token.
+(def- attest-neutral ((st sh/ShellState) (tms i64) (sq i64)) -> sh/ShellState
+  (let ((sa (auth/authoritystate-scanout (sh/shellstate-auth st))))
+    (sh/stepresult-state
+      (sh/shell-step-presented-frame st 2 (cs/scanoutauthority-handoff-token sa)
+                                     (cs/scanoutauthority-scanout-gen sa) tms sq tms))))
+
+;; Route one Backend A HAL AMHAL-1 wire frame to core/shell's trusted host channel or untrusted ingress.
+(def- dispatch-host-frame ((st sh/ShellState) (wf str)) -> sh/ShellState
+  (let ((fr (amhal/amhal-decode-frame wf 1 1)))
+    (if (not (amhal/decoderesult-ok fr))
+      st
+      (let* ((f (amhal/decoderesult-val fr))
+             (hdr (amhal/amhalframe-header f))
+             (port (amhal/amhalheader-port hdr))
+             (op (amhal/amhalheader-opcode hdr))
+             (pl (amhal/amhalframe-payload f)))
+        (cond
+          ((and (fx= port (amhal/PORT-AUTHORITY)) (fx= op (amhal/OP-LOCK-NOW)))
+           (let ((r (amhal/amhal-decode-lock-now pl)))
+             (if (not (amhal/decoderesult-ok r))
+               st
+               (let ((lv (amhal/decoderesult-val r)))
+                 (sh/stepresult-state
+                   (sh/shell-step st (sh/ev-lock-now (amhal/amhallocknow-svc-mask lv)
+                                                     (amhal/amhallocknow-time-ms lv)
+                                                     (amhal/amhallocknow-event-seq lv))))))))
+          ((and (fx= port (amhal/PORT-AUTHORITY)) (fx= op (amhal/OP-REVOKE-ACK)))
+           (let ((r (amhal/amhal-decode-revoke-ack pl)))
+             (if (not (amhal/decoderesult-ok r))
+               st
+               (let ((rv (amhal/decoderesult-val r)))
+                 (sh/stepresult-state
+                   (sh/shell-step-revoke-ack st (amhal/amhalrevokeack-service-id rv)
+                                             (amhal/amhalrevokeack-barrier-gen rv)
+                                             (amhal/amhalrevokeack-time-ms rv)
+                                             (amhal/amhalrevokeack-event-seq rv)
+                                             (amhal/amhalrevokeack-time-ms rv)))))))
+          ((and (fx= port (amhal/PORT-AUTHORITY)) (fx= op (amhal/OP-SOURCE-HEARTBEAT)))
+           (let ((r (amhal/amhal-decode-heartbeat pl)))
+             (if (not (amhal/decoderesult-ok r))
+               st
+               (let ((hv (amhal/decoderesult-val r)))
+                 (sh/stepresult-state
+                   (sh/shell-step-heartbeat st (amhal/amhalheartbeat-source-id hv)
+                                            (amhal/amhalheartbeat-query-id hv)
+                                            (amhal/amhalheartbeat-time-ms hv)
+                                            (amhal/amhalheartbeat-event-seq hv)
+                                            (amhal/amhalheartbeat-time-ms hv)))))))
+          (t (sh/stepresult-state (sh/shell-step-wire st wf 1 1))))))))
+
+;; Dispatch a list of AMHAL-1 wire frames sequentially through core/shell host/wire reducers.
+(def- dispatch-wire-frames ((st sh/ShellState) (fs (list str))) -> sh/ShellState
+  (if (null fs)
+    st
+    (dispatch-wire-frames (dispatch-host-frame st (car fs)) (cdr fs))))
+
+;; Find the first ShellCmd with matching kind in cmds, or a sentinel (-1) ShellCmd if absent.
+(def- find-shell-cmd ((cmds (list sh/ShellCmd)) (kind i64)) -> sh/ShellCmd
+  (cond
+    ((null cmds) (sh/make-ShellCmd -1 0 0 0 0 nil))
+    ((fx= (sh/shellcmd-kind (car cmds)) kind) (car cmds))
+    (t (find-shell-cmd (cdr cmds) kind))))
+
+;; Complete all three VirtIO-GPU fences (TRANSFER -> SET_SCANOUT -> RESOURCE_FLUSH) for a submit result.
+(def- ack-all-3-fences ((sub hal/VgpuSubmitResult) (t0 i64) (s0 i64)) -> hal/VgpuFenceResult
+  (let* ((st0 (hal/vgpusubmitresult-state sub))
+         (at (hal/vgpu-on-fence-resp
+               st0 (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-OK-NODATA) 1
+                                             (hal/vgpusubmitresult-transfer-fence-id sub) 0) t0 s0))
+         (as (hal/vgpu-on-fence-resp
+               (hal/vgpufenceresult-state at)
+               (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-OK-NODATA) 1
+                                         (hal/vgpusubmitresult-scanout-fence-id sub) 0) (fx+ t0 5) s0)))
+    (hal/vgpu-on-fence-resp
+      (hal/vgpufenceresult-state as)
+      (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-OK-NODATA) 1
+                                (hal/vgpusubmitresult-flush-fence-id sub) 0) (fx+ t0 10) (fx+ s0 1))))
+
+;; Run n consecutive VirtIO-GPU submit + fenced RESP_ERR_UNSPEC cycles to prove zero wedge beyond cap 16.
+(def- vgpu-err-cycle-loop ((st hal/VgpuScanoutState) (src u8-vec) (dig str)
+                           (i i64) (n i64) (tms i64) (eseq i64)) -> (vec any)
+  (if (fx>= i n)
+    (vec t st tms eseq)
+    (let ((sub (hal/vgpu-submit-damage st src 0 0 4 4 1 1 1 dig)))
+      (if (not (hal/vgpusubmitresult-ok sub))
+        (vec nil st tms eseq)
+        (let* ((which (fxmod i 3))
+               (fid (cond
+                      ((fx= which 0) (hal/vgpusubmitresult-transfer-fence-id sub))
+                      ((fx= which 1) (hal/vgpusubmitresult-scanout-fence-id sub))
+                      (t (hal/vgpusubmitresult-flush-fence-id sub))))
+               (er (hal/vgpu-on-fence-resp
+                     (hal/vgpusubmitresult-state sub)
+                     (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-ERR-UNSPEC) 1 fid 0) tms eseq)))
+          (if (or (hal/vgpufenceresult-ok er)
+                  (not (= (hal/vgpufenceresult-err-code er) 4))
+                  (hal/vgpufenceresult-presented er)
+                  (not (= (len (hal/vgpuscanoutstate-pending-flushes (hal/vgpufenceresult-state er))) 0)))
+            (vec nil (hal/vgpufenceresult-state er) tms eseq)
+            (vgpu-err-cycle-loop (hal/vgpufenceresult-state er) src dig
+                                 (fx+ i 1) n (fx+ tms 1) eseq)))))))
+
+;; Submit n consecutive in-flight GPU flushes without completing them to test pending cap (16).
+(def- vgpu-fill-pending ((st hal/VgpuScanoutState) (src u8-vec) (pgen i64) (dig str) (n i64)) -> (vec any)
+  (if (fx<= n 0)
+    (vec t st)
+    (let ((sub (hal/vgpu-submit-damage st src 0 0 4 4 1 1 pgen dig)))
+      (if (not (hal/vgpusubmitresult-ok sub))
+        (vec nil st)
+        (vgpu-fill-pending (hal/vgpusubmitresult-state sub) src pgen dig (fx- n 1))))))
+
+;; Build a packed VirtIO-Input byte stream containing n presses of scancode 30 ('a') followed by SYN_REPORT.
+(def- repeat-key-stream ((n i64) (acc str)) -> str
+  (if (fx<= n 0)
+    (cat acc (hal/vinp-encode-raw-event (hal/EV-SYN) (hal/SYN-REPORT) 0))
+    (repeat-key-stream (fx- n 1) (cat acc (hal/vinp-encode-raw-event (hal/EV-KEY) 30 1)))))
+
+;; Grant one exact capability (cap-kind) to app-id on a fresh unlocked AuthorityState via full consent flow.
+(def- make-auth-with-grant ((app-id str) (cap-kind i64)) -> auth/AuthorityState
+  (let* ((a0 (auth/auth-init "1234"))
+         (sa0 (auth/authoritystate-scanout a0))
+         (a0-lk (auth/auth-on-lock-frame-presented a0 (cs/scanoutauthority-fence-gen sa0)
+                                                   (cs/scanoutauthority-scanout-gen sa0) 50 1))
+         (a1-pre (auth/authresult-state (auth/auth-verify-pin (auth/auth-advance-trusted-ms a0-lk 100)
+                                                              "1234" 100)))
+         (sa1 (auth/authoritystate-scanout a1-pre))
+         (a1 (auth/auth-on-neutral-frame-presented a1-pre (cs/scanoutauthority-handoff-token sa1)
+                                                   (cs/scanoutauthority-scanout-gen sa1) 150 2))
+         (a2 (auth/auth-focus-change a1 app-id 200 3))
+         (a3 (auth/auth-record-user-gesture a2 250))
+         (req-r (auth/auth-request-consent a3 app-id cap-kind (auth/LIFE-WHILE-IN-USE)
+                                           "audio-cap" 300 4 24 210 312 340))
+         (a4 (auth/authresult-state req-r))
+         (pr (auth/authoritystate-active-prompt a4))
+         (dig (if (null pr) "" (auth/promptrequest-content-digest pr)))
+         (a5 (auth/auth-advance-trusted-ms (auth/auth-on-presented a4 1 dig 400 5 360 800) 1000))
+         (a6 (auth/authresult-state (auth/auth-touch-down a5 1 (auth/BTN-ALLOW) 1000 6)))
+         (a7 (auth/authresult-state (auth/auth-touch-up a6 1 (auth/BTN-ALLOW) 1050 7)))
+         (pd (auth/authoritystate-pending-decision a7))
+         (qid (if (null pd) 0 (auth/pendingdecision-query-id pd)))
+         (a8 (auth/authresult-state (auth/auth-on-source-heartbeat a7 (amhal/SRC-DISPLAY) qid 1050 7 1050)))
+         (a9 (auth/authresult-state (auth/auth-on-source-heartbeat a8 (amhal/SRC-FOCUS) qid 1050 7 1050)))
+         (a10 (auth/authresult-state (auth/auth-on-source-heartbeat a9 (amhal/SRC-MODE) qid 1050 7 1050))))
+    (auth/authresult-state (auth/auth-on-source-heartbeat a10 (amhal/SRC-A11Y) qid 1050 7 1050))))
+
+;; Test 1: Full 64-bit unsigned wire codecs (no 56-bit truncation or 61-bit fixnum overflow).
+(def- test-u64-codecs () -> i64 !io
+  (let* ((v0 (hal/u64-from-u32s 0 0))
+         (v-lo-max (hal/u64-from-u32s 4294967295 0))
+         (v-carry (hal/u64-inc v-lo-max))
+         (v-msb (hal/u64-from-u32s 1 2147483648))
+         (v-byte7 (hal/u64-from-u32s 305419896 4278190080))
+         (v-dead (hal/u64-from-u32s 3405691582 3735928559))
+         (v-max (hal/u64-from-u32s 4294967295 4294967295))
+         (b-msb (hal/vgpu-le-encode-u64 v-msb))
+         (b-byte7 (hal/vgpu-le-encode-u64 v-byte7))
+         (b-dead (hal/vgpu-le-encode-u64 v-dead))
+         (b-max (hal/vgpu-le-encode-u64 v-max))
+         (rt-ok (and (hal/u64-eq? (hal/vgpu-le-read-u64 (hal/vgpu-le-encode-u64 v0) 0) v0)
+                     (hal/u64-eq? v-carry (hal/u64-from-u32s 0 1))
+                     (hal/u64-eq? (hal/vgpu-le-read-u64 b-msb 0) v-msb)
+                     (= (byte b-msb 7) 128)
+                     (hal/u64-eq? (hal/vgpu-le-read-u64 b-byte7 0) v-byte7)
+                     (= (byte b-byte7 7) 255)
+                     (hal/u64-eq? (hal/vgpu-le-read-u64 b-dead 0) v-dead)
+                     (hal/u64-eq? (hal/vgpu-le-read-u64 b-max 0) v-max)
+                     (= (hal/u64-cmp v-msb v-dead) -1)
+                     (= (hal/u64-cmp v-max v-dead) 1)
+                     (= (hal/u64-cmp v-dead v-dead) 0)
+                     (not (amhal/decoderesult-ok (hal/vgpu-le-decode-u64 "1234567" 0)))))
+         (p-resp (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-OK-NODATA) 1 v-dead 3))
+         (r-resp (hal/vgpu-decode-resp-hdr p-resp))
+         (p-att (hal/vgpu-cmd-resource-attach-backing 7 v-byte7 1152000 1 v-max))
+         (p-xfer (hal/vgpu-cmd-transfer-to-host-2d 7 16 32 100 80 v-msb 1 v-dead))
+         (p-fl (hal/vgpu-cmd-resource-flush 7 16 32 100 80 1 v-max))
+         (pkt-ok (and (amhal/decoderesult-ok r-resp)
+                      (hal/u64-eq? (hal/vgpuresphdr-fence-id (amhal/decoderesult-val r-resp)) v-dead)
+                      (= (len p-att) 48)
+                      (hal/u64-eq? (hal/vgpu-le-read-u64 p-att 8) v-max)
+                      (hal/u64-eq? (hal/vgpu-le-read-u64 p-att 32) v-byte7)
+                      (= (len p-xfer) 56)
+                      (hal/u64-eq? (hal/vgpu-le-read-u64 p-xfer 8) v-dead)
+                      (hal/u64-eq? (hal/vgpu-le-read-u64 p-xfer 40) v-msb)
+                      (= (len p-fl) 48)
+                      (hal/u64-eq? (hal/vgpu-le-read-u64 p-fl 8) v-max))))
+    (+ (check "Full 64-bit U64Pair LE codec round-trips MSB/byte7/max values and lo32->hi32 carry" rt-ok)
+       (check "VirtIO-GPU ctrl hdr, attach-backing DMA addr, transfer offset, and flush preserve 64 bits" pkt-ok))))
+
+;; Test 2: Damage-only RGBA->BGRX patch & affine blit (zero O(w*h) full-surface cloning).
+(def- test-vgpu-damage-blit () -> i64 !io
+  (let* (((s0 !u8-vec) (u8-vec-make 64 0))
+         ((s1 !u8-vec) (set-rgba! s0 4 0 0 17 34 51 128))
+         ((s2 !u8-vec) (set-rgba! s1 4 1 1 200 100 50 10))
+         ((s3 !u8-vec) (set-rgba! s2 4 2 1 12 34 56 0))
+         ((s4 !u8-vec) (set-rgba! s3 4 1 2 99 88 77 255))
+         ((s5 !u8-vec) (set-rgba! s4 4 2 2 250 125 5 64))
+         (src s5)
+         (patch-r (hal/vgpu-rgba-to-bgrx-patch src 4 4 1 1 2 2))
+         (ppx (hal/vgpublitresult-pixels patch-r))
+         (patch-ok (and (hal/vgpublitresult-ok patch-r)
+                        (= (hal/vgpublitresult-pixels-converted patch-r) 4)
+                        (= (u8-vec-len ppx) 16)
+                        (px-eq? ppx 2 0 0 50 100 200 255)
+                        (px-eq? ppx 2 1 0 56 34 12 255)
+                        (px-eq? ppx 2 0 1 77 88 99 255)
+                        (px-eq? ppx 2 1 1 5 125 250 255)))
+         ((dst0 !u8-vec) (u8-vec-make 64 119))
+         ((dst1 !u8-vec) (hal/vgpu-apply-patch! ppx dst0 4 4 1 1 2 2))
+         (dpx dst1)
+         ((aff0 !u8-vec) (u8-vec-make 64 77))
+         ((aff1 !u8-vec) (hal/vgpu-rgba-to-bgrx-rect! src aff0 4 4 1 1 2 2))
+         (apx aff1)
+         (apply-ok (and (px-eq? dpx 4 0 0 119 119 119 119)
+                        (px-eq? dpx 4 3 3 119 119 119 119)
+                        (px-eq? dpx 4 1 1 50 100 200 255)
+                        (px-eq? dpx 4 2 2 5 125 250 255)
+                        (px-eq? apx 4 0 0 77 77 77 77)
+                        (px-eq? apx 4 1 1 50 100 200 255)
+                        (px-eq? apx 4 2 2 5 125 250 255)))
+         (big-src (u8-vec-make 1152000 33))
+         (big-patch (hal/vgpu-rgba-to-bgrx-patch big-src 360 800 10 20 4 4))
+         (big-ok (and (hal/vgpublitresult-ok big-patch)
+                      (= (u8-vec-len (hal/vgpublitresult-pixels big-patch)) 64)
+                      (= (hal/vgpublitresult-pixels-converted big-patch) 16)))
+         (b-ok (and (not (hal/vgpu-rect-valid? 360 800 -1 0 10 10))
+                    (not (hal/vgpu-rect-valid? 360 800 0 0 0 10))
+                    (not (hal/vgpu-rect-valid? 360 800 351 0 10 10))
+                    (not (hal/vgpu-rect-valid? 5000 100 0 0 10 10))
+                    (not (hal/vgpublitresult-ok (hal/vgpu-rgba-to-bgrx-patch src 4 4 3 3 2 1)))
+                    (not (hal/vgpublitresult-ok (hal/vgpu-rgba-to-bgrx (u8-vec-make 12 0) 4 4))))))
+    (+ (check "Damage-only BGRX patch allocates strictly rw*rh*4 bytes (zero O(w*h) clone)" (and patch-ok big-ok))
+       (check "Affine damage-rect/patch apply isolates dirty region and rejects OOB rects" (and apply-ok b-ok)))))
+
+;; Test 3: Three-fence VirtIO-GPU scanout (TRANSFER + SET_SCANOUT + FLUSH), first-frame full-surface
+;; init, non-zero transfer offset, and multi-prompt + mode-change lifecycle.
+(def- test-vgpu-three-fence-and-prompts () -> i64 !io
+  (let* ((dig1 (amhal/sha256-hex "prompt-1-v1"))
+         (dig2 (amhal/sha256-hex "prompt-2-v1"))
+         (dig3 (amhal/sha256-hex "prompt-2-v2"))
+         (src (u8-vec-make 64 12))
+         (st0 (hal/vgpu-scanout-init 0 7 4 4 1 1 1))
+         ;; Negative: partial damage on uninitialized surface for a prompt fails closed (err 19);
+         ;; prompt-req-id == 0 with non-empty digest fails closed (err 13).
+         (rej-partial0 (hal/vgpu-submit-damage st0 src 1 1 2 2 1 1 1 dig1))
+         (rej-dig-zero (hal/vgpu-submit-damage st0 src 0 0 4 4 1 0 0 dig1))
+         ;; Full-surface first frame produces 3 fenced commands (TRANSFER, SET_SCANOUT, FLUSH).
+         (sub1 (hal/vgpu-submit-damage st0 src 0 0 4 4 1 1 1 dig1))
+         (st1 (hal/vgpusubmitresult-state sub1))
+         (tf1 (hal/vgpusubmitresult-transfer-fence-id sub1))
+         (sf1 (hal/vgpusubmitresult-scanout-fence-id sub1))
+         (ff1 (hal/vgpusubmitresult-flush-fence-id sub1))
+         ;; Out-of-order: scanout before transfer (err 9), flush before transfer+scanout (err 7),
+         ;; missing FENCE flag (err 5), unknown fence (err 6), stale mode-epoch (err 10).
+         (early-s1 (hal/vgpu-on-fence-resp
+                     st1 (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-OK-NODATA) 1 sf1 0) 100 1))
+         (early-f1 (hal/vgpu-on-fence-resp
+                     st1 (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-OK-NODATA) 1 ff1 0) 100 1))
+         (bad-flg (hal/vgpu-on-fence-resp
+                    st1 (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-OK-NODATA) 0 tf1 0) 100 1))
+         (bad-fid (hal/vgpu-on-fence-resp
+                    st1 (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-OK-NODATA) 1 (hal/u64-from-i64 999) 0) 100 1))
+         (bad-mep (hal/vgpu-submit-damage st1 src 0 0 4 4 99 1 1 dig1))
+         ;; Strict 3-fence sequence: TRANSFER -> SET_SCANOUT -> RESOURCE_FLUSH!
+         (ack-t1 (hal/vgpu-on-fence-resp
+                   st1 (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-OK-NODATA) 1 tf1 0) 100 1))
+         (st1t (hal/vgpufenceresult-state ack-t1))
+         (dup-t1 (hal/vgpu-on-fence-resp
+                   st1t (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-OK-NODATA) 1 tf1 0) 101 1))
+         (early-f1b (hal/vgpu-on-fence-resp
+                      st1t (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-OK-NODATA) 1 ff1 0) 102 1))
+         (ack-s1 (hal/vgpu-on-fence-resp
+                   st1t (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-OK-NODATA) 1 sf1 0) 105 1))
+         (st2 (hal/vgpufenceresult-state ack-s1))
+         (dup-s1 (hal/vgpu-on-fence-resp
+                   st2 (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-OK-NODATA) 1 sf1 0) 106 1))
+         (ack-f1 (hal/vgpu-on-fence-resp
+                   st2 (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-OK-NODATA) 1 ff1 0) 120 2))
+         (st3 (hal/vgpufenceresult-state ack-f1))
+         (df1 (amhal/amhal-decode-frame (hal/vgpufenceresult-wire-frame ack-f1) 1 1))
+         (pv1 (if (amhal/decoderesult-ok df1)
+                (amhal/amhal-decode-presented (amhal/amhalframe-payload (amhal/decoderesult-val df1)))
+                (amhal/make-DecodeResult nil 99 "bad" nil)))
+         ;; After full-surface init, partial damage (1,1,2,2) succeeds with non-zero transfer offset=20!
+         (sub1b (hal/vgpu-submit-damage st3 src 1 1 2 2 1 1 1 dig1))
+         (tcmd1b (hal/vgpusubmitresult-transfer-cmd sub1b))
+         (phase-ok (and (not (hal/vgpusubmitresult-ok rej-partial0))
+                        (= (hal/vgpusubmitresult-err-code rej-partial0) 19)
+                        (not (hal/vgpusubmitresult-ok rej-dig-zero))
+                        (= (hal/vgpusubmitresult-err-code rej-dig-zero) 13)
+                        (hal/vgpusubmitresult-ok sub1)
+                        (= (amhal/le-read-u32 (hal/vgpusubmitresult-transfer-cmd sub1) 4) 1)
+                        (hal/u64-eq? (hal/vgpu-le-read-u64 (hal/vgpusubmitresult-transfer-cmd sub1) 8) tf1)
+                        (not (hal/vgpufenceresult-ok early-s1)) (= (hal/vgpufenceresult-err-code early-s1) 9)
+                        (not (hal/vgpufenceresult-ok early-f1)) (= (hal/vgpufenceresult-err-code early-f1) 7)
+                        (not (hal/vgpufenceresult-ok early-f1b)) (= (hal/vgpufenceresult-err-code early-f1b) 7)
+                        (not (hal/vgpufenceresult-ok bad-flg)) (not (hal/vgpufenceresult-ok bad-fid))
+                        (not (hal/vgpusubmitresult-ok bad-mep))
+                        (hal/vgpufenceresult-ok ack-t1) (not (hal/vgpufenceresult-ok dup-t1))
+                        (not (hal/vgpufenceresult-presented ack-t1))
+                        (hal/vgpufenceresult-ok ack-s1) (not (hal/vgpufenceresult-ok dup-s1))
+                        (not (hal/vgpufenceresult-presented ack-s1))
+                        (hal/vgpufenceresult-ok ack-f1) (hal/vgpufenceresult-presented ack-f1)
+                        (hal/vgpuscanoutstate-surface-initialized st3)
+                        (amhal/decoderesult-ok pv1)
+                        (equal (amhal/amhalpresented-content-digest (amhal/decoderesult-val pv1)) dig1)
+                        (hal/vgpusubmitresult-ok sub1b)
+                        (= (u8-vec-len (hal/vgpusubmitresult-bgrx-patch sub1b)) 16)
+                        (hal/u64-eq? (hal/vgpu-le-read-u64 tcmd1b 40) (hal/u64-from-i64 20))))
+         ;; Multi-prompt dismiss while sub1b is in flight -> open Prompt 2 -> retire sub1b superseded!
+         (st-dism (hal/vgpu-dismiss-prompt (hal/vgpusubmitresult-state sub1b)))
+         (rej-reopen-old (hal/vgpu-submit-damage st-dism src 0 0 2 2 1 1 1 dig1))
+         (sub2 (hal/vgpu-submit-damage st-dism src 0 0 2 2 1 2 1 dig2))
+         (st4 (hal/vgpusubmitresult-state sub2))
+         (rej-mut-dig (hal/vgpu-submit-damage st4 src 0 0 2 2 1 2 1 dig3))
+         (late-1b (ack-all-3-fences
+                    (hal/make-VgpuSubmitResult t 0 st4 (u8-vec-make 0 0) "" "" ""
+                                               (hal/vgpusubmitresult-transfer-fence-id sub1b)
+                                               (hal/vgpusubmitresult-scanout-fence-id sub1b)
+                                               (hal/vgpusubmitresult-flush-fence-id sub1b)) 200 3))
+         (ack-2 (ack-all-3-fences
+                  (hal/make-VgpuSubmitResult t 0 (hal/vgpufenceresult-state late-1b) (u8-vec-make 0 0)
+                                             "" "" ""
+                                             (hal/vgpusubmitresult-transfer-fence-id sub2)
+                                             (hal/vgpusubmitresult-scanout-fence-id sub2)
+                                             (hal/vgpusubmitresult-flush-fence-id sub2)) 220 4))
+         (sub3 (hal/vgpu-submit-damage (hal/vgpufenceresult-state ack-2) src 0 0 2 2 1 2 2 dig3))
+         (st-mode (hal/vgpu-set-mode (hal/vgpusubmitresult-state sub3) 4 4 2))
+         (rej-mode-partial (hal/vgpu-submit-damage st-mode src 1 1 2 2 2 3 1 dig1))
+         (m-3 (ack-all-3-fences
+                (hal/make-VgpuSubmitResult t 0 st-mode (u8-vec-make 0 0) "" "" ""
+                                           (hal/vgpusubmitresult-transfer-fence-id sub3)
+                                           (hal/vgpusubmitresult-scanout-fence-id sub3)
+                                           (hal/vgpusubmitresult-flush-fence-id sub3)) 300 6))
+         (multi-ok (and (not (hal/vgpusubmitresult-ok rej-reopen-old))
+                        (hal/vgpusubmitresult-ok sub2)
+                        (not (hal/vgpusubmitresult-ok rej-mut-dig))
+                        (hal/vgpufenceresult-ok late-1b) (hal/vgpufenceresult-superseded late-1b)
+                        (not (hal/vgpufenceresult-presented late-1b))
+                        (hal/vgpufenceresult-ok ack-2) (hal/vgpufenceresult-presented ack-2)
+                        (not (hal/vgpuscanoutstate-surface-initialized st-mode))
+                        (not (hal/vgpusubmitresult-ok rej-mode-partial))
+                        (= (hal/vgpusubmitresult-err-code rej-mode-partial) 19)
+                        (hal/vgpufenceresult-ok m-3) (hal/vgpufenceresult-superseded m-3)
+                        (not (hal/vgpufenceresult-presented m-3)))))
+    (+ (check "Three-fence VirtIO-GPU scanout enforces TRANSFER->SCANOUT->FLUSH, full-surface init, and offset!=0"
+              phase-ok)
+       (check "Multi-prompt open/dismiss/reopen & mode-change with in-flight flushes never wedge" multi-ok))))
+
+;; Test 4: VirtIO-GPU error retirement (no wedge after 20 errors), failed transfer blocking OP-PRESENTED,
+;; pending cap (16), vgpu-reset-pending, present-gen regression, and time/seq monotonicity.
+(def- test-vgpu-error-retire-and-guards () -> i64 !io
+  (let* ((dig1 (amhal/sha256-hex "err-prompt-1"))
+         (dig2 (amhal/sha256-hex "err-prompt-2"))
+         (src (u8-vec-make 64 21))
+         (st0 (hal/vgpu-scanout-init 0 7 4 4 1 1 1))
+         ;; Failed TRANSFER followed by OK SET_SCANOUT + OK FLUSH MUST NEVER emit OP-PRESENTED!
+         (sub-ft (hal/vgpu-submit-damage st0 src 0 0 4 4 1 1 1 dig1))
+         (err-t (hal/vgpu-on-fence-resp
+                  (hal/vgpusubmitresult-state sub-ft)
+                  (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-ERR-UNSPEC) 1
+                                            (hal/vgpusubmitresult-transfer-fence-id sub-ft) 0) 50 1))
+         (st-after-ft (hal/vgpufenceresult-state err-t))
+         (ok-s-after-ft (hal/vgpu-on-fence-resp
+                          st-after-ft
+                          (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-OK-NODATA) 1
+                                                    (hal/vgpusubmitresult-scanout-fence-id sub-ft) 0) 55 1))
+         (ok-f-after-ft (hal/vgpu-on-fence-resp
+                          st-after-ft
+                          (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-OK-NODATA) 1
+                                                    (hal/vgpusubmitresult-flush-fence-id sub-ft) 0) 60 2))
+         (ft-ok (and (not (hal/vgpufenceresult-ok err-t)) (= (hal/vgpufenceresult-err-code err-t) 4)
+                     (= (len (hal/vgpuscanoutstate-pending-flushes st-after-ft)) 0)
+                     (not (hal/vgpufenceresult-ok ok-s-after-ft))
+                     (not (hal/vgpufenceresult-ok ok-f-after-ft))
+                     (not (hal/vgpufenceresult-presented ok-f-after-ft))))
+         ;; 20 consecutive device errors across transfer/scanout/flush NEVER wedge scanout!
+         (cyc (vgpu-err-cycle-loop st-after-ft src dig1 0 20 100 2))
+         (st-cyc (at cyc 1))
+         (sub-ok (hal/vgpu-submit-damage st-cyc src 0 0 4 4 1 1 2 dig2))
+         (ack-ok (ack-all-3-fences sub-ok 200 5))
+         (st-live (hal/vgpufenceresult-state ack-ok))
+         ;; Mutation-killing guards: present-gen regression (err 15), fence time/seq monotonicity (err 2/3/8).
+         (rej-pgen (hal/vgpu-submit-damage st-live src 0 0 4 4 1 1 1 dig1))
+         (sub-m (hal/vgpu-submit-damage st-live src 0 0 4 4 1 1 2 dig2))
+         (st-m (hal/vgpusubmitresult-state sub-m))
+         (rej-neg-t (hal/vgpu-on-fence-resp
+                      st-m (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-OK-NODATA) 1
+                                                     (hal/vgpusubmitresult-transfer-fence-id sub-m) 0) -1 7))
+         (rej-reg-t (hal/vgpu-on-fence-resp
+                      st-m (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-OK-NODATA) 1
+                                                     (hal/vgpusubmitresult-transfer-fence-id sub-m) 0) 209 7))
+         (rej-reg-s (hal/vgpu-on-fence-resp
+                      st-m (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-OK-NODATA) 1
+                                                     (hal/vgpusubmitresult-transfer-fence-id sub-m) 0) 215 5))
+         (at-m (hal/vgpu-on-fence-resp
+                 st-m (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-OK-NODATA) 1
+                                                (hal/vgpusubmitresult-transfer-fence-id sub-m) 0) 215 6))
+         (as-m (hal/vgpu-on-fence-resp
+                 (hal/vgpufenceresult-state at-m)
+                 (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-OK-NODATA) 1
+                                           (hal/vgpusubmitresult-scanout-fence-id sub-m) 0) 216 6))
+         (rej-eq-s (hal/vgpu-on-fence-resp
+                     (hal/vgpufenceresult-state as-m)
+                     (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-OK-NODATA) 1
+                                               (hal/vgpusubmitresult-flush-fence-id sub-m) 0) 217 6))
+         ;; Pending cap (16) and vgpu-reset-pending recovery (preserves core mode-epoch = 1)!
+         (fill (vgpu-fill-pending st-live src 2 dig2 16))
+         (st-full (at fill 1))
+         (rej-cap (hal/vgpu-submit-damage st-full src 0 0 4 4 1 1 2 dig2))
+         (st-rst (hal/vgpu-reset-pending st-full))
+         (stale-rst-f (hal/vgpu-on-fence-resp
+                        st-rst (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-OK-NODATA) 1
+                                                         (hal/vgpusubmitresult-transfer-fence-id sub-m) 0) 220 7))
+         (sub-after-rst (hal/vgpu-submit-damage st-rst src 0 0 4 4 1 2 1 dig1))
+         (st-rst-mode (hal/vgpu-set-mode st-rst 8 2 2))
+         (guards-ok (and (at cyc 0) (hal/vgpufenceresult-ok ack-ok) (hal/vgpufenceresult-presented ack-ok)
+                         (not (hal/vgpusubmitresult-ok rej-pgen)) (= (hal/vgpusubmitresult-err-code rej-pgen) 15)
+                         (not (hal/vgpufenceresult-ok rej-neg-t)) (= (hal/vgpufenceresult-err-code rej-neg-t) 2)
+                         (not (hal/vgpufenceresult-ok rej-reg-t)) (= (hal/vgpufenceresult-err-code rej-reg-t) 2)
+                         (not (hal/vgpufenceresult-ok rej-reg-s)) (= (hal/vgpufenceresult-err-code rej-reg-s) 3)
+                         (not (hal/vgpufenceresult-ok rej-eq-s)) (= (hal/vgpufenceresult-err-code rej-eq-s) 8)
+                         (at fill 0) (= (len (hal/vgpuscanoutstate-pending-flushes st-full)) 16)
+                         (not (hal/vgpusubmitresult-ok rej-cap)) (= (hal/vgpusubmitresult-err-code rej-cap) 18)
+                         (= (len (hal/vgpuscanoutstate-pending-flushes st-rst)) 0)
+                         (= (hal/vgpuscanoutstate-mode-epoch st-rst) 1)
+                         (not (hal/vgpuscanoutstate-surface-initialized st-rst))
+                         (not (hal/vgpufenceresult-ok stale-rst-f)) (= (hal/vgpufenceresult-err-code stale-rst-f) 6)
+                         (hal/vgpusubmitresult-ok sub-after-rst)
+                         (= (hal/vgpuscanoutstate-mode-epoch st-rst-mode) 2)
+                         (= (hal/vgpuscanoutstate-scanout-w st-rst-mode) 8)
+                         (= (hal/vgpuscanoutstate-scanout-h st-rst-mode) 2)
+                         (not (hal/vgpuscanoutstate-surface-initialized st-rst-mode)))))
+    (+ (check "Failed TRANSFER retires pending flush and blocks OP-PRESENTED on subsequent OK fences" ft-ok)
+       (check "GPU error retirement (20x), pending cap (16), reset API, and gen/time/seq guards pass" guards-ok))))
+
+;; Test 5: VirtIO-Input mode-change held-contact cancel, SYN_DROPPED resync, monotonicity, KEY_POWER
+;; lock mask == 7, touch cancel on power, and overflow-free fp256 scaling.
+(def- test-vinp-hardening () -> i64 !io
+  (let* ((st0 (hal/vinp-init 360 800 1 1 1))
+         (down-s (cat (hal/vinp-encode-raw-event (hal/EV-ABS) (hal/ABS-X) 16384)
+                      (cat (hal/vinp-encode-raw-event (hal/EV-ABS) (hal/ABS-Y) 16383)
+                           (cat (hal/vinp-encode-raw-event (hal/EV-KEY) (hal/BTN-TOUCH) 1)
+                                (hal/vinp-encode-raw-event (hal/EV-SYN) (hal/SYN-REPORT) 0)))))
+         (r1 (hal/vinp-feed-stream st0 down-s 100 1))
+         (st1 (hal/virtioinputstep-state r1))
+         (t1 (amhal/amhal-decode-touch
+               (amhal/amhalframe-payload (amhal/decoderesult-val (amhal/amhal-decode-frame (at (hal/virtioinputstep-frames r1) 0) 1 1)))))
+         (mc (hal/vinp-set-mode-epoch st1 360 800 2 150 2))
+         (st2 (hal/virtioinputstep-state mc))
+         (tc (amhal/amhal-decode-touch
+               (amhal/amhalframe-payload (amhal/decoderesult-val (amhal/amhal-decode-frame (at (hal/virtioinputstep-frames mc) 0) 1 1)))))
+         (mv-s (cat (hal/vinp-encode-raw-event (hal/EV-ABS) (hal/ABS-X) 20000)
+                    (hal/vinp-encode-raw-event (hal/EV-SYN) (hal/SYN-REPORT) 0)))
+         (r-mv (hal/vinp-feed-stream st2 mv-s 160 3))
+         (up-s (cat (hal/vinp-encode-raw-event (hal/EV-KEY) (hal/BTN-TOUCH) 0)
+                    (hal/vinp-encode-raw-event (hal/EV-SYN) (hal/SYN-REPORT) 0)))
+         (r-up (hal/vinp-feed-stream (hal/virtioinputstep-state r-mv) up-s 170 3))
+         (r-new (hal/vinp-feed-stream (hal/virtioinputstep-state r-up) down-s 200 3))
+         (st3 (hal/virtioinputstep-state r-new))
+         (t2 (amhal/amhal-decode-touch
+               (amhal/amhalframe-payload (amhal/decoderesult-val (amhal/amhal-decode-frame (at (hal/virtioinputstep-frames r-new) 0) 1 1)))))
+         ;; KEY_POWER while active touch down (st3, cid=2) emits OP-LOCK-NOW (mask==7) + TOUCH-CANCEL (cid=2)!
+         (pwr-act (hal/vinp-feed-event st3 (hal/vinp-encode-raw-event (hal/EV-KEY) (hal/KEY-POWER) 1) 205 4))
+         (pwr-lck-d (amhal/amhal-decode-lock-now
+                      (amhal/amhalframe-payload (amhal/decoderesult-val
+                                                  (amhal/amhal-decode-frame (at (hal/virtioinputstep-frames pwr-act) 0) 1 1)))))
+         (pwr-tc-d (amhal/amhal-decode-touch
+                     (amhal/amhalframe-payload (amhal/decoderesult-val
+                                                 (amhal/amhal-decode-frame (at (hal/virtioinputstep-frames pwr-act) 1) 1 1)))))
+         (mc-ok (and (hal/virtioinputstep-ok r1)
+                     (= (amhal/amhaltouch-contact-id (amhal/decoderesult-val t1)) 1)
+                     (hal/virtioinputstep-ok mc) (= (len (hal/virtioinputstep-frames mc)) 1)
+                     (= (amhal/amhaltouch-phase (amhal/decoderesult-val tc)) (amhal/TOUCH-CANCEL))
+                     (= (amhal/amhaltouch-contact-id (amhal/decoderesult-val tc)) 1)
+                     (hal/virtioinputstate-held-cancelled st2)
+                     (= (len (hal/virtioinputstep-frames r-mv)) 0)
+                     (= (len (hal/virtioinputstep-frames r-up)) 0)
+                     (not (hal/virtioinputstate-held-cancelled (hal/virtioinputstep-state r-up)))
+                     (= (amhal/amhaltouch-contact-id (amhal/decoderesult-val t2)) 2)
+                     (= (amhal/amhaltouch-mode-epoch (amhal/decoderesult-val t2)) 2)
+                     (hal/virtioinputstep-ok pwr-act) (= (len (hal/virtioinputstep-frames pwr-act)) 2)
+                     (amhal/decoderesult-ok pwr-lck-d)
+                     (= (amhal/amhallocknow-svc-mask (amhal/decoderesult-val pwr-lck-d)) 7)
+                     (amhal/decoderesult-ok pwr-tc-d)
+                     (= (amhal/amhaltouch-phase (amhal/decoderesult-val pwr-tc-d)) (amhal/TOUCH-CANCEL))
+                     (= (amhal/amhaltouch-contact-id (amhal/decoderesult-val pwr-tc-d)) 2)))
+         (rej-time (hal/vinp-feed-event st3 (hal/vinp-encode-raw-event (hal/EV-SYN) (hal/SYN-REPORT) 0) 199 4))
+         (rej-seq (hal/vinp-feed-event st3 (hal/vinp-encode-raw-event (hal/EV-KEY) (hal/KEY-POWER) 1) 210 3))
+         (drop-r (hal/vinp-feed-event st3 (hal/vinp-encode-raw-event (hal/EV-SYN) (hal/SYN-DROPPED) 0) 220 4))
+         (st4 (hal/virtioinputstep-state drop-r))
+         (blk-touch (hal/vinp-feed-stream st4 down-s 230 5))
+         (pwr-r (hal/vinp-feed-event st4 (hal/vinp-encode-raw-event (hal/EV-KEY) (hal/KEY-POWER) 1) 240 5))
+         (st5 (hal/virtioinputstep-state pwr-r))
+         (rs (hal/vinp-resync st5 1000 1000 nil t 250 6))
+         (st6 (hal/virtioinputstep-state rs))
+         (r-held-mv (hal/vinp-feed-stream st6 mv-s 260 6))
+         (r-held-up (hal/vinp-feed-stream (hal/virtioinputstep-state r-held-mv) up-s 270 6))
+         (r-post (hal/vinp-feed-stream (hal/virtioinputstep-state r-held-up) down-s 280 6))
+         (t3 (amhal/amhal-decode-touch
+               (amhal/amhalframe-payload (amhal/decoderesult-val (amhal/amhal-decode-frame (at (hal/virtioinputstep-frames r-post) 0) 1 1)))))
+         (drop-ok (and (not (hal/virtioinputstep-ok rej-time))
+                       (not (hal/virtioinputstep-ok rej-seq))
+                       (hal/virtioinputstep-ok drop-r) (= (len (hal/virtioinputstep-frames drop-r)) 1)
+                       (hal/virtioinputstate-resync-required st4)
+                       (not (hal/virtioinputstep-ok blk-touch)) (= (hal/virtioinputstep-err-code blk-touch) 4)
+                       (hal/virtioinputstep-ok pwr-r)
+                       (hal/virtioinputstep-ok rs) (not (hal/virtioinputstate-resync-required st6))
+                       (hal/virtioinputstate-held-cancelled st6)
+                       (= (len (hal/virtioinputstep-frames r-held-mv)) 0)
+                       (= (len (hal/virtioinputstep-frames r-held-up)) 0)
+                       (= (len (hal/virtioinputstep-frames r-post)) 1)
+                       (= (amhal/amhaltouch-contact-id (amhal/decoderesult-val t3)) 3)
+                       (= (hal/vinp-abs-to-fp256 16384 360) 46081)
+                       (= (hal/vinp-abs-to-fp256-range 350000000000000000 700000000000000000 360)
+                          (amhal/fp256-from-px 180))
+                       (= (hal/vinp-abs-to-fp256-range 10000000000 5120000000000 1) 0)
+                       (= (hal/vinp-abs-to-fp256-range 30000000000 5120000000000 1) 2))))
+    (+ (check "VirtIO-Input mode-change cancel, KEY_POWER mask==7 + touch cancel, and contact IDs" mc-ok)
+       (check "VirtIO-Input SYN_DROPPED resync, monotonicity, and overflow-free fp256 scaling" drop-ok))))
+
+;; Test 6: Round 3 VirtIO-Input guards (batch KEY_POWER during SYN_DROPPED, separate BTN_LEFT/BTN_TOUCH,
+;; regressed KEY_POWER timestamp clamping, 64-key pending-keys cap, and vinp-resync guard).
+(def- test-vinp-round3-guards () -> i64 !io
+  (let* ((st0 (hal/vinp-init 360 800 1 1 1))
+         (down-t (cat (hal/vinp-encode-raw-event (hal/EV-ABS) (hal/ABS-X) 16384)
+                      (cat (hal/vinp-encode-raw-event (hal/EV-KEY) (hal/BTN-TOUCH) 1)
+                           (hal/vinp-encode-raw-event (hal/EV-SYN) (hal/SYN-REPORT) 0))))
+         (st1 (hal/virtioinputstep-state (hal/vinp-feed-stream st0 down-t 200 1)))
+         ;; Guard: vinp-resync fails closed (err 7) when resync-required is nil!
+         (bad-resync (hal/vinp-resync st1 100 100 nil nil 210 2))
+         ;; Separate BTN_LEFT/BTN_TOUCH: BTN_LEFT=0 after mode-change MUST NOT clear BTN_TOUCH held-cancelled!
+         (mc (hal/vinp-set-mode-epoch st1 360 800 2 220 2))
+         (st-mc (hal/virtioinputstep-state mc))
+         (left-rel (cat (hal/vinp-encode-raw-event (hal/EV-KEY) (hal/BTN-LEFT) 0)
+                        (hal/vinp-encode-raw-event (hal/EV-SYN) (hal/SYN-REPORT) 0)))
+         (r-lrel (hal/vinp-feed-stream st-mc left-rel 230 3))
+         (st-lrel (hal/virtioinputstep-state r-lrel))
+         (touch-rel (cat (hal/vinp-encode-raw-event (hal/EV-KEY) (hal/BTN-TOUCH) 0)
+                         (hal/vinp-encode-raw-event (hal/EV-SYN) (hal/SYN-REPORT) 0)))
+         (r-trel (hal/vinp-feed-stream st-lrel touch-rel 240 3))
+         (btn-sep-ok (and (not (hal/virtioinputstep-ok bad-resync))
+                          (= (hal/virtioinputstep-err-code bad-resync) 7)
+                          (hal/virtioinputstate-held-cancelled st-lrel)
+                          (hal/virtioinputstate-pending-touch-down st-lrel)
+                          (not (hal/virtioinputstate-held-cancelled (hal/virtioinputstep-state r-trel)))))
+         ;; M3: Batch [SYN_DROPPED, ABS_X, SYN_REPORT, KEY_POWER] drops non-power and STILL locks!
+         (batch-drop-pwr (cat (hal/vinp-encode-raw-event (hal/EV-SYN) (hal/SYN-DROPPED) 0)
+                              (cat (hal/vinp-encode-raw-event (hal/EV-ABS) (hal/ABS-X) 9999)
+                                   (cat (hal/vinp-encode-raw-event (hal/EV-SYN) (hal/SYN-REPORT) 0)
+                                        (hal/vinp-encode-raw-event (hal/EV-KEY) (hal/KEY-POWER) 1)))))
+         (r-bdp (hal/vinp-feed-stream st1 batch-drop-pwr 250 2))
+         (st-bdp (hal/virtioinputstep-state r-bdp))
+         (bdp-f0 (amhal/amhalframe-header (amhal/decoderesult-val
+                                            (amhal/amhal-decode-frame (at (hal/virtioinputstep-frames r-bdp) 0) 1 1))))
+         (bdp-f1 (amhal/amhalframe-header (amhal/decoderesult-val
+                                            (amhal/amhal-decode-frame (at (hal/virtioinputstep-frames r-bdp) 1) 1 1))))
+         ;; Also trailing KEY_POWER when ALREADY in resync-required = t!
+         (trail-pwr (cat (hal/vinp-encode-raw-event (hal/EV-ABS) (hal/ABS-X) 1234)
+                         (cat (hal/vinp-encode-raw-event (hal/EV-SYN) (hal/SYN-REPORT) 0)
+                              (hal/vinp-encode-raw-event (hal/EV-KEY) (hal/KEY-POWER) 1))))
+         (r-tp (hal/vinp-feed-stream st-bdp trail-pwr 260 5))
+         ;; Unlock shell via PIN "1234" then verify r-bdp OP-LOCK-NOW locks core/shell!
+         (pin-k1 (hal/vinp-feed-stream st0
+                                       (cat (hal/vinp-encode-raw-event (hal/EV-KEY) 2 1)
+                                            (hal/vinp-encode-raw-event (hal/EV-SYN) (hal/SYN-REPORT) 0)) 100 2))
+         (pin-k2 (hal/vinp-feed-stream (hal/virtioinputstep-state pin-k1)
+                                       (cat (hal/vinp-encode-raw-event (hal/EV-KEY) 3 1)
+                                            (hal/vinp-encode-raw-event (hal/EV-SYN) (hal/SYN-REPORT) 0)) 110 3))
+         (pin-k3 (hal/vinp-feed-stream (hal/virtioinputstep-state pin-k2)
+                                       (cat (hal/vinp-encode-raw-event (hal/EV-KEY) 4 1)
+                                            (hal/vinp-encode-raw-event (hal/EV-SYN) (hal/SYN-REPORT) 0)) 120 4))
+         (pin-k4 (hal/vinp-feed-stream (hal/virtioinputstep-state pin-k3)
+                                       (cat (hal/vinp-encode-raw-event (hal/EV-KEY) 5 1)
+                                            (hal/vinp-encode-raw-event (hal/EV-SYN) (hal/SYN-REPORT) 0)) 130 5))
+         (sh-lk0 (attest-lock (sh/shell-init) 50 1))
+         (sh-p1 (dispatch-wire-frames sh-lk0 (hal/virtioinputstep-frames pin-k1)))
+         (sh-p2 (dispatch-wire-frames sh-p1 (hal/virtioinputstep-frames pin-k2)))
+         (sh-p3 (dispatch-wire-frames sh-p2 (hal/virtioinputstep-frames pin-k3)))
+         (sh-unlk (attest-neutral (dispatch-wire-frames sh-p3 (hal/virtioinputstep-frames pin-k4)) 150 6))
+         (sh-lck (dispatch-host-frame sh-unlk (at (hal/virtioinputstep-frames r-bdp) 1)))
+         ;; Regressed timestamp on KEY_POWER clamps to last-time-ms (200) and LOCKS ANYWAY!
+         (r-reg-pwr (hal/vinp-feed-event st1 (hal/vinp-encode-raw-event (hal/EV-KEY) (hal/KEY-POWER) 1) 50 2))
+         (reg-lck (amhal/amhal-decode-lock-now
+                    (amhal/amhalframe-payload (amhal/decoderesult-val
+                                                (amhal/amhal-decode-frame (at (hal/virtioinputstep-frames r-reg-pwr) 0) 1 1)))))
+         ;; Bounded pending-keys: 70 keys before SYN_REPORT emits strictly 64 OP-KEY frames!
+         (r-70 (hal/vinp-feed-stream st0 (repeat-key-stream 70 "") 300 1))
+         (m3-ok (and (hal/virtioinputstep-ok r-bdp) (= (len (hal/virtioinputstep-frames r-bdp)) 2)
+                     (hal/virtioinputstate-resync-required st-bdp)
+                     (= (amhal/amhalheader-opcode bdp-f0) (amhal/OP-TOUCH))
+                     (= (amhal/amhalheader-opcode bdp-f1) (amhal/OP-LOCK-NOW))
+                     (hal/virtioinputstep-ok r-tp) (= (len (hal/virtioinputstep-frames r-tp)) 1)
+                     (not (auth/authoritystate-locked (sh/shellstate-auth sh-unlk)))
+                     (auth/authoritystate-locked (sh/shellstate-auth sh-lck))
+                     (hal/virtioinputstep-ok r-reg-pwr) (amhal/decoderesult-ok reg-lck)
+                     (= (amhal/amhallocknow-time-ms (amhal/decoderesult-val reg-lck)) 200)
+                     (hal/virtioinputstep-ok r-70) (= (len (hal/virtioinputstep-frames r-70)) 64))))
+    (+ (check "VirtIO-Input separates BTN_LEFT/BTN_TOUCH and guards vinp-resync when not resyncing" btn-sep-ok)
+       (check "VirtIO-Input scans SYN_DROPPED batch for KEY_POWER, clamps power time, and caps 64 keys" m3-ok))))
+
+;; Test 7: VirtIO-Sound 4-byte controlq vs 8-byte PCM status, exact CAP-MIC + quarantined SVC-AUDIO,
+;; strict normal FSM, TX epoch silencing, and reauthorize epoch/locked guards.
+(def- test-vsnd-hardening () -> i64 !io
+  (let* ((app "app.notes")
+         (ast-cam (make-auth-with-grant app (auth/CAP-CAMERA)))
+         (ast-mic (make-auth-with-grant app (auth/CAP-MIC)))
+         (ast-locked (auth/auth-lock-immediate ast-mic (list (auth/SVC-AUDIO)) 1500))
+         (ast-q1 (auth/authresult-state (auth/auth-quarantine-service ast-locked (auth/SVC-AUDIO)
+                                                                      (auth/authoritystate-barrier-gen ast-locked))))
+         (ast-q1-td (auth/authresult-state (auth/auth-confirm-service-teardown
+                                             ast-q1 (auth/SVC-AUDIO) (auth/authoritystate-barrier-gen ast-q1))))
+         (sa-q1 (auth/authoritystate-scanout ast-q1-td))
+         (ast-q1-lk (auth/auth-on-lock-frame-presented ast-q1-td (cs/scanoutauthority-fence-gen sa-q1)
+                                                       (cs/scanoutauthority-scanout-gen sa-q1) 1900 9))
+         (ast-q2-pre (auth/authresult-state (auth/auth-verify-pin (auth/auth-advance-trusted-ms ast-q1-lk 2000)
+                                                                  "1234" 2000)))
+         (sa-q2 (auth/authoritystate-scanout ast-q2-pre))
+         (ast-q2 (auth/auth-on-neutral-frame-presented ast-q2-pre (cs/scanoutauthority-handoff-token sa-q2)
+                                                       (cs/scanoutauthority-scanout-gen sa-q2) 2050 10))
+         (ast-q3 (auth/auth-focus-change ast-q2 app 2100 11))
+         (ast-q4 (auth/auth-record-user-gesture ast-q3 2150))
+         (qreq (auth/auth-request-consent ast-q4 app (auth/CAP-MIC) (auth/LIFE-WHILE-IN-USE)
+                                          "q-mic" 2200 12 24 210 312 340))
+         (ast-qmic (auth/authresult-state qreq))
+         ;; H1: 4-byte controlq vs 8-byte TX/RX PCM status decoder strictness!
+         (ok4 (hal/vsnd-encode-ctrl-status (hal/VIRTIO-SND-S-OK)))
+         (err4 (hal/vsnd-encode-ctrl-status (hal/VIRTIO-SND-S-IO-ERR)))
+         (ok8 (hal/vsnd-encode-pcm-hdr (hal/VIRTIO-SND-S-OK) 64))
+         (dec-ok (and (= (len ok4) 4) (= (len ok8) 8)
+                      (amhal/decoderesult-ok (hal/vsnd-decode-ctrl-status ok4))
+                      (= (amhal/decoderesult-val (hal/vsnd-decode-ctrl-status ok4)) (hal/VIRTIO-SND-S-OK))
+                      (not (amhal/decoderesult-ok (hal/vsnd-decode-ctrl-status ok8)))
+                      (amhal/decoderesult-ok (hal/vsnd-decode-pcm-status ok8))
+                      (= (hal/virtiosndstatus-latency-bytes (amhal/decoderesult-val (hal/vsnd-decode-pcm-status ok8))) 64)
+                      (not (amhal/decoderesult-ok (hal/vsnd-decode-pcm-status ok4)))))
+         (s0 (hal/vsnd-init 2 app 10 1 1))
+         (auth-ok (and dec-ok (not (hal/vsnd-audio-authorized? ast-cam app))
+                       (not (hal/virtiosndctrlresult-ok (hal/vsnd-set-params s0 ast-cam 4096 1024 0 2 5 7)))
+                       (= (auth/authresult-code qreq) (auth/AUTH-ERR-QUARANTINED))
+                       (not (auth/authoritystate-locked ast-qmic))
+                       (not (auth/authoritystate-revocation-pending ast-qmic))
+                       (not (hal/vsnd-audio-authorized? ast-qmic app))
+                       (not (hal/virtiosndctrlresult-ok (hal/vsnd-set-params s0 ast-qmic 4096 1024 0 2 5 7)))
+                       (hal/vsnd-audio-authorized? ast-mic app)))
+         ;; Strict normal FSM + TX grant-epoch mismatch check.
+         (r-par (hal/vsnd-set-params s0 ast-mic 4096 1024 0 2 (hal/VIRTIO-SND-PCM-FMT-S16)
+                                     (hal/VIRTIO-SND-PCM-RATE-48000)))
+         (s-par (hal/virtiosndctrlresult-state r-par))
+         (r-prep (hal/vsnd-prepare s-par ast-mic))
+         (s-prep (hal/virtiosndctrlresult-state r-prep))
+         (r-run (hal/vsnd-start s-prep ast-mic))
+         (s-run (hal/virtiosndctrlresult-state r-run))
+         (r-stp (hal/vsnd-stop s-run))
+         (s-stping (hal/virtiosndctrlresult-state r-stp))
+         (r-stp-ack (hal/vsnd-on-stop-resp s-stping ok4))
+         (s-stp (hal/virtiosndctrlresult-state r-stp-ack))
+         (r-rel (hal/vsnd-release s-stp))
+         (s-reling (hal/virtiosndctrlresult-state r-rel))
+         (r-rel-ack (hal/vsnd-on-release-resp s-reling ok4 100 1))
+         (pcm "ABCD1234EFGH5678")
+         (tx-good (hal/vsnd-submit-tx s-run ast-mic pcm 10))
+         (tx-bad-ep (hal/vsnd-submit-tx s-run ast-mic pcm 9))
+         (tx-quar (hal/vsnd-submit-tx s-run ast-qmic pcm 10))
+         (fsm-ok (and (not (hal/virtiosndctrlresult-ok (hal/vsnd-prepare s0 ast-mic)))
+                      (not (hal/virtiosndctrlresult-ok (hal/vsnd-start s0 ast-mic)))
+                      (not (hal/virtiosndctrlresult-ok (hal/vsnd-stop s0)))
+                      (not (hal/virtiosndctrlresult-ok (hal/vsnd-release s0)))
+                      (hal/virtiosndctrlresult-ok r-par)
+                      (not (hal/virtiosndctrlresult-ok (hal/vsnd-start s-par ast-mic)))
+                      (hal/virtiosndctrlresult-ok r-prep)
+                      (not (hal/virtiosndctrlresult-ok (hal/vsnd-release s-prep)))
+                      (hal/virtiosndctrlresult-ok r-run)
+                      (not (hal/virtiosndctrlresult-ok (hal/vsnd-release s-run)))
+                      (hal/virtiosndctrlresult-ok r-stp)
+                      (= (hal/virtiosndstate-state s-stping) (hal/VSND-STATE-STOPPING))
+                      (not (hal/virtiosndctrlresult-ok (hal/vsnd-release s-stping)))
+                      (hal/virtiosndctrlresult-ok r-stp-ack)
+                      (= (hal/virtiosndstate-state s-stp) (hal/VSND-STATE-STOPPED))
+                      (not (hal/virtiosndctrlresult-ok (hal/vsnd-start s-stp ast-mic)))
+                      (hal/virtiosndctrlresult-ok r-rel)
+                      (= (hal/virtiosndstate-state s-reling) (hal/VSND-STATE-RELEASING))
+                      (not (hal/virtiosndctrlresult-ok (hal/vsnd-set-params s-reling ast-mic 4096 1024 0 2 5 7)))
+                      (hal/virtiosndrevokecompleteresult-ok r-rel-ack)
+                      (equal (hal/virtiosndrevokecompleteresult-revoke-ack-frame r-rel-ack) "")
+                      (= (hal/virtiosndstate-state (hal/virtiosndrevokecompleteresult-state r-rel-ack))
+                         (hal/VSND-STATE-IDLE))
+                      (not (hal/virtiosndtxresult-silenced tx-good))
+                      (hal/virtiosndtxresult-silenced tx-bad-ep)
+                      (all-bytes-eq? (hal/virtiosndtxresult-packet tx-bad-ep) 4 20 0)
+                      (hal/virtiosndtxresult-silenced tx-quar)
+                      (all-bytes-eq? (hal/virtiosndtxresult-packet tx-quar) 4 20 0)))
+         ;; Two-phase barrier on RUNNING: 8-byte replies MUST fail closed; 4-byte replies succeed!
+         (req1 (hal/vsnd-revoke-request s-run 7 32 2400 80))
+         (s-rev1 (hal/virtiosndrevokereqresult-state req1))
+         (rej-8b-stp (hal/vsnd-on-stop-resp s-rev1 ok8))
+         (rej-err4-stp (hal/vsnd-on-stop-resp s-rev1 err4))
+         (early-rel (hal/vsnd-on-release-resp s-rev1 ok4 2500 88))
+         (stp-ack (hal/vsnd-on-stop-resp s-rev1 ok4))
+         (s-rev2 (hal/virtiosndctrlresult-state stp-ack))
+         (rej-8b-rel (hal/vsnd-on-release-resp s-rev2 ok8 2500 88))
+         (rej-err4-rel (hal/vsnd-on-release-resp s-rev2 err4 2500 88))
+         (rel-ack (hal/vsnd-on-release-resp s-rev2 ok4 2500 88))
+         (s-rev3 (hal/virtiosndrevokecompleteresult-state rel-ack))
+         ;; Reauthorize negative guards: stale/equal epoch (err 4), locked auth (err 5), quarantined (err 5).
+         (reauth-old-ep (hal/vsnd-reauthorize s-rev3 ast-mic 10))
+         (reauth-locked (hal/vsnd-reauthorize s-rev3 ast-locked 11))
+         (reauth-quar (hal/vsnd-reauthorize s-rev3 ast-qmic 11))
+         (reauth-ok (hal/vsnd-reauthorize s-rev3 ast-mic 11))
+         (bar-ok (and (hal/virtiosndrevokereqresult-ok req1)
+                      (= (hal/virtiosndstate-state s-rev1) (hal/VSND-STATE-REVOKING-STOP))
+                      (not (hal/virtiosndctrlresult-ok rej-8b-stp))
+                      (not (hal/virtiosndctrlresult-ok rej-err4-stp))
+                      (not (hal/virtiosndrevokecompleteresult-ok early-rel))
+                      (hal/virtiosndctrlresult-ok stp-ack)
+                      (= (hal/virtiosndstate-state s-rev2) (hal/VSND-STATE-REVOKING-RELEASE))
+                      (not (hal/virtiosndrevokecompleteresult-ok rej-8b-rel))
+                      (not (hal/virtiosndrevokecompleteresult-ok rej-err4-rel))
+                      (hal/virtiosndrevokecompleteresult-ok rel-ack)
+                      (= (hal/virtiosndstate-state s-rev3) (hal/VSND-STATE-REVOKED))
+                      (not (hal/virtiosndctrlresult-ok reauth-old-ep))
+                      (= (hal/virtiosndctrlresult-err-code reauth-old-ep) 4)
+                      (not (hal/virtiosndctrlresult-ok reauth-locked))
+                      (= (hal/virtiosndctrlresult-err-code reauth-locked) 5)
+                      (not (hal/virtiosndctrlresult-ok reauth-quar))
+                      (hal/virtiosndctrlresult-ok reauth-ok))))
+    (+ (+ (check "VirtIO-Sound 4-byte controlq vs 8-byte PCM status + CAP-MIC + quarantine auth" auth-ok)
+          (check "VirtIO-Sound strict FSM + TX grant-epoch silencing pass" fsm-ok))
+       (check "VirtIO-Sound barrier rejects 8-byte ctrl replies, completes on 4-byte, guards reauthorize" bar-ok))))
+
+;; Test 8: State-aware vsnd-revoke-request FSM across ALL states (IDLE, PARAMS, PREPARED, STOPPED,
+;; RUNNING, REVOKING-STOP, REVOKING-RELEASE, REVOKED) + stale barrier-gen + shell barrier integration.
+(def- test-vsnd-revoke-fsm () -> i64 !io
+  (let* ((app "app.notes")
+         (ast-mic (make-auth-with-grant app (auth/CAP-MIC)))
+         (ok4 (hal/vsnd-encode-ctrl-status (hal/VIRTIO-SND-S-OK)))
+         (s-idle (hal/vsnd-init 2 app 10 1 1))
+         (s-par (hal/virtiosndctrlresult-state (hal/vsnd-set-params s-idle ast-mic 4096 1024 0 2 5 7)))
+         (s-prep (hal/virtiosndctrlresult-state (hal/vsnd-prepare s-par ast-mic)))
+         (s-run (hal/virtiosndctrlresult-state (hal/vsnd-start s-prep ast-mic)))
+         (s-stp (hal/virtiosndctrlresult-state
+                  (hal/vsnd-on-stop-resp (hal/virtiosndctrlresult-state (hal/vsnd-stop s-run)) ok4)))
+         ;; IDLE / PARAMS / REVOKED: immediate OP-REVOKE-ACK with ZERO invalid PCM_STOP or PCM_RELEASE!
+         (rv-idle (hal/vsnd-revoke-request s-idle 3 16 1000 10))
+         (rv-par (hal/vsnd-revoke-request s-par 4 16 1010 11))
+         (rv-rev (hal/vsnd-revoke-request (hal/virtiosndrevokereqresult-state rv-idle) 5 16 1020 12))
+         (rv-stale (hal/vsnd-revoke-request (hal/virtiosndrevokereqresult-state rv-rev) 5 16 1030 13))
+         (quiet-ok (and (hal/virtiosndrevokereqresult-ok rv-idle)
+                        (= (hal/virtiosndstate-state (hal/virtiosndrevokereqresult-state rv-idle)) (hal/VSND-STATE-REVOKED))
+                        (equal (hal/virtiosndrevokereqresult-stop-ctrl-packet rv-idle) "")
+                        (equal (hal/virtiosndrevokereqresult-release-ctrl-packet rv-idle) "")
+                        (not (equal (hal/virtiosndrevokereqresult-revoke-ack-frame rv-idle) ""))
+                        (hal/virtiosndrevokereqresult-ok rv-par)
+                        (equal (hal/virtiosndrevokereqresult-stop-ctrl-packet rv-par) "")
+                        (not (equal (hal/virtiosndrevokereqresult-revoke-ack-frame rv-par) ""))
+                        (hal/virtiosndrevokereqresult-ok rv-rev)
+                        (equal (hal/virtiosndrevokereqresult-stop-ctrl-packet rv-rev) "")
+                        (not (equal (hal/virtiosndrevokereqresult-revoke-ack-frame rv-rev) ""))
+                        (not (hal/virtiosndrevokereqresult-ok rv-stale))
+                        (= (hal/virtiosndrevokereqresult-err-code rv-stale) 1)))
+         ;; PREPARED & STOPPED: go directly to REVOKING-RELEASE (stop-acked=t) + PCM_RELEASE (NO PCM_STOP)!
+         (rv-prep (hal/vsnd-revoke-request s-prep 6 16 1100 20))
+         (sp1 (hal/virtiosndrevokereqresult-state rv-prep))
+         (rel-prep (hal/vsnd-on-release-resp sp1 ok4 1110 21))
+         (rv-stp (hal/vsnd-revoke-request s-stp 7 16 1120 22))
+         (ss1 (hal/virtiosndrevokereqresult-state rv-stp))
+         (rel-stp (hal/vsnd-on-release-resp ss1 ok4 1130 23))
+         (mid-ok (and (hal/virtiosndrevokereqresult-ok rv-prep)
+                      (= (hal/virtiosndstate-state sp1) (hal/VSND-STATE-REVOKING-RELEASE))
+                      (hal/virtiosndstate-stop-acked sp1)
+                      (equal (hal/virtiosndrevokereqresult-stop-ctrl-packet rv-prep) "")
+                      (= (amhal/le-read-u32 (hal/virtiosndrevokereqresult-release-ctrl-packet rv-prep) 0) 259)
+                      (equal (hal/virtiosndrevokereqresult-revoke-ack-frame rv-prep) "")
+                      (hal/virtiosndrevokecompleteresult-ok rel-prep)
+                      (hal/virtiosndrevokereqresult-ok rv-stp)
+                      (= (hal/virtiosndstate-state ss1) (hal/VSND-STATE-REVOKING-RELEASE))
+                      (hal/virtiosndstate-stop-acked ss1)
+                      (equal (hal/virtiosndrevokereqresult-stop-ctrl-packet rv-stp) "")
+                      (= (amhal/le-read-u32 (hal/virtiosndrevokereqresult-release-ctrl-packet rv-stp) 0) 259)
+                      (hal/virtiosndrevokecompleteresult-ok rel-stp)))
+         ;; REVOKING-STOP & REVOKING-RELEASE: bump pending-barrier-gen without duplicate/invalid packets!
+         (rv-r1 (hal/vsnd-revoke-request s-run 10 16 1200 30))
+         (rv-r2 (hal/vsnd-revoke-request (hal/virtiosndrevokereqresult-state rv-r1) 11 16 1210 31))
+         (sr2 (hal/virtiosndrevokereqresult-state rv-r2))
+         (stp-r2 (hal/vsnd-on-stop-resp sr2 ok4))
+         (rv-r3 (hal/vsnd-revoke-request (hal/virtiosndctrlresult-state stp-r2) 12 16 1220 32))
+         (sr3 (hal/virtiosndrevokereqresult-state rv-r3))
+         (rel-r3 (hal/vsnd-on-release-resp sr3 ok4 1230 33))
+         (ack-r3 (amhal/amhal-decode-revoke-ack
+                   (amhal/amhalframe-payload (amhal/decoderesult-val
+                                               (amhal/amhal-decode-frame
+                                                 (hal/virtiosndrevokecompleteresult-revoke-ack-frame rel-r3) 1 1)))))
+         ;; End-to-end core/shell barrier check with 4-byte controlq replies!
+         (sh-lock (sh/stepresult-state (sh/shell-step (sh/shell-init) (sh/ev-lock-now 4 2400 80))))
+         (sh-bgen (auth/authoritystate-barrier-gen (sh/shellstate-auth sh-lock)))
+         (req-sh (hal/vsnd-revoke-request s-run sh-bgen 16 2400 80))
+         (stp-sh (hal/vsnd-on-stop-resp (hal/virtiosndrevokereqresult-state req-sh) ok4))
+         (rel-sh (hal/vsnd-on-release-resp (hal/virtiosndctrlresult-state stp-sh) ok4 2500 88))
+         (sh-after (dispatch-host-frame
+                     sh-lock (hal/virtiosndrevokecompleteresult-revoke-ack-frame rel-sh)))
+         (bump-ok (and (hal/virtiosndrevokereqresult-ok rv-r2)
+                       (= (hal/virtiosndstate-state sr2) (hal/VSND-STATE-REVOKING-STOP))
+                       (= (hal/virtiosndstate-pending-barrier-gen sr2) 11)
+                       (equal (hal/virtiosndrevokereqresult-stop-ctrl-packet rv-r2) "")
+                       (hal/virtiosndrevokereqresult-ok rv-r3)
+                       (= (hal/virtiosndstate-state sr3) (hal/VSND-STATE-REVOKING-RELEASE))
+                       (hal/virtiosndstate-stop-acked sr3)
+                       (= (hal/virtiosndstate-pending-barrier-gen sr3) 12)
+                       (equal (hal/virtiosndrevokereqresult-stop-ctrl-packet rv-r3) "")
+                       (equal (hal/virtiosndrevokereqresult-release-ctrl-packet rv-r3) "")
+                       (hal/virtiosndrevokecompleteresult-ok rel-r3)
+                       (amhal/decoderesult-ok ack-r3)
+                       (= (amhal/amhalrevokeack-barrier-gen (amhal/decoderesult-val ack-r3)) 12)
+                       (auth/authoritystate-revocation-pending (sh/shellstate-auth sh-lock))
+                       (not (auth/authoritystate-revocation-pending (sh/shellstate-auth sh-after))))))
+    (+ (check "vsnd-revoke-request handles quiet IDLE/PARAMS/REVOKED & PREPARED/STOPPED without invalid STOP"
+              (and quiet-ok mid-ok))
+       (check "vsnd-revoke-request bumps barrier-gen in REVOKING-STOP/RELEASE and clears shell barrier"
+              bump-ok))))
+
+;; Test 9: Honest 5-source A64HeartbeatBridge + seq-half watermark guard + invalid mask guard +
+;; end-to-end core/shell CMD-QUERY-IDLE-HEARTBEAT mask=23 integration.
+(def- test-heartbeat-honest-5src () -> i64 !io
+  (let* ((hb0 (hal/hb-init 1 1))
+         (hb-clk (hal/on-clock-tick hb0 2000 50))
+         (m-clk (hal/hb-probe-amhal-mask hb-clk 1 31 1500 20))
+         (bad-m-neg (hal/hb-probe-amhal-mask hb-clk 2 -1 1500 20))
+         (bad-m-hi (hal/hb-probe-amhal-mask hb-clk 3 32 1500 20))
+         (qid-max 72057594037927935)
+         (qid-over 72057594037927936)
+         (r-qid-ok (hal/hb-probe hb-clk qid-max (hal/A64-SRC-CLOCK) 1500 20))
+         (r-qid-hi (hal/hb-probe hb-clk qid-over (hal/A64-SRC-CLOCK) 1500 20))
+         (m-qid-ok (hal/hb-probe-amhal-mask hb-clk qid-max 4 1500 20))
+         (m-qid-hi (hal/hb-probe-amhal-mask hb-clk qid-over 4 1500 20))
+         ;; Split-pair skew (both time regression and seq regression) + seq-half watermark guard!
+         (hb-s0 (hal/on-display-vblank hb0 1000 10))
+         (hb-s-treg (hal/on-display-vblank hb-s0 900 20))
+         (hb-s-sreg (hal/on-display-vblank hb-s0 1100 9))
+         (r-seq-short (hal/hb-probe hb-s0 54 (hal/A64-SRC-DISPLAY) 1000 11))
+         (r-time-short (hal/hb-probe hb-s0 55 (hal/A64-SRC-DISPLAY) 1001 10))
+         (base-ok (and (not (hal/a64maskproberesult-ok m-clk))
+                       (= (hal/a64maskproberesult-missing-mask m-clk) 27)
+                       (not (hal/a64maskproberesult-ok bad-m-neg))
+                       (not (hal/a64maskproberesult-ok bad-m-hi))
+                       (hal/a64heartbeatreply-ok r-qid-ok)
+                       (> (len (hal/a64heartbeatreply-wire-frame r-qid-ok)) 0)
+                       (not (hal/a64heartbeatreply-ok r-qid-hi))
+                       (= (hal/a64heartbeatreply-err-code r-qid-hi) 1)
+                       (hal/a64maskproberesult-ok m-qid-ok)
+                       (= (len (hal/a64maskproberesult-frames m-qid-ok)) 1)
+                       (not (hal/a64maskproberesult-ok m-qid-hi))
+                       (= (hal/a64sourcemark-last-time-ms (hal/hb-source-mark hb-s-treg 0)) 1000)
+                       (= (hal/a64sourcemark-last-seq (hal/hb-source-mark hb-s-treg 0)) 10)
+                       (= (hal/a64sourcemark-last-time-ms (hal/hb-source-mark hb-s-sreg 0)) 1000)
+                       (= (hal/a64sourcemark-last-seq (hal/hb-source-mark hb-s-sreg 0)) 10)
+                       (not (hal/a64heartbeatreply-ok r-seq-short))
+                       (= (hal/a64heartbeatreply-err-code r-seq-short) 3)
+                       (not (hal/a64heartbeatreply-ok r-time-short))
+                       (= (hal/a64heartbeatreply-err-code r-time-short) 3)))
+         ;; End-to-end core/shell consent flow reading ACTUAL CMD-QUERY-IDLE-HEARTBEAT bitmask (23)!
+         (sh0 (attest-lock (sh/shell-init) 5 1))
+         (sh1 (sh/stepresult-state (sh/shell-step sh0 (sh/ev-key 49 10 2 1))))
+         (sh2 (sh/stepresult-state (sh/shell-step sh1 (sh/ev-key 50 11 3 1))))
+         (sh3 (sh/stepresult-state (sh/shell-step sh2 (sh/ev-key 51 12 4 1))))
+         (sh4 (attest-neutral (sh/stepresult-state (sh/shell-step sh3 (sh/ev-key 52 13 5 1))) 50 6))
+         (sh5 (sh/stepresult-state (sh/shell-step-focus-change sh4 "app.notes" 200 7 200)))
+         (sh6 (sh/stepresult-state (sh/shell-step sh5 (sh/ev-consent-request (auth/CAP-MIC) (auth/LIFE-ONCE)
+                                                                            "mic" 250 8))))
+         (pr (auth/authoritystate-active-prompt (sh/shellstate-auth sh6)))
+         (dig (if (null pr) "" (auth/promptrequest-content-digest pr)))
+         (sh7-p (sh/stepresult-state (sh/shell-step-presented sh6 1 dig 300 9 300)))
+         (sh7 (sh/stepresult-state (sh/shell-step-host-tick sh7-p 850 9)))
+         (ax (amhal/fp256-from-px 256))
+         (ay (amhal/fp256-from-px 510))
+         (sh8 (sh/stepresult-state (sh/shell-step sh7 (sh/ev-touch 1 ax ay (amhal/TOUCH-DOWN) 900 10 1))))
+         (step9 (sh/shell-step sh8 (sh/ev-touch 1 ax ay (amhal/TOUCH-UP) 950 11 1)))
+         (sh9 (sh/stepresult-state step9))
+         (qcmd (find-shell-cmd (sh/stepresult-commands step9) (sh/CMD-QUERY-IDLE-HEARTBEAT)))
+         (q-found (= (sh/shellcmd-kind qcmd) (sh/CMD-QUERY-IDLE-HEARTBEAT)))
+         (q-qid (sh/shellcmd-a qcmd))
+         (q-tms (sh/shellcmd-b qcmd))
+         (q-seq (sh/shellcmd-c qcmd))
+         (q-mask (sh/shellcmd-d qcmd))
+         ;; Confirm ONLY bits 0, 1, 2 (A11Y bit 4 stalled; INPUT bit 3 NOT confirmed on hb!).
+         (hb3 (hal/on-clock-tick
+                (hal/on-revocation-drained
+                  (hal/on-display-vblank (hal/hb-set-stalled hb0 (hal/A64-SRC-A11Y) t) q-tms q-seq)
+                  q-tms q-seq)
+                q-tms q-seq))
+         (m-part (hal/hb-probe-amhal-mask hb3 q-qid q-mask q-tms q-seq))
+         (sh10 (dispatch-wire-frames sh9 (hal/a64maskproberesult-frames m-part)))
+         ;; Unstall & confirm A11Y (bit 4) while INPUT (bit 3) stays unconfirmed on hb:
+         ;; probing mask=23 (or remaining mask=16) MUST return ok=t, missing-mask=0!
+         (hb4-no-inp (hal/on-a11y-drained
+                       (hal/hb-set-stalled (hal/a64maskproberesult-bridge m-part) (hal/A64-SRC-A11Y) nil)
+                       q-tms q-seq))
+         (m-full23 (hal/hb-probe-amhal-mask hb4-no-inp q-qid q-mask q-tms q-seq))
+         (sh11 (dispatch-wire-frames sh10 (hal/a64maskproberesult-frames m-full23)))
+         (e2e-ok (and q-found (> q-qid 0) (= q-mask 23) (= q-tms 950) (= q-seq 11)
+                      (not (hal/a64maskproberesult-ok m-part))
+                      (= (hal/a64maskproberesult-missing-mask m-part) 16)
+                      (= (len (hal/a64maskproberesult-frames m-part)) 3)
+                      (not (auth/auth-has-grant? (sh/shellstate-auth sh10) "app.notes" (auth/CAP-MIC)))
+                      (hal/a64maskproberesult-ok m-full23)
+                      (= (hal/a64maskproberesult-missing-mask m-full23) 0)
+                      (auth/auth-has-grant? (sh/shellstate-auth sh11) "app.notes" (auth/CAP-MIC)))))
+    (+ (check "A64HeartbeatBridge rejects timer aliasing, invalid masks, skew, and short seq" base-ok)
+       (check "A64HeartbeatBridge answers core/shell CMD-QUERY-IDLE-HEARTBEAT mask=23 accurately" e2e-ok))))
+
+;; Test 10: Round 4 GPU fixes (H1 surface-initialized invalidation + pipelined partial drop on error,
+;; plus L1 mutant killers: partial prompt-0 completion, unfenced error, and present-gen live match).
+(def- test-vgpu-round4-fixes () -> i64 !io
+  (let* ((dig1 (amhal/sha256-hex "r4-gpu-dig-1"))
+         (dig2 (amhal/sha256-hex "r4-gpu-dig-2"))
+         (src (u8-vec-make 64 55))
+         (st0 (hal/vgpu-scanout-init 0 7 4 4 1 1 1))
+         ;; L1-1 / Round 6 M2: Partial prompt-0 submit on uninitialized surface MUST fail err 19!
+         (sub-p0 (hal/vgpu-submit-damage st0 src 1 1 2 2 1 0 0 ""))
+         (rej-after-p0 (hal/vgpu-submit-damage st0 src 1 1 1 1 1 1 1 dig1))
+         ;; Initialize surface with full-surface frame, then test H1 Repro A:
+         ;; full frame -> prompt TRANSFER error -> 1x1 partial rejected until fresh full-surface completes!
+         (sub-init (hal/vgpu-submit-damage st0 src 0 0 4 4 1 1 1 dig1))
+         (ack-init (ack-all-3-fences sub-init 30 3))
+         (st-init (hal/vgpufenceresult-state ack-init))
+         ;; L1-3: Unfenced RESP_ERR_* (flags=0) MUST NOT retire pending flush or clear surface-initialized!
+         (sub-uf (hal/vgpu-submit-damage st-init src 1 1 1 1 1 1 1 dig1))
+         (st-uf0 (hal/vgpusubmitresult-state sub-uf))
+         (unf-err (hal/vgpu-on-fence-resp
+                    st-uf0 (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-ERR-UNSPEC) 0
+                                                     (hal/vgpusubmitresult-transfer-fence-id sub-uf) 0) 50 5))
+         (st-uf1 (hal/vgpufenceresult-state unf-err))
+         (ack-uf (ack-all-3-fences
+                   (hal/make-VgpuSubmitResult t 0 st-uf1 (u8-vec-make 0 0) "" "" ""
+                                              (hal/vgpusubmitresult-transfer-fence-id sub-uf)
+                                              (hal/vgpusubmitresult-scanout-fence-id sub-uf)
+                                              (hal/vgpusubmitresult-flush-fence-id sub-uf)) 55 5))
+         (st-ready (hal/vgpufenceresult-state ack-uf))
+         ;; H1 Repro A: prompt TRANSFER error clears surface-initialized, rejects 1x1 partial until full completes!
+         (sub-a (hal/vgpu-submit-damage st-ready src 0 0 4 4 1 2 1 dig2))
+         (err-a (hal/vgpu-on-fence-resp
+                  (hal/vgpusubmitresult-state sub-a)
+                  (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-ERR-UNSPEC) 1
+                                            (hal/vgpusubmitresult-transfer-fence-id sub-a) 0) 80 7))
+         (st-a (hal/vgpufenceresult-state err-a))
+         (rej-1x1 (hal/vgpu-submit-damage st-a src 1 1 1 1 1 2 1 dig2))
+         (sub-afull (hal/vgpu-submit-damage st-a src 0 0 4 4 1 2 1 dig2))
+         (ack-afull (ack-all-3-fences sub-afull 90 8))
+         (st-afull (hal/vgpufenceresult-state ack-afull))
+         (ok-1x1 (hal/vgpu-submit-damage st-afull src 1 1 1 1 1 2 1 dig2))
+         (h1a-ok (and (not (hal/vgpusubmitresult-ok sub-p0)) (= (hal/vgpusubmitresult-err-code sub-p0) 19)
+                      (not (hal/vgpuscanoutstate-surface-initialized st0))
+                      (not (hal/vgpusubmitresult-ok rej-after-p0)) (= (hal/vgpusubmitresult-err-code rej-after-p0) 19)
+                      (not (hal/vgpufenceresult-ok unf-err)) (= (hal/vgpufenceresult-err-code unf-err) 4)
+                      (= (len (hal/vgpuscanoutstate-pending-flushes st-uf1)) 1)
+                      (hal/vgpuscanoutstate-surface-initialized st-uf1)
+                      (hal/vgpufenceresult-ok ack-uf) (hal/vgpufenceresult-presented ack-uf)
+                      (not (hal/vgpufenceresult-ok err-a))
+                      (not (hal/vgpuscanoutstate-surface-initialized st-a))
+                      (not (hal/vgpusubmitresult-ok rej-1x1)) (= (hal/vgpusubmitresult-err-code rej-1x1) 19)
+                      (hal/vgpufenceresult-ok ack-afull) (hal/vgpufenceresult-presented ack-afull)
+                      (hal/vgpuscanoutstate-surface-initialized st-afull)
+                      (hal/vgpusubmitresult-ok ok-1x1)))
+         ;; H1 Repro B: pipelined 1x1 partial behind failed TRANSFER is dropped and NEVER emits OP-PRESENTED!
+         (sub-b1 (hal/vgpu-submit-damage st-afull src 0 0 4 4 1 3 1 dig1))
+         (sub-b2 (hal/vgpu-submit-damage (hal/vgpusubmitresult-state sub-b1) src 1 1 1 1 1 3 1 dig1))
+         (err-b1 (hal/vgpu-on-fence-resp
+                   (hal/vgpusubmitresult-state sub-b2)
+                   (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-ERR-UNSPEC) 1
+                                             (hal/vgpusubmitresult-transfer-fence-id sub-b1) 0) 120 10))
+         (st-b1 (hal/vgpufenceresult-state err-b1))
+         (try-b2t (hal/vgpu-on-fence-resp
+                    st-b1 (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-OK-NODATA) 1
+                                                    (hal/vgpusubmitresult-transfer-fence-id sub-b2) 0) 121 10))
+         (try-b2s (hal/vgpu-on-fence-resp
+                    st-b1 (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-OK-NODATA) 1
+                                                    (hal/vgpusubmitresult-scanout-fence-id sub-b2) 0) 122 10))
+         (try-b2f (hal/vgpu-on-fence-resp
+                    st-b1 (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-OK-NODATA) 1
+                                                    (hal/vgpusubmitresult-flush-fence-id sub-b2) 0) 123 11))
+         ;; L1-5: Same prompt-req-id + SAME content-digest, bumped present-gen (1 -> 2): old flush superseded!
+         (sub-g1 (hal/vgpu-submit-damage st-afull src 0 0 4 4 1 4 1 dig1))
+         (sub-g2 (hal/vgpu-submit-damage (hal/vgpusubmitresult-state sub-g1) src 0 0 4 4 1 4 2 dig1))
+         (ack-g1 (ack-all-3-fences
+                   (hal/make-VgpuSubmitResult t 0 (hal/vgpusubmitresult-state sub-g2) (u8-vec-make 0 0) "" "" ""
+                                              (hal/vgpusubmitresult-transfer-fence-id sub-g1)
+                                              (hal/vgpusubmitresult-scanout-fence-id sub-g1)
+                                              (hal/vgpusubmitresult-flush-fence-id sub-g1)) 140 12))
+         (ack-g2 (ack-all-3-fences
+                   (hal/make-VgpuSubmitResult t 0 (hal/vgpufenceresult-state ack-g1) (u8-vec-make 0 0) "" "" ""
+                                              (hal/vgpusubmitresult-transfer-fence-id sub-g2)
+                                              (hal/vgpusubmitresult-scanout-fence-id sub-g2)
+                                              (hal/vgpusubmitresult-flush-fence-id sub-g2)) 160 14))
+         (h1b-ok (and (not (hal/vgpufenceresult-ok err-b1))
+                      (not (hal/vgpuscanoutstate-surface-initialized st-b1))
+                      (= (len (hal/vgpuscanoutstate-pending-flushes st-b1)) 0)
+                      (not (hal/vgpufenceresult-ok try-b2t)) (= (hal/vgpufenceresult-err-code try-b2t) 6)
+                      (not (hal/vgpufenceresult-ok try-b2s)) (= (hal/vgpufenceresult-err-code try-b2s) 6)
+                      (not (hal/vgpufenceresult-ok try-b2f)) (= (hal/vgpufenceresult-err-code try-b2f) 6)
+                      (not (hal/vgpufenceresult-presented try-b2f))
+                      (hal/vgpufenceresult-ok ack-g1) (hal/vgpufenceresult-superseded ack-g1)
+                      (not (hal/vgpufenceresult-presented ack-g1))
+                      (hal/vgpufenceresult-ok ack-g2) (not (hal/vgpufenceresult-superseded ack-g2))
+                      (hal/vgpufenceresult-presented ack-g2))))
+    (+ (check "Round 4 GPU H1a + L1: TRANSFER error clears surface-init, partial prompt-0 and unfenced err guarded"
+              h1a-ok)
+       (check "Round 4 GPU H1b + L1: pipelined 1x1 partial dropped on error and present-gen live-match enforced"
+              h1b-ok))))
+
+;; Test 11: Round 4 VirtIO-Input fixes (H2 separate BTN_LEFT/BTN_TOUCH in vinp-resync + L1 BTN_TOUCH
+;; isolation + M1 keep scanning batch for KEY_POWER after regressed-timestamp err 3).
+(def- test-vinp-round4-fixes () -> i64 !io
+  (let* ((st0 (hal/vinp-init 360 800 1 1 1))
+         (down-l (cat (hal/vinp-encode-raw-event (hal/EV-ABS) (hal/ABS-X) 16384)
+                      (cat (hal/vinp-encode-raw-event (hal/EV-KEY) (hal/BTN-LEFT) 1)
+                           (hal/vinp-encode-raw-event (hal/EV-SYN) (hal/SYN-REPORT) 0))))
+         (up-l (cat (hal/vinp-encode-raw-event (hal/EV-KEY) (hal/BTN-LEFT) 0)
+                    (hal/vinp-encode-raw-event (hal/EV-SYN) (hal/SYN-REPORT) 0)))
+         (down-t (cat (hal/vinp-encode-raw-event (hal/EV-ABS) (hal/ABS-X) 16384)
+                      (cat (hal/vinp-encode-raw-event (hal/EV-KEY) (hal/BTN-TOUCH) 1)
+                           (hal/vinp-encode-raw-event (hal/EV-SYN) (hal/SYN-REPORT) 0))))
+         (up-t (cat (hal/vinp-encode-raw-event (hal/EV-KEY) (hal/BTN-TOUCH) 0)
+                    (hal/vinp-encode-raw-event (hal/EV-SYN) (hal/SYN-REPORT) 0)))
+         ;; H2a: QEMU tablet BTN_LEFT held across SYN_DROPPED -> resync(t, nil) -> BTN_TOUCH=0 MUST NOT
+         ;; clear left bit (kills L1-4), BTN_LEFT=0 MUST clear held-cancelled -> next BTN_LEFT=1 emits TOUCH-DOWN!
+         (st-l1 (hal/virtioinputstep-state (hal/vinp-feed-stream st0 down-l 200 1)))
+         (st-ldrop (hal/virtioinputstep-state
+                     (hal/vinp-feed-event st-l1 (hal/vinp-encode-raw-event (hal/EV-SYN) (hal/SYN-DROPPED) 0) 210 2)))
+         (rs-l (hal/vinp-resync st-ldrop 1000 1000 t nil 220 3))
+         (st-rsl (hal/virtioinputstep-state rs-l))
+         (st-rsl-tu (hal/virtioinputstep-state (hal/vinp-feed-stream st-rsl up-t 230 3)))
+         (st-rsl-lu (hal/virtioinputstep-state (hal/vinp-feed-stream st-rsl-tu up-l 240 3)))
+         (r-lnew (hal/vinp-feed-stream st-rsl-lu down-l 250 3))
+         ;; H2b: Touchscreen BTN_TOUCH held across SYN_DROPPED -> resync(nil, t) -> BTN_LEFT=0 stays held,
+         ;; BTN_TOUCH=0 clears held-cancelled -> next BTN_TOUCH=1 emits TOUCH-DOWN!
+         (st-tdrop (hal/virtioinputstep-state
+                     (hal/vinp-feed-event (hal/virtioinputstep-state r-lnew)
+                                          (hal/vinp-encode-raw-event (hal/EV-SYN) (hal/SYN-DROPPED) 0) 260 4)))
+         (rs-t (hal/vinp-resync st-tdrop 1000 1000 nil t 270 5))
+         (st-rst (hal/virtioinputstep-state rs-t))
+         (st-rst-lu (hal/virtioinputstep-state (hal/vinp-feed-stream st-rst up-l 280 5)))
+         (st-rst-tu (hal/virtioinputstep-state (hal/vinp-feed-stream st-rst-lu up-t 290 5)))
+         (r-tnew (hal/vinp-feed-stream st-rst-tu down-t 300 5))
+         ;; L1-4 symmetric check: BTN_TOUCH=1 when BTN_LEFT=0 keeps pending-left-down=nil!
+         (st-tonly (hal/virtioinputstep-state r-tnew))
+         (h2-ok (and (hal/virtioinputstep-ok rs-l)
+                     (hal/virtioinputstate-held-cancelled st-rsl)
+                     (hal/virtioinputstate-pending-left-down st-rsl)
+                     (not (hal/virtioinputstate-pending-touch-down st-rsl))
+                     (hal/virtioinputstate-held-cancelled st-rsl-tu)
+                     (hal/virtioinputstate-pending-left-down st-rsl-tu)
+                     (not (hal/virtioinputstate-held-cancelled st-rsl-lu))
+                     (hal/virtioinputstep-ok r-lnew) (= (len (hal/virtioinputstep-frames r-lnew)) 1)
+                     (hal/virtioinputstep-ok rs-t)
+                     (hal/virtioinputstate-held-cancelled st-rst)
+                     (not (hal/virtioinputstate-pending-left-down st-rst))
+                     (hal/virtioinputstate-pending-touch-down st-rst)
+                     (hal/virtioinputstate-held-cancelled st-rst-lu)
+                     (not (hal/virtioinputstate-held-cancelled st-rst-tu))
+                     (hal/virtioinputstep-ok r-tnew) (= (len (hal/virtioinputstep-frames r-tnew)) 1)
+                     (not (hal/virtioinputstate-pending-left-down st-tonly))
+                     (hal/virtioinputstate-pending-touch-down st-tonly)))
+         ;; M1: Regressed batch timestamp (50 < 200) drops non-power events and STILL emits OP-LOCK-NOW!
+         (b-key-pwr (cat (hal/vinp-encode-raw-event (hal/EV-KEY) 30 1)
+                         (hal/vinp-encode-raw-event (hal/EV-KEY) (hal/KEY-POWER) 1)))
+         (b-syn-pwr (cat (hal/vinp-encode-raw-event (hal/EV-SYN) (hal/SYN-REPORT) 0)
+                         (hal/vinp-encode-raw-event (hal/EV-KEY) (hal/KEY-POWER) 1)))
+         (b-no-pwr (cat (hal/vinp-encode-raw-event (hal/EV-KEY) 30 1)
+                        (hal/vinp-encode-raw-event (hal/EV-SYN) (hal/SYN-REPORT) 0)))
+         (r-kp (hal/vinp-feed-stream st-l1 b-key-pwr 50 2))
+         (r-sp (hal/vinp-feed-stream st-l1 b-syn-pwr 50 2))
+         (r-np (hal/vinp-feed-stream st-l1 b-no-pwr 50 2))
+         (kp-hdr (amhal/amhalframe-header
+                   (amhal/decoderesult-val (amhal/amhal-decode-frame (at (hal/virtioinputstep-frames r-kp) 0) 1 1))))
+         (kp-lck (amhal/amhal-decode-lock-now
+                   (amhal/amhalframe-payload
+                     (amhal/decoderesult-val (amhal/amhal-decode-frame (at (hal/virtioinputstep-frames r-kp) 0) 1 1)))))
+         (sp-hdr (amhal/amhalframe-header
+                   (amhal/decoderesult-val (amhal/amhal-decode-frame (at (hal/virtioinputstep-frames r-sp) 0) 1 1))))
+         (m1-ok (and (hal/virtioinputstep-ok r-kp) (= (len (hal/virtioinputstep-frames r-kp)) 2)
+                     (= (amhal/amhalheader-opcode kp-hdr) (amhal/OP-LOCK-NOW))
+                     (amhal/decoderesult-ok kp-lck)
+                     (= (amhal/amhallocknow-time-ms (amhal/decoderesult-val kp-lck)) 200)
+                     (hal/virtioinputstep-ok r-sp) (= (len (hal/virtioinputstep-frames r-sp)) 2)
+                     (= (amhal/amhalheader-opcode sp-hdr) (amhal/OP-LOCK-NOW))
+                     (not (hal/virtioinputstep-ok r-np)) (= (hal/virtioinputstep-err-code r-np) 3)
+                     (= (len (hal/virtioinputstep-frames r-np)) 0))))
+    (+ (check "Round 4 Input H2 + L1: vinp-resync separates BTN_LEFT/BTN_TOUCH and isolates left bit" h2-ok)
+       (check "Round 4 Input M1: regressed batch [KEY_A, KEY_POWER] and [SYN_REPORT, KEY_POWER] emit OP-LOCK-NOW"
+              m1-ok))))
+
+;; Test 12: Round 4 Sound M3 + L1 + Heartbeat L1/L2 fixes (in-flight STOP/RELEASE replies, stale
+;; barrier-gen during REVOKING states, negative/unconfirmed masks, and stalled heartbeat re-probe).
+(def- test-vsnd-and-hb-round4-fixes () -> i64 !io
+  (let* ((app "app.notes")
+         (ast-mic (make-auth-with-grant app (auth/CAP-MIC)))
+         (ok4 (hal/vsnd-encode-ctrl-status (hal/VIRTIO-SND-S-OK)))
+         (err4 (hal/vsnd-encode-ctrl-status (hal/VIRTIO-SND-S-IO-ERR)))
+         (ok8 (hal/vsnd-encode-pcm-hdr (hal/VIRTIO-SND-S-OK) 64))
+         (s0 (hal/vsnd-init 2 app 10 1 1))
+         (s-par (hal/virtiosndctrlresult-state (hal/vsnd-set-params s0 ast-mic 4096 1024 0 2 5 7)))
+         (s-prep (hal/virtiosndctrlresult-state (hal/vsnd-prepare s-par ast-mic)))
+         (s-run (hal/virtiosndctrlresult-state (hal/vsnd-start s-prep ast-mic)))
+         ;; M3 Repro 1: RUNNING -> stop (no reply!) -> release (blocked!) -> revoke: NO immediate OP-REVOKE-ACK!
+         (s-stping (hal/virtiosndctrlresult-state (hal/vsnd-stop s-run)))
+         (rej-rel-early (hal/vsnd-release s-stping))
+         (err-norm-stp (hal/vsnd-on-stop-resp s-stping err4))
+         (bad8-norm-stp (hal/vsnd-on-stop-resp s-stping ok8))
+         (rv-stping (hal/vsnd-revoke-request s-stping 5 16 100 10))
+         (s-rv-stp (hal/virtiosndrevokereqresult-state rv-stping))
+         ;; L1-2a: stale barrier-gen during REVOKING-STOP (<= pending-barrier-gen=5) MUST fail err 1!
+         (stale-rs1 (hal/vsnd-revoke-request s-rv-stp 5 16 101 11))
+         (stale-rs0 (hal/vsnd-revoke-request s-rv-stp 4 16 102 12))
+         (stp-done (hal/vsnd-on-stop-resp s-rv-stp ok4))
+         (rel-done (hal/vsnd-on-release-resp (hal/virtiosndctrlresult-state stp-done) ok4 110 13))
+         ;; M3 Repro 2: RUNNING -> stop -> stop-ok -> release (no reply!) -> revoke: NO immediate OP-REVOKE-ACK!
+         (s-stp (hal/virtiosndctrlresult-state (hal/vsnd-on-stop-resp s-stping ok4)))
+         (s-reling (hal/virtiosndctrlresult-state (hal/vsnd-release s-stp)))
+         (err-norm-rel (hal/vsnd-on-release-resp s-reling err4 120 14))
+         (bad8-norm-rel (hal/vsnd-on-release-resp s-reling ok8 120 14))
+         (rv-reling (hal/vsnd-revoke-request s-reling 6 16 125 15))
+         (s-rv-rel (hal/virtiosndrevokereqresult-state rv-reling))
+         ;; L1-2b: stale barrier-gen during REVOKING-RELEASE (<= pending-barrier-gen=6) MUST fail err 1!
+         (stale-rr1 (hal/vsnd-revoke-request s-rv-rel 6 16 126 16))
+         (stale-rr0 (hal/vsnd-revoke-request s-rv-rel 5 16 127 17))
+         (rel-done2 (hal/vsnd-on-release-resp s-rv-rel ok4 130 18))
+         ;; Normal confirmed IDLE (after release S_OK) DOES allow immediate OP-REVOKE-ACK!
+         (s-idle2 (hal/virtiosndrevokecompleteresult-state (hal/vsnd-on-release-resp s-reling ok4 135 19)))
+         (rv-idle2 (hal/vsnd-revoke-request s-idle2 7 16 140 20))
+         (m3-ok (and (not (hal/virtiosndctrlresult-ok rej-rel-early))
+                     (not (hal/virtiosndctrlresult-ok err-norm-stp)) (= (hal/virtiosndctrlresult-err-code err-norm-stp) 6)
+                     (not (hal/virtiosndctrlresult-ok bad8-norm-stp))
+                     (hal/virtiosndrevokereqresult-ok rv-stping)
+                     (= (hal/virtiosndstate-state s-rv-stp) (hal/VSND-STATE-REVOKING-STOP))
+                     (equal (hal/virtiosndrevokereqresult-stop-ctrl-packet rv-stping) "")
+                     (equal (hal/virtiosndrevokereqresult-revoke-ack-frame rv-stping) "")
+                     (not (hal/virtiosndrevokereqresult-ok stale-rs1)) (= (hal/virtiosndrevokereqresult-err-code stale-rs1) 1)
+                     (not (hal/virtiosndrevokereqresult-ok stale-rs0))
+                     (hal/virtiosndctrlresult-ok stp-done) (hal/virtiosndrevokecompleteresult-ok rel-done)
+                     (not (hal/virtiosndrevokecompleteresult-ok err-norm-rel))
+                     (not (hal/virtiosndrevokecompleteresult-ok bad8-norm-rel))
+                     (hal/virtiosndrevokereqresult-ok rv-reling)
+                     (= (hal/virtiosndstate-state s-rv-rel) (hal/VSND-STATE-REVOKING-RELEASE))
+                     (equal (hal/virtiosndrevokereqresult-release-ctrl-packet rv-reling) "")
+                     (equal (hal/virtiosndrevokereqresult-revoke-ack-frame rv-reling) "")
+                     (not (hal/virtiosndrevokereqresult-ok stale-rr1)) (= (hal/virtiosndrevokereqresult-err-code stale-rr1) 1)
+                     (not (hal/virtiosndrevokereqresult-ok stale-rr0))
+                     (hal/virtiosndrevokecompleteresult-ok rel-done2)
+                     (not (equal (hal/virtiosndrevokecompleteresult-revoke-ack-frame rel-done2) ""))
+                     (hal/virtiosndrevokereqresult-ok rv-idle2)
+                     (not (equal (hal/virtiosndrevokereqresult-revoke-ack-frame rv-idle2) ""))))
+         ;; L1-7: Unconfirmed heartbeat source at target (0, 0) MUST fail err 4 and hb-source-complete? = nil!
+         (hb0 (hal/hb-init 1 1))
+         (r-unconf (hal/hb-probe hb0 1 (hal/A64-SRC-DISPLAY) 0 0))
+         (m-unconf (hal/hb-probe-amhal-mask hb0 2 31 0 0))
+         ;; L1-6: Negative & >31 heartbeat masks MUST fail even when ALL 5 sources are confirmed!
+         (hb-all (hal/on-a11y-drained
+                   (hal/on-input-drained
+                     (hal/on-clock-tick
+                       (hal/on-revocation-drained
+                         (hal/on-display-vblank hb0 1000 10) 1000 10) 1000 10) 1000 10) 1000 10))
+         (m-neg1 (hal/hb-probe-amhal-mask hb-all 3 -1 1000 10))
+         (m-neg32 (hal/hb-probe-amhal-mask hb-all 4 -32 1000 10))
+         (m-hi32 (hal/hb-probe-amhal-mask hb-all 5 32 1000 10))
+         ;; L2: Confirmed -> probed -> stalled -> re-probe MUST NOT return ok=t, missing=0, frames=0!
+         (m-ok1 (hal/hb-probe-amhal-mask hb-all 6 1 1000 10))
+         (hb-stalled (hal/hb-set-stalled (hal/a64maskproberesult-bridge m-ok1) (hal/A64-SRC-DISPLAY) t))
+         (m-after-stall (hal/hb-probe-amhal-mask hb-stalled 7 1 1000 10))
+         (hb-unstalled-nc (hal/hb-set-stalled hb-stalled (hal/A64-SRC-DISPLAY) nil))
+         (m-after-unstall-nc (hal/hb-probe-amhal-mask hb-unstalled-nc 8 1 1000 10))
+         (hb-reconf (hal/on-display-vblank hb-unstalled-nc 1000 10))
+         (m-after-reconf (hal/hb-probe-amhal-mask hb-reconf 9 1 1000 10))
+         (hb-r4-ok (and (not (hal/a64heartbeatreply-ok r-unconf))
+                        (= (hal/a64heartbeatreply-err-code r-unconf) 4)
+                        (equal (hal/a64heartbeatreply-wire-frame r-unconf) "")
+                        (not (hal/hb-source-complete? hb0 (hal/A64-SRC-DISPLAY) 0 0))
+                        (not (hal/hb-all-complete? hb0 0 0))
+                        (not (hal/a64maskproberesult-ok m-unconf))
+                        (= (hal/a64maskproberesult-missing-mask m-unconf) 31)
+                        (not (hal/a64maskproberesult-ok m-neg1)) (= (hal/a64maskproberesult-missing-mask m-neg1) -1)
+                        (not (hal/a64maskproberesult-ok m-neg32)) (= (hal/a64maskproberesult-missing-mask m-neg32) -32)
+                        (not (hal/a64maskproberesult-ok m-hi32)) (= (hal/a64maskproberesult-missing-mask m-hi32) 32)
+                        (hal/a64maskproberesult-ok m-ok1) (= (len (hal/a64maskproberesult-frames m-ok1)) 1)
+                        (not (hal/a64maskproberesult-ok m-after-stall))
+                        (= (hal/a64maskproberesult-missing-mask m-after-stall) 1)
+                        (= (len (hal/a64maskproberesult-frames m-after-stall)) 0)
+                        (not (hal/a64maskproberesult-ok m-after-unstall-nc))
+                        (= (hal/a64maskproberesult-missing-mask m-after-unstall-nc) 1)
+                        (hal/a64maskproberesult-ok m-after-reconf)
+                        (= (hal/a64maskproberesult-missing-mask m-after-reconf) 0)
+                        (= (len (hal/a64maskproberesult-frames m-after-reconf)) 1))))
+    (+ (check "Round 4 Sound M3 + L1: in-flight STOP/RELEASE gate immediate OP-REVOKE-ACK & stale barrier-gen"
+              m3-ok)
+       (check "Round 4 Heartbeat L1 + L2: unconfirmed/negative masks rejected & stalled re-probe fails closed"
+              hb-r4-ok))))
+
+;; Test 13: Round 5 fixes -- M1 double-fault surface-initialized invalidation even when the failing fence
+;; was already evicted from pending-flushes, L2 regressed-time SYN_DROPPED + KEY_POWER, and L3 old-mode
+;; superseded full-surface flush keeping surface-initialized = nil.
+(def- test-round5-fixes () -> i64 !io
+  (let* ((dig1 (amhal/sha256-hex "r5-m1-prompt-1"))
+         (src (u8-vec-make 64 73))
+         (st0 (hal/vgpu-scanout-init 0 7 4 4 1 1 1))
+         ;; M1 5-step double-fault regression (4x4 surface):
+         ;; 0. Initialize scanout with completed full-surface F0 so pipelined partial P4 is permitted.
+         (sub-f0 (hal/vgpu-submit-damage st0 src 0 0 4 4 1 0 0 ""))
+         (st-init0 (hal/vgpufenceresult-state (ack-all-3-fences sub-f0 1 0)))
+         ;; 1. Submit full F1, full F3, and partial P4 (all prompt 0, pipelined).
+         (sub-f1 (hal/vgpu-submit-damage st-init0 src 0 0 4 4 1 0 0 ""))
+         (sub-f3 (hal/vgpu-submit-damage (hal/vgpusubmitresult-state sub-f1) src 0 0 4 4 1 0 0 ""))
+         (sub-p4 (hal/vgpu-submit-damage (hal/vgpusubmitresult-state sub-f3) src 1 1 2 2 1 0 0 ""))
+         ;; 2. F1 TRANSFER returns fenced RESP_ERR_UNSPEC -> F3 kept, P4 dropped.
+         (err-f1 (hal/vgpu-on-fence-resp
+                   (hal/vgpusubmitresult-state sub-p4)
+                   (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-ERR-UNSPEC) 1
+                                             (hal/vgpusubmitresult-transfer-fence-id sub-f1) 0) 15 1))
+         (st-after-f1 (hal/vgpufenceresult-state err-f1))
+         ;; 3. F3 completes all 3 OK fences -> surface-initialized = t.
+         (ack-f3 (ack-all-3-fences
+                   (hal/make-VgpuSubmitResult t 0 st-after-f1 (u8-vec-make 0 0) "" "" ""
+                                              (hal/vgpusubmitresult-transfer-fence-id sub-f3)
+                                              (hal/vgpusubmitresult-scanout-fence-id sub-f3)
+                                              (hal/vgpusubmitresult-flush-fence-id sub-f3)) 20 2))
+         (st-after-f3 (hal/vgpufenceresult-state ack-f3))
+         ;; 4. Evicted P4 TRANSFER returns fenced RESP_ERR_UNSPEC -> err 4 AND surface-initialized = nil!
+         (err-p4 (hal/vgpu-on-fence-resp
+                   st-after-f3
+                   (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-ERR-UNSPEC) 1
+                                             (hal/vgpusubmitresult-transfer-fence-id sub-p4) 0) 40 4))
+         (st-after-p4 (hal/vgpufenceresult-state err-p4))
+         ;; 5. Subsequent 1x1 partial submit for prompt 1 rejected (err 19) until fresh full frame completes!
+         (rej-1x1 (hal/vgpu-submit-damage st-after-p4 src 1 1 1 1 1 1 1 dig1))
+         (sub-fresh (hal/vgpu-submit-damage st-after-p4 src 0 0 4 4 1 1 1 dig1))
+         (ack-fresh (ack-all-3-fences sub-fresh 50 5))
+         (st-fresh (hal/vgpufenceresult-state ack-fresh))
+         (ok-1x1 (hal/vgpu-submit-damage st-fresh src 1 1 1 1 1 1 1 dig1))
+         (m1-ok (and (hal/vgpusubmitresult-ok sub-f1) (hal/vgpusubmitresult-ok sub-f3)
+                     (hal/vgpusubmitresult-ok sub-p4)
+                     (not (hal/vgpufenceresult-ok err-f1)) (= (hal/vgpufenceresult-err-code err-f1) 4)
+                     (= (len (hal/vgpuscanoutstate-pending-flushes st-after-f1)) 1)
+                     (hal/u64-eq? (hal/vgpupendingflush-transfer-fence-id
+                                    (car (hal/vgpuscanoutstate-pending-flushes st-after-f1)))
+                                  (hal/vgpusubmitresult-transfer-fence-id sub-f3))
+                     (hal/vgpufenceresult-ok ack-f3)
+                     (hal/vgpuscanoutstate-surface-initialized st-after-f3)
+                     (= (len (hal/vgpuscanoutstate-pending-flushes st-after-f3)) 0)
+                     (not (hal/vgpufenceresult-ok err-p4)) (= (hal/vgpufenceresult-err-code err-p4) 4)
+                     (not (hal/vgpuscanoutstate-surface-initialized st-after-p4))
+                     (not (hal/vgpusubmitresult-ok rej-1x1)) (= (hal/vgpusubmitresult-err-code rej-1x1) 19)
+                     (hal/vgpufenceresult-ok ack-fresh) (hal/vgpufenceresult-presented ack-fresh)
+                     (hal/vgpuscanoutstate-surface-initialized st-fresh)
+                     (hal/vgpusubmitresult-ok ok-1x1)))
+         ;; L3: Superseded full-surface flush from old mode-epoch 1 MUST NOT set surface-initialized = t!
+         (sub-old-full (hal/vgpu-submit-damage st0 src 0 0 4 4 1 0 0 ""))
+         (st-m2 (hal/vgpu-set-mode (hal/vgpusubmitresult-state sub-old-full) 4 4 2))
+         (ack-old-full (ack-all-3-fences
+                         (hal/make-VgpuSubmitResult t 0 st-m2 (u8-vec-make 0 0) "" "" ""
+                                                    (hal/vgpusubmitresult-transfer-fence-id sub-old-full)
+                                                    (hal/vgpusubmitresult-scanout-fence-id sub-old-full)
+                                                    (hal/vgpusubmitresult-flush-fence-id sub-old-full)) 100 10))
+         (st-m2-after (hal/vgpufenceresult-state ack-old-full))
+         (rej-m2-partial (hal/vgpu-submit-damage st-m2-after src 1 1 1 1 2 1 1 dig1))
+         (l3-ok (and (hal/vgpufenceresult-ok ack-old-full)
+                     (hal/vgpufenceresult-superseded ack-old-full)
+                     (not (hal/vgpufenceresult-presented ack-old-full))
+                     (not (hal/vgpuscanoutstate-surface-initialized st-m2-after))
+                     (not (hal/vgpusubmitresult-ok rej-m2-partial))
+                     (= (hal/vgpusubmitresult-err-code rej-m2-partial) 19)))
+         ;; L2: Regressed-time [SYN_DROPPED, KEY_POWER] still sets resync-required = t and emits
+         ;; TOUCH-CANCEL + OP-LOCK-NOW with clamped timestamp.
+         (ist0 (hal/vinp-init 360 800 1 1 1))
+         (down-t (cat (hal/vinp-encode-raw-event (hal/EV-ABS) (hal/ABS-X) 16384)
+                      (cat (hal/vinp-encode-raw-event (hal/EV-KEY) (hal/BTN-TOUCH) 1)
+                           (hal/vinp-encode-raw-event (hal/EV-SYN) (hal/SYN-REPORT) 0))))
+         (ist1 (hal/virtioinputstep-state (hal/vinp-feed-stream ist0 down-t 200 1)))
+         (drop-pwr (cat (hal/vinp-encode-raw-event (hal/EV-SYN) (hal/SYN-DROPPED) 0)
+                        (hal/vinp-encode-raw-event (hal/EV-KEY) (hal/KEY-POWER) 1)))
+         (r-dp (hal/vinp-feed-stream ist1 drop-pwr 50 2))
+         (ist2 (hal/virtioinputstep-state r-dp))
+         (f0 (amhal/decoderesult-val (amhal/amhal-decode-frame (at (hal/virtioinputstep-frames r-dp) 0) 1 1)))
+         (f1 (amhal/decoderesult-val (amhal/amhal-decode-frame (at (hal/virtioinputstep-frames r-dp) 1) 1 1)))
+         (tc (amhal/decoderesult-val (amhal/amhal-decode-touch (amhal/amhalframe-payload f0))))
+         (lk (amhal/decoderesult-val (amhal/amhal-decode-lock-now (amhal/amhalframe-payload f1))))
+         (blk-after (hal/vinp-feed-stream ist2 down-t 250 5))
+         (l2-ok (and (hal/virtioinputstep-ok r-dp)
+                     (hal/virtioinputstate-resync-required ist2)
+                     (= (len (hal/virtioinputstep-frames r-dp)) 2)
+                     (= (amhal/amhalheader-opcode (amhal/amhalframe-header f0)) (amhal/OP-TOUCH))
+                     (= (amhal/amhaltouch-phase tc) (amhal/TOUCH-CANCEL))
+                     (= (amhal/amhaltouch-time-ms tc) 200)
+                     (= (amhal/amhalheader-opcode (amhal/amhalframe-header f1)) (amhal/OP-LOCK-NOW))
+                     (= (amhal/amhallocknow-svc-mask lk) 7)
+                     (= (amhal/amhallocknow-time-ms lk) 200)
+                     (not (hal/virtioinputstep-ok blk-after))
+                     (= (hal/virtioinputstep-err-code blk-after) 4))))
+    (+ (check "Round 5 M1: evicted fenced GPU error clears surface-initialized until full frame completes" m1-ok)
+       (check "Round 5 L2/L3: regressed-time [SYN_DROPPED, KEY_POWER] resyncs & old-mode flush keeps init nil"
+              (and l2-ok l3-ok)))))
+
+;; Maximum signed 61-bit Alien fixnum (2^60 - 1) for overflow-safe bounds-check regressions.
+(def- FX-MAX () -> i64 1152921504606846975)
+
+;; Test 14a: Round 6 GPU M1 (fenced RESP_ERR_* with regressed time-ms or event-seq retires fence & clears
+;; surface-initialized without advancing last-time-ms) and M2 (full-surface first frame for prompt-req-id 0).
+(def- test-round6-gpu-fixes () -> i64 !io
+  (let* ((dig1 (amhal/sha256-hex "r6-m1-prompt-1"))
+         (dig2 (amhal/sha256-hex "r6-m1-prompt-2"))
+         (src (u8-vec-make 64 91))
+         (st0 (hal/vgpu-scanout-init 0 7 4 4 1 1 1))
+         ;; M2: Fresh 4x4 scanout rejects 1x1 partial with prompt-req-id == 0 (err 19) until full frame completes.
+         (m2-rej0 (hal/vgpu-submit-damage st0 src 1 1 1 1 1 0 0 ""))
+         (m2-full (hal/vgpu-submit-damage st0 src 0 0 4 4 1 0 0 ""))
+         (m2-rej-inflight (hal/vgpu-submit-damage (hal/vgpusubmitresult-state m2-full) src 1 1 1 1 1 0 0 ""))
+         (m2-ack (ack-all-3-fences m2-full 100 5))
+         (st-init (hal/vgpufenceresult-state m2-ack))
+         (m2-ok-1x1 (hal/vgpu-submit-damage st-init src 1 1 1 1 1 0 0 ""))
+         (m2-ok (and (not (hal/vgpusubmitresult-ok m2-rej0)) (= (hal/vgpusubmitresult-err-code m2-rej0) 19)
+                     (hal/vgpusubmitresult-ok m2-full)
+                     (not (hal/vgpusubmitresult-ok m2-rej-inflight))
+                     (= (hal/vgpusubmitresult-err-code m2-rej-inflight) 19)
+                     (hal/vgpufenceresult-ok m2-ack)
+                     (hal/vgpuscanoutstate-surface-initialized st-init)
+                     (= (hal/vgpuscanoutstate-last-time-ms st-init) 110)
+                     (= (hal/vgpuscanoutstate-last-event-seq st-init) 6)
+                     (hal/vgpusubmitresult-ok m2-ok-1x1)))
+         ;; M1a: Fenced RESP_ERR_UNSPEC with regressed time-ms (50 < 110) retires flush + pipelined partial,
+         ;; clears surface-initialized = nil, keeps last-time-ms = 110 unchanged, rejects 1x1 until full frame.
+         (sub-a (hal/vgpu-submit-damage st-init src 0 0 4 4 1 1 1 dig1))
+         (sub-ap (hal/vgpu-submit-damage (hal/vgpusubmitresult-state sub-a) src 1 1 1 1 1 1 1 dig1))
+         (err-treg (hal/vgpu-on-fence-resp
+                     (hal/vgpusubmitresult-state sub-ap)
+                     (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-ERR-UNSPEC) 1
+                                               (hal/vgpusubmitresult-transfer-fence-id sub-a) 0) 50 7))
+         (st-treg (hal/vgpufenceresult-state err-treg))
+         (rej-a1 (hal/vgpu-submit-damage st-treg src 1 1 1 1 1 1 1 dig1))
+         (rej-a0 (hal/vgpu-submit-damage st-treg src 1 1 1 1 1 0 0 ""))
+         (sub-af (hal/vgpu-submit-damage st-treg src 0 0 4 4 1 1 1 dig1))
+         (st-af (hal/vgpufenceresult-state (ack-all-3-fences sub-af 120 7)))
+         (ok-a1 (hal/vgpu-submit-damage st-af src 1 1 1 1 1 1 1 dig1))
+         (m1a-ok (and (not (hal/vgpufenceresult-ok err-treg)) (= (hal/vgpufenceresult-err-code err-treg) 2)
+                      (not (hal/vgpufenceresult-presented err-treg))
+                      (= (len (hal/vgpuscanoutstate-pending-flushes st-treg)) 0)
+                      (not (hal/vgpuscanoutstate-surface-initialized st-treg))
+                      (= (hal/vgpuscanoutstate-last-time-ms st-treg) 110)
+                      (= (hal/vgpuscanoutstate-last-event-seq st-treg) 6)
+                      (not (hal/vgpusubmitresult-ok rej-a1)) (= (hal/vgpusubmitresult-err-code rej-a1) 19)
+                      (not (hal/vgpusubmitresult-ok rej-a0)) (= (hal/vgpusubmitresult-err-code rej-a0) 19)
+                      (hal/vgpuscanoutstate-surface-initialized st-af)
+                      (hal/vgpusubmitresult-ok ok-a1)))
+         ;; M1b: Fenced RESP_ERR_UNSPEC with regressed event-seq (3 < 8) and high time-ms (999) retires flush,
+         ;; clears surface-initialized = nil, keeps last-time-ms = 130 unchanged (NOT 999!), rejects 1x1.
+         (sub-b (hal/vgpu-submit-damage st-af src 0 0 4 4 1 2 1 dig2))
+         (sub-bp (hal/vgpu-submit-damage (hal/vgpusubmitresult-state sub-b) src 1 1 1 1 1 2 1 dig2))
+         ;; Unfenced RESP_ERR_UNSPEC with regressed seq must NOT retire pending flushes or clear init.
+         (unf-sreg (hal/vgpu-on-fence-resp
+                     (hal/vgpusubmitresult-state sub-bp)
+                     (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-ERR-UNSPEC) 0
+                                               (hal/vgpusubmitresult-transfer-fence-id sub-b) 0) 999 3))
+         (st-unf (hal/vgpufenceresult-state unf-sreg))
+         (err-sreg (hal/vgpu-on-fence-resp
+                     st-unf
+                     (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-ERR-UNSPEC) 1
+                                               (hal/vgpusubmitresult-transfer-fence-id sub-b) 0) 999 3))
+         (st-sreg (hal/vgpufenceresult-state err-sreg))
+         (rej-b1 (hal/vgpu-submit-damage st-sreg src 1 1 1 1 1 2 1 dig2))
+         (sub-bf (hal/vgpu-submit-damage st-sreg src 0 0 4 4 1 2 1 dig2))
+         (st-bf (hal/vgpufenceresult-state (ack-all-3-fences sub-bf 140 9)))
+         (ok-b1 (hal/vgpu-submit-damage st-bf src 1 1 1 1 1 2 1 dig2))
+         (m1b-ok (and (not (hal/vgpufenceresult-ok unf-sreg)) (= (hal/vgpufenceresult-err-code unf-sreg) 3)
+                      (= (len (hal/vgpuscanoutstate-pending-flushes st-unf)) 2)
+                      (hal/vgpuscanoutstate-surface-initialized st-unf)
+                      (not (hal/vgpufenceresult-ok err-sreg)) (= (hal/vgpufenceresult-err-code err-sreg) 3)
+                      (not (hal/vgpufenceresult-presented err-sreg))
+                      (= (len (hal/vgpuscanoutstate-pending-flushes st-sreg)) 0)
+                      (not (hal/vgpuscanoutstate-surface-initialized st-sreg))
+                      (= (hal/vgpuscanoutstate-last-time-ms st-sreg) 130)
+                      (= (hal/vgpuscanoutstate-last-event-seq st-sreg) 8)
+                      (not (hal/vgpusubmitresult-ok rej-b1)) (= (hal/vgpusubmitresult-err-code rej-b1) 19)
+                      (hal/vgpuscanoutstate-surface-initialized st-bf)
+                      (hal/vgpusubmitresult-ok ok-b1))))
+    (+ (check "Round 6 M1: fenced RESP_ERR_* with regressed time/seq retires fence & clears init safely"
+              (and m1a-ok m1b-ok))
+       (check "Round 6 M2: fresh 4x4 scanout rejects 1x1 partial with prompt-req-id == 0 until full init"
+              m2-ok))))
+
+;; Test 14b: Round 6 M3 (overflow-safe U64 decoder bounds at FX-MAX) and M4 (VirtIO-Sound PCM buffer/period
+;; divisibility and signed-PCM zero-silence invariant).
+(def- test-round6-u64-and-vsnd-fixes () -> i64 !io
+  (let* ((buf8 "01234567")
+         (buf3 "012")
+         (d-max (hal/vgpu-le-decode-u64 buf8 (FX-MAX)))
+         (d-wrap (hal/vgpu-le-decode-u64 buf8 (fx- (FX-MAX) 7)))
+         (d-short-max (hal/vgpu-le-decode-u64 buf3 (FX-MAX)))
+         (d-neg (hal/vgpu-le-decode-u64 buf8 -1))
+         (r-max (hal/vgpu-le-read-u64 buf8 (FX-MAX)))
+         (m3-ok (and (not (amhal/decoderesult-ok d-max)) (= (amhal/decoderesult-err-code d-max) 1)
+                     (not (amhal/decoderesult-ok d-wrap)) (= (amhal/decoderesult-err-code d-wrap) 1)
+                     (not (amhal/decoderesult-ok d-short-max)) (= (amhal/decoderesult-err-code d-short-max) 1)
+                     (not (amhal/decoderesult-ok d-neg)) (= (amhal/decoderesult-err-code d-neg) 1)
+                     (not (hal/u64-valid? r-max))))
+         (app "app.notes")
+         (ast-mic (make-auth-with-grant app (auth/CAP-MIC)))
+         (s0 (hal/vsnd-init 2 app 10 1 1))
+         ;; M4a: Non-divisible period-bytes (4096 mod 1023 != 0) rejected with err 3.
+         (r-ndiv (hal/vsnd-set-params s0 ast-mic 4096 1023 0 2 (hal/VIRTIO-SND-PCM-FMT-S16) 7))
+         ;; M4b: Unsigned formats (U8, U16, U24, U32) and non-linear (MU_LAW, A_LAW) rejected with err 3.
+         (r-u8 (hal/vsnd-set-params s0 ast-mic 4096 1024 0 2 (hal/VIRTIO-SND-PCM-FMT-U8) 7))
+         (r-u16 (hal/vsnd-set-params s0 ast-mic 4096 1024 0 2 (hal/VIRTIO-SND-PCM-FMT-U16) 7))
+         (r-u24 (hal/vsnd-set-params s0 ast-mic 4096 1024 0 2 (hal/VIRTIO-SND-PCM-FMT-U24) 7))
+         (r-u32 (hal/vsnd-set-params s0 ast-mic 4096 1024 0 2 (hal/VIRTIO-SND-PCM-FMT-U32) 7))
+         (r-mulaw (hal/vsnd-set-params s0 ast-mic 4096 1024 0 2 1 7))
+         ;; Signed formats (S8, S16, S24, S32) with divisible buffer/period accepted.
+         (r-s8 (hal/vsnd-set-params s0 ast-mic 4096 1024 0 2 (hal/VIRTIO-SND-PCM-FMT-S8) 7))
+         (r-s16 (hal/vsnd-set-params s0 ast-mic 4096 1024 0 2 (hal/VIRTIO-SND-PCM-FMT-S16) 7))
+         (r-s24 (hal/vsnd-set-params s0 ast-mic 4096 1024 0 2 (hal/VIRTIO-SND-PCM-FMT-S24) 7))
+         (r-s32 (hal/vsnd-set-params s0 ast-mic 4096 1024 0 2 (hal/VIRTIO-SND-PCM-FMT-S32) 7))
+         (r-ovf-buf (hal/vsnd-set-params s0 ast-mic 4294972416 3072 0 2 (hal/VIRTIO-SND-PCM-FMT-S16) 7))
+         (r-ovf-both (hal/vsnd-set-params s0 ast-mic 4294967296 4294967296 0 2 (hal/VIRTIO-SND-PCM-FMT-S16) 7))
+         (s16-pkt (hal/virtiosndctrlresult-packet r-s16))
+         (wire-buf (amhal/le-read-u32 s16-pkt 8))
+         (wire-per (amhal/le-read-u32 s16-pkt 12))
+         (m4-ok (and (not (hal/virtiosndctrlresult-ok r-ndiv)) (= (hal/virtiosndctrlresult-err-code r-ndiv) 3)
+                     (not (hal/virtiosndctrlresult-ok r-ovf-buf)) (= (hal/virtiosndctrlresult-err-code r-ovf-buf) 3)
+                     (not (hal/virtiosndctrlresult-ok r-ovf-both)) (= (hal/virtiosndctrlresult-err-code r-ovf-both) 3)
+                     (not (hal/virtiosndctrlresult-ok r-u8)) (= (hal/virtiosndctrlresult-err-code r-u8) 3)
+                     (not (hal/virtiosndctrlresult-ok r-u16)) (= (hal/virtiosndctrlresult-err-code r-u16) 3)
+                     (not (hal/virtiosndctrlresult-ok r-u24)) (= (hal/virtiosndctrlresult-err-code r-u24) 3)
+                     (not (hal/virtiosndctrlresult-ok r-u32)) (= (hal/virtiosndctrlresult-err-code r-u32) 3)
+                     (not (hal/virtiosndctrlresult-ok r-mulaw)) (= (hal/virtiosndctrlresult-err-code r-mulaw) 3)
+                     (hal/virtiosndctrlresult-ok r-s8)
+                     (hal/virtiosndctrlresult-ok r-s16)
+                     (= wire-buf 4096)
+                     (= wire-per 1024)
+                     (hal/virtiosndctrlresult-ok r-s24)
+                     (hal/virtiosndctrlresult-ok r-s32))))
+    (+ (check "Round 6 M3: vgpu-le-decode-u64 handles off = FX-MAX without fixnum wrap or trap" m3-ok)
+       (check "Round 6 M4: vsnd-set-params enforces buffer/period divisibility and signed PCM silence" m4-ok))))
+
+;; Compute deterministic cross-architecture parity digest over GPU (3-fence), Input, Sound (4-byte), and U64.
+(def- compute-parity-digest () -> str
+  (let* ((dig (amhal/sha256-hex "parity-frame-r3"))
+         (st0 (hal/vgpu-scanout-init 0 7 4 4 1 1 1))
+         (sub (hal/vgpu-submit-damage st0 (u8-vec-make 64 42) 0 0 4 4 1 1 1 dig))
+         (f1 (ack-all-3-fences sub 100 1))
+         (u64-b (hal/vgpu-le-encode-u64 (hal/u64-from-u32s 3405691582 3735928559)))
+         (pwr (hal/vinp-feed-event (hal/vinp-init 360 800 1 1 1)
+                                   (hal/vinp-encode-raw-event (hal/EV-KEY) (hal/KEY-POWER) 1) 50 1))
+         (s0 (hal/vsnd-init 2 "app.notes" 10 1 1))
+         (rv (hal/vsnd-revoke-request s0 1 16 60 2)))
+    (amhal/sha256-hex
+      (cat u64-b
+           (hal/vgpusubmitresult-transfer-cmd sub)
+           (hal/vgpusubmitresult-set-scanout-cmd sub)
+           (hal/vgpusubmitresult-flush-cmd sub)
+           (hal/vgpufenceresult-wire-frame f1)
+           (at (hal/virtioinputstep-frames pwr) 0)
+           (hal/virtiosndrevokereqresult-revoke-ack-frame rv)))))
+
+;; Expected canonical cross-architecture SHA-256 parity digest for x86-64 and AArch64.
+(def- EXPECTED-PARITY-DIGEST () -> str
+  "6afcb192d26ce574641dabeb6dc635e83142c346d4fd169c43260b074e269b52")
+
+;; Run all Backend A AArch64 HAL adapter tests; exit 0 iff every check passes.
+(def xa-cli-main () -> i64 !io
+  (let* ((pdig (compute-parity-digest))
+         (bad (+ (+ (+ (+ (test-u64-codecs) (test-vgpu-damage-blit))
+                       (+ (test-vgpu-three-fence-and-prompts) (test-vgpu-error-retire-and-guards)))
+                    (+ (+ (test-vinp-hardening) (test-vinp-round3-guards))
+                       (+ (test-vsnd-hardening) (test-vsnd-revoke-fsm))))
+                 (+ (+ (+ (test-heartbeat-honest-5src) (test-vgpu-round4-fixes))
+                       (+ (test-vinp-round4-fixes) (test-vsnd-and-hb-round4-fixes)))
+                    (+ (+ (test-round5-fixes)
+                          (+ (test-round6-gpu-fixes) (test-round6-u64-and-vsnd-fixes)))
+                       (check "Exact cross-architecture PARITY_DIGEST matches expected canonical hash"
+                              (equal pdig (EXPECTED-PARITY-DIGEST))))))))
+    (progn
+      (print (cat "PARITY_DIGEST=" pdig))
+      (if (= bad 0) (progn (print "[PASS] test_hal_a64") 0) 1))))
