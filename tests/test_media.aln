@@ -1,0 +1,902 @@
+#!/usr/bin/env alien-run
+;;; tests/test_media.aln -- Round 3 hardened verification suite for apps/media.aln:
+;;;   - Deterministic 48 kHz S16LE stereo PCM across all 4 tracks, stereo L != R distinctness,
+;;;     bounds (192001, 0, -1), phase continuity, overflow-safe sample-pos mod 96000 & 61-bit overflow witness
+;;;   - Strict full-buffer zeroing when denied/paused/muted/vol0/revoked + active short-write tail zeroing,
+;;;     refusal of PLAY while denied, and non-auto-resume after revoke + re-grant
+;;;   - Authority-backed lifecycle + isolated mutant-killing checks (no-grant, background, locked, pending-decision,
+;;;     invalidated modal, pending barrier, SVC-AUDIO & SVC-CAMERA quarantine) + idempotent setters
+;;;   - Fail-closed pure-black (0xFF000000) revoked viewfinder, mandatory privacy LED enforced at both render AND
+;;;     shutter capture boundary (239x800 & 360x47 blocked vs 240x800 & 240x48 allowed), stale-pixel blanking on
+;;;     rejected media-render-into! dims, UI string sanitization, and backdated media-on-tick
+;;;   - Shared clipped UiRect exact 4-edge fp256 boundary checks across ALL controls + unpainted corners
+;;;   - Canonical length-prefixed media-state-hash sensitivity (all fields) + exact status & digest collision witnesses
+;;;   - Zero-import Wasm32 (-O2 --caps none) vs native x86-64 parity across ALL 4 tracks + repeated renders
+
+(import sh :as shcmd)
+(import str :as s)
+(import os.consent_state :as cs)
+(import core.amhal :as amhal)
+(import core.authority :as auth)
+(import core.raster :as r)
+(import apps.media :as m)
+
+;; Print one test result line and return 0 on pass or 1 on failure.
+(def- check ((name str) (ok bool)) -> i64 !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") name))
+    (if ok 0 1)))
+
+;; Count non-zero bytes in u8-vec buf over indices i..n-1.
+(def- count-nonzero ((buf u8-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (count-nonzero buf (fx+ i 1) n (if (fx= (u8-vec-ref buf i) 0) acc (fx+ acc 1)))))
+
+;; Decode signed 16-bit little-endian sample at byte offset off in buf.
+(def- read-s16le ((buf u8-vec) (off i64)) -> i64
+  (let* ((lo (u8-vec-ref buf off))
+         (hi (u8-vec-ref buf (fx+ off 1)))
+         (u (fxor lo (fxshl hi 8))))
+    (if (fx>= u 32768) (fx- u 65536) u)))
+
+;; Compute peak absolute S16LE sample amplitude across buf[i..n).
+(def- pcm-peak-abs ((buf u8-vec) (i i64) (n i64) (best i64)) -> i64
+  (if (fx>= (fx+ i 1) n)
+    best
+    (let* ((v (read-s16le buf i))
+           (av (if (fx< v 0) (fx- 0 v) v))
+           (nb (if (fx> av best) av best)))
+      (pcm-peak-abs buf (fx+ i 2) n nb))))
+
+;; Count stereo frames where Left and Right S16LE samples differ in buf.
+(def- count-stereo-diff ((buf u8-vec) (fi i64) (nframes i64) (acc i64)) -> i64
+  (if (fx>= fi nframes)
+    acc
+    (let* ((off (fxshl fi 2))
+           (ls (read-s16le buf off))
+           (rs (read-s16le buf (fx+ off 2))))
+      (count-stereo-diff buf (fx+ fi 1) nframes (if (fx= ls rs) acc (fx+ acc 1))))))
+
+;; Verify two u8-vec buffers have identical bytes over indices i..n-1.
+(def- u8v-eq-loop ((a u8-vec) (b u8-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
+    (t (u8v-eq-loop a b (fx+ i 1) n))))
+
+;; Helper verifying b[i..nb) matches c[off+i..off+nb).
+(def- u8v-eq-slice-loop ((b u8-vec) (c u8-vec) (i i64) (off i64) (nb i64)) -> bool
+  (cond
+    ((fx>= i nb) t)
+    ((not (fx= (u8-vec-ref b i) (u8-vec-ref c (fx+ off i)))) nil)
+    (t (u8v-eq-slice-loop b c (fx+ i 1) off nb))))
+
+;; Verify concatenating chunks a and b equals combined buffer c byte-for-byte.
+(def- u8v-concat-eq? ((a u8-vec) (b u8-vec) (c u8-vec)) -> bool
+  (let ((na (u8-vec-len a)) (nb (u8-vec-len b)) (nc (u8-vec-len c)))
+    (if (not (fx= (fx+ na nb) nc))
+      nil
+      (and (u8v-eq-loop a c 0 na)
+           (u8v-eq-slice-loop b c 0 na nb)))))
+
+;; True when pixel (x, y) inside w-wide RGBA buffer px matches exact (cr, cg, cb, ca).
+(def- px-eq? ((px u8-vec) (w i64) (x i64) (y i64) (cr i64) (cg i64) (cb i64) (ca i64)) -> bool
+  (let ((off (fxshl (fx+ (fx* y w) x) 2)))
+    (and (fx= (u8-vec-ref px off) cr)
+         (fx= (u8-vec-ref px (fx+ off 1)) cg)
+         (fx= (u8-vec-ref px (fx+ off 2)) cb)
+         (fx= (u8-vec-ref px (fx+ off 3)) ca))))
+
+;; Capture k consecutive photos with advancing monotonic clock ticks.
+(def- capture-n ((st m/MediaState) (k i64) (ms i64)) -> m/MediaState
+  (if (fx<= k 0)
+    st
+    (capture-n (m/media-capture-shutter (m/media-on-tick st ms)) (fx- k 1) (fx+ ms 250))))
+
+;; Verify gallery photo ids match expected list xs starting at index i.
+(def- gallery-ids-eq? ((g (vec m/PhotoEntry)) (i i64) (xs (list i64))) -> bool
+  (cond
+    ((null xs) (fx= i (len g)))
+    ((fx>= i (len g)) nil)
+    ((not (fx= (m/photoentry-id (at g i)) (car xs))) nil)
+    (t (gallery-ids-eq? g (fx+ i 1) (cdr xs)))))
+
+;; Construct a single-byte string from integer byte code b (0..255).
+(def- byte-str ((b i64)) -> str
+  (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) b)))
+
+;; Build a synthetic oversized vector of n PhotoEntry items for push-gallery-bounded truncation tests.
+(def- make-oversized-gallery ((i i64) (n i64) (acc (vec m/PhotoEntry))) -> (vec m/PhotoEntry)
+  (if (fx>= i n)
+    acc
+    (let ((p (m/make-PhotoEntry (fx+ i 1) i (fx* i 100) "0123456789abcdef" (r/rgba 10 20 30 255)
+                                (r/rgba 40 50 60 255) 80)))
+      (make-oversized-gallery (fx+ i 1) n (vec-push acc p)))))
+
+;; Unlock a locked AuthorityState via public ScanoutAuthority lock + PIN + neutral frame latches.
+(def- unlock-auth ((a0 auth/AuthorityState) (t0 i64) (seq0 i64)) -> auth/AuthorityState
+  (let* ((sa0 (auth/authoritystate-scanout a0))
+         (a1 (auth/auth-advance-trusted-ms
+               (auth/auth-on-lock-frame-presented a0 (cs/scanoutauthority-fence-gen sa0)
+                                                  (cs/scanoutauthority-scanout-gen sa0) t0 seq0)
+               t0))
+         (a2 (auth/authresult-state (auth/auth-verify-pin a1 "1234" (fx+ t0 50))))
+         (sa2 (auth/authoritystate-scanout a2)))
+    (auth/auth-advance-trusted-ms
+      (auth/auth-on-neutral-frame-presented a2 (cs/scanoutauthority-handoff-token sa2)
+                                            (cs/scanoutauthority-scanout-gen sa2)
+                                            (fx+ t0 100) (fx+ seq0 1))
+      (fx+ t0 100))))
+
+;; Deliver correlated 6-arg heartbeats for every queried source bit of the active PendingDecision.
+(def- confirm-idle-loop ((a auth/AuthorityState) (qid i64) (qmask i64) (src i64)
+                         (tms i64) (seq i64) (receipt-ms i64)) -> auth/AuthorityState
+  (cond
+    ((fx>= src 5) a)
+    ((fx= (fxand qmask (fxshl 1 src)) 0)
+     (confirm-idle-loop a qid qmask (fx+ src 1) tms seq receipt-ms))
+    (t
+     (confirm-idle-loop
+       (auth/authresult-state (auth/auth-on-source-heartbeat a src qid tms seq receipt-ms))
+       qid qmask (fx+ src 1) tms seq receipt-ms))))
+
+;; Commit a PendingDecision on a by confirming all missing sources via public 6-arg heartbeats.
+(def- confirm-all-idle ((a auth/AuthorityState) (tms i64) (seq i64) (receipt-ms i64)) -> auth/AuthorityState
+  (let ((pd (auth/authoritystate-pending-decision a)))
+    (if (null pd)
+      a
+      (confirm-idle-loop a (auth/pendingdecision-query-id pd)
+                         (auth/pendingdecision-queried-sources-mask pd)
+                         0 tms seq receipt-ms))))
+
+;; Open a fresh CAP-MIC consent modal on an unlocked AuthorityState focused on app-id.
+(def- open-modal-on ((a0 auth/AuthorityState) (app-id str) (t0 i64) (seq0 i64)) -> auth/AuthorityState
+  (let* ((a1 (auth/auth-advance-trusted-ms a0 t0))
+         (a2 (auth/auth-record-user-gesture a1 t0))
+         (a3 (auth/auth-advance-trusted-ms a2 (fx+ t0 100))))
+    (auth/authresult-state
+      (auth/auth-request-consent a3 app-id (auth/CAP-MIC) (auth/LIFE-ONCE)
+                                 "Mic modal" (fx+ t0 100) seq0 20 200 320 300))))
+
+;; Grant CAP-CAMERA to app-id on an already-unlocked AuthorityState via full public Section 4.2 flow.
+(def- grant-camera-on ((a0 auth/AuthorityState) (app-id str) (t0 i64) (seq0 i64)) -> auth/AuthorityState
+  (let* ((a1 (auth/auth-focus-change a0 app-id t0 seq0))
+         (a1t (auth/auth-advance-trusted-ms a1 (fx+ t0 50)))
+         (a2 (auth/auth-advance-trusted-ms (auth/auth-record-user-gesture a1t (fx+ t0 50)) (fx+ t0 100)))
+         (a3 (auth/authresult-state
+               (auth/auth-request-consent a2 app-id (auth/CAP-CAMERA) (auth/LIFE-WHILE-IN-USE)
+                                          "Camera viewfinder" (fx+ t0 100) (fx+ seq0 1) 20 200 320 300)))
+         (pr (auth/authoritystate-active-prompt a3))
+         (a4 (if (null pr)
+               a3
+               (auth/auth-advance-trusted-ms
+                 (auth/auth-on-presented a3 (auth/promptrequest-present-gen pr)
+                                         (auth/promptrequest-content-digest pr)
+                                         (fx+ t0 200) (fx+ seq0 2) 360 800)
+                 (fx+ t0 800))))
+         (a5 (auth/authresult-state (auth/auth-touch-down a4 1 (auth/BTN-ALLOW) (fx+ t0 800) (fx+ seq0 3))))
+         (a6 (auth/authresult-state (auth/auth-touch-up a5 1 (auth/BTN-ALLOW) (fx+ t0 850) (fx+ seq0 4)))))
+    (confirm-all-idle a6 (fx+ t0 850) (fx+ seq0 4) (fx+ t0 860))))
+
+;; Build a genuine unlocked AuthorityState focused on app-id with a Section 4.2 CAP-CAMERA grant.
+(def- make-auth-with-camera-grant ((app-id str)) -> auth/AuthorityState
+  (grant-camera-on (unlock-auth (auth/auth-init "1234") 10 1) app-id 200 3))
+
+;; Verify exact 4-edge half-open fp256 boundaries for control code on viewport (w, h).
+(def- check-ctrl-4edges? ((st m/MediaState) (w i64) (h i64) (code i64)) -> bool
+  (let* ((rc (m/media-control-rect code))
+         (x0 (m/uirect-x rc))
+         (y0 (m/uirect-y rc))
+         (rw (m/uirect-w rc))
+         (rh (m/uirect-h rc))
+         (x1 (fx+ x0 rw))
+         (y1 (fx+ y0 rh))
+         (mx (amhal/fp256-from-px (fx+ x0 (fxshr rw 1))))
+         (my (amhal/fp256-from-px (fx+ y0 (fxshr rh 1))))
+         (fx0 (amhal/fp256-from-px x0))
+         (fx1 (amhal/fp256-from-px x1))
+         (fy0 (amhal/fp256-from-px y0))
+         (fy1 (amhal/fp256-from-px y1)))
+    (and (fx= (m/media-hit-test-fp256 st w h (fx- fx0 1) my) 0)
+         (fx= (m/media-hit-test-fp256 st w h fx0 my) code)
+         (fx= (m/media-hit-test-fp256 st w h (fx- fx1 1) my) code)
+         (fx= (m/media-hit-test-fp256 st w h fx1 my) 0)
+         (fx= (m/media-hit-test-fp256 st w h mx (fx- fy0 1)) 0)
+         (fx= (m/media-hit-test-fp256 st w h mx fy0) code)
+         (fx= (m/media-hit-test-fp256 st w h mx (fx- fy1 1)) code)
+         (fx= (m/media-hit-test-fp256 st w h mx fy1) 0))))
+
+;; Verify 4-edge fp256 boundaries for all 8 gallery thumbnail slots 30..37.
+(def- check-all-thumb-4edges? ((st m/MediaState) (w i64) (h i64) (i i64)) -> bool
+  (cond
+    ((fx>= i 8) t)
+    ((not (check-ctrl-4edges? st w h (fx+ 30 i))) nil)
+    (t (check-all-thumb-4edges? st w h (fx+ i 1)))))
+
+;; Tap the exact center of shared UiRect control code in fp256 on viewport (w, h).
+(def- tap-ctrl ((st m/MediaState) (w i64) (h i64) (code i64)) -> m/MediaState
+  (let* ((rc (m/media-control-rect code))
+         (cx (fx+ (m/uirect-x rc) (fxshr (m/uirect-w rc) 1)))
+         (cy (fx+ (m/uirect-y rc) (fxshr (m/uirect-h rc) 1))))
+    (m/media-tap-fp256 st w h (amhal/fp256-from-px cx) (amhal/fp256-from-px cy))))
+
+;; Build one of the 4 shared visual parity checkpoints (0..3) identically on native and Wasm32.
+(def- parity-state ((scen i64)) -> m/MediaState
+  (let* ((s0 (m/media-set-audio-cap (m/media-init) t))
+         (s-audio (m/media-advance-audio (m/media-toggle-play s0) 128))
+         (s-cam-denied (m/media-select-tab (m/media-init) 1))
+         (s-cam-live (capture-n (m/media-set-camera-cap s-cam-denied t) 3 1000))
+         (s-cam-revoked (m/media-set-camera-cap s-cam-live nil)))
+    (cond
+      ((fx= scen 0) s-audio)
+      ((fx= scen 1) s-cam-denied)
+      ((fx= scen 2) s-cam-live)
+      (t s-cam-revoked))))
+
+;; Build one of the 5 shared PCM parity states: 0..3 = Tracks 0..3 playing, 4 = revoked silent.
+(def- parity-pcm-state ((scen i64)) -> m/MediaState
+  (let* ((s0 (m/media-toggle-play (m/media-set-audio-cap (m/media-init) t)))
+         (s1 (m/media-next-track s0))
+         (s2 (m/media-next-track s1))
+         (s3 (m/media-next-track s2))
+         (s4 (m/media-set-audio-cap s0 nil)))
+    (cond
+      ((fx= scen 0) s0)
+      ((fx= scen 1) s1)
+      ((fx= scen 2) s2)
+      ((fx= scen 3) s3)
+      (t s4))))
+
+;; Verify media-render-into! zero-blanks a live-rendered viewfinder buffer when invalid dims (w, h) are rejected.
+(def- blank-on-reject-ok? ((w i64) (h i64)) -> bool
+  (let* (((b0 !u8-vec) (r/surface-alloc 360 800 0))
+         ((b1 !u8-vec) (m/media-render-into! b0 360 800 (parity-state 2)))
+         (b2 (m/media-render-into! b1 w h (parity-state 2))))
+    (= (count-nonzero b2 0 (u8-vec-len b2) 0) 0)))
+
+;; Repeatedly render into one persistent affine !u8-vec buffer n times and return final SHA-256 hex.
+(def- render-loop-reuse! ((buf !u8-vec) (i i64) (n i64)) -> str
+  (if (fx>= i n)
+    (amhal/rgba-sha256-hex buf)
+    (let (((b1 !u8-vec) (m/media-render-into! buf 360 800 (parity-state (mod i 4)))))
+      (render-loop-reuse! b1 (fx+ i 1) n))))
+
+;; Suite 1: PCM determinism, stereo L != R across all 4 tracks, bounds, overflow-safe wrap & saturation.
+(def- test-audio-synth () -> i64 !io
+  (let* ((a0 (m/media-toggle-play (m/media-set-audio-cap (m/media-init) t)))
+         (a1 (m/media-next-track a0))
+         (a2 (m/media-next-track a1))
+         (a3 (m/media-next-track a2))
+         (p0a (m/media-synth-pcm a0 1024))
+         (p0b (m/media-synth-pcm a0 1024))
+         (p1 (m/media-synth-pcm a1 1024))
+         (p2 (m/media-synth-pcm a2 1024))
+         (p3 (m/media-synth-pcm a3 1024))
+         (d0a (amhal/rgba-sha256-hex p0a))
+         (d0b (amhal/rgba-sha256-hex p0b))
+         (d1 (amhal/rgba-sha256-hex p1))
+         (d2 (amhal/rgba-sha256-hex p2))
+         (d3 (amhal/rgba-sha256-hex p3))
+         (det-ok (and (fx= (u8-vec-len p0a) 4096) (equal d0a d0b)
+                      (> (count-nonzero p0a 0 4096 0) 0) (> (count-nonzero p1 0 4096 0) 0)
+                      (> (count-nonzero p2 0 4096 0) 0) (> (count-nonzero p3 0 4096 0) 0)
+                      (not (equal d0a d1)) (not (equal d0a d2)) (not (equal d0a d3))
+                      (not (equal d1 d2)) (not (equal d1 d3)) (not (equal d2 d3))))
+         (stereo-ok (and (> (count-stereo-diff p0a 0 1024 0) 0)
+                         (> (count-stereo-diff p1 0 1024 0) 0)
+                         (> (count-stereo-diff p2 0 1024 0) 0)
+                         (> (count-stereo-diff p3 0 1024 0) 0)))
+         (bounds-ok (and (= (u8-vec-len (m/media-synth-pcm a0 192001)) 0)
+                         (= (u8-vec-len (m/media-synth-pcm a0 0)) 0)
+                         (= (u8-vec-len (m/media-synth-pcm a0 -1)) 0)))
+         (c1 (m/media-synth-pcm a0 240))
+         (c2 (m/media-synth-pcm (m/media-advance-audio a0 240) 240))
+         (cw (m/media-synth-pcm a0 480))
+         (cont-ok (u8v-concat-eq? c1 c2 cw))
+         (big-step 100000000000000000)
+         (aw1 (m/media-advance-audio a0 96000))
+         (aw2 (m/media-advance-audio a0 96123))
+         (aw3 (m/media-advance-audio (m/media-advance-audio a0 95990) big-step))
+         (wrap-ok (and (= (m/mediastate-sample-pos aw1) 0)
+                       (= (m/mediastate-sample-pos aw2) 123)
+                       (>= (m/mediastate-sample-pos aw3) 0)
+                       (< (m/mediastate-sample-pos aw3) 96000)
+                       (= (m/mediastate-sample-pos aw3) (mod (fx+ 95990 (mod big-step 96000)) 96000))))
+         (sat-ok (and (= (m/pcm-clamp-s16 50000) 32767)
+                      (= (m/pcm-clamp-s16 -50000) -32767)
+                      (= (m/pcm-clamp-s16 -32768) -32767)
+                      (= (m/pcm-clamp-s16 32767) 32767)
+                      (= (m/pcm-scale-sample 40000 100) 32767)
+                      (= (m/pcm-scale-sample -40000 100) -32767)
+                      (= (m/pcm-scale-sample big-step 100) 32767)
+                      (= (m/pcm-scale-sample (fx- 0 big-step) 100) -32767)
+                      (= (m/pcm-scale-sample 15000000000000000 100) 32767)
+                      (= (m/pcm-scale-sample -15000000000000000 100) -32767)
+                      (= (m/pcm-scale-sample big-step 1) 32767)
+                      (= (m/pcm-scale-sample 20000 50) 10000)
+                      (= (m/pcm-scale-sample 20000 0) 0)
+                      (= (m/pcm-scale-sample 20000 150) 20000)
+                      (= (m/pcm-scale-sample 20000 -10) 0)))
+         (pk100 (pcm-peak-abs (m/media-synth-pcm (m/media-set-volume a0 100) 512) 0 2048 0))
+         (pk50 (pcm-peak-abs (m/media-synth-pcm (m/media-set-volume a0 50) 512) 0 2048 0))
+         (vol-ok (and (> pk100 0) (<= pk100 32767) (> pk50 0) (< pk50 pk100))))
+    (+ (+ (check "Audio PCM determinism, 4 distinct tracks, stereo L != R across all 4 tracks"
+                 (and det-ok stereo-ok))
+          (check "Audio PCM bounds (192001/0/-1) and phase continuity across chunks"
+                 (and bounds-ok cont-ok)))
+       (check "Audio overflow-safe sample-pos mod 96000 and 61-bit safe [-32767, 32767] saturation"
+              (and wrap-ok sat-ok vol-ok)))))
+
+;; Suite 2: Full-buffer zero silence, PLAY refused while denied, revoke clears playing (no auto-resume).
+(def- test-audio-silence-and-lifecycle () -> i64 !io
+  (let* ((init0 (m/media-init))
+         (refused (m/media-toggle-play init0))
+         (a0 (m/media-toggle-play (m/media-set-audio-cap init0 t)))
+         (st-paused (m/media-toggle-play a0))
+         (st-muted (m/media-toggle-mute a0))
+         (st-vol0 (m/media-set-volume a0 0))
+         (st-revoked (m/media-set-audio-cap a0 nil))
+         (st-regrant (m/media-set-audio-cap st-revoked t))
+         (st-forged (m/make-MediaState 0 0 t 75 nil 0 nil nil nil 0 0 (vec) -1 1 "FORGED"))
+         (s-den (m/media-synth-pcm! refused (u8-vec-make 1024 165) 256))
+         (s-pau (m/media-synth-pcm! st-paused (u8-vec-make 1024 165) 256))
+         (s-mut (m/media-synth-pcm! st-muted (u8-vec-make 1024 165) 256))
+         (s-v0 (m/media-synth-pcm! st-vol0 (u8-vec-make 1024 165) 256))
+         (s-rev (m/media-synth-pcm! st-revoked (u8-vec-make 1024 165) 256))
+         (s-part (m/media-synth-pcm! st-revoked (u8-vec-make 1027 165) 64))
+         (s-zero (m/media-synth-pcm! st-revoked (u8-vec-make 1024 165) 0))
+         (s-neg (m/media-synth-pcm! st-revoked (u8-vec-make 1024 165) -5))
+         (s-forg (m/media-synth-pcm! st-forged (u8-vec-make 1024 165) 64))
+         (s-re (m/media-synth-pcm! st-regrant (u8-vec-make 1024 165) 256))
+         (s-act-tail (m/media-synth-pcm! a0 (u8-vec-make 64 127) 4))
+         (s-act-odd (m/media-synth-pcm! a0 (u8-vec-make 67 127) 4))
+         (zero-ok (and (= (count-nonzero s-den 0 1024 0) 0)
+                       (= (count-nonzero s-pau 0 1024 0) 0)
+                       (= (count-nonzero s-mut 0 1024 0) 0)
+                       (= (count-nonzero s-v0 0 1024 0) 0)
+                       (= (count-nonzero s-rev 0 1024 0) 0)
+                       (= (count-nonzero s-part 0 1027 0) 0)
+                       (= (count-nonzero s-zero 0 1024 0) 0)
+                       (= (count-nonzero s-neg 0 1024 0) 0)
+                       (= (count-nonzero s-forg 0 1024 0) 0)
+                       (= (count-nonzero s-re 0 1024 0) 0)
+                       (> (count-nonzero s-act-tail 0 16 0) 0)
+                       (= (count-nonzero s-act-tail 16 64 0) 0)
+                       (= (count-nonzero s-act-odd 16 67 0) 0)))
+         (life-ok (and (not (m/mediastate-playing refused))
+                       (not (m/mediastate-playing st-revoked))
+                       (not (m/mediastate-audio-granted st-revoked))
+                       (m/mediastate-audio-granted st-regrant)
+                       (not (m/mediastate-playing st-regrant))
+                       (not (m/media-audio-active? st-regrant))
+                       (m/media-audio-active? (m/media-toggle-play st-regrant)))))
+    (+ (check "Audio full-buffer zeroing when inactive/denied (incl. partial frame-count, 0, -5, odd tail, forged)"
+              zero-ok)
+       (check "Audio PLAY refused while denied and revoke clears playing=nil (no auto-resume on re-grant)"
+              life-ok))))
+
+;; Suite 3: Camera fail-closed black viewfinder, Audio-tab shutter block, backdated tick, gallery & sanitization.
+(def- test-camera-and-gallery () -> i64 !io
+  (let* ((cam-den0 (m/media-select-tab (m/media-init) 1))
+         (cam-den1 (m/media-capture-shutter (m/media-on-tick cam-den0 500)))
+         (px-den (r/surface-pixels (m/media-render cam-den1 360 800)))
+         (den-ok (and (not (m/media-camera-active? cam-den1))
+                      (= (m/mediastate-vf-frame cam-den1) 0)
+                      (= (len (m/mediastate-gallery cam-den1)) 0)
+                      (px-eq? px-den 360 332 24 51 65 85 255)
+                      (px-eq? px-den 360 36 130 0 0 0 255)))
+         (cam-live (m/media-set-camera-cap cam-den0 t))
+         (on-audio (m/media-select-tab cam-live 0))
+         (shut-audio (m/media-capture-shutter on-audio))
+         (audio-block-ok (and (= (len (m/mediastate-gallery shut-audio)) 0)
+                              (= (m/mediastate-next-photo-id shut-audio) 1)))
+         (forged-led (m/make-MediaState 1 0 nil 75 nil 0 nil nil t 5 100 (vec) -1 1 "FORGED"))
+         (norm-led-ok (and (not (m/media-camera-active? forged-led))
+                           (not (m/mediastate-privacy-led (m/media-on-tick forged-led 200)))
+                           (not (m/mediastate-privacy-led (m/media-next-track forged-led)))
+                           (not (m/mediastate-privacy-led (m/media-set-volume forged-led 50)))))
+         (t1 (m/media-on-tick cam-live 1000))
+         (t-back (m/media-on-tick t1 500))
+         (t-dup (m/media-on-tick t1 1000))
+         (tick-ok (and (= (m/mediastate-now-ms t1) 1000) (= (m/mediastate-vf-frame t1) 1)
+                       (= (m/mediastate-now-ms t-back) 1000) (= (m/mediastate-vf-frame t-back) 1)
+                       (= (m/mediastate-now-ms t-dup) 1000) (= (m/mediastate-vf-frame t-dup) 1)))
+         (px-live (r/surface-pixels (m/media-render cam-live 360 800)))
+         (cam-10 (capture-n cam-live 10 1000))
+         (g10 (m/mediastate-gallery cam-10))
+         (over12 (m/make-MediaState 1 0 nil 75 nil 0 nil t t 9 2000 (make-oversized-gallery 0 12 (vec)) -1 13 "OV"))
+         (after-over (m/media-capture-shutter over12))
+         (gal-ok (and (px-eq? px-live 360 332 24 239 68 68 255)
+                      (px-eq? px-live 360 36 130 240 240 240 255)
+                      (= (len g10) 8) (gallery-ids-eq? g10 0 '(3 4 5 6 7 8 9 10))
+                      (= (len (m/mediastate-gallery after-over)) 8)
+                      (gallery-ids-eq? (m/mediastate-gallery after-over) 0 '(6 7 8 9 10 11 12 13))))
+         (cam-prev (m/media-select-photo cam-10 2))
+         (cam-del (m/media-delete-photo cam-prev))
+         (cam-rev (m/media-set-camera-cap cam-del nil))
+         (px-rev (r/surface-pixels (m/media-render cam-rev 360 800)))
+         (emp-tap (m/media-select-photo cam-rev 7))
+         (rev-prev (m/media-select-photo cam-rev 0))
+         (rev-off (m/media-select-photo rev-prev 0))
+         (cam-clr (m/media-clear-gallery cam-rev))
+         (rev-ok (and (= (len (m/mediastate-gallery cam-del)) 7)
+                      (gallery-ids-eq? (m/mediastate-gallery cam-del) 0 '(3 4 6 7 8 9 10))
+                      (px-eq? px-rev 360 332 24 51 65 85 255)
+                      (px-eq? px-rev 360 36 130 0 0 0 255)
+                      (not (equal (m/mediastate-status-msg emp-tap) "LIVE VIEW"))
+                      (equal (m/mediastate-status-msg rev-off) "CAMERA LOCKED")
+                      (= (len (m/mediastate-gallery cam-clr)) 0)))
+         (bidi (cat (byte-str 226) (byte-str 128) (byte-str 174)))
+         (dirty-p (m/make-PhotoEntry 1 0 100 (cat bidi "ab" (byte-str 7) "c")
+                                     (r/rgba 24 62 118 255) (r/rgba 251 191 36 255) 80))
+         (clean-p (m/make-PhotoEntry 1 0 100 "abc"
+                                     (r/rgba 24 62 118 255) (r/rgba 251 191 36 255) 80))
+         (st-dirty (m/make-MediaState 1 0 nil 75 nil 0 nil nil nil 0 0 (vec dirty-p) 0 2
+                                      (cat bidi "OK" (byte-str 10) "!" (byte-str 195) (byte-str 169))))
+         (st-clean (m/make-MediaState 1 0 nil 75 nil 0 nil nil nil 0 0 (vec clean-p) 0 2 "OK!"))
+         (san-ok (equal (amhal/rgba-sha256-hex (r/surface-pixels (m/media-render st-dirty 360 800)))
+                        (amhal/rgba-sha256-hex (r/surface-pixels (m/media-render st-clean 360 800))))))
+    (+ (+ (check "Camera fail-closed pure-black (0xFF000000) viewfinder, Audio-tab shutter block, privacy-led norm"
+                 (and den-ok audio-block-ok norm-led-ok))
+          (check "Camera backdated media-on-tick guard, live LED/viewfinder, and cap-8 gallery truncation"
+                 (and tick-ok gal-ok)))
+       (check "Camera revoke pure-black blanking, empty-slot tap denied guard, and UI string sanitization"
+              (and rev-ok san-ok)))))
+
+;; Isolated authority mutant-killing checks using strictly public core/authority.aln transitions.
+(def- test-authority-isolated-clauses ((s-cap m/MediaState) (auth-ok auth/AuthorityState)
+                                       (auth-modal auth/AuthorityState) (app str)) -> i64 !io
+  (let* ((auth-ng (auth/auth-focus-change (unlock-auth (auth/auth-init "1234") 10 1) app 200 3))
+         (s-ng (m/media-sync-authority s-cap auth-ng app))
+         (auth-bg0 (auth/auth-focus-change auth-ok "app.clock" 1200 8))
+         (auth-bg-iso (auth/auth-ack-revoke auth-bg0 (auth/SVC-AUDIO) (auth/authoritystate-barrier-gen auth-bg0)))
+         (s-bg-iso (m/media-sync-authority s-cap auth-bg-iso app))
+         (auth-lk0 (auth/auth-lock-immediate auth-ok nil 1200))
+         (auth-lk-iso (auth/auth-ack-revoke auth-lk0 (auth/SVC-AUDIO) (auth/authoritystate-barrier-gen auth-lk0)))
+         (s-lk-iso (m/media-sync-authority s-cap auth-lk-iso "lockscreen"))
+         (pr-m (auth/authoritystate-active-prompt auth-modal))
+         (auth-m-pres (if (null pr-m)
+                        auth-modal
+                        (auth/auth-advance-trusted-ms
+                          (auth/auth-on-presented auth-modal (auth/promptrequest-present-gen pr-m)
+                                                  (auth/promptrequest-content-digest pr-m) 2400 9 360 800)
+                          3000)))
+         (auth-m-dn (auth/authresult-state (auth/auth-touch-down auth-m-pres 1 (auth/BTN-ALLOW) 3000 10)))
+         (auth-pd-iso (auth/authresult-state (auth/auth-touch-up auth-m-dn 1 (auth/BTN-ALLOW) 3050 11)))
+         (s-pd-iso (m/media-sync-authority s-cap auth-pd-iso app))
+         (auth-inv (auth/auth-on-mode-change auth-modal 2400 9))
+         (pr-inv (auth/authoritystate-active-prompt auth-inv))
+         (s-inv (m/media-sync-authority s-cap auth-inv app))
+         (auth-inv-ng (auth/auth-on-mode-change (open-modal-on auth-ng app 500 5) 700 6))
+         (pr-inv-ng (auth/authoritystate-active-prompt auth-inv-ng))
+         (s-inv-ng (m/media-sync-authority s-cap auth-inv-ng app))
+         (auth-rp-iso (auth/auth-revoke-all-grants auth-ok))
+         (s-rp-iso (m/media-sync-authority s-cap auth-rp-iso app))
+         (ok (and (not (auth/authoritystate-revocation-pending auth-ng))
+                  (not (m/media-camera-active? s-ng))
+                  (m/mediastate-audio-granted s-ng) (m/mediastate-playing s-ng)
+                  (not (auth/authoritystate-locked auth-bg-iso))
+                  (not (auth/authoritystate-revocation-pending auth-bg-iso))
+                  (not (equal (auth/authoritystate-foreground-app auth-bg-iso) app))
+                  (not (m/media-camera-active? s-bg-iso))
+                  (not (m/mediastate-audio-granted s-bg-iso)) (not (m/mediastate-playing s-bg-iso))
+                  (auth/authoritystate-locked auth-lk-iso)
+                  (not (auth/authoritystate-revocation-pending auth-lk-iso))
+                  (equal (auth/authoritystate-foreground-app auth-lk-iso) "lockscreen")
+                  (not (m/media-camera-active? s-lk-iso))
+                  (not (m/mediastate-audio-granted s-lk-iso)) (not (m/mediastate-playing s-lk-iso))
+                  (not (null (auth/authoritystate-pending-decision auth-pd-iso)))
+                  (auth/auth-has-grant? auth-pd-iso app (auth/CAP-CAMERA))
+                  (not (auth/authoritystate-revocation-pending auth-pd-iso))
+                  (not (m/media-camera-active? s-pd-iso))
+                  (not (m/mediastate-audio-granted s-pd-iso)) (not (m/mediastate-playing s-pd-iso))
+                  (not (null pr-inv)) (auth/promptrequest-invalidated pr-inv)
+                  (not (auth/promptrequest-consumed pr-inv))
+                  (m/media-camera-active? s-inv) (m/mediastate-playing s-inv)
+                  (not (null pr-inv-ng)) (auth/promptrequest-invalidated pr-inv-ng)
+                  (not (auth/promptrequest-consumed pr-inv-ng))
+                  (not (m/media-camera-active? s-inv-ng)) (m/mediastate-playing s-inv-ng)
+                  (not (auth/authoritystate-locked auth-rp-iso))
+                  (equal (auth/authoritystate-foreground-app auth-rp-iso) app)
+                  (auth/authoritystate-revocation-pending auth-rp-iso)
+                  (not (m/media-camera-active? s-rp-iso))
+                  (not (m/mediastate-audio-granted s-rp-iso)) (not (m/mediastate-playing s-rp-iso)))))
+    (check "Authority isolated clauses (no-grant, fg, unlocked, pending-decision, invalidated prompt, barrier)" ok)))
+
+;; Suite 4: Authority-backed lifecycle (lock/background/modal/pending/quarantine), media-suspend & idempotency.
+(def- test-authority-sync-and-suspend () -> i64 !io
+  (let* ((app "app.notes")
+         (auth-ok (make-auth-with-camera-grant app))
+         (s0 (m/media-select-tab (m/media-init) 1))
+         (s-aud (m/media-toggle-play (m/media-set-audio-cap s0 t)))
+         (s-live (m/media-sync-authority s-aud auth-ok app))
+         (s-cap (m/media-select-photo (capture-n s-live 2 1000) 0))
+         (s-idem-c (m/media-set-camera-cap s-cap t))
+         (s-idem-a (m/media-set-audio-cap s-cap t))
+         (s-idem-s (m/media-sync-authority s-cap auth-ok app))
+         (idem-ok (and (equal (m/MEDIA-APP-ID) "media")
+                       (m/media-camera-active? s-live) (m/mediastate-playing s-live)
+                       (= (m/mediastate-selected-photo s-idem-c) 0)
+                       (equal (m/mediastate-status-msg s-idem-c) (m/mediastate-status-msg s-cap))
+                       (= (m/mediastate-selected-photo s-idem-a) 0)
+                       (equal (m/mediastate-status-msg s-idem-a) (m/mediastate-status-msg s-cap))
+                       (= (m/mediastate-selected-photo s-idem-s) 0)
+                       (equal (m/mediastate-status-msg s-idem-s) (m/mediastate-status-msg s-cap))))
+         (auth-locked (auth/auth-lock-immediate auth-ok (list (auth/SVC-AUDIO)) 2800))
+         (s-lock (m/media-sync-authority s-cap auth-locked app))
+         (auth-bg (auth/auth-focus-change auth-ok "launcher" 1200 8))
+         (s-bg (m/media-sync-authority s-cap auth-bg app))
+         (auth-modal (open-modal-on auth-ok app 2200 8))
+         (s-modal (m/media-sync-authority s-cap auth-modal app))
+         (auth-pend (auth/auth-revoke-all-grants auth-ok))
+         (s-pend (m/media-sync-authority s-cap auth-pend app))
+         (teardown-ok (and (not (m/media-camera-active? s-lock)) (not (m/mediastate-playing s-lock))
+                           (not (m/mediastate-audio-granted s-lock)) (= (m/mediastate-selected-photo s-lock) -1)
+                           (not (m/media-camera-active? s-bg)) (not (m/mediastate-playing s-bg))
+                           (not (m/media-camera-active? s-modal)) (not (m/mediastate-playing s-modal))
+                           (not (m/media-camera-active? s-pend)) (not (m/mediastate-playing s-pend))))
+         ;; Quarantine SVC-AUDIO (3) + confirmed teardown + unlock -> drops BOTH camera and audio
+         (aq1a (auth/authresult-state
+                 (auth/auth-quarantine-service auth-locked (auth/SVC-AUDIO) (auth/authoritystate-barrier-gen auth-locked))))
+         (aq1b (auth/authresult-state
+                 (auth/auth-confirm-service-teardown aq1a (auth/SVC-AUDIO) (auth/authoritystate-barrier-gen aq1a))))
+         (aq2 (auth/auth-focus-change (unlock-auth aq1b 3000 10) app 3200 12))
+         (s-qaud (m/media-sync-authority s-cap aq2 app))
+         ;; Quarantine SVC-CAMERA (4) only WITH live CAP-CAMERA grant -> drops camera while keeping audio playback
+         (al4 (auth/auth-lock-immediate (auth/auth-init "1234") (list (m/SVC-CAMERA)) 3200))
+         (aq4a (auth/authresult-state
+                 (auth/auth-quarantine-service al4 (m/SVC-CAMERA) (auth/authoritystate-barrier-gen al4))))
+         (aq4b (auth/authresult-state
+                 (auth/auth-confirm-service-teardown aq4a (m/SVC-CAMERA) (auth/authoritystate-barrier-gen aq4a))))
+         (aq4c (grant-camera-on (unlock-auth aq4b 3400 18) app 3600 20))
+         (s-qcam (m/media-sync-authority s-cap aq4c app))
+         ;; Single media-suspend entry point + idempotent repeat + denied camera setter preserves gallery preview
+         (s-susp (m/media-suspend s-cap))
+         (s-susp2 (m/media-suspend s-susp))
+         (s-rev-sel (m/media-select-photo (m/media-set-camera-cap s-cap nil) 0))
+         (s-rev-idem (m/media-set-camera-cap s-rev-sel nil))
+         (q-susp-ok (and (not (auth/authoritystate-locked aq2))
+                         (not (auth/authoritystate-revocation-pending aq2))
+                         (not (auth/auth-has-grant? aq2 app (auth/CAP-CAMERA)))
+                         (auth/auth-has-grant? aq4c app (auth/CAP-CAMERA))
+                         (not (m/media-camera-active? s-qaud)) (not (m/mediastate-audio-granted s-qaud))
+                         (not (m/mediastate-playing s-qaud))
+                         (not (m/media-camera-active? s-qcam)) (m/mediastate-audio-granted s-qcam)
+                         (not (m/media-camera-active? s-susp)) (not (m/mediastate-audio-granted s-susp))
+                         (not (m/mediastate-playing s-susp)) (= (m/mediastate-selected-photo s-susp) -1)
+                         (equal (m/mediastate-status-msg s-susp) (m/mediastate-status-msg s-susp2))
+                         (= (m/mediastate-selected-photo s-rev-idem) 0)
+                         (equal (m/mediastate-status-msg s-rev-idem) (m/mediastate-status-msg s-rev-sel)))))
+    (+ (+ (check "Authority CAP-CAMERA sync activation and strictly idempotent setters" idem-ok)
+          (check "Authority immediate teardown on lock, background, consent modal, and pending barrier" teardown-ok))
+       (+ (check "Authority SVC-AUDIO & SVC-CAMERA quarantine teardown and idempotent media-suspend" q-susp-ok)
+          (test-authority-isolated-clauses s-cap auth-ok auth-modal app)))))
+
+;; Suite 5: Shared UiRect 4-edge fp256 boundaries for ALL controls, unpainted corners, narrow viewports & tap dispatch.
+(def- test-hit-test-and-geometry () -> i64 !io
+  (let* ((st-a (m/media-set-audio-cap (m/media-init) t))
+         (st-c (m/media-set-camera-cap (m/media-select-tab (m/media-init) 1) t))
+         (edges-a (and (check-ctrl-4edges? st-a 360 800 1) (check-ctrl-4edges? st-a 360 800 2)
+                       (check-ctrl-4edges? st-a 360 800 10) (check-ctrl-4edges? st-a 360 800 11)
+                       (check-ctrl-4edges? st-a 360 800 12) (check-ctrl-4edges? st-a 360 800 13)
+                       (check-ctrl-4edges? st-a 360 800 14) (check-ctrl-4edges? st-a 360 800 15)))
+         (edges-c (and (check-ctrl-4edges? st-c 360 800 20) (check-ctrl-4edges? st-c 360 800 21)
+                       (check-ctrl-4edges? st-c 360 800 22) (check-all-thumb-4edges? st-c 360 800 0)))
+         ;; Unpainted rounded corners on TAB-AUDIO (16, 56, 160, 48, rad=12) match painted background pixels
+         (px-a (r/surface-pixels (m/media-render st-a 360 800)))
+         (corner-ok (and (= (m/media-hit-test-fp256 st-a 360 800 (amhal/fp256-from-px 16) (amhal/fp256-from-px 56)) 0)
+                         (px-eq? px-a 360 16 56 15 23 42 255)
+                         (= (m/media-hit-test-fp256 st-a 360 800 (fx- (amhal/fp256-from-px 28) 1) (amhal/fp256-from-px 56)) 0)
+                         (= (m/media-hit-test-fp256 st-a 360 800 (amhal/fp256-from-px 28) (amhal/fp256-from-px 56)) 1)
+                         (not (px-eq? px-a 360 28 56 15 23 42 255))
+                         (= (m/media-hit-test-fp256 st-a 360 800 (amhal/fp256-from-px 175) (amhal/fp256-from-px 56)) 0)
+                         (= (m/media-hit-test-fp256 st-a 360 800 (amhal/fp256-from-px 16) (amhal/fp256-from-px 103)) 0)))
+         ;; Invalid viewports, OOB taps, and narrow viewports (100x200, 239x320, 240x320, 360x40)
+         (oob-ok (and (= (m/media-hit-test-fp256 st-a 0 800 (amhal/fp256-from-px 50) (amhal/fp256-from-px 80)) 0)
+                      (= (m/media-hit-test-fp256 st-a 360 0 (amhal/fp256-from-px 50) (amhal/fp256-from-px 80)) 0)
+                      (= (m/media-hit-test-fp256 st-a -10 800 (amhal/fp256-from-px 50) (amhal/fp256-from-px 80)) 0)
+                      (= (m/media-hit-test-fp256 st-a 360 800 -1 (amhal/fp256-from-px 80)) 0)
+                      (= (m/media-hit-test-fp256 st-a 360 800 (amhal/fp256-from-px 360) (amhal/fp256-from-px 80)) 0)
+                      (= (m/media-hit-test-fp256 st-a 100 200 (amhal/fp256-from-px 200) (amhal/fp256-from-px 80)) 0)
+                      (= (m/media-hit-test-fp256 st-a 100 200 (amhal/fp256-from-px 100) (amhal/fp256-from-px 80)) 0)
+                      (= (m/media-hit-test-fp256 st-a 100 200 (amhal/fp256-from-px 50) (amhal/fp256-from-px 80)) 1)
+                      (= (m/media-hit-test-fp256 st-c 240 320 (amhal/fp256-from-px 200) (amhal/fp256-from-px 80)) 2)
+                      (= (m/media-hit-test-fp256 st-c 240 320 (amhal/fp256-from-px 240) (amhal/fp256-from-px 80)) 0)
+                      (= (m/media-hit-test-fp256 st-c 240 320 (amhal/fp256-from-px 180) (amhal/fp256-from-px 468)) 0)
+                      (= (m/media-hit-test-fp256 st-c 240 320 (amhal/fp256-from-px 280) (amhal/fp256-from-px 468)) 0)))
+         (px-100 (r/surface-pixels (m/media-render st-c 100 200)))
+         (px-239 (r/surface-pixels (m/media-render st-c 239 320)))
+         (px-240 (r/surface-pixels (m/media-render st-c 240 320)))
+         (narrow-ok (and (not (m/media-privacy-led-fits? 100 200))
+                         (not (m/media-privacy-led-fits? 239 320))
+                         (not (m/media-privacy-led-fits? 360 40))
+                         (not (m/media-privacy-led-fits? 360 47))
+                         (m/media-privacy-led-fits? 240 48)
+                         (m/media-privacy-led-fits? 240 320)
+                         (= (m/media-privacy-led-x 240) 212)
+                         (= (m/media-privacy-led-x 360) 332)
+                         (= (m/media-privacy-led-x 800) 332)
+                         (px-eq? px-100 100 36 130 0 0 0 255)
+                         (px-eq? px-239 239 36 130 0 0 0 255)
+                         (px-eq? px-240 240 212 24 239 68 68 255)
+                         (px-eq? px-240 240 36 130 240 240 240 255)))
+         ;; Capture-boundary privacy LED enforcement: blocked at 239x800 & 360x47, allowed at 240x800 & 240x48
+         (sx (amhal/fp256-from-px 180))
+         (sy (amhal/fp256-from-px 468))
+         (cap-tap-239 (m/media-tap-fp256 st-c 239 800 sx sy))
+         (cap-vp-239 (m/media-capture-shutter-in-viewport st-c 239 800))
+         (cap-tap-47 (m/media-tap-fp256 st-c 360 47 sx sy))
+         (cap-vp-47 (m/media-capture-shutter-in-viewport st-c 360 47))
+         (cap-tap-240 (m/media-tap-fp256 st-c 240 800 sx sy))
+         (cap-vp-240 (m/media-capture-shutter-in-viewport st-c 240 800))
+         (cap-vp-240x48 (m/media-capture-shutter-in-viewport st-c 240 48))
+         (vp-cap-ok (and (equal (m/mediastate-status-msg cap-tap-239) "SHUTTER BLOCKED")
+                         (= (len (m/mediastate-gallery cap-tap-239)) 0)
+                         (= (m/mediastate-next-photo-id cap-tap-239) 1)
+                         (equal (m/mediastate-status-msg cap-vp-239) "SHUTTER BLOCKED")
+                         (= (len (m/mediastate-gallery cap-vp-239)) 0)
+                         (= (m/mediastate-next-photo-id cap-vp-239) 1)
+                         (= (len (m/mediastate-gallery cap-tap-47)) 0)
+                         (= (m/mediastate-next-photo-id cap-tap-47) 1)
+                         (equal (m/mediastate-status-msg cap-vp-47) "SHUTTER BLOCKED")
+                         (= (len (m/mediastate-gallery cap-vp-47)) 0)
+                         (= (m/mediastate-next-photo-id cap-vp-47) 1)
+                         (= (len (m/mediastate-gallery cap-tap-240)) 1)
+                         (= (m/mediastate-next-photo-id cap-tap-240) 2)
+                         (= (len (m/mediastate-gallery cap-vp-240)) 1)
+                         (= (m/mediastate-next-photo-id cap-vp-240) 2)
+                         (= (len (m/mediastate-gallery cap-vp-240x48)) 1)
+                         (= (m/mediastate-next-photo-id cap-vp-240x48) 2)))
+         ;; Full tap dispatch across EVERY control: PLAY, NEXT, PREV, VOL+, VOL-, MUTE, TAB-CAM, SHUTTER, THUMB 0 & 7, DELETE, CLEAR, TAB-AUDIO
+         (t1 (tap-ctrl st-a 360 800 11))
+         (t2 (tap-ctrl t1 360 800 12))
+         (t3 (tap-ctrl t2 360 800 10))
+         (t4 (tap-ctrl t3 360 800 15))
+         (t5 (tap-ctrl t4 360 800 13))
+         (t6 (tap-ctrl t5 360 800 14))
+         (t7 (m/media-set-camera-cap (tap-ctrl t6 360 800 2) t))
+         (t8 (tap-ctrl (tap-ctrl t7 360 800 21) 360 800 21))
+         (t9 (tap-ctrl t8 360 800 30))
+         (t10 (tap-ctrl t9 360 800 22))
+         (t11 (tap-ctrl t10 360 800 20))
+         (t12 (tap-ctrl t11 360 800 1))
+         (t-th7 (tap-ctrl (capture-n t7 8 1000) 360 800 37))
+         (tap-ok (and (m/mediastate-playing t1) (= (m/mediastate-track t2) 1) (= (m/mediastate-track t3) 0)
+                      (= (m/mediastate-volume t4) 85) (= (m/mediastate-volume t5) 75) (m/mediastate-muted t6)
+                      (= (m/mediastate-tab t7) 1) (= (len (m/mediastate-gallery t8)) 2)
+                      (= (m/mediastate-selected-photo t9) 0) (= (len (m/mediastate-gallery t10)) 1)
+                      (= (len (m/mediastate-gallery t11)) 0) (= (m/mediastate-tab t12) 0)
+                      (= (m/mediastate-selected-photo t-th7) 7))))
+    (+ (+ (check "Exact 4-edge half-open fp256 boundary checks across ALL 19 Audio/Camera/Gallery controls"
+                 (and edges-a edges-c))
+          (check "Unpainted rounded-corner rejection matching pixels + OOB/invalid/narrow hit rejection"
+                 (and corner-ok oob-ok)))
+       (+ (check "Narrow viewports (100x200, 239x320, 240x320, 360x47, 240x48) privacy LED gating and tap dispatch"
+                 (and narrow-ok tap-ok))
+          (check "Capture-boundary privacy LED enforcement (239x800 & 360x47 blocked; 240x800 & 240x48 allowed)"
+                 vp-cap-ok)))))
+
+;; Suite 6: Canonical length-prefixed media-state-hash sensitivity + render pixel budget & reuse parity.
+(def- test-state-hash-and-render-budget () -> i64 !io
+  (let* ((p0 (m/make-PhotoEntry 1 2 300 "aaaa" 100 200 50))
+         (p-sky (m/make-PhotoEntry 1 2 300 "aaaa" 101 200 50))
+         (p-acc (m/make-PhotoEntry 1 2 300 "aaaa" 100 201 50))
+         (p-sun (m/make-PhotoEntry 1 2 300 "aaaa" 100 200 51))
+         (p-dig (m/make-PhotoEntry 1 2 300 "aaab" 100 200 50))
+         (s0 (m/make-MediaState 1 0 nil 75 nil 0 nil nil nil 0 0 (vec p0) -1 2 "OK"))
+         (s-sky (m/make-MediaState 1 0 nil 75 nil 0 nil nil nil 0 0 (vec p-sky) -1 2 "OK"))
+         (s-acc (m/make-MediaState 1 0 nil 75 nil 0 nil nil nil 0 0 (vec p-acc) -1 2 "OK"))
+         (s-sun (m/make-MediaState 1 0 nil 75 nil 0 nil nil nil 0 0 (vec p-sun) -1 2 "OK"))
+         (s-dig (m/make-MediaState 1 0 nil 75 nil 0 nil nil nil 0 0 (vec p-dig) -1 2 "OK"))
+         (s-spos (m/make-MediaState 1 0 nil 75 nil 1 nil nil nil 0 0 (vec p0) -1 2 "OK"))
+         (s-pled (m/make-MediaState 1 0 nil 75 nil 0 nil nil t 0 0 (vec p0) -1 2 "OK"))
+         (s-vf (m/make-MediaState 1 0 nil 75 nil 0 nil nil nil 1 0 (vec p0) -1 2 "OK"))
+         (s-ms (m/make-MediaState 1 0 nil 75 nil 0 nil nil nil 0 1 (vec p0) -1 2 "OK"))
+         ;; True delimiter-collision witness 1: identical bytes if status-msg length prefix is removed
+         (p-sc1 (m/make-PhotoEntry 1 2 300 "X|1|1,2,300,1:D" 100 200 50))
+         (p-sc2 (m/make-PhotoEntry 1 2 300 "D" 100 200 50))
+         (s-sc1 (m/make-MediaState 1 0 nil 75 nil 0 nil nil nil 0 0 (vec p-sc1) -1 2 "A"))
+         (s-sc2 (m/make-MediaState 1 0 nil 75 nil 0 nil nil nil 0 0 (vec p-sc2) -1 2 "A|1|1,2,300,15:X"))
+         ;; True delimiter-collision witness 2: identical bytes if photoentry-digest length prefix is removed
+         (p-dc1a (m/make-PhotoEntry 1 2 3 "A,4,5,6;7,8,9,B" 10 20 30))
+         (p-dc1b (m/make-PhotoEntry 11 12 13 "C" 14 15 16))
+         (p-dc2a (m/make-PhotoEntry 1 2 3 "A" 4 5 6))
+         (p-dc2b (m/make-PhotoEntry 7 8 9 "B,10,20,30;11,12,13,C" 14 15 16))
+         (s-dc1 (m/make-MediaState 1 0 nil 75 nil 0 nil nil nil 0 0 (vec p-dc1a p-dc1b) -1 2 "OK"))
+         (s-dc2 (m/make-MediaState 1 0 nil 75 nil 0 nil nil nil 0 0 (vec p-dc2a p-dc2b) -1 2 "OK"))
+         (h0 (m/media-state-hash s0))
+         (hash-ok (and (> h0 0) (= h0 (m/media-state-hash s0))
+                       (not (= h0 (m/media-state-hash s-sky)))
+                       (not (= h0 (m/media-state-hash s-acc)))
+                       (not (= h0 (m/media-state-hash s-sun)))
+                       (not (= h0 (m/media-state-hash s-dig)))
+                       (not (= h0 (m/media-state-hash s-spos)))
+                       (not (= h0 (m/media-state-hash s-pled)))
+                       (not (= h0 (m/media-state-hash s-vf)))
+                       (not (= h0 (m/media-state-hash s-ms)))
+                       (not (= (m/media-state-hash s-sc1) (m/media-state-hash s-sc2)))
+                       (not (= (m/media-state-hash s-dc1) (m/media-state-hash s-dc2)))))
+         (oob1 (m/media-render (parity-state 0) 4097 800))
+         (oob2 (m/media-render (parity-state 0) 1081 2400))
+         (oob3 (m/media-render (parity-state 0) 2401 100))
+         (oob4 (m/media-render (parity-state 0) 360 2401))
+         (oob5 (m/media-render (parity-state 0) 0 800))
+         (oob6 (m/media-render (parity-state 0) -1 800))
+         (small-b (m/media-render-into! (u8-vec-make 64 171) 360 800 (parity-state 2)))
+         (rh (render-loop-reuse! (r/surface-alloc 360 800 0) 0 12))
+         (ref (amhal/rgba-sha256-hex (r/surface-pixels (m/media-render (parity-state 3) 360 800))))
+         (budget-ok (and (= (r/surface-w oob1) 0) (= (u8-vec-len (r/surface-pixels oob1)) 0)
+                         (= (r/surface-w oob2) 0) (= (r/surface-w oob3) 0)
+                         (= (r/surface-w oob4) 0) (= (u8-vec-len (r/surface-pixels oob4)) 0)
+                         (= (r/surface-w oob5) 0) (= (r/surface-w oob6) 0)
+                         (m/media-render-dims-ok? 1080 2400)
+                         (not (m/media-render-dims-ok? 1081 2400))
+                         (not (m/media-render-dims-ok? 360 2401))
+                         (blank-on-reject-ok? 360 2401)
+                         (blank-on-reject-ok? 0 800)
+                         (= (count-nonzero small-b 0 64 0) 0)
+                         (equal rh ref))))
+    (+ (check "Canonical media-state-hash sensitivity (all fields) and exact status/digest delimiter witnesses" hash-ok)
+       (check "Render pixel/height budget (<= 2400), stale-pixel blanking on reject, and reuse parity" budget-ok))))
+
+;; Pure --caps none Wasm32 parity harness source code (zero Wasm imports, all 4 tracks + repeated reuse renders).
+(def- wasm-harness-source () -> str
+  (cat
+    ";; Pure --caps none Wasm32 smoke harness for apps/media.aln parity.\n"
+    "(import apps.media :as m)\n"
+    "(import core.amhal :as amhal)\n"
+    "(import core.raster :as r)\n\n"
+    ";; Parse one lowercase ASCII hex char to 0..15.\n"
+    "(def- hex-val ((c i64)) -> i64 (if (fx<= c 57) (fx- c 48) (fx- c 87)))\n\n"
+    ";; Pack hex chars s[i..end) into a non-negative integer (up to 12 nibbles).\n"
+    "(def- hex-pack ((s str) (i i64) (end i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i end) acc (hex-pack s (fx+ i 1) end (fxor (fxshl acc 4) (hex-val (byte s i))))))\n\n"
+    ";; Extract chunk (0..5) of a 64-char hex SHA-256 string.\n"
+    "(def- sha-chunk ((hex str) (chunk i64)) -> i64\n"
+    "  (let* ((lo (fx* chunk 12)) (hi (if (fx< chunk 5) (fx+ lo 12) 64))) (hex-pack hex lo hi 0)))\n\n"
+    ";; Capture k photos with advancing timestamps.\n"
+    "(def- cap-n ((st m/MediaState) (k i64) (ms i64)) -> m/MediaState\n"
+    "  (if (fx<= k 0) st (cap-n (m/media-capture-shutter (m/media-on-tick st ms)) (fx- k 1) (fx+ ms 250))))\n\n"
+    ";; Build shared visual parity state scen (0..3).\n"
+    "(def- mk-state ((scen i64)) -> m/MediaState\n"
+    "  (let* ((s0 (m/media-set-audio-cap (m/media-init) t))\n"
+    "         (sa (m/media-advance-audio (m/media-toggle-play s0) 128))\n"
+    "         (sd (m/media-select-tab (m/media-init) 1))\n"
+    "         (sl (cap-n (m/media-set-camera-cap sd t) 3 1000))\n"
+    "         (sr (m/media-set-camera-cap sl nil)))\n"
+    "    (cond ((fx= scen 0) sa) ((fx= scen 1) sd) ((fx= scen 2) sl) (t sr))))\n\n"
+    ";; Build shared PCM parity state scen (0..4: Tracks 0..3 playing + revoked silent).\n"
+    "(def- mk-pcm-state ((scen i64)) -> m/MediaState\n"
+    "  (let* ((s0 (m/media-toggle-play (m/media-set-audio-cap (m/media-init) t)))\n"
+    "         (s1 (m/media-next-track s0)) (s2 (m/media-next-track s1))\n"
+    "         (s3 (m/media-next-track s2)) (s4 (m/media-set-audio-cap s0 nil)))\n"
+    "    (cond ((fx= scen 0) s0) ((fx= scen 1) s1) ((fx= scen 2) s2) ((fx= scen 3) s3) (t s4))))\n\n"
+    ";; Repeatedly render 24 frames into one reusable buffer in Wasm32 linear memory.\n"
+    "(def- reuse-loop! ((buf !u8-vec) (i i64) (n i64)) -> str\n"
+    "  (if (fx>= i n) (amhal/rgba-sha256-hex buf)\n"
+    "    (let (((b1 !u8-vec) (m/media-render-into! buf 360 800 (mk-state (mod i 4)))))\n"
+    "      (reuse-loop! b1 (fx+ i 1) n))))\n\n"
+    ";; Return chunk (0..5) of the 360x800 RGBA SHA-256 hex digest for scenario scen (0..3) or 24-render reuse (4).\n"
+    "(def- rgba-sha-chunk ((scen i64) (chunk i64)) -> i64\n"
+    "  (let ((hex (if (fx= scen 4)\n"
+    "               (reuse-loop! (r/surface-alloc 360 800 0) 0 24)\n"
+    "               (amhal/rgba-sha256-hex (r/surface-pixels (m/media-render (mk-state scen) 360 800))))))\n"
+    "    (sha-chunk hex chunk)))\n\n"
+    ";; Return chunk (0..5) of the 1024-frame PCM SHA-256 hex digest for scenario scen (0..4).\n"
+    "(def- pcm-sha-chunk ((scen i64) (chunk i64)) -> i64\n"
+    "  (sha-chunk (amhal/rgba-sha256-hex (m/media-synth-pcm (mk-pcm-state scen) 1024)) chunk))\n\n"
+    ";; Return one packed 4-byte S16LE stereo frame at index fi of Track 0 (480 frames) for Node crypto cross-check.\n"
+    "(def- pcm-frame-word ((fi i64)) -> i64\n"
+    "  (let* ((pcm (m/media-synth-pcm (mk-pcm-state 0) 480)) (off (fxshl fi 2)))\n"
+    "    (fxor (u8-vec-ref pcm off) (fxor (fxshl (u8-vec-ref pcm (fx+ off 1)) 8)\n"
+    "          (fxor (fxshl (u8-vec-ref pcm (fx+ off 2)) 16) (fxshl (u8-vec-ref pcm (fx+ off 3)) 24))))))\n\n"
+    "(export-c \"rgba_sha_chunk\" rgba-sha-chunk ((scen i64) (chunk i64)) -> i64)\n"
+    "(export-c \"pcm_sha_chunk\" pcm-sha-chunk ((scen i64) (chunk i64)) -> i64)\n"
+    "(export-c \"pcm_frame_word\" pcm-frame-word ((fi i64)) -> i64)\n"))
+
+;; Node.js runner verifying zero Wasm imports, 360x800 RGBA + 24x reuse SHA-256, all 4 tracks PCM SHA-256 & Node crypto.
+(def- node-wasm-verify-script ((wasm-path str)) -> str
+  (cat
+    "const fs = require('fs'); const crypto = require('crypto');\n"
+    "(async () => {\n"
+    "  const mod = new WebAssembly.Module(fs.readFileSync('" wasm-path "'));\n"
+    "  if (WebAssembly.Module.imports(mod).length !== 0) { console.error('non-zero imports'); process.exit(2); }\n"
+    "  const { exports: w } = new WebAssembly.Instance(mod, {});\n"
+    "  const readSha = (fn, scen) => {\n"
+    "    let s = '';\n"
+    "    for (let c = 0n; c < 6n; c += 1n) s += w[fn](BigInt(scen), c).toString(16).padStart(c < 5n ? 12 : 4, '0');\n"
+    "    return s;\n"
+    "  };\n"
+    "  const rawPcm = new Uint8Array(480 * 4);\n"
+    "  for (let i = 0; i < 480; i++) {\n"
+    "    const word = Number(w.pcm_frame_word(BigInt(i)));\n"
+    "    rawPcm[i * 4] = word & 255; rawPcm[i * 4 + 1] = (word >>> 8) & 255;\n"
+    "    rawPcm[i * 4 + 2] = (word >>> 16) & 255; rawPcm[i * 4 + 3] = (word >>> 24) & 255;\n"
+    "  }\n"
+    "  const out = [\n"
+    "    readSha('rgba_sha_chunk', 0), readSha('rgba_sha_chunk', 1), readSha('rgba_sha_chunk', 2),\n"
+    "    readSha('rgba_sha_chunk', 3), readSha('rgba_sha_chunk', 4),\n"
+    "    readSha('pcm_sha_chunk', 0), readSha('pcm_sha_chunk', 1), readSha('pcm_sha_chunk', 2),\n"
+    "    readSha('pcm_sha_chunk', 3), readSha('pcm_sha_chunk', 4),\n"
+    "    crypto.createHash('sha256').update(rawPcm).digest('hex')\n"
+    "  ];\n"
+    "  console.log(out.join('|'));\n"
+    "})().catch((e) => { console.error(e); process.exit(1); });\n"))
+
+;; Resolve ALIEN_HOME from argv[1], env ALIEN_HOME, or default "../alien".
+(def- resolve-alien-home () -> str (!io !exec)
+  (let ((args (cdr (sys-argv))))
+    (if (> (len args) 0)
+      (nth 0 args)
+      (let ((ev (shcmd/getenv "ALIEN_HOME")))
+        (if (or (null ev) (equal ev "")) "../alien" ev)))))
+
+;; Run a command and return stdout trimmed, or "" on failure.
+(def- cmd-out ((argv (list str))) -> str !exec
+  (let ((r (shcmd/exec-cmd argv nil)))
+    (if (= (at r 0) 0) (s/trim (at r 1)) "")))
+
+;; Build expected native SHA-256 parity line covering 4 visual states, 24x reuse, all 4 tracks, silence, and 480f PCM.
+(def- native-parity-line () -> str
+  (cat (amhal/rgba-sha256-hex (r/surface-pixels (m/media-render (parity-state 0) 360 800))) "|"
+       (amhal/rgba-sha256-hex (r/surface-pixels (m/media-render (parity-state 1) 360 800))) "|"
+       (amhal/rgba-sha256-hex (r/surface-pixels (m/media-render (parity-state 2) 360 800))) "|"
+       (amhal/rgba-sha256-hex (r/surface-pixels (m/media-render (parity-state 3) 360 800))) "|"
+       (render-loop-reuse! (r/surface-alloc 360 800 0) 0 24) "|"
+       (amhal/rgba-sha256-hex (m/media-synth-pcm (parity-pcm-state 0) 1024)) "|"
+       (amhal/rgba-sha256-hex (m/media-synth-pcm (parity-pcm-state 1) 1024)) "|"
+       (amhal/rgba-sha256-hex (m/media-synth-pcm (parity-pcm-state 2) 1024)) "|"
+       (amhal/rgba-sha256-hex (m/media-synth-pcm (parity-pcm-state 3) 1024)) "|"
+       (amhal/rgba-sha256-hex (m/media-synth-pcm (parity-pcm-state 4) 1024)) "|"
+       (amhal/rgba-sha256-hex (m/media-synth-pcm (parity-pcm-state 0) 480))))
+
+;; Suite 7: Zero-import Wasm32 (-O2 --caps none) vs native x86-64 parity across ALL 4 tracks & 24x reuse renders.
+(def- verify-wasm32-parity () -> i64 (!io !exec !fs-rw)
+  (let* ((ah (resolve-alien-home))
+         (td (cmd-out (list "mktemp" "-d"))))
+    (if (equal td "")
+      (check "Wasm32 parity temp directory creation" nil)
+      (let* ((src-path (cat td "/media_wasm_smoke.aln"))
+             (wasm-path (cat td "/media_wasm_smoke.wasm"))
+             (_ (write-file src-path (wasm-harness-source)))
+             (comp (shcmd/exec-cmd
+                     (list (cat ah "/build/alien")
+                           "--target" "wasm32" "--lib" "--caps" "none" "-O2"
+                           "--wasm-no-eh" "--wasm-no-tail-call" "--wasm-strip" "--wasm-min-pages" "64"
+                           "--lib-dir" (cat ah "/lib") "--lib-dir" "."
+                           "--file" src-path "--out-obj" wasm-path)
+                     nil))
+             (comp-ok (= (at comp 0) 0))
+             (native-line (native-parity-line))
+             (node-res (if comp-ok
+                         (shcmd/exec-cmd (list "node" "-e" (node-wasm-verify-script wasm-path)) nil)
+                         (list 1 "" "skipped due to compile failure")))
+             (_ (shcmd/exec-cmd (list "rm" "-rf" td) nil))
+             (node-ok (and comp-ok (= (at node-res 0) 0)))
+             (wasm-line (if node-ok (s/trim (at node-res 1)) ""))
+             (parity-ok (and node-ok (equal native-line wasm-line))))
+        (if (not comp-ok) (print (cat "[ERR] wasm32 compile stderr: " (at comp 2))) nil)
+        (if (and comp-ok (not node-ok)) (print (cat "[ERR] node runner stderr: " (at node-res 2))) nil)
+        (if (and node-ok (not parity-ok))
+          (progn
+            (print (cat "  native: " native-line))
+            (print (cat "  wasm32: " wasm-line)))
+          nil)
+        (+ (check "Wasm32 --target wasm32 --caps none -O2 zero-import compilation" comp-ok)
+           (check "Native x86-64 vs Wasm32 parity across ALL 4 tracks, 360x800 RGBA, 24x reuse renders & Node crypto"
+                  parity-ok))))))
+
+;; Run all 7 Media & Camera verification suites and return 0 iff every assertion passes.
+(def xa-cli-main () -> i64 (!io !exec !fs-rw)
+  (let* ((f1 (test-audio-synth))
+         (f2 (test-audio-silence-and-lifecycle))
+         (f3 (test-camera-and-gallery))
+         (f4 (test-authority-sync-and-suspend))
+         (f5 (test-hit-test-and-geometry))
+         (f6 (test-state-hash-and-render-budget))
+         (f7 (verify-wasm32-parity))
+         (bad (+ (+ (+ f1 f2) (+ f3 f4)) (+ (+ f5 f6) f7))))
+    (if (= bad 0)
+      (progn (print "[PASS] test_media") 0)
+      1)))
