@@ -71,7 +71,9 @@ make install-hooks ALIEN_HOME=/path/to/alien
   `hal/web/*.aln`, full compilation on all `.aln` and `.als` sources, and the commit hygiene gate.
 - `make install-hooks` installs immutable trusted Git `pre-commit` and `pre-push` hooks (with pinned Alien toolchain
   binaries) outside the working tree under `<git-common-dir>/alien-trusted-hooks.d/v-*`.
-- `make test-gate` runs the hygiene gate's integration regression suite directly.
+- `make test-suite` runs everything in `make test` except the gate regressions.
+- `make test-gate` runs the hygiene gate's integration regression suite directly. It is slow, so `GATE_SHARD=K/N`
+  runs one slice; CI runs all slices in parallel.
 
 ## License
 

@@ -13,7 +13,7 @@ PRE_PUSH_REVIEW_FLAG ?= $(if $(filter main,$(PRE_PUSH_BRANCH)),,--skip-review-tr
 PRE_PUSH_FF_FLAG ?= $(if $(filter main,$(PRE_PUSH_BRANCH)),$(if $(filter root,$(PRE_PUSH_BASE)),,--require-ff),)
 INSTALL_HOOKS_REF ?= HEAD
 
-.PHONY: check check-pre-push check-clean check-toolchain check-sources build-web serve clean test test-gate install-hooks
+.PHONY: check check-pre-push check-clean check-toolchain check-sources build-web serve clean test test-suite test-gate install-hooks
 
 PORT ?= 8080
 
@@ -106,8 +106,13 @@ serve: build-web
 clean:
 	rm -rf build
 
-# Run P1-P4 verification gates, P1 frame-cost check, native-vs-Wasm32 RGBA parity, and gate regressions.
-test: check-toolchain build-web
+# Run the whole suite: product tests, then every hygiene gate regression. The shard is pinned so a GATE_SHARD left
+# in the environment or on the command line cannot skip cases, and the timing tests never run beside the gate.
+test: test-suite
+	@$(MAKE) test-gate GATE_SHARD=1/1
+
+# Run P1-P4 verification gates, P1 frame-cost check, native-vs-Wasm32 RGBA parity, and app/HAL tests.
+test-suite: check-toolchain build-web
 	@set -eu; \
 	ah="$$(cd "$(ALIEN_HOME)" && pwd -P)"; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_p1_frame_cost.aln; \
@@ -130,14 +135,15 @@ test: check-toolchain build-web
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_hal_linux.aln; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_pkg_sandbox.aln; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_keychain.aln; \
-	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_a11y.aln; \
-	"$$ah/build/alien-run" --lib-dir "$$ah/lib" tools/test_check_pre_push.aln "$$ah"
+	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_a11y.aln
 
-# Run integration regressions for the hygiene gate in an isolated temporary clone.
+# Run integration regressions for the hygiene gate in isolated temporary clones. Passing GATE_SHARD=K/N to make
+# runs one slice.
+GATE_SHARD = 1/1
 test-gate: check-toolchain
 	@set -eu; \
 	ah="$$(cd "$(ALIEN_HOME)" && pwd -P)"; \
-	"$$ah/build/alien-run" --lib-dir "$$ah/lib" tools/test_check_pre_push.aln "$$ah"
+	"$$ah/build/alien-run" --lib-dir "$$ah/lib" tools/test_check_pre_push.aln "$$ah" --shard "$(GATE_SHARD)"
 
 # Install immutable trusted pre-commit & pre-push hooks outside the working tree under
 # `<git-common-dir>/alien-trusted-hooks.d/v-*` from committed INSTALL_HOOKS_REF along with pinned
