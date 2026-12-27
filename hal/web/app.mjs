@@ -195,10 +195,9 @@ window.addEventListener("blur", () => {
   blurTextSession();
 });
 
-window.addEventListener("keydown", (e) => {
+// Keys reach the shell only while the canvas has focus, for PIN entry and every app alike.
+canvas.addEventListener("keydown", (e) => {
   if (!wasm || e.ctrlKey || e.metaKey || e.altKey) return;
-  const onBtn = document.activeElement && document.activeElement.tagName === "BUTTON";
-  if (onBtn && (e.key === "Enter" || e.key === " ")) return;
   const code = e.key === "Backspace" ? 8 : e.key === "Enter" ? 13 : e.key === "Escape" ? 27
     : e.key.length === 1 ? e.key.charCodeAt(0) : 0;
   if (!code || code > 126) return;
@@ -247,6 +246,8 @@ async function boot() {
   if (!digBuf) throw new Error("wasm dig_buf_ptr failed");
   blitAndAttest();
   statusEl.textContent = "Ready (Wasm32 0 imports)";
+  // Let the PIN be typed right after load, without taking focus from another control.
+  if (document.activeElement === document.body) canvas.focus({ preventScroll: true });
   setInterval(() => {
     wasm.step_host_tick(nowMs(), nextSeq());
     blitAndAttest();
