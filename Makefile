@@ -2,6 +2,12 @@
 ALIEN_HOME ?= ../alien
 export GIT_NO_REPLACE_OBJECTS := 1
 
+# Refuse make -i before any recipe runs: it ignores failed recipes, so a failed check would exit 0. Make keeps its
+# one-letter options in the first word of MAKEFLAGS; a long option there is not -i.
+ifneq (,$(findstring i,$(filter-out --%,$(firstword -$(MAKEFLAGS)))))
+$(error [FAIL] make -i (--ignore-errors) would report failed checks as passed; run make without it)
+endif
+
 # Check commits that are not on refs/remotes/origin/main yet. With none, or before the first push, check the whole history.
 # Override BASE to verify an explicit push range; HEAD must match the checked-out commit.
 BASE ?= $(shell if git show-ref --verify --quiet refs/remotes/origin/main && \
@@ -13,16 +19,23 @@ PRE_PUSH_REVIEW_FLAG ?= $(if $(filter main,$(PRE_PUSH_BRANCH)),,--skip-review-tr
 PRE_PUSH_FF_FLAG ?= $(if $(filter main,$(PRE_PUSH_BRANCH)),$(if $(filter root,$(PRE_PUSH_BASE)),,--require-ff),)
 INSTALL_HOOKS_REF ?= HEAD
 
-.PHONY: check check-pre-push check-clean check-toolchain check-sources build-web serve clean test test-suite test-gate install-hooks
+.PHONY: check check-quick check-pre-push check-clean check-toolchain check-sources build-web serve clean test test-suite test-gate install-hooks
 
 PORT ?= 8080
 
-check: check-clean check-toolchain check-sources check-pre-push
+# check-quick only makes a bad commit fail early. check passes only when check-sources and the full gate pass too.
+check: check-clean check-toolchain check-quick check-sources check-pre-push
 
-# Run the Pure-Alien fail-closed pre-push gate self-test and commit range check from an isolated temp copy
-# so sibling files under tools/scripts/ can never shadow stdlib modules (e.g. str.aln).
-check-pre-push: check-toolchain
-	@set -eu; \
+# On the check path nothing compiles until check-quick has passed, also under -j and -k. Run on their own, as in CI,
+# check-sources and check-pre-push do not need it.
+ifneq (,$(filter check,$(or $(MAKECMDGOALS),check)))
+check-sources check-pre-push: check-clean check-quick
+endif
+
+# Copy the committed gate into an isolated temp directory "$$gdir", removed on exit, so sibling files under
+# tools/scripts/ can never shadow stdlib modules (e.g. str.aln).
+define GATE_COPY
+set -eu; \
 	ah="$$(cd "$(ALIEN_HOME)" && pwd -P)"; \
 	gdir="$$(mktemp -d)"; \
 	cleanup() { rm -rf -- "$$gdir"; }; \
@@ -32,10 +45,30 @@ check-pre-push: check-toolchain
 	git -c core.attributesFile=/dev/null show "$(HEAD):tools/scripts/check_pre_push.aln" > "$$gdir/check_pre_push.aln"; \
 	if git -c core.attributesFile=/dev/null cat-file -e "$(HEAD):tools/scripts/check_anti_vendor.aln" 2>/dev/null; then \
 		git -c core.attributesFile=/dev/null show "$(HEAD):tools/scripts/check_anti_vendor.aln" > "$$gdir/check_anti_vendor.aln"; \
-	fi; \
-	ALIEN_HOME="$$ah" "$$ah/build/alien-run" --lib-dir "$$ah/lib" "$$gdir/check_pre_push.aln" --self-test; \
-	ALIEN_HOME="$$ah" "$$ah/build/alien-run" --lib-dir "$$ah/lib" "$$gdir/check_pre_push.aln" \
+	fi
+endef
+
+# Check the commit range with the copied gate.
+define GATE_RANGE
+ALIEN_HOME="$$ah" "$$ah/build/alien-run" --lib-dir "$$ah/lib" "$$gdir/check_pre_push.aln" \
 		--base "$(PRE_PUSH_BASE)" --head "$(HEAD)" --trusted-ref "$(HEAD)" $(PRE_PUSH_REVIEW_FLAG) $(PRE_PUSH_FF_FLAG)
+endef
+
+# Run the commit range check without compiling, so a bad trailer, path or format fails in seconds. A pass proves
+# nothing about compilation, so the gate's own [PASS] line is withheld.
+check-quick: check-toolchain
+	@$(GATE_COPY); \
+	if out="$$($(GATE_RANGE) --skip-compile)"; then \
+		echo "[QUICK] commit rules hold; this is not a pass of the compile checks or the full gate"; \
+	else \
+		rc="$$?"; [ -z "$$out" ] || printf '%s\n' "$$out"; exit "$$rc"; \
+	fi
+
+# Run the Pure-Alien fail-closed pre-push gate self-test, then the full commit range check.
+check-pre-push: check-toolchain
+	@$(GATE_COPY); \
+	ALIEN_HOME="$$ah" "$$ah/build/alien-run" --lib-dir "$$ah/lib" "$$gdir/check_pre_push.aln" --self-test; \
+	$(GATE_RANGE)
 
 # Format and compile-check every committed .aln and .als file in HEAD by materializing raw blobs directly
 # via `git ls-tree` + `git cat-file blob` (POSIX /bin/sh and dash safe; zero checkout-index so local
