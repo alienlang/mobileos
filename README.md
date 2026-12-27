@@ -68,7 +68,9 @@ make install-hooks ALIEN_HOME=/path/to/alien
   1,152,000-byte native-vs-Wasm32 RGBA SHA-256 parity check, and the hygiene gate integration regression suite.
 - `make check` verifies the commits you have not pushed (or the whole history when nothing is ahead of `origin/main`),
   enforcing formatting, `--caps none` compilation on `core/` and `apps/`, Wasm32 library compilation on
-  `hal/web/*.aln`, full compilation on all `.aln` and `.als` sources, and the commit hygiene gate.
+  `hal/web/*.aln`, full compilation on all `.aln` and `.als` sources, and the commit hygiene gate. The commit rules run
+  once before anything compiles, so a bad trailer fails in seconds; that `[QUICK]` step is not a pass of `make check`.
+  The Makefile refuses `make -i`, which would report failed checks as passed.
 - `make install-hooks` installs immutable trusted Git `pre-commit` and `pre-push` hooks (with pinned Alien toolchain
   binaries) outside the working tree under `<git-common-dir>/alien-trusted-hooks.d/v-*`.
 - `make test-suite` runs everything in `make test` except the gate regressions.
