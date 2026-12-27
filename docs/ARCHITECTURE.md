@@ -270,7 +270,9 @@ nothing, and gives the user a recognizable system strip and gesture to spot a fa
 - **System strip:** a strip that apps can never draw in, even in full-screen mode. It shows system state only.
 - **Secure gesture:** PIN entry requires a system gesture that apps never receive. A lock screen drawn by an app cannot
   trigger the strip's secure state.
-- While a prompt is up, app layers are dimmed, app input stops, and contacts already down are cancelled.
+- While a prompt is up, app layers are dimmed, app input stops, and contacts already down are cancelled. Network
+  traffic does not stop: an app that already has a network grant can keep using it, for open and new connections, while
+  every new permission request is refused until the prompt closes.
 - **A decision counts only if** all of these hold:
   - The trusted display backend attested full prompt presentation (`presented`) with a matching `content-digest`, and
     the prompt has stayed fully visible and unchanged for the minimum time since that `presented` timestamp.
