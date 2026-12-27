@@ -180,11 +180,19 @@ canvas.addEventListener("pointerup", (e) => {
 });
 canvas.addEventListener("pointercancel", cancelPointer);
 canvas.addEventListener("lostpointercapture", cancelPointer);
+function blurTextSession() {
+  if (!wasm) return;
+  wasm.step_text_blur();
+  blitAndAttest();
+}
+
+canvas.addEventListener("blur", blurTextSession);
 window.addEventListener("blur", () => {
   for (const id of Array.from(activePtrs)) {
     activePtrs.delete(id);
     sendTouch(id, 0n, 0n, 4n);
   }
+  blurTextSession();
 });
 
 window.addEventListener("keydown", (e) => {
