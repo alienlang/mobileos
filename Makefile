@@ -175,6 +175,7 @@ test-suite: check-toolchain build-web
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_files_vfs.aln; \
 	ALIEN_HOME="$$ah" "$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_clock_cal.aln; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_launcher_wm.aln; \
+	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_launcher_security.aln; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_sys_daemons.aln; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_net_policy.aln; \
 	ALIEN_HOME="$$ah" "$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_power_safety.aln; \
