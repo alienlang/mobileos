@@ -1,0 +1,1416 @@
+#!/usr/bin/env alien-run
+;;; tests/test_linux_drivers.aln -- Deterministic boundary suite for the three Backend B
+;;; Linux driver models on their own, without the hal_linux facade in the way.
+;;;
+;;; Covers DRM/KMS mode and pitch bounds, conversion clipping, and the page-flip state
+;;; machine, evdev Protocol B slots and resync, and the ALSA PCM ring, pacing and
+;;; revocation paths. tests/test_hal_linux.aln owns the facade-level behaviour, including
+;;; the neutral latch, so this file tests the driver refusal that latch relies on: a
+;;; second flip while one is already pending. The models carry no connector or plane
+;;; objects either. The connector id is fixed at init and the CRTC id is checked when a
+;;; flip completes, and the checks below say exactly that much and no more.
+
+(import core.amhal :as amhal)
+(import hal.linux.drm_kms :as drm)
+(import hal.linux.evdev_input :as ev)
+(import hal.linux.alsa_pcm :as alsa)
+
+;; Largest u32 wire value, shared by times, sequences and generations.
+(def- U32MAX () -> i64 4294967295)
+
+;; Largest fixnum, used to prove untrusted extents cannot wrap a bound.
+(def- FXMAX () -> i64 1152921504606846975)
+
+;; Print one test result line and return 0 on pass or 1 on failure.
+(def- check ((name str) (ok bool)) -> i64 !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") name))
+    (if ok 0 1)))
+
+;; Sum check results so a section can list its checks in reading order.
+(def- total ((xs (list i64))) -> i64
+  (if (null xs) 0 (+ (car xs) (total (cdr xs)))))
+
+;; Replace one byte of a wire record, for tampering with otherwise valid frames.
+(def- poke ((s str) (i i64) (b i64)) -> str
+  (cat (sub s 0 i)
+       (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) b))
+       (sub s (+ i 1) (len s))))
+
+;; Return the opcode of a decodable AMHAL-1 frame, or -1 when there is no frame.
+(def- wire-opcode ((s str)) -> i64
+  (let ((r (amhal/amhal-decode-frame s 0 0)))
+    (if (amhal/decoderesult-ok r)
+      (amhal/amhalheader-opcode (amhal/amhalframe-header (amhal/decoderesult-val r)))
+      -1)))
+
+;; True when four consecutive bytes of buf match the expected pixel or frame.
+(def- bytes4? ((buf u8-vec) (o i64) (a i64) (b i64) (c i64) (d i64)) -> bool
+  (and (= (u8-vec-ref buf o) a) (= (u8-vec-ref buf (+ o 1)) b)
+       (= (u8-vec-ref buf (+ o 2)) c) (= (u8-vec-ref buf (+ o 3)) d)))
+
+;; Write four bytes into a mutable buffer at one offset.
+(def- put4 ((buf !u8-vec) (o i64) (a i64) (b i64) (c i64) (d i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set buf o a) (+ o 1) b) (+ o 2) c) (+ o 3) d))
+
+;; Build a 2x2 RGBA surface whose every channel names its own position.
+(def- rgba-2x2 () -> u8-vec
+  (let* (((a !u8-vec) (put4 (u8-vec-make 16 0) 0 10 20 30 255))
+         ((b !u8-vec) (put4 a 4 40 50 60 128))
+         ((c !u8-vec) (put4 b 8 70 80 90 255))
+         ((d !u8-vec) (put4 c 12 100 110 120 0)))
+    d))
+
+;; ---------------------------------------------------------------------------
+;; DRM/KMS
+;; ---------------------------------------------------------------------------
+
+;; Build a mode with every field spelled out, pitch included.
+(def- dmode ((w i64) (h i64) (rf i64) (sc i64) (rot i64) (fmt i64) (pitch i64)) -> drm/DrmMode
+  (drm/make-DrmMode w h rf sc rot fmt pitch))
+
+;; Build an otherwise ordinary 360x800 XRGB8888 mode around one field under test.
+(def- d360 ((pitch i64)) -> drm/DrmMode
+  (dmode 360 800 60000 1 0 (drm/DRM-FORMAT-XRGB8888) pitch))
+
+;; Copy a DRM state with a different mode epoch and next flip sequence. Neither ceiling is
+;; reachable by looping in a test, and the exported constructor is the honest way in.
+(def- drm-with-counters ((st drm/DrmState) (epoch i64) (next-flip i64)) -> drm/DrmState
+  (drm/make-DrmState
+    (drm/drmstate-mode st) epoch (drm/drmstate-crtc-id st) (drm/drmstate-connector-id st)
+    (drm/drmstate-slot0 st) (drm/drmstate-slot1 st)
+    (drm/drmstate-front-slot st) (drm/drmstate-back-slot st)
+    (drm/drmstate-flip-pending st) (drm/drmstate-pending-slot st)
+    (drm/drmstate-pending-seq st) (drm/drmstate-pending-present-gen st)
+    (drm/drmstate-pending-content-digest st) epoch next-flip
+    (drm/drmstate-pending-cookie st) (drm/drmstate-last-released-buf-id st)
+    (drm/drmstate-vblank-count st) (drm/drmstate-flip-count st)
+    (drm/drmstate-last-vblank-ms st) (drm/drmstate-last-event-seq st)
+    (drm/drmstate-present-gen st) (drm/drmstate-last-prompt-digest st)
+    (drm/drmstate-session-gen st) (drm/drmstate-obj-gen st)
+    (drm/drmstate-mock-mode st) (drm/drmstate-time-base-ms st)))
+
+;; A fresh 2x2 mock display, small enough that every flip stays cheap.
+(def- drm-fresh () -> drm/DrmState
+  (drm/drm-init-mock 2 2 60000 (drm/DRM-FORMAT-XRGB8888) 1 1))
+
+;; Submit a full 2x2 frame with the ordinary epoch and an empty digest.
+(def- drm-flip ((st drm/DrmState) (seq i64)) -> drm/DrmStepResult
+  (drm/drm-submit-flip st (rgba-2x2) nil (drm/drmstate-mode-epoch st) seq 0 ""))
+
+;; Convert into a sentinel-filled destination and hand back a shared buffer to inspect.
+(def- convert-into ((src u8-vec) (n i64) (fmt i64) (x i64) (y i64) (w i64) (h i64)) -> u8-vec
+  (drm/rgba-convert-to-scanout! src (u8-vec-make n 77) 2 2 64 fmt x y w h))
+
+;; Mode bounds: exact edges pass, one step past any of them fails, and huge or negative
+;; geometry cannot wrap its way back inside.
+(def- test-drm-mode-bounds () -> i64 !io
+  (let* ((x (drm/DRM-FORMAT-XRGB8888))
+         (pitch-ok (and (= (drm/drm-align-pitch 0) 0) (= (drm/drm-align-pitch -1) 0)
+                        (= (drm/drm-align-pitch 4097) 0) (= (drm/drm-align-pitch (FXMAX)) 0)
+                        (= (drm/drm-align-pitch 1) 64) (= (drm/drm-align-pitch 16) 64)
+                        (= (drm/drm-align-pitch 17) 128) (= (drm/drm-align-pitch 360) 1472)
+                        (= (drm/drm-align-pitch 4096) 16384)))
+         (edges-ok (and (drm/drm-mode-valid? (dmode 1 1 1000 1 0 x 4))
+                        ;; 4096x4096 is exactly DRM-MAX-PIXELS, so the pixel cap can
+                        ;; never be the check that fires on its own.
+                        (drm/drm-mode-valid? (dmode 4096 4096 240000 4 0 x 16384))
+                        (drm/drm-mode-valid? (d360 1440))
+                        (drm/drm-mode-valid? (d360 1696))
+                        (drm/drm-mode-valid? (dmode 360 800 60000 1 0 (drm/DRM-FORMAT-BGRX8888) 1472))))
+         (geom-bad (and (not (drm/drm-mode-valid? (dmode 0 800 60000 1 0 x 64)))
+                        (not (drm/drm-mode-valid? (dmode -360 800 60000 1 0 x 64)))
+                        (not (drm/drm-mode-valid? (dmode 360 0 60000 1 0 x 1472)))
+                        (not (drm/drm-mode-valid? (dmode 4097 1 60000 1 0 x 16388)))
+                        (not (drm/drm-mode-valid? (dmode 1 4097 60000 1 0 x 64)))
+                        (not (drm/drm-mode-valid? (dmode (FXMAX) (FXMAX) 60000 1 0 x 64)))
+                        (not (drm/drm-mode-valid? (dmode (- (FXMAX)) (- (FXMAX)) 60000 1 0 x 64)))
+                        (not (drm/drm-mode-valid? (dmode (FXMAX) 1 60000 1 0 x (FXMAX))))))
+         (field-bad (and (not (drm/drm-mode-valid? (dmode 360 800 999 1 0 x 1472)))
+                         (not (drm/drm-mode-valid? (dmode 360 800 240001 1 0 x 1472)))
+                         (not (drm/drm-mode-valid? (dmode 360 800 0 1 0 x 1472)))
+                         (not (drm/drm-mode-valid? (dmode 360 800 60000 0 0 x 1472)))
+                         (not (drm/drm-mode-valid? (dmode 360 800 60000 5 0 x 1472)))
+                         (not (drm/drm-mode-valid? (dmode 360 800 60000 1 1 x 1472)))
+                         (not (drm/drm-mode-valid? (dmode 360 800 60000 1 90 x 1472)))
+                         (not (drm/drm-mode-valid? (dmode 360 800 60000 1 -90 x 1472)))
+                         (not (drm/drm-mode-valid? (dmode 360 800 60000 1 360 x 1472)))))
+         (fmt-bad (and (not (drm/drm-mode-valid? (dmode 360 800 60000 1 0 (drm/DRM-FORMAT-ARGB8888) 1472)))
+                       (not (drm/drm-mode-valid? (dmode 360 800 60000 1 0 0 1472)))
+                       (not (drm/drm-mode-valid? (dmode 360 800 60000 1 0 12345 1472)))
+                       (not (drm/drm-mode-valid? (dmode 360 800 60000 1 0 -1 1472)))
+                       (not (drm/drm-mode-valid? (d360 1436)))
+                       (not (drm/drm-mode-valid? (d360 1700)))
+                       (not (drm/drm-mode-valid? (d360 1442)))
+                       (not (drm/drm-mode-valid? (d360 0)))
+                       (not (drm/drm-mode-valid? (d360 -1472)))))
+         (made (drm/drm-make-mode 360 800 60000 1 0 x))
+         (make-ok (and (not (null made)) (= (drm/drmmode-pitch made) 1472)
+                       (null (drm/drm-make-mode 4097 800 60000 1 0 x))
+                       (null (drm/drm-make-mode 360 800 60000 1 0 (drm/DRM-FORMAT-ARGB8888)))
+                       (null (drm/drm-make-mode 0 0 0 0 0 0)))))
+    (total (list (check "drm pitch alignment refuses empty and oversized widths" pitch-ok)
+                 (check "drm mode edges pass at 1x1, 4096x4096 and both pitch ends" edges-ok)
+                 (check "drm geometry past the caps fails, huge and negative included" geom-bad)
+                 (check "drm refresh, scale and rotation bounds hold on both sides" field-bad)
+                 (check "drm unsupported formats and bad pitches never validate" fmt-bad)
+                 (check "drm-make-mode aligns the pitch or returns nothing" make-ok)))))
+
+;; Negotiation picks only valid modes, and init falls back to a documented safe display.
+(def- test-drm-negotiate-and-init () -> i64 !io
+  (let* ((x (drm/DRM-FORMAT-XRGB8888))
+         (exact (d360 1472))
+         (near (dmode 400 800 60000 1 0 x 1600))
+         (bgrx (dmode 360 800 60000 1 0 (drm/DRM-FORMAT-BGRX8888) 1472))
+         (slow (dmode 360 800 30000 1 0 x 1472))
+         (broken (dmode 360 800 60000 1 0 x 12))
+         (picked (drm/drm-negotiate-mode (list broken near exact) 360 800 x))
+         (fmt-picked (drm/drm-negotiate-mode (list near bgrx) 360 800 x))
+         (tie (drm/drm-negotiate-mode (list slow exact) 360 800 x))
+         (neg-ok (and (not (null picked)) (= (drm/drmmode-width picked) 360)
+                      ;; A 40-pixel miss in the preferred format beats an exact mode
+                      ;; in the other one, and ties keep the first candidate.
+                      (not (null fmt-picked)) (= (drm/drmmode-width fmt-picked) 400)
+                      (not (null tie)) (= (drm/drmmode-refresh-mhz tie) 30000)
+                      (null (drm/drm-negotiate-mode nil 360 800 x))
+                      (null (drm/drm-negotiate-mode (list broken) 360 800 x))
+                      (null (drm/drm-negotiate-mode (list exact) 0 800 x))
+                      (null (drm/drm-negotiate-mode (list exact) 360 4097 x))
+                      (null (drm/drm-negotiate-mode (list exact) -1 -1 x))
+                      (null (drm/drm-negotiate-mode (list exact) (FXMAX) 800 x))))
+         (fb (drm/drm-init-mock 5000 800 60000 x 1 1))
+         (st (drm-fresh))
+         (init-ok (and (= (drm/drmmode-width (drm/drmstate-mode fb)) 360)
+                       (= (drm/drmmode-height (drm/drmstate-mode fb)) 800)
+                       (= (drm/drmmode-pixel-format (drm/drmstate-mode fb)) x)
+                       (= (drm/drmstate-crtc-id st) 31) (= (drm/drmstate-connector-id st) 41)
+                       (= (drm/drmstate-mode-epoch st) 1) (= (drm/drmstate-front-slot st) 0)
+                       (= (drm/drmstate-back-slot st) 1)
+                       (drm/dumbbuffer-on-scanout (drm/drm-front-buffer st))
+                       (not (drm/dumbbuffer-on-scanout (drm/drm-back-buffer st)))
+                       (alsa/alsa-buf-is-silent? (drm/dumbbuffer-pixels (drm/drm-front-buffer st)))
+                       (alsa/alsa-buf-is-silent? (drm/dumbbuffer-pixels (drm/drm-back-buffer st)))
+                       (= (u8-vec-len (drm/dumbbuffer-pixels (drm/drm-back-buffer st))) 128))))
+    (total (list (check "drm negotiation skips invalid modes and bad preferences" neg-ok)
+                 (check "drm init fixes the CRTC and connector ids and zeroes both slots" init-ok)))))
+
+;; The ioctl struct codecs are total: truncated, oversized and tampered records decode to
+;; nothing rather than to a partly trusted event.
+(def- test-drm-codecs () -> i64 !io
+  (let* ((cookie (drm/drm-make-flip-cookie 3 5 7))
+         (cd (drm/drm-encode-create-dumb 360 800 32 0))
+         (cd-r (drm/drm-decode-create-dumb cd))
+         (cd-ok (and (= (len cd) (drm/DRM-CREATE-DUMB-SIZE)) (not (null cd-r))
+                     (= (drm/drmcreatedumbreply-width cd-r) 360)
+                     (= (drm/drmcreatedumbreply-height cd-r) 800)
+                     (= (drm/drmcreatedumbreply-bpp cd-r) 32)
+                     (= (drm/drmcreatedumbreply-handle cd-r) 0)
+                     (null (drm/drm-decode-create-dumb (sub cd 0 31)))
+                     (null (drm/drm-decode-create-dumb (cat cd "x")))
+                     (null (drm/drm-decode-create-dumb ""))
+                     (= (drm/drm-decode-create-dumb-size (sub cd 0 31)) -1)
+                     (= (len (drm/drm-encode-map-dumb 101)) (drm/DRM-MAP-DUMB-SIZE))))
+         (pf (drm/drm-encode-page-flip 31 202 1 (drm/drm-make-flip-cookie 65535 65535 (U32MAX))))
+         (pf-ok (and (= (len pf) (drm/DRM-PAGE-FLIP-SIZE))
+                     (u64= (drm/drm-read-u64 pf 16) (drm/drm-make-flip-cookie 65535 65535 (U32MAX)))
+                     (= (drm/drm-read-u64 pf 17) -1) (= (drm/drm-read-u64 pf -1) -1)
+                     (= (drm/drm-read-u64 "" 0) -1)
+                     (not (u64= cookie (drm/drm-make-flip-cookie 3 5 8)))
+                     (not (u64= cookie (drm/drm-make-flip-cookie 4 5 7)))
+                     (not (u64= cookie (drm/drm-make-flip-cookie 3 6 7)))))
+         (ev1 (drm/drm-encode-vblank-event (drm/make-DrmVblankEvent 2 cookie 5 999999 9 31)))
+         (dec (drm/drm-decode-vblank-event ev1))
+         (ev-ok (and (not (null dec)) (= (drm/drmvblankevent-tv-usec dec) 999999)
+                     (= (drm/drmvblankevent-crtc-id dec) 31)
+                     (u64= (drm/drmvblankevent-user-data dec) cookie)
+                     (not (null (drm/drm-decode-vblank-event
+                                  (drm/drm-encode-vblank-event
+                                    (drm/make-DrmVblankEvent 1 cookie 5 0 9 31)))))
+                     (null (drm/drm-decode-vblank-event
+                             (drm/drm-encode-vblank-event
+                               (drm/make-DrmVblankEvent 3 cookie 5 0 9 31))))
+                     (null (drm/drm-decode-vblank-event
+                             (drm/drm-encode-vblank-event
+                               (drm/make-DrmVblankEvent 2 cookie 5 1000000 9 31))))
+                     (null (drm/drm-decode-vblank-event (poke ev1 4 31)))
+                     (null (drm/drm-decode-vblank-event (sub ev1 0 31)))
+                     (null (drm/drm-decode-vblank-event (cat ev1 "x"))))))
+    (total (list (check "drm dumb-buffer structs round-trip and reject wrong lengths" cd-ok)
+                 (check "drm page-flip cookie keeps all 64 bits and separates its fields" pf-ok)
+                 (check "drm vblank decoder rejects bad types, lengths and microseconds" ev-ok)))))
+
+;; Conversion writes only inside the clipped rectangle, whatever the damage asks for.
+(def- test-drm-conversion () -> i64 !io
+  (let* ((src (rgba-2x2))
+         (xrgb (drm/rgba-to-xrgb8888-buf src 2 2 64))
+         (bgrx (drm/rgba-to-bgrx8888-buf src 2 2 64))
+         (conv-ok (and (= (u8-vec-len xrgb) 128)
+                       (bytes4? xrgb 0 30 20 10 255) (bytes4? xrgb 4 60 50 40 255)
+                       (bytes4? xrgb 64 90 80 70 255) (bytes4? xrgb 68 120 110 100 255)
+                       (bytes4? xrgb 8 0 0 0 0) (bytes4? xrgb 124 0 0 0 0)
+                       (bytes4? bgrx 0 255 10 20 30) (bytes4? bgrx 68 255 100 110 120)
+                       ;; Alpha never reaches an X channel, even when the source asks.
+                       (= (u8-vec-ref xrgb 71) 255) (= (u8-vec-ref bgrx 4) 255)))
+         (short-ok (and (= (u8-vec-len (drm/rgba-to-xrgb8888-buf (u8-vec-make 15 1) 2 2 64)) 0)
+                        (= (u8-vec-len (drm/rgba-to-xrgb8888-buf src 0 2 64)) 0)
+                        (= (u8-vec-len (drm/rgba-to-xrgb8888-buf src 2 4097 64)) 0)
+                        (= (u8-vec-len (drm/rgba-to-xrgb8888-buf src 2 2 7)) 0)
+                        (= (u8-vec-len (drm/rgba-to-xrgb8888-buf src 2 2 265)) 0)
+                        (= (u8-vec-len (drm/rgba-to-bgrx8888-buf src -2 2 64)) 0)
+                        (= (u8-vec-len (drm/rgba-to-xrgb8888-buf src 2 2 8)) 16)))
+         (argb (convert-into src 128 (drm/DRM-FORMAT-ARGB8888) 0 0 2 2))
+         (tiny (convert-into src 127 (drm/DRM-FORMAT-XRGB8888) 0 0 2 2))
+         (short-src (convert-into (u8-vec-make 12 1) 128 (drm/DRM-FORMAT-XRGB8888) 0 0 2 2))
+         (refuse-ok (and (bytes4? argb 0 77 77 77 77) (bytes4? argb 124 77 77 77 77)
+                         (bytes4? tiny 0 77 77 77 77) (bytes4? short-src 0 77 77 77 77)))
+         (huge (convert-into src 128 (drm/DRM-FORMAT-XRGB8888) 1 1 (FXMAX) (FXMAX)))
+         (neg (convert-into src 128 (drm/DRM-FORMAT-XRGB8888) -1 -1 (FXMAX) 2))
+         (off (convert-into src 128 (drm/DRM-FORMAT-XRGB8888) (FXMAX) 0 1 2))
+         (back (convert-into src 128 (drm/DRM-FORMAT-XRGB8888) 0 0 (- (FXMAX)) 2))
+         (clip-ok (and (bytes4? huge 68 120 110 100 255) (bytes4? huge 0 77 77 77 77)
+                       (bytes4? huge 64 77 77 77 77) (bytes4? huge 124 77 77 77 77)
+                       (bytes4? neg 0 30 20 10 255) (bytes4? neg 4 60 50 40 255)
+                       (bytes4? neg 64 77 77 77 77)
+                       (bytes4? off 0 77 77 77 77) (bytes4? back 0 77 77 77 77))))
+    (total (list (check "drm conversion honours the stride and both channel orders" conv-ok)
+                 (check "drm conversion refuses short sources and impossible pitches" short-ok)
+                 (check "drm conversion leaves the destination alone when it refuses" refuse-ok)
+                 (check "drm damage clips huge, negative and off-screen rectangles" clip-ok)))))
+
+;; Every submit-time guard, with the state left exactly as the caller handed it over.
+(def- test-drm-submit-guards () -> i64 !io
+  (let* ((st (drm-fresh))
+         (px (rgba-2x2))
+         (bad-buf (list (drm/drm-submit-flip st (u8-vec-make 15 1) nil 1 1 0 "")
+                        (drm/drm-submit-flip st (u8-vec-make 17 1) nil 1 1 0 "")
+                        (drm/drm-submit-flip st (u8-vec-make 0 1) nil 1 1 0 "")))
+         (buf-ok (and (= (drm/drmstepresult-code (at bad-buf 0)) (drm/DRM-ERR-BAD-BUFFER))
+                      (= (drm/drmstepresult-code (at bad-buf 1)) (drm/DRM-ERR-BAD-BUFFER))
+                      (= (drm/drmstepresult-code (at bad-buf 2)) (drm/DRM-ERR-BAD-BUFFER))
+                      (= (drm/drmstepresult-code (drm/drm-submit-flip st px nil 0 1 0 ""))
+                         (drm/DRM-ERR-EPOCH-MISMATCH))
+                      (= (drm/drmstepresult-code (drm/drm-submit-flip st px nil 2 1 0 ""))
+                         (drm/DRM-ERR-EPOCH-MISMATCH))
+                      (= (drm/drmstepresult-code (drm/drm-submit-flip st px nil -1 1 0 ""))
+                         (drm/DRM-ERR-EPOCH-MISMATCH))
+                      (not (drm/drmstate-flip-pending
+                             (drm/drmstepresult-state (at bad-buf 0))))))
+         (dmg (lambda ((x i64) (y i64) (w i64) (h i64)) -> drm/DrmStepResult
+                (drm/drm-submit-flip st px (drm/make-DrmDamage x y w h) 1 1 0 "")))
+         (dmg-ok (and (= (drm/drmstepresult-code (dmg 2 0 1 1)) (drm/DRM-ERR-EMPTY-DAMAGE))
+                      (= (drm/drmstepresult-code (dmg 0 2 1 1)) (drm/DRM-ERR-EMPTY-DAMAGE))
+                      (= (drm/drmstepresult-code (dmg 0 0 0 1)) (drm/DRM-ERR-EMPTY-DAMAGE))
+                      (= (drm/drmstepresult-code (dmg 0 0 1 0)) (drm/DRM-ERR-EMPTY-DAMAGE))
+                      (= (drm/drmstepresult-code (dmg -5 0 5 1)) (drm/DRM-ERR-EMPTY-DAMAGE))
+                      (= (drm/drmstepresult-code (dmg 0 0 -1 -1)) (drm/DRM-ERR-EMPTY-DAMAGE))
+                      (drm/drmstepresult-ok (dmg -5 0 6 1))
+                      (drm/drmstepresult-ok (dmg 1 1 (FXMAX) (FXMAX)))
+                      (drm/drmstepresult-ok (dmg 0 0 1 1))))
+         (seq-ok (and (= (drm/drmstepresult-code (drm/drm-submit-flip st px nil 1 0 0 ""))
+                         (drm/DRM-ERR-NON-MONOTONIC))
+                      (= (drm/drmstepresult-code (drm/drm-submit-flip st px nil 1 -1 0 ""))
+                         (drm/DRM-ERR-NON-MONOTONIC))
+                      (= (drm/drmstepresult-code (drm/drm-submit-flip st px nil 1 (+ (U32MAX) 1) 0 ""))
+                         (drm/DRM-ERR-NON-MONOTONIC))
+                      (drm/drmstepresult-ok (drm/drm-submit-flip st px nil 1 (U32MAX) 0 ""))
+                      (= (drm/drmstepresult-code (drm/drm-submit-flip st px nil 1 1 -1 ""))
+                         (drm/DRM-ERR-NON-MONOTONIC))
+                      (= (drm/drmstepresult-code
+                           (drm/drm-submit-flip st px nil 1 1 (+ (amhal/U56-MAX) 1) ""))
+                         (drm/DRM-ERR-NON-MONOTONIC))
+                      (drm/drmstepresult-ok (drm/drm-submit-flip st px nil 1 1 (amhal/U56-MAX) ""))))
+         (zero (drm/drm-zero-digest))
+         (dig-ok (and (= (drm/drmstepresult-code (drm/drm-submit-flip st px nil 1 1 0 (sub zero 0 63)))
+                         (drm/DRM-ERR-BAD-DIGEST))
+                      (= (drm/drmstepresult-code (drm/drm-submit-flip st px nil 1 1 0 (cat zero "0")))
+                         (drm/DRM-ERR-BAD-DIGEST))
+                      (= (drm/drmstepresult-code (drm/drm-submit-flip st px nil 1 1 0 (poke zero 0 65)))
+                         (drm/DRM-ERR-BAD-DIGEST))
+                      (= (drm/drmstepresult-code (drm/drm-submit-flip st px nil 1 1 0 (poke zero 63 103)))
+                         (drm/DRM-ERR-BAD-DIGEST))
+                      (drm/drmstepresult-ok (drm/drm-submit-flip st px nil 1 1 0 (poke zero 63 102)))
+                      (equal (drm/drmstate-pending-content-digest
+                               (drm/drmstepresult-state (drm-flip st 1))) zero))))
+    (total (list (check "drm submit needs an exact frame and the live mode epoch" buf-ok)
+                 (check "drm submit refuses damage that clips to nothing" dmg-ok)
+                 (check "drm frame and present generations stop at their wire widths" seq-ok)
+                 (check "drm digests must be canonical lowercase hex" dig-ok)))))
+
+;; The flip machine itself: one flip in flight, a matching completion, and no other way
+;; for pixels to reach scanout.
+(def- test-drm-flip-machine () -> i64 !io
+  (let* ((st (drm-fresh))
+         (r1 (drm-flip st 1))
+         (pend (drm/drmstepresult-state r1))
+         (again (drm-flip pend 2))
+         (neutral (drm/drm-mock-present-and-flip pend (u8-vec-make 16 0) nil 1 2 0 "" 100 1))
+         (ms-pend (drm/drm-set-mode pend (dmode 2 2 60000 1 0 (drm/DRM-FORMAT-XRGB8888) 64)))
+         (ret-pend (drm/drm-retire-and-zero-slot pend (drm/drmstate-back-slot pend)))
+         (flight-ok (and (drm/drmstepresult-ok r1) (drm/drmstate-flip-pending pend)
+                         (= (drm/drmstepresult-code again) (drm/DRM-ERR-FLIP-PENDING))
+                         (= (drm/drmstepresult-code neutral) (drm/DRM-ERR-FLIP-PENDING))
+                         (= (drm/drmstepresult-code ms-pend) (drm/DRM-ERR-FLIP-PENDING))
+                         (drm/drmstate-flip-pending (drm/drmstepresult-state again))
+                         (not (drm/dumbbuffer-zeroed (drm/drm-back-buffer ret-pend)))
+                         (= (drm/drmstate-mode-epoch (drm/drmstepresult-state ms-pend)) 1)))
+         (cookie (drm/drmstate-pending-cookie pend))
+         (wrong-crtc (drm/drm-complete-event pend
+                       (drm/drm-encode-vblank-event (drm/make-DrmVblankEvent 2 cookie 0 100000 1 32)) 1))
+         (wrong-ep (drm/drm-complete-event pend
+                     (drm/drm-encode-vblank-event (drm/make-DrmVblankEvent 2 cookie 0 100000 1 41)) 1))
+         (vblank-only (drm/drm-complete-event pend
+                        (drm/drm-encode-vblank-event (drm/make-DrmVblankEvent 1 cookie 0 100000 1 31)) 1))
+         (stale (drm/drm-complete-event pend
+                  (drm/drm-encode-vblank-event
+                    (drm/make-DrmVblankEvent 2 (drm/drm-make-flip-cookie 1 1 99) 0 100000 1 31)) 1))
+         (garbage (drm/drm-handle-flip-event pend "not a kernel event" 1))
+         (still (lambda ((r drm/DrmStepResult)) -> bool
+                  (and (not (drm/drmstepresult-ok r))
+                       (= (drm/drmstepresult-code r) (drm/DRM-ERR-NO-FLIP-PENDING))
+                       (drm/drmstate-flip-pending (drm/drmstepresult-state r))
+                       (= (drm/drmstate-front-slot (drm/drmstepresult-state r)) 0))))
+         (done (drm/drm-complete-event pend
+                 (drm/drm-encode-vblank-event (drm/make-DrmVblankEvent 2 cookie 0 100000 1 31)) 1))
+         (st2 (drm/drmstepresult-state done))
+         (event-ok (and (still wrong-crtc) (still wrong-ep) (still vblank-only)
+                        (still stale) (still garbage)
+                        (drm/drmstepresult-ok done)
+                        (= (drm/drmstate-front-slot st2) 1) (= (drm/drmstate-back-slot st2) 0)
+                        (= (drm/drmstepresult-released-buf-id done) 1)
+                        (= (wire-opcode (drm/drmstepresult-wire-frame done)) (amhal/OP-PRESENTED))
+                        (bytes4? (drm/dumbbuffer-pixels (drm/drm-front-buffer st2)) 0 30 20 10 255)
+                        (= (drm/drmstepresult-code (drm/drm-complete-vblank st2 200 2))
+                           (drm/DRM-ERR-NO-FLIP-PENDING))))
+         (f2 (drm/drmstepresult-state (drm-flip st2 2)))
+         (time-ok (and (= (drm/drmstepresult-code (drm/drm-complete-vblank f2 99 2))
+                          (drm/DRM-ERR-NON-MONOTONIC))
+                       (= (drm/drmstepresult-code (drm/drm-complete-vblank f2 100 1))
+                          (drm/DRM-ERR-NON-MONOTONIC))
+                       (= (drm/drmstepresult-code (drm/drm-complete-vblank f2 100 0))
+                          (drm/DRM-ERR-NON-MONOTONIC))
+                       (= (drm/drmstepresult-code (drm/drm-complete-vblank f2 -1 2))
+                          (drm/DRM-ERR-NON-MONOTONIC))
+                       (= (drm/drmstepresult-code (drm/drm-complete-vblank f2 (+ (U32MAX) 1) 2))
+                          (drm/DRM-ERR-NON-MONOTONIC))
+                       (= (drm/drmstepresult-code (drm/drm-complete-vblank f2 100 (+ (U32MAX) 1)))
+                          (drm/DRM-ERR-NON-MONOTONIC))
+                       ;; An equal timestamp is fine, since two vblanks can share a
+                       ;; millisecond. The event sequence still has to move.
+                       (drm/drmstepresult-ok (drm/drm-complete-vblank f2 100 2))
+                       (drm/drmstepresult-ok (drm/drm-complete-vblank f2 (U32MAX) (U32MAX)))
+                       (drm/drmstate-flip-pending
+                         (drm/drmstepresult-state (drm/drm-complete-vblank f2 99 2)))))
+         (replay (drm/drm-submit-flip st2 (rgba-2x2) nil 1 1 0 ""))
+         (replay-ok (= (drm/drmstepresult-code replay) (drm/DRM-ERR-NON-MONOTONIC))))
+    (total (list (check "drm keeps one flip in flight and refuses modesets beside it" flight-ok)
+                 (check "drm completes a flip only for its own CRTC, type and cookie" event-ok)
+                 (check "drm vblank time and sequence never run backwards" time-ok)
+                 (check "drm refuses to replay the frame already on scanout" replay-ok)))))
+
+;; Presentation bookkeeping: generations follow content, buffers alternate, and a failed
+;; mock present leaves nothing queued behind it.
+(def- test-drm-presentation () -> i64 !io
+  (let* ((st (drm-fresh))
+         (px (rgba-2x2))
+         (da (amhal/sha256-hex "driver prompt a"))
+         (db (amhal/sha256-hex "driver prompt b"))
+         (a (drm/drm-mock-present-and-flip st px nil 1 1 0 da 100 1))
+         (b (drm/drm-mock-present-and-flip (drm/drmstepresult-state a) px nil 1 2 0 da 116 2))
+         (c (drm/drm-mock-present-and-flip (drm/drmstepresult-state b) px nil 1 3 0 db 132 3))
+         (gen-ok (and (drm/drmstepresult-ok a) (drm/drmstepresult-ok b) (drm/drmstepresult-ok c)
+                      (= (drm/drmstate-present-gen (drm/drmstepresult-state a)) 1)
+                      (= (drm/drmstate-present-gen (drm/drmstepresult-state b)) 1)
+                      (= (drm/drmstate-present-gen (drm/drmstepresult-state c)) 2)
+                      (= (drm/drmstate-flip-count (drm/drmstepresult-state c)) 3)
+                      (= (drm/drmstepresult-released-buf-id a) 1)
+                      (= (drm/drmstepresult-released-buf-id b) 2)
+                      (= (drm/drmstepresult-released-buf-id c) 1)
+                      (drm/dumbbuffer-on-scanout (drm/drm-front-buffer (drm/drmstepresult-state c)))
+                      (not (drm/dumbbuffer-on-scanout (drm/drm-back-buffer (drm/drmstepresult-state c))))))
+         (req (drm/drm-mock-present-and-flip (drm/drmstepresult-state c) px nil 1 4
+                (amhal/U56-MAX) db 148 4))
+         (pres (drm/drmstepresult-presented req))
+         (req-ok (and (drm/drmstepresult-ok req) (not (null pres))
+                      (= (amhal/amhalpresented-present-gen pres)
+                         (amhal/U56-MAX))
+                      (= (wire-opcode (drm/drmstepresult-wire-frame req)) (amhal/OP-PRESENTED))))
+         (st-c (drm/drmstepresult-state c))
+         (late (drm/drm-mock-present-and-flip st-c px nil 1 4 0 db 100 4))
+         (badseq (drm/drm-mock-present-and-flip st-c px nil 1 4 0 db 148 3))
+         (retry (drm/drm-mock-present-and-flip (drm/drmstepresult-state late) px nil 1 4 0 db 148 4))
+         (rollback-ok (and (not (drm/drmstepresult-ok late)) (not (drm/drmstepresult-ok badseq))
+                           (not (drm/drmstate-flip-pending (drm/drmstepresult-state late)))
+                           (= (drm/drmstate-next-flip-seq (drm/drmstepresult-state late))
+                              (drm/drmstate-next-flip-seq st-c))
+                           (drm/drmstepresult-ok retry)
+                           (not (drm/drmstepresult-ok
+                                  (drm/drm-mock-present-and-flip st-c px nil 1 4 0 db -1 4)))
+                           (not (drm/drmstepresult-ok
+                                  (drm/drm-mock-present-and-flip st-c px nil 1 4 0 db (+ (U32MAX) 1) 4)))))
+         (base (drm/drm-set-time-base (drm-fresh) 5000))
+         (sub (drm/drmstepresult-state (drm-flip base 1)))
+         (cook (drm/drmstate-pending-cookie sub))
+         (before (drm/drm-complete-event sub
+                   (drm/drm-encode-vblank-event (drm/make-DrmVblankEvent 2 cook 4 900000 1 31)) 1))
+         (after (drm/drm-complete-event sub
+                  (drm/drm-encode-vblank-event (drm/make-DrmVblankEvent 2 cook 5 100000 1 31)) 1))
+         (huge-base (drm/drm-set-time-base (drm-fresh) 1000000000000000000))
+         (base-ok (and (= (drm/drmstate-time-base-ms (drm/drm-set-time-base base -1)) 5000)
+                       (= (drm/drmstate-time-base-ms
+                            (drm/drm-set-time-base base 1000000000000000001)) 5000)
+                       (= (drm/drmstate-time-base-ms huge-base) 1000000000000000000)
+                       (not (drm/drmstepresult-ok before))
+                       (drm/drmstate-flip-pending (drm/drmstepresult-state before))
+                       (drm/drmstepresult-ok after)
+                       (= (drm/drmstate-last-vblank-ms (drm/drmstepresult-state after)) 100)
+                       (not (drm/drmstepresult-ok
+                              (drm/drm-mock-present-and-flip huge-base px nil 1 1 0 "" 0 1)))
+                       (not (drm/drmstate-flip-pending
+                              (drm/drmstepresult-state
+                                (drm/drm-mock-present-and-flip huge-base px nil 1 1 0 "" 0 1)))))))
+    (total (list (check "drm present generation follows content, not the clock" gen-ok)
+                 (check "drm carries a requested generation at the wire ceiling" req-ok)
+                 (check "drm mock present rolls back cleanly on completion errors" rollback-ok)
+                 (check "drm rebases kernel timestamps against the session base" base-ok)))))
+
+;; Modesets, retirement and the ceilings that used to encode to nothing.
+(def- test-drm-modeset-and-retire () -> i64 !io
+  (let* ((st (drm-fresh))
+         (px (rgba-2x2))
+         (m2 (dmode 2 2 60000 1 0 (drm/DRM-FORMAT-BGRX8888) 64))
+         (shown (drm/drmstepresult-state (drm/drm-mock-present-and-flip st px nil 1 7 0 "" 100 1)))
+         (ms (drm/drm-set-mode shown m2))
+         (st-ms (drm/drmstepresult-state ms))
+         (again (drm/drm-set-mode st-ms (dmode 2 2 60000 1 0 (drm/DRM-FORMAT-XRGB8888) 64)))
+         (ms-ok (and (drm/drmstepresult-ok ms) (= (drm/drmstate-mode-epoch st-ms) 2)
+                     (= (drm/drmstate-obj-gen st-ms) 2)
+                     (= (drm/drmstepresult-released-buf-id ms) 2)
+                     (= (wire-opcode (drm/drmstepresult-wire-frame ms)) (amhal/OP-RELEASED))
+                     (not (drm/dumbbuffer-on-scanout (drm/drmstate-slot0 st-ms)))
+                     (not (drm/dumbbuffer-on-scanout (drm/drmstate-slot1 st-ms)))
+                     (alsa/alsa-buf-is-silent? (drm/dumbbuffer-pixels (drm/drmstate-slot0 st-ms)))
+                     (alsa/alsa-buf-is-silent? (drm/dumbbuffer-pixels (drm/drmstate-slot1 st-ms)))
+                     (= (drm/drmstate-next-flip-seq st-ms) (drm/drmstate-next-flip-seq shown))
+                     (= (drm/drmstate-last-vblank-ms st-ms) 100)
+                     ;; Nothing reached scanout under the second mode, so the third
+                     ;; modeset has no buffer to release and says so.
+                     (= (drm/drmstepresult-released-buf-id again) 0)
+                     (equal (drm/drmstepresult-wire-frame again) "")
+                     (= (drm/drmstepresult-code
+                          (drm/drm-set-mode shown (dmode 4097 2 60000 1 0 (drm/DRM-FORMAT-XRGB8888) 64)))
+                        (drm/DRM-ERR-INVALID-MODE))
+                     (= (drm/drmstate-mode-epoch
+                          (drm/drmstepresult-state
+                            (drm/drm-set-mode shown
+                              (dmode 2 2 60000 1 0 (drm/DRM-FORMAT-ARGB8888) 64)))) 1)))
+         (old-cook (drm/drm-make-flip-cookie 1 1 1))
+         (post (drm/drmstepresult-state (drm/drm-submit-flip st-ms px nil 2 1 0 "")))
+         (stale (drm/drm-complete-event post
+                  (drm/drm-encode-vblank-event (drm/make-DrmVblankEvent 2 old-cook 0 200000 2 31)) 2))
+         (stale-ep (drm/drm-submit-flip st-ms px nil 1 1 0 ""))
+         (iso-ok (and (not (drm/drmstepresult-ok stale)) (drm/drmstate-flip-pending
+                                                           (drm/drmstepresult-state stale))
+                      (= (drm/drmstepresult-code stale-ep) (drm/DRM-ERR-EPOCH-MISMATCH))
+                      (not (u64= old-cook (drm/drmstate-pending-cookie post)))))
+         ;; Two flips in, the back slot is the first frame rather than the
+         ;; still-zeroed buffer the driver started with.
+         (shown2 (drm/drmstepresult-state (drm/drm-mock-present-and-flip shown px nil 1 8 0 "" 116 2)))
+         (front (drm/drm-retire-and-zero-slot shown2 (drm/drmstate-front-slot shown2)))
+         (oob (drm/drm-retire-and-zero-slot shown2 2))
+         (neg (drm/drm-retire-and-zero-slot shown2 -1))
+         (ret (drm/drm-retire-and-zero-slot shown2 (drm/drmstate-back-slot shown2)))
+         (zb (drm/drm-back-buffer ret))
+         (ret-ok (and (not (drm/dumbbuffer-zeroed (drm/drm-front-buffer front)))
+                      (not (drm/dumbbuffer-zeroed (drm/drm-back-buffer oob)))
+                      (= (drm/drmstate-last-released-buf-id neg)
+                         (drm/drmstate-last-released-buf-id shown2))
+                      (drm/dumbbuffer-zeroed zb) (alsa/alsa-buf-is-silent? (drm/dumbbuffer-pixels zb))
+                      (= (drm/dumbbuffer-last-frame-seq zb) 0)
+                      (not (drm/dumbbuffer-on-scanout zb))
+                      (not (drm/dumbbuffer-zeroed (drm/drm-front-buffer ret)))))
+         (ceil (drm/drm-init-mock 2 2 60000 (drm/DRM-FORMAT-XRGB8888) 1 (U32MAX)))
+         (ceil-ms (drm/drm-set-mode ceil m2))
+         (ceil-flip (drm/drm-mock-present-and-flip (drm/drmstepresult-state ceil-ms)
+                      px nil 1 1 0 "" 100 1))
+         (ep-ceil (drm/drm-set-mode (drm-with-counters (drm-fresh) (U32MAX) 1) m2))
+         (flip-ceil-st (drm-with-counters (drm-fresh) 1 (U32MAX)))
+         (last-flip (drm/drm-mock-present-and-flip flip-ceil-st px nil 1 1 0 "" 100 1))
+         (past (drm/drm-submit-flip (drm/drmstepresult-state last-flip) px nil 1 2 0 ""))
+         (ceil-ok (and (not (drm/drmstepresult-ok ceil-ms))
+                       (= (drm/drmstate-obj-gen (drm/drmstepresult-state ceil-ms)) (U32MAX))
+                       (= (drm/drmstate-mode-epoch (drm/drmstepresult-state ceil-ms)) 1)
+                       (drm/drmstepresult-ok ceil-flip)
+                       (= (wire-opcode (drm/drmstepresult-wire-frame ceil-flip))
+                          (amhal/OP-PRESENTED))
+                       (not (drm/drmstepresult-ok ep-ceil))
+                       (= (drm/drmstate-mode-epoch (drm/drmstepresult-state ep-ceil)) (U32MAX))
+                       (drm/drmstepresult-ok last-flip)
+                       (= (drm/drmstepresult-code past) (drm/DRM-ERR-NON-MONOTONIC)))))
+    (total (list (check "drm modeset releases scanout and starts from zeroed slots" ms-ok)
+                 (check "drm modeset isolates cookies and epochs from the old mode" iso-ok)
+                 (check "drm retirement only ever zeroes the released slot" ret-ok)
+                 (check "drm refuses modesets and flips past their wire ceilings" ceil-ok)))))
+
+;; Damage against a live display, where the alternating slots make mistakes visible.
+(def- test-drm-damage-on-scanout () -> i64 !io
+  (let* ((st (drm-fresh))
+         (p1 (u8-vec-make 16 9))
+         (first (drm/drm-mock-present-and-flip st (rgba-2x2) nil 1 1 0 "" 10 1))
+         (second (drm/drm-mock-present-and-flip (drm/drmstepresult-state first) p1
+                   (drm/make-DrmDamage 0 0 1 1) 1 2 0 "" 20 2))
+         (third (drm/drm-mock-present-and-flip (drm/drmstepresult-state second) p1
+                  (drm/make-DrmDamage 0 1 1 1) 1 3 0 "" 30 3))
+         (px (drm/dumbbuffer-pixels (drm/drm-front-buffer (drm/drmstepresult-state third))))
+         (dmg-ok (and (drm/drmstepresult-ok third) (= (u8-vec-ref px 0) 9)
+                      (= (u8-vec-ref px 64) 9) (bytes4? px 4 60 50 40 255)
+                      (bytes4? px 68 120 110 100 255)))
+         ;; A zeroed front buffer has nothing to preserve, so a one-pixel damage
+         ;; rectangle still has to paint the whole frame.
+         (cold (drm/drm-mock-present-and-flip (drm-fresh) (rgba-2x2)
+                 (drm/make-DrmDamage 0 0 1 1) 1 1 0 "" 10 1))
+         (cold-px (drm/dumbbuffer-pixels (drm/drm-front-buffer (drm/drmstepresult-state cold))))
+         (cold-ok (and (bytes4? cold-px 0 30 20 10 255) (bytes4? cold-px 68 120 110 100 255))))
+    (total (list (check "drm damage keeps pixels from the displayed frame" dmg-ok)
+                 (check "drm paints a full frame when scanout is still zeroed" cold-ok)))))
+
+;; ---------------------------------------------------------------------------
+;; evdev
+;; ---------------------------------------------------------------------------
+
+;; Build an evdev event at a monotonic millisecond timestamp.
+(def- mk-ev ((ms i64) (etype i64) (ecode i64) (val i64)) -> ev/EvdevEvent
+  (ev/make-EvdevEvent (/ ms 1000) (fx* (mod ms 1000) 1000) etype ecode val))
+
+;; Shorthand for one absolute-axis event.
+(def- abs-ev ((ms i64) (code i64) (val i64)) -> ev/EvdevEvent
+  (mk-ev ms (ev/EV-ABS) code val))
+
+;; Shorthand for one synchronization event.
+(def- syn-ev ((ms i64) (code i64)) -> ev/EvdevEvent
+  (mk-ev ms (ev/EV-SYN) code 0))
+
+;; Events that put one contact on a slot, without closing the packet.
+(def- contact-events ((ms i64) (slot i64) (tid i64) (x i64) (y i64)) -> (list ev/EvdevEvent)
+  (list (abs-ev ms (ev/ABS-MT-SLOT) slot)
+        (abs-ev ms (ev/ABS-MT-TRACKING-ID) tid)
+        (abs-ev ms (ev/ABS-MT-POSITION-X) x)
+        (abs-ev ms (ev/ABS-MT-POSITION-Y) y)))
+
+;; Put one contact down and close the packet.
+(def- touch-down ((st ev/EvdevState) (ms i64) (slot i64) (tid i64)) -> ev/EvdevStepResult
+  (ev/evdev-feed-batch st (append (contact-events ms slot tid 1000 2000)
+                                  (list (syn-ev ms (ev/SYN-REPORT))))))
+
+;; A fresh touchscreen on the usual 360x800 viewport.
+(def- ev-fresh () -> ev/EvdevState
+  (ev/evdev-init (ev/evdev-default-calibration 360 800) 1 1 1 1))
+
+;; Touch phases from a step result, in the order the driver emitted them.
+(def- phase-at ((r ev/EvdevStepResult) (i i64)) -> i64
+  (amhal/amhaltouch-phase (at (ev/evdevstepresult-touch-events r) i)))
+
+;; Contact id of one emitted touch event.
+(def- cid-at ((r ev/EvdevStepResult) (i i64)) -> i64
+  (amhal/amhaltouch-contact-id (at (ev/evdevstepresult-touch-events r) i)))
+
+;; Build n copies of one event for batch-cap checks.
+(def- repeat-ev ((e ev/EvdevEvent) (n i64) (acc (list ev/EvdevEvent))) -> (list ev/EvdevEvent)
+  (if (fx<= n 0) acc (repeat-ev e (- n 1) (cons e acc))))
+
+;; Build n copies of one raw record.
+(def- repeat-raw ((chunk str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (repeat-raw chunk (- n 1) (strbuf-push-str! sb chunk))))
+
+;; Accumulate a tracking-id snapshot with one slot set apart from the rest.
+(def- tids-loop ((i i64) (n i64) (idx i64) (v i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n)
+    (reverse acc)
+    (tids-loop (+ i 1) n idx v (cons (if (= i idx) v -1) acc))))
+
+;; A snapshot of n slots, all lifted except for idx.
+(def- tids ((n i64) (idx i64) (v i64)) -> (list i64)
+  (tids-loop 0 n idx v nil))
+
+;; Put a contact on every slot from i up to the protocol limit, in one packet.
+(def- all-slots-events ((i i64) (ms i64) (acc (list ev/EvdevEvent))) -> (list ev/EvdevEvent)
+  (if (fx>= i (ev/EVDEV-MAX-SLOTS))
+    (append acc (list (syn-ev ms (ev/SYN-REPORT))))
+    (all-slots-events (+ i 1) ms
+                      (append acc (contact-events ms i (+ 100 i) (* i 100) (* i 200))))))
+
+;; The 24-byte record codec and the calibration maths behind it.
+(def- test-evdev-codec-and-calibration () -> i64 !io
+  (let* ((e (ev/make-EvdevEvent 42 999999 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) -1))
+         (raw (ev/evdev-encode-event e))
+         (dec (ev/evdev-decode-event raw 0))
+         (two (cat raw raw))
+         (codec-ok (and (= (len raw) 24) (not (null dec))
+                        (= (ev/evdevevent-tv-usec dec) 999999) (= (ev/evdevevent-value dec) -1)
+                        (not (null (ev/evdev-decode-event two 24)))
+                        (null (ev/evdev-decode-event two 25))
+                        (null (ev/evdev-decode-event raw -1))
+                        (null (ev/evdev-decode-event raw 1))
+                        (null (ev/evdev-decode-event "" 0))
+                        (null (ev/evdev-decode-event
+                                (ev/evdev-encode-event (ev/make-EvdevEvent 42 1000000 3 57 1)) 0))
+                        ;; A negative kernel tv_sec has a nonzero top byte, which
+                        ;; the encoder cannot produce, so tamper with it instead.
+                        (null (ev/evdev-decode-event (poke raw 7 255) 0))
+                        (null (ev/evdev-decode-event (poke raw 15 255) 0))))
+         (rec (ev/evdev-encode-event (syn-ev 100 (ev/SYN-REPORT))))
+         (bad2 (ev/evdev-encode-event (ev/make-EvdevEvent 42 1000000 3 57 1)))
+         (batch-ok (and (ev/evdevdecoderesult-ok (ev/evdev-decode-batch-checked ""))
+                        (null (ev/evdevdecoderesult-events (ev/evdev-decode-batch-checked "")))
+                        (= (len (ev/evdev-decode-batch (repeat-raw rec 256 (strbuf-new 6144)))) 256)
+                        (not (ev/evdevdecoderesult-ok
+                               (ev/evdev-decode-batch-checked (repeat-raw rec 257 (strbuf-new 6168)))))
+                        (not (ev/evdevdecoderesult-ok (ev/evdev-decode-batch-checked (sub rec 0 23))))
+                        (not (ev/evdevdecoderesult-ok (ev/evdev-decode-batch-checked (cat rec "x"))))
+                        ;; One malformed record spoils the whole read, wherever it sits.
+                        (not (ev/evdevdecoderesult-ok
+                               (ev/evdev-decode-batch-checked (cat rec (cat bad2 rec)))))
+                        (ev/evdev-batch-too-large? (repeat-ev (syn-ev 1 0) 257 nil))
+                        (not (ev/evdev-batch-too-large? (repeat-ev (syn-ev 1 0) 256 nil)))
+                        (not (ev/evdev-batch-too-large? nil))))
+         (scale-ok (and (= (ev/evdev-scale-axis -100 0 4095 360 nil) 0)
+                        (= (ev/evdev-scale-axis 9999 0 4095 360 nil) (* 360 256))
+                        (= (ev/evdev-scale-axis 0 0 4095 360 t) (* 360 256))
+                        (= (ev/evdev-scale-axis 4095 0 4095 360 t) 0)
+                        (= (ev/evdev-scale-axis 50 100 100 360 nil) 0)
+                        (= (ev/evdev-scale-axis 50 0 4095 0 nil) 0)
+                        (= (ev/evdev-scale-axis 50 0 4095 -360 nil) 0)
+                        (= (ev/evdev-scale-axis 4095 0 4095 99999 nil) (* 4096 256))
+                        ;; Round half to even: 0.5 and 2.5 go down, 1.5 goes up.
+                        (= (ev/evdev-scale-axis 1 0 512 1 nil) 0)
+                        (= (ev/evdev-scale-axis 3 0 512 1 nil) 2)
+                        (= (ev/evdev-scale-axis 5 0 512 1 nil) 2)
+                        (= (ev/evdev-scale-axis 0 -576460752303423489 0 360 nil) 0)
+                        (= (ev/evdev-scale-axis 0 0 576460752303423488 360 nil) 0)
+                        (= (ev/evdev-scale-axis 1073741824 0 2147483648 1080 nil) (* 540 256))))
+         (cal (ev/make-TouchCalibration 0 1000 0 2000 360 800 t nil t))
+         (xy (ev/evdev-calibrate-xy cal 0 1000))
+         (keys-ok (and (= (at xy 0) (* 180 256)) (= (at xy 1) (* 800 256))
+                       (= (ev/evdev-keycode-to-amhal (ev/KEY-A) nil) 97)
+                       (= (ev/evdev-keycode-to-amhal (ev/KEY-A) t) 65)
+                       (= (ev/evdev-keycode-to-amhal (ev/KEY-ESC) t) 27)
+                       (= (ev/evdev-keycode-to-amhal (ev/KEY-POWER) nil) 0)
+                       (= (ev/evdev-keycode-to-amhal (ev/BTN-TOUCH) nil) 0)
+                       (= (ev/evdev-keycode-to-amhal 0 nil) 0)
+                       (= (ev/evdev-keycode-to-amhal 65535 t) 0)))
+         (time-ok (and (= (ev/evdev-event-time-ms 0 999999 0) 999)
+                       (= (ev/evdev-event-time-ms 0 1000000 0) -1)
+                       (= (ev/evdev-event-time-ms -1 0 0) -1)
+                       (= (ev/evdev-event-time-ms 1 0 1001) -1)
+                       (= (ev/evdev-event-time-ms 1 0 1000) 1000)
+                       (= (ev/evdev-event-time-ms 4294968 0 0) -1))))
+    (total (list (check "evdev records decode only at aligned, in-bounds offsets" codec-ok)
+                 (check "evdev reads cap at 256 records and reject partial ones" batch-ok)
+                 (check "evdev calibration clamps and rounds half to even" scale-ok)
+                 (check "evdev swap and invert apply once, and unmapped keys stay unmapped" keys-ok)
+                 (check "evdev event times never wrap the wire timestamp" time-ok)))))
+
+;; Ordinary Protocol B traffic, plus the orphan events a real kernel also sends.
+(def- test-evdev-protocol-b () -> i64 !io
+  (let* ((st (ev-fresh))
+         (r1 (touch-down st 100 0 10))
+         (mv (ev/evdev-feed-batch (ev/evdevstepresult-state r1)
+               (list (abs-ev 120 (ev/ABS-MT-SLOT) 0) (abs-ev 120 (ev/ABS-MT-POSITION-X) 1500)
+                     (syn-ev 120 (ev/SYN-REPORT)))))
+         (idle (ev/evdev-feed-event (ev/evdevstepresult-state mv) (syn-ev 130 (ev/SYN-REPORT))))
+         (up (ev/evdev-feed-batch (ev/evdevstepresult-state idle)
+               (list (abs-ev 140 (ev/ABS-MT-SLOT) 0) (abs-ev 140 (ev/ABS-MT-TRACKING-ID) -1)
+                     (syn-ev 140 (ev/SYN-REPORT)))))
+         (basic-ok (and (= (len (ev/evdevstepresult-touch-events r1)) 1)
+                        (= (phase-at r1 0) (amhal/TOUCH-DOWN)) (= (cid-at r1 0) 1)
+                        (= (len (ev/evdevstepresult-wire-frames r1)) 1)
+                        (= (wire-opcode (car (ev/evdevstepresult-wire-frames r1))) (amhal/OP-TOUCH))
+                        (= (phase-at mv 0) (amhal/TOUCH-MOVE)) (= (cid-at mv 0) 1)
+                        (null (ev/evdevstepresult-touch-events idle))
+                        (= (phase-at up 0) (amhal/TOUCH-UP)) (= (cid-at up 0) 1)
+                        (= (ev/evdev-active-slot-count (ev/evdevstepresult-state up)) 0)
+                        (not (ev/evdev-hidden-contacts? (ev/evdevstepresult-state up)))
+                        (not (ev/evdev-packet-pending? (ev/evdevstepresult-state up)))))
+         (all (ev/evdev-feed-batch (ev-fresh) (all-slots-events 0 100 nil)))
+         (dropped-all (ev/evdev-feed-event (ev/evdevstepresult-state all)
+                                            (syn-ev 110 (ev/SYN-DROPPED))))
+         (full-ok (and (= (len (ev/evdevstepresult-touch-events all)) 16)
+                       (= (ev/evdev-active-slot-count (ev/evdevstepresult-state all)) 16)
+                       (= (cid-at all 15) 16)
+                       (= (len (ev/evdevstepresult-touch-events dropped-all)) 16)
+                       (= (phase-at dropped-all 0) (amhal/TOUCH-CANCEL))
+                       (ev/evdev-hidden-contacts? (ev/evdevstepresult-state dropped-all))))
+         ;; Single-touch leftovers and pressure come from real devices, so they have
+         ;; to pass without inventing a contact or closing the packet early.
+         (orphan (ev/evdev-feed-batch (ev-fresh)
+                   (list (mk-ev 100 (ev/EV-KEY) (ev/BTN-TOUCH) 1)
+                         (abs-ev 100 (ev/ABS-X) 2000) (abs-ev 100 (ev/ABS-Y) 2000)
+                         (abs-ev 100 (ev/ABS-MT-PRESSURE) 60)
+                         (abs-ev 100 (ev/ABS-MT-TOUCH-MAJOR) 8)
+                         (syn-ev 100 (ev/SYN-REPORT)))))
+         (pos-only (ev/evdev-feed-batch (ev-fresh)
+                     (list (abs-ev 100 (ev/ABS-MT-SLOT) 3) (abs-ev 100 (ev/ABS-MT-POSITION-X) 2000)
+                           (abs-ev 100 (ev/ABS-MT-POSITION-Y) 2000) (syn-ev 100 (ev/SYN-REPORT)))))
+         (lift-empty (ev/evdev-feed-batch (ev-fresh)
+                       (list (abs-ev 100 (ev/ABS-MT-SLOT) 3) (abs-ev 100 (ev/ABS-MT-TRACKING-ID) -1)
+                             (syn-ev 100 (ev/SYN-REPORT)))))
+         (orphan-ok (and (null (ev/evdevstepresult-touch-events orphan))
+                         (= (ev/evdev-active-slot-count (ev/evdevstepresult-state orphan)) 0)
+                         (= (ev/evdevstate-dropped-count (ev/evdevstepresult-state orphan)) 0)
+                         (null (ev/evdevstepresult-touch-events pos-only))
+                         (null (ev/evdevstepresult-touch-events lift-empty))
+                         ;; The kernel starts with slot 0 selected, so axes without a
+                         ;; slot event belong there rather than nowhere.
+                         (= (ev/evdevstate-current-slot (ev-fresh)) 0)
+                         (= (len (ev/evdevstepresult-touch-events
+                                   (ev/evdev-feed-batch (ev-fresh)
+                                     (list (abs-ev 100 (ev/ABS-MT-POSITION-X) 500)
+                                           (abs-ev 100 (ev/ABS-MT-TRACKING-ID) 4)
+                                           (syn-ev 100 (ev/SYN-REPORT)))))) 1)))
+         (dup (ev/evdev-feed-batch (ev-fresh)
+                (append (append (contact-events 100 0 42 500 500)
+                                (contact-events 100 1 42 900 900))
+                        (list (syn-ev 100 (ev/SYN-REPORT))))))
+         (same (ev/evdev-feed-batch (ev/evdevstepresult-state r1)
+                 (list (abs-ev 110 (ev/ABS-MT-SLOT) 0) (abs-ev 110 (ev/ABS-MT-TRACKING-ID) 10)
+                       (syn-ev 110 (ev/SYN-REPORT)))))
+         (dup-ok (and (= (len (ev/evdevstepresult-touch-events dup)) 2)
+                      (not (= (cid-at dup 0) (cid-at dup 1)))
+                      (= (ev/evdev-active-slot-count (ev/evdevstepresult-state dup)) 2)
+                      ;; Repeating a slot's own tracking id is not a new finger.
+                      (= (cid-at same 0) 1)
+                      (not (= (phase-at same 0) (amhal/TOUCH-DOWN)))))
+         (recycled (ev/evdev-feed-batch (ev/evdevstepresult-state r1)
+                     (list (abs-ev 110 (ev/ABS-MT-SLOT) 0) (abs-ev 110 (ev/ABS-MT-TRACKING-ID) -1)
+                           (abs-ev 110 (ev/ABS-MT-TRACKING-ID) 10) (syn-ev 110 (ev/SYN-REPORT)))))
+         (zero-tid (touch-down (ev-fresh) 100 0 0))
+         (max-tid (touch-down (ev-fresh) 100 0 2147483647))
+         (order (ev/evdev-feed-batch (ev/evdevstepresult-state r1)
+                  (append (list (abs-ev 110 (ev/ABS-MT-SLOT) 0)
+                                (abs-ev 110 (ev/ABS-MT-TRACKING-ID) -1))
+                          (append (contact-events 110 1 11 500 500)
+                                  (list (syn-ev 110 (ev/SYN-REPORT)))))))
+         (recycle-ok (and (= (len (ev/evdevstepresult-touch-events recycled)) 2)
+                          (= (phase-at recycled 0) (amhal/TOUCH-CANCEL))
+                          (= (phase-at recycled 1) (amhal/TOUCH-DOWN))
+                          (not (= (cid-at recycled 0) (cid-at recycled 1)))
+                          (= (len (ev/evdevstepresult-touch-events zero-tid)) 1)
+                          (= (len (ev/evdevstepresult-touch-events max-tid)) 1)
+                          ;; A second finger in the same packet arrives before the
+                          ;; first one lifts, so nothing downstream sees a lone touch.
+                          (= (phase-at order 0) (amhal/TOUCH-DOWN))
+                          (= (phase-at order 1) (amhal/TOUCH-UP)))))
+    (total (list (check "evdev down, move and up keep one contact id" basic-ok)
+                 (check "evdev tracks all sixteen slots and cancels every one" full-ok)
+                 (check "evdev ignores single-touch leftovers and bare axes" orphan-ok)
+                 (check "evdev gives duplicate tracking ids distinct contacts" dup-ok)
+                 (check "evdev recycled ids cancel first, and downs precede lifts" recycle-ok)))))
+
+;; Slot bounds and malformed contacts. Anything the model cannot account for cancels what
+;; the shell already believes and demands a resync.
+(def- test-evdev-slot-bounds () -> i64 !io
+  (let* ((live (ev/evdevstepresult-state (touch-down (ev-fresh) 100 0 10)))
+         (edge (touch-down (ev-fresh) 100 15 10))
+         (neg (ev/evdev-feed-event live (abs-ev 110 (ev/ABS-MT-SLOT) -1)))
+         (very-neg (ev/evdev-feed-event live (abs-ev 110 (ev/ABS-MT-SLOT) -2147483648)))
+         (closed (lambda ((r ev/EvdevStepResult)) -> bool
+                   (and (= (ev/evdev-active-slot-count (ev/evdevstepresult-state r)) 0)
+                        (ev/evdevstate-resync-required (ev/evdevstepresult-state r))
+                        (ev/evdevstate-in-dropped-recovery (ev/evdevstepresult-state r))
+                        (= (ev/evdevstate-dropped-count (ev/evdevstepresult-state r)) 1)
+                        (ev/evdev-hidden-contacts? (ev/evdevstepresult-state r)))))
+         (neg-ok (and (= (len (ev/evdevstepresult-touch-events edge)) 1)
+                      (closed neg) (closed very-neg)
+                      (= (phase-at neg 0) (amhal/TOUCH-CANCEL))))
+         (over (ev/evdev-feed-event live (abs-ev 110 (ev/ABS-MT-SLOT) 16)))
+         (huge (ev/evdev-feed-event live (abs-ev 110 (ev/ABS-MT-SLOT) 2147483647)))
+         (over-ok (and (closed over) (closed huge)
+                       (= (car (ev/evdevstate-overflow-slots (ev/evdevstepresult-state over))) 16)
+                       (= (ev/evdevstate-current-slot (ev/evdevstepresult-state over)) -1)))
+         ;; An overflow contact that lifts cleanly stops being an overflow slot,
+         ;; although the driver still wants a snapshot before it trusts the screen.
+         (delim (ev/evdevstepresult-state
+                  (ev/evdev-feed-event (ev/evdevstepresult-state over) (syn-ev 120 (ev/SYN-REPORT)))))
+         (lifted (ev/evdev-feed-batch delim
+                   (list (abs-ev 130 (ev/ABS-MT-SLOT) 16) (abs-ev 130 (ev/ABS-MT-TRACKING-ID) -1)
+                         (syn-ev 130 (ev/SYN-REPORT)))))
+         (lift-ok (and (null (ev/evdevstate-overflow-slots (ev/evdevstepresult-state lifted)))
+                       (ev/evdevstate-resync-required (ev/evdevstepresult-state lifted))
+                       (null (ev/evdevstepresult-touch-events lifted))))
+         (bad-tid (ev/evdev-feed-event live (abs-ev 110 (ev/ABS-MT-TRACKING-ID) -2)))
+         (worse-tid (ev/evdev-feed-event live (abs-ev 110 (ev/ABS-MT-TRACKING-ID) -2147483648)))
+         (orphan-bad (ev/evdev-feed-event delim (abs-ev 130 (ev/ABS-MT-TRACKING-ID) -2)))
+         (tid-ok (and (closed bad-tid) (closed worse-tid)
+                      (= (phase-at bad-tid 0) (amhal/TOUCH-CANCEL))
+                      (ev/evdevstate-in-dropped-recovery (ev/evdevstepresult-state orphan-bad))
+                      ;; A snapshot rejects the same value, and the stream now agrees.
+                      (not (ev/evdev-resync-snapshot-valid? (ev-fresh) 0 (tids 16 0 -2)))))
+         (past-i32 (ev/evdev-feed-event live (abs-ev 110 (ev/ABS-MT-POSITION-X) 2147483648)))
+         (under-i32 (ev/evdev-feed-event live (abs-ev 110 (ev/ABS-MT-SLOT) -2147483649)))
+         (i32-ok (and (closed past-i32) (closed under-i32))))
+    (total (list (check "evdev slot 15 works and negative slots fail closed" neg-ok)
+                 (check "evdev slots past the limit cancel and demand a resync" over-ok)
+                 (check "evdev overflow lifts clear the slot, not the resync" lift-ok)
+                 (check "evdev tracking ids below -1 fail closed on any slot" tid-ok)
+                 (check "evdev values outside the kernel i32 fail closed" i32-ok)))))
+
+;; SYN_DROPPED recovery from start to finish, including the contact nobody reported.
+(def- test-evdev-dropped-and-resync () -> i64 !io
+  (let* ((live (ev/evdevstepresult-state (touch-down (ev-fresh) 100 0 10)))
+         (pending (ev/evdevstepresult-state
+                    (ev/evdev-feed-batch live (contact-events 110 1 11 500 500))))
+         (drop (ev/evdev-feed-event pending (syn-ev 120 (ev/SYN-DROPPED))))
+         (dst (ev/evdevstepresult-state drop))
+         (drop-ok (and (= (len (ev/evdevstepresult-touch-events drop)) 1)
+                       (= (phase-at drop 0) (amhal/TOUCH-CANCEL))
+                       (= (ev/evdev-active-slot-count dst) 0)
+                       (ev/evdev-hidden-contacts? dst) (ev/evdev-packet-pending? dst)
+                       (= (ev/evdevstate-current-slot dst) -1)
+                       (ev/mtslot-held-cancelled (at (ev/evdevstate-slots dst) 0))
+                       (ev/mtslot-held-cancelled (at (ev/evdevstate-slots dst) 1))))
+         (during (ev/evdev-feed-batch dst
+                   (list (abs-ev 130 (ev/ABS-MT-SLOT) 0) (abs-ev 130 (ev/ABS-MT-TRACKING-ID) 99)
+                         (mk-ev 130 (ev/EV-KEY) (ev/KEY-A) 1))))
+         (delim (ev/evdev-feed-event (ev/evdevstepresult-state during) (syn-ev 140 (ev/SYN-REPORT))))
+         (rst (ev/evdevstepresult-state delim))
+         (recovery-ok (and (null (ev/evdevstepresult-touch-events during))
+                           (null (ev/evdevstepresult-key-events during))
+                           (ev/evdevstate-in-dropped-recovery (ev/evdevstepresult-state during))
+                           (not (ev/evdevstate-in-dropped-recovery rst))
+                           (ev/evdevstate-resync-required rst)
+                           ;; With no slot selected, bare axes and contacts go nowhere.
+                           (null (ev/evdevstepresult-touch-events
+                                   (ev/evdev-feed-batch rst
+                                     (list (abs-ev 150 (ev/ABS-MT-TRACKING-ID) 5)
+                                           (abs-ev 150 (ev/ABS-MT-POSITION-X) 500)
+                                           (syn-ev 150 (ev/SYN-REPORT))))))))
+         ;; The snapshot says slot 1 is still resting on the screen, so it stays held
+         ;; until the kernel reports that finger leaving.
+         (synced (ev/evdev-resync-tracking-ids rst 1 (tids 16 1 55)))
+         (lifted (ev/evdev-feed-batch synced
+                   (list (abs-ev 160 (ev/ABS-MT-SLOT) 1) (abs-ev 160 (ev/ABS-MT-TRACKING-ID) -1)
+                         (syn-ev 160 (ev/SYN-REPORT)))))
+         (sync-ok (and (not (ev/evdevstate-resync-required synced))
+                       (ev/evdev-hidden-contacts? synced)
+                       (= (ev/evdevstate-current-slot synced) 1)
+                       (ev/mtslot-held-cancelled (at (ev/evdevstate-slots synced) 1))
+                       (not (ev/mtslot-held-cancelled (at (ev/evdevstate-slots synced) 0)))
+                       (null (ev/evdevstepresult-touch-events lifted))
+                       (not (ev/evdev-hidden-contacts? (ev/evdevstepresult-state lifted)))
+                       (= (len (ev/evdevstepresult-touch-events
+                                 (touch-down (ev/evdevstepresult-state lifted) 170 0 60))) 1)))
+         (fresh (ev-fresh))
+         (snap-ok (and (not (ev/evdev-resync-snapshot-valid? fresh 0 (tids 15 0 -1)))
+                       (ev/evdev-resync-snapshot-valid? fresh 0 (tids 16 0 -1))
+                       (ev/evdev-resync-snapshot-valid? fresh 63 (tids 64 0 -1))
+                       (not (ev/evdev-resync-snapshot-valid? fresh 0 (tids 65 0 -1)))
+                       (not (ev/evdev-resync-snapshot-valid? fresh -1 (tids 16 0 -1)))
+                       (not (ev/evdev-resync-snapshot-valid? fresh 16 (tids 16 0 -1)))
+                       (ev/evdev-resync-snapshot-valid? fresh 0 (tids 16 0 2147483647))
+                       (not (ev/evdev-resync-snapshot-valid? fresh 0 (tids 16 0 2147483648)))
+                       (not (ev/evdev-resync-snapshot-valid? dst 0 (tids 16 0 -1)))
+                       ;; A snapshot never papers over contacts the shell can see.
+                       (= (ev/evdev-active-slot-count
+                            (ev/evdev-resync-tracking-ids live 0 (tids 16 0 -1))) 1)))
+         (over (ev/evdevstepresult-state
+                 (ev/evdev-feed-event live (abs-ev 110 (ev/ABS-MT-SLOT) 16))))
+         (over-rst (ev/evdevstepresult-state
+                     (ev/evdev-feed-event over (syn-ev 120 (ev/SYN-REPORT)))))
+         (covered (ev/evdev-resync-tracking-ids over-rst 16 (tids 17 16 70)))
+         (cover-ok (and (not (ev/evdev-resync-snapshot-valid? over-rst 0 (tids 16 0 -1)))
+                        (ev/evdev-resync-snapshot-valid? over-rst 16 (tids 17 16 70))
+                        (= (ev/evdevstate-current-slot covered) 16)
+                        (ev/evdevstate-resync-required covered)
+                        (ev/evdev-hidden-contacts? covered)
+                        (not (ev/evdev-hidden-contacts?
+                               (ev/evdev-resync-tracking-ids over-rst 0 (tids 17 0 -1))))))
+         (restored (ev/evdev-restore-selected-slot rst 2))
+         (axes (ev/evdev-restore-slot-axes restored 2 -2147483648 2147483647))
+         (restore-ok (and (= (ev/evdevstate-current-slot restored) 2)
+                          (= (ev/evdevstate-current-slot (ev/evdev-restore-selected-slot dst 2)) -1)
+                          (= (ev/evdevstate-current-slot (ev/evdev-restore-selected-slot rst 16)) -1)
+                          (= (ev/evdevstate-current-slot (ev/evdev-restore-selected-slot rst -1)) -1)
+                          (= (ev/mtslot-raw-x (at (ev/evdevstate-slots axes) 2)) -2147483648)
+                          (= (ev/mtslot-raw-x
+                               (at (ev/evdevstate-slots
+                                     (ev/evdev-restore-slot-axes axes 2 2147483648 0)) 2))
+                             -2147483648)
+                          (= (ev/mtslot-raw-x
+                               (at (ev/evdevstate-slots (ev/evdev-restore-slot-axes live 0 1 1)) 0))
+                             1000))))
+    (total (list (check "evdev SYN_DROPPED cancels the reported and holds the rest" drop-ok)
+                 (check "evdev recovery swallows traffic until the delimiter" recovery-ok)
+                 (check "evdev resync keeps resting fingers held until they lift" sync-ok)
+                 (check "evdev snapshots need full, in-range slot coverage" snap-ok)
+                 (check "evdev overflow snapshots must reach the overflow slot" cover-ok)
+                 (check "evdev slot and axis restore stay inside the model" restore-ok)))))
+
+;; Clock discipline, queue caps and the power key that outranks all of it.
+(def- test-evdev-time-and-queue () -> i64 !io
+  (let* ((live (ev/evdevstepresult-state (touch-down (ev-fresh) 100 0 10)))
+         (back (ev/evdev-feed-event live (abs-ev 99 (ev/ABS-MT-POSITION-X) 500)))
+         (equal (ev/evdev-feed-event live (mk-ev 100 (ev/EV-KEY) (ev/KEY-A) 1)))
+         (bad-usec (ev/evdev-feed-event live (ev/make-EvdevEvent 0 1000000 1 30 1)))
+         (bad-sec (ev/evdev-feed-event live (ev/make-EvdevEvent -1 0 1 30 1)))
+         (clock-ok (and (= (phase-at back 0) (amhal/TOUCH-CANCEL))
+                        (ev/evdevstate-resync-required (ev/evdevstepresult-state back))
+                        (= (ev/evdevstate-last-time-ms (ev/evdevstepresult-state back)) 100)
+                        (= (len (ev/evdevstepresult-key-events equal)) 1)
+                        (ev/evdevstate-resync-required (ev/evdevstepresult-state bad-usec))
+                        (ev/evdevstate-resync-required (ev/evdevstepresult-state bad-sec))))
+         (at-max (ev/evdev-feed-event (ev-fresh) (mk-ev (U32MAX) (ev/EV-KEY) (ev/KEY-A) 1)))
+         (past-max (ev/evdev-feed-event live (mk-ev (+ (U32MAX) 1) (ev/EV-KEY) (ev/KEY-A) 1)))
+         (far (ev/evdev-feed-event live (ev/make-EvdevEvent 1000000000000001 0 1 30 1)))
+         (future-ok (and (= (len (ev/evdevstepresult-key-events at-max)) 1)
+                         (= (ev/evdevstate-last-time-ms (ev/evdevstepresult-state at-max)) (U32MAX))
+                         (ev/evdevstepresult-time-exhausted past-max)
+                         (null (ev/evdevstepresult-key-events past-max))
+                         (= (phase-at past-max 0) (amhal/TOUCH-CANCEL))
+                         (ev/evdevstate-resync-required (ev/evdevstepresult-state far))))
+         (base (ev/evdev-set-time-base (ev-fresh) 1000000000000))
+         (rebased (ev/evdev-feed-event base (mk-ev 1000000000100 (ev/EV-KEY) (ev/KEY-A) 1)))
+         (before (ev/evdev-feed-event base (mk-ev 999999999900 (ev/EV-KEY) (ev/KEY-A) 1)))
+         (base-ok (and (= (ev/evdevstate-last-time-ms (ev/evdevstepresult-state rebased)) 100)
+                       (ev/evdevstate-resync-required (ev/evdevstepresult-state before))
+                       (= (ev/evdevstate-time-base-ms (ev/evdev-set-time-base base -1)) 1000000000000)
+                       (= (ev/evdevstate-time-base-ms
+                            (ev/evdev-set-time-base base 1000000000000000001)) 1000000000000)
+                       (= (ev/evdevstate-time-base-ms
+                            (ev/evdev-set-time-base base 1000000000000000000))
+                          1000000000000000000)))
+         (power (ev/evdev-feed-event live (mk-ev 50 (ev/EV-KEY) (ev/KEY-POWER) 1)))
+         (power-ok (and (ev/evdevstepresult-power-pressed power)
+                        (= (phase-at power 0) (amhal/TOUCH-CANCEL))
+                        (= (ev/evdevstate-power-key-count (ev/evdevstepresult-state power)) 1)
+                        (ev/evdevstepresult-power-pressed
+                          (ev/evdev-feed-event live (mk-ev 110 (ev/EV-KEY) (ev/KEY-POWER) 1)))
+                        (= (ev/evdev-active-slot-count
+                             (ev/evdevstepresult-state
+                               (ev/evdev-feed-event live (mk-ev 110 (ev/EV-KEY) (ev/KEY-POWER) 1)))) 1)
+                        (not (ev/evdevstepresult-power-pressed
+                               (ev/evdev-feed-event live (mk-ev 110 (ev/EV-KEY) (ev/KEY-POWER) 2))))
+                        (not (ev/evdevstepresult-power-pressed
+                               (ev/evdev-feed-event live (mk-ev 110 (ev/EV-KEY) (ev/KEY-POWER) 0))))
+                        ;; The scan that saves a power press from a bad read is bounded.
+                        (not (ev/evdev-batch-has-power?
+                               (append (repeat-ev (syn-ev 1 0) 256 nil)
+                                       (list (mk-ev 1 (ev/EV-KEY) (ev/KEY-POWER) 1)))))
+                        (ev/evdev-batch-has-power? (list (mk-ev 1 (ev/EV-KEY) (ev/KEY-POWER) 1)))))
+         (rec (ev/evdev-encode-event (syn-ev 100 (ev/SYN-REPORT))))
+         (full-batch (ev/evdev-feed-batch (ev-fresh) (repeat-ev (syn-ev 100 0) 256 nil)))
+         (over-batch (ev/evdev-feed-batch live (repeat-ev (syn-ev 110 0) 257 nil)))
+         (over-raw (ev/evdev-feed-raw-bytes live (repeat-raw rec 257 (strbuf-new 6168))))
+         (torn (ev/evdev-feed-raw-bytes live
+                 (cat (ev/evdev-encode-event (mk-ev 110 (ev/EV-KEY) (ev/KEY-POWER) 1)) "x")))
+         (queue-ok (and (= (ev/evdevstate-dropped-count (ev/evdevstepresult-state full-batch)) 0)
+                        (ev/evdevstepresult-power-pressed over-batch)
+                        (= (phase-at over-batch 0) (amhal/TOUCH-CANCEL))
+                        (ev/evdevstepresult-power-pressed over-raw)
+                        (ev/evdevstepresult-power-pressed torn)
+                        (ev/evdevstate-resync-required (ev/evdevstepresult-state torn))
+                        (= (ev/evdevstate-dropped-count
+                             (ev/evdevstepresult-state (ev/evdev-feed-raw-bytes live ""))) 0)
+                        (= (ev/evdev-active-slot-count
+                             (ev/evdevstepresult-state (ev/evdev-feed-raw-bytes live ""))) 1)))
+         (seq-hi (ev/evdev-init (ev/evdev-default-calibration 360 800) 1 4294967263 1 1))
+         (seq-r (ev/evdev-feed-event seq-hi (mk-ev 100 (ev/EV-KEY) (ev/KEY-A) 1)))
+         (seq-ok (and (= (ev/evdevstate-next-seq
+                           (ev/evdev-init (ev/evdev-default-calibration 360 800) 1 0 1 1)) 1)
+                      (= (ev/evdevstate-next-seq
+                           (ev/evdev-init (ev/evdev-default-calibration 360 800) 1 -5 1 1)) 1)
+                      (null (ev/evdevstepresult-key-events seq-r))
+                      (ev/evdevstate-resync-required (ev/evdevstepresult-state seq-r))
+                      (ev/evdevstepresult-time-exhausted seq-r))))
+    (total (list (check "evdev backwards and malformed timestamps fail closed" clock-ok)
+                 (check "evdev far-future times exhaust the session instead of wrapping" future-ok)
+                 (check "evdev rebases long uptimes against the session base" base-ok)
+                 (check "evdev power wins over a broken clock" power-ok)
+                 (check "evdev oversized and torn reads lock, empty reads idle" queue-ok)
+                 (check "evdev sequence exhaustion fails closed with room to cancel" seq-ok)))))
+
+;; Keyboard state and mode transitions, where held contacts must survive the change.
+(def- test-evdev-keys-and-epochs () -> i64 !io
+  (let* ((st (ev-fresh))
+         (typed (ev/evdev-feed-batch st
+                  (list (mk-ev 100 (ev/EV-KEY) (ev/KEY-LEFTSHIFT) 1)
+                        (mk-ev 100 (ev/EV-KEY) (ev/KEY-A) 1)
+                        (mk-ev 110 (ev/EV-KEY) (ev/KEY-LEFTSHIFT) 0)
+                        (mk-ev 110 (ev/EV-KEY) (ev/KEY-A) 1)
+                        (mk-ev 120 (ev/EV-KEY) (ev/KEY-1) 2)
+                        (mk-ev 120 (ev/EV-KEY) (ev/KEY-BACKSPACE) 2)
+                        (mk-ev 120 (ev/EV-KEY) (ev/KEY-A) 0)
+                        (mk-ev 120 (ev/EV-KEY) (ev/KEY-A) 3)
+                        (mk-ev 120 (ev/EV-KEY) 999 1))))
+         (ks (ev/evdevstepresult-key-events typed))
+         (keys-ok (and (= (len ks) 3)
+                       (= (amhal/amhalkey-key-code (at ks 0)) 65)
+                       (= (amhal/amhalkey-key-code (at ks 1)) 97)
+                       ;; Only backspace repeats, so a held digit types once.
+                       (= (amhal/amhalkey-key-code (at ks 2)) 8)
+                       (= (wire-opcode (car (ev/evdevstepresult-wire-frames typed))) (amhal/OP-KEY))))
+         (right (ev/evdev-feed-batch st
+                  (list (mk-ev 100 (ev/EV-KEY) (ev/KEY-RIGHTSHIFT) 1)
+                        (mk-ev 100 (ev/EV-KEY) (ev/KEY-1) 1))))
+         (shift-ok (= (amhal/amhalkey-key-code (car (ev/evdevstepresult-key-events right))) 33))
+         (live (ev/evdevstepresult-state (touch-down (ev-fresh) 100 2 10)))
+         (moved (ev/evdev-set-mode-epoch live 2 110))
+         (mst (ev/evdevstepresult-state moved))
+         (epoch-ok (and (= (len (ev/evdevstepresult-touch-events moved)) 1)
+                        (= (phase-at moved 0) (amhal/TOUCH-CANCEL))
+                        (= (ev/evdevstate-mode-epoch mst) 2)
+                        (= (ev/evdevstate-current-slot mst) 2)
+                        (= (ev/mtslot-raw-x (at (ev/evdevstate-slots mst) 2)) 1000)
+                        (= (ev/evdevstate-last-time-ms mst) 100)
+                        (ev/evdev-hidden-contacts? mst)
+                        (= (ev/evdevstate-mode-epoch
+                             (ev/evdevstepresult-state (ev/evdev-set-mode-epoch live 1 110))) 1)
+                        (= (ev/evdevstate-mode-epoch
+                             (ev/evdevstepresult-state (ev/evdev-set-mode-epoch live 0 110))) 1)
+                        (= (ev/evdevstate-mode-epoch
+                             (ev/evdevstepresult-state
+                               (ev/evdev-set-mode-epoch live (+ (U32MAX) 1) 110))) 1)
+                        (= (ev/evdevstate-mode-epoch
+                             (ev/evdevstepresult-state (ev/evdev-set-mode-epoch live 2 99))) 1)
+                        (= (ev/evdevstate-mode-epoch
+                             (ev/evdevstepresult-state
+                               (ev/evdev-set-mode-epoch live 2 (+ (U32MAX) 1)))) 1)
+                        (= (ev/evdevstate-mode-epoch
+                             (ev/evdevstepresult-state (ev/evdev-set-mode-epoch live (U32MAX) 110)))
+                           (U32MAX))))
+         (held (ev/evdev-cancel-live-to-held live))
+         (quiet (ev/evdev-cancel-to-held live))
+         (held-ok (and (= (len (ev/evdevstepresult-touch-events held)) 1)
+                       (= (phase-at held 0) (amhal/TOUCH-CANCEL))
+                       (ev/evdev-hidden-contacts? (ev/evdevstepresult-state held))
+                       (= (ev/evdev-active-slot-count quiet) 0)
+                       (ev/evdev-hidden-contacts? quiet)
+                       (= (ev/evdevstate-dropped-count quiet) 0)))
+         (failed (ev/evdev-fail-closed live))
+         (fail-ok (and (= (phase-at failed 0) (amhal/TOUCH-CANCEL))
+                       (ev/evdevstate-resync-required (ev/evdevstepresult-state failed))
+                       (= (ev/evdevstate-dropped-count (ev/evdevstepresult-state failed)) 1))))
+    (total (list (check "evdev shift applies and only backspace repeats" (and keys-ok shift-ok))
+                 (check "evdev mode epochs cancel touches and keep the kernel slot" epoch-ok)
+                 (check "evdev held contacts stay visible to the shell" held-ok)
+                 (check "evdev explicit failure looks exactly like SYN_DROPPED" fail-ok)))))
+
+;; ---------------------------------------------------------------------------
+;; ALSA PCM
+;; ---------------------------------------------------------------------------
+
+;; A stream with a live grant attached, sized for the check that asked.
+(def- alsa-granted ((pf i64) (periods i64)) -> alsa/AlsaPcmState
+  (alsa/alsastepresult-state (alsa/alsa-attach-grant (alsa/alsa-init pf periods 1 1) 7 1 1)))
+
+;; Frames whose left and right bytes both name the tag they were written with.
+(def- pcm ((tag i64) (n i64)) -> u8-vec
+  (alsa/alsa-encode-s16le-stereo tag (+ tag 100) n))
+
+;; True when count frames from start all carry one tag, in ring order or output order.
+(def- frames-tag? ((buf u8-vec) (start i64) (i i64) (count i64) (tag i64)) -> bool
+  (if (fx>= i count)
+    t
+    (let ((o (* (+ start i) 4)))
+      (and (bytes4? buf o tag 0 (if (= tag 0) 0 (+ tag 100)) 0)
+           (frames-tag? buf start (+ i 1) count tag)))))
+
+;; What init accepts, what it replaces with defaults, and what it never lets a caller move.
+(def- test-alsa-parameters () -> i64 !io
+  (let* ((period-ok (and (= (alsa/alsapcmstate-period-frames (alsa/alsa-init 48 2 1 1)) 48)
+                         (= (alsa/alsapcmstate-period-ms (alsa/alsa-init 48 2 1 1)) 1)
+                         (= (alsa/alsapcmstate-period-frames (alsa/alsa-init 4080 2 1 1)) 4080)
+                         (= (alsa/alsapcmstate-period-ms (alsa/alsa-init 4080 2 1 1)) 85)
+                         (= (alsa/alsapcmstate-period-frames (alsa/alsa-init 47 2 1 1)) 480)
+                         (= (alsa/alsapcmstate-period-frames (alsa/alsa-init 49 2 1 1)) 480)
+                         ;; 4096 frames cannot pace in whole milliseconds, so the
+                         ;; documented maximum is not itself a usable period.
+                         (= (alsa/alsapcmstate-period-frames (alsa/alsa-init 4096 2 1 1)) 480)
+                         (= (alsa/alsapcmstate-period-frames (alsa/alsa-init 4128 2 1 1)) 480)
+                         (= (alsa/alsapcmstate-period-frames (alsa/alsa-init 0 2 1 1)) 480)
+                         (= (alsa/alsapcmstate-period-frames (alsa/alsa-init -480 2 1 1)) 480)
+                         (= (alsa/alsapcmstate-period-frames (alsa/alsa-init (FXMAX) 2 1 1)) 480)))
+         (ring-ok (and (= (alsa/alsapcmstate-periods (alsa/alsa-init 48 2 1 1)) 2)
+                       (= (alsa/alsapcmstate-periods (alsa/alsa-init 48 16 1 1)) 16)
+                       (= (alsa/alsapcmstate-periods (alsa/alsa-init 48 1 1 1)) 4)
+                       (= (alsa/alsapcmstate-periods (alsa/alsa-init 48 17 1 1)) 4)
+                       (= (alsa/alsapcmstate-periods (alsa/alsa-init 48 0 1 1)) 4)
+                       (= (alsa/alsapcmstate-buffer-frames (alsa/alsa-init 4080 16 1 1)) 65280)
+                       (= (u8-vec-len (alsa/alsapcmstate-ring (alsa/alsa-init 48 2 1 1))) 384)
+                       (alsa/alsa-buf-is-silent? (alsa/alsapcmstate-ring (alsa/alsa-init 48 2 1 1)))))
+         ;; Rate, channels and format are not parameters at all, so no init path,
+         ;; grant or mute can be talked into changing them.
+         (fixed (lambda ((st alsa/AlsaPcmState)) -> bool
+                  (and (= (alsa/alsapcmstate-sample-rate st) 48000)
+                       (= (alsa/alsapcmstate-channels st) 2)
+                       (= (alsa/alsapcmstate-format st) (alsa/ALSA-FMT-S16-LE)))))
+         (fixed-ok (and (fixed (alsa/alsa-init 1 1 1 1)) (fixed (alsa/alsa-init-default 1 1))
+                        (fixed (alsa-granted 48 2))
+                        (fixed (alsa/alsa-set-mute (alsa-granted 48 2) t))
+                        (= (alsa/ALSA-FRAME-BYTES) 4)
+                        (= (alsa/alsapcmstate-state (alsa/alsa-init-default 1 1))
+                           (alsa/PCM-STATE-PREPARED))
+                        (alsa/alsapcmstate-muted (alsa/alsa-init-default 1 1))
+                        (not (alsa/alsapcmstate-cap-active (alsa/alsa-init-default 1 1)))))
+         (enc-ok (and (bytes4? (alsa/alsa-encode-s16le-stereo 32767 -32768 1) 0 255 127 0 128)
+                      (bytes4? (alsa/alsa-encode-s16le-stereo 99999 -99999 1) 0 255 127 0 128)
+                      (bytes4? (alsa/alsa-encode-s16le-stereo -1 1 1) 0 255 255 1 0)
+                      (alsa/alsa-buf-is-silent? (alsa/alsa-encode-s16le-stereo 0 0 10))
+                      (= (u8-vec-len (alsa/alsa-encode-s16le-stereo 1 1 65536)) 262144)
+                      (= (u8-vec-len (alsa/alsa-encode-s16le-stereo 1 1 65537)) 0)
+                      (= (u8-vec-len (alsa/alsa-encode-s16le-stereo 1 1 0)) 0)
+                      (= (u8-vec-len (alsa/alsa-encode-s16le-stereo 1 1 -1)) 0))))
+    (total (list (check "alsa period sizes pace in whole milliseconds or default" period-ok)
+                 (check "alsa ring geometry stays inside its caps" ring-ok)
+                 (check "alsa rate, channels and format are not up for negotiation" fixed-ok)
+                 (check "alsa samples clamp to signed 16-bit in little-endian order" enc-ok)))))
+
+;; Capability and alignment gates in front of the ring.
+(def- test-alsa-gates () -> i64 !io
+  (let* ((bare (alsa/alsa-init 48 2 1 1))
+         (st (alsa-granted 48 2))
+         (gate-ok (and (= (alsa/alsastepresult-code (alsa/alsa-write-frames bare (pcm 1 48)))
+                          (alsa/ALSA-ERR-NOT-GRANTED))
+                       (alsa/alsapcmstate-muted (alsa/alsa-set-mute bare nil))
+                       (= (alsa/alsastepresult-frames-transferred (alsa/alsa-tick-period bare 5)) 0)
+                       (alsa/alsa-buf-is-silent?
+                         (alsa/alsastepresult-out-period (alsa/alsa-tick-period bare 5)))
+                       (= (alsa/alsastepresult-code
+                            (alsa/alsa-write-frames (alsa/alsa-set-mute st t) (pcm 1 48)))
+                          (alsa/ALSA-ERR-MUTED))))
+         (attach-ok (and (= (alsa/alsastepresult-code (alsa/alsa-attach-grant bare 0 1 1))
+                            (alsa/ALSA-ERR-BAD-PARAMS))
+                         (= (alsa/alsastepresult-code (alsa/alsa-attach-grant bare 7 0 1))
+                            (alsa/ALSA-ERR-BAD-PARAMS))
+                         (= (alsa/alsastepresult-code (alsa/alsa-attach-grant bare 7 1 -1))
+                            (alsa/ALSA-ERR-BAD-PARAMS))
+                         (not (alsa/alsapcmstate-cap-active
+                                (alsa/alsastepresult-state (alsa/alsa-attach-grant bare 0 1 1))))
+                         (alsa/alsapcmstate-cap-active st)
+                         (not (alsa/alsapcmstate-muted st))
+                         ;; A fresh grant starts from silence, never from the tail
+                         ;; of whoever held the stream before.
+                         (let ((running (alsa/alsastepresult-state (alsa/alsa-write-frames st (pcm 1 48)))))
+                           (and (not (alsa/alsa-buf-is-silent? (alsa/alsapcmstate-ring running)))
+                                (alsa/alsa-buf-is-silent?
+                                  (alsa/alsapcmstate-ring
+                                    (alsa/alsastepresult-state
+                                      (alsa/alsa-attach-grant running 8 1 1))))
+                                (= (alsa/alsapcmstate-avail-frames
+                                     (alsa/alsastepresult-state
+                                       (alsa/alsa-attach-grant running 8 1 1))) 0)))))
+         (align (lambda ((n i64)) -> i64
+                  (alsa/alsastepresult-code (alsa/alsa-write-frames st (u8-vec-make n 1)))))
+         (align-ok (and (= (align 0) (alsa/ALSA-ERR-BAD-ALIGNMENT))
+                        (= (align 1) (alsa/ALSA-ERR-BAD-ALIGNMENT))
+                        (= (align 2) (alsa/ALSA-ERR-BAD-ALIGNMENT))
+                        (= (align 3) (alsa/ALSA-ERR-BAD-ALIGNMENT))
+                        (= (align 5) (alsa/ALSA-ERR-BAD-ALIGNMENT))
+                        (= (align 4) (alsa/ALSA-OK))
+                        (= (alsa/alsapcmstate-avail-frames
+                             (alsa/alsastepresult-state (alsa/alsa-write-frames st (u8-vec-make 3 1)))) 0))))
+    (total (list (check "alsa without a grant stays muted and silent" gate-ok)
+                 (check "alsa grants need real ids and start from a zeroed ring" attach-ok)
+                 (check "alsa writes must carry whole stereo frames" align-ok)))))
+
+;; The ring as a queue: exact fills, wraparound inside one write, and zeroed slots.
+(def- test-alsa-ring () -> i64 !io
+  (let* ((st (alsa-granted 48 2))
+         (full-r (alsa/alsa-write-frames st (pcm 1 96)))
+         (full (alsa/alsastepresult-state full-r))
+         (spill (alsa/alsa-write-frames full (pcm 2 1)))
+         (huge (alsa/alsa-write-frames st (pcm 1 97)))
+         (full-ok (and (alsa/alsastepresult-ok full-r)
+                       (= (alsa/alsastepresult-frames-transferred full-r) 96)
+                       (= (alsa/alsapcmstate-state full) (alsa/PCM-STATE-RUNNING))
+                       (= (alsa/alsapcmstate-write-pos full) 0)
+                       (= (alsa/alsastepresult-code spill) (alsa/ALSA-ERR-RING-FULL))
+                       (= (alsa/alsapcmstate-avail-frames (alsa/alsastepresult-state spill)) 96)
+                       (= (alsa/alsastepresult-code huge) (alsa/ALSA-ERR-RING-FULL))
+                       (alsa/alsa-buf-is-silent?
+                         (alsa/alsapcmstate-ring (alsa/alsastepresult-state huge)))))
+         (t1 (alsa/alsa-tick-period full 1))
+         (after (alsa/alsastepresult-state t1))
+         (zero-ok (and (frames-tag? (alsa/alsastepresult-out-period t1) 0 0 48 1)
+                       (frames-tag? (alsa/alsapcmstate-ring after) 0 0 48 0)
+                       (frames-tag? (alsa/alsapcmstate-ring after) 48 0 48 1)
+                       (= (alsa/alsapcmstate-read-pos after) 48)
+                       (= (alsa/alsapcmstate-frames-played after) 48)))
+         ;; Seventy-two frames in, one period out, then a write that has to wrap:
+         ;; the next period is half old audio and half new, in that order.
+         (w1 (alsa/alsastepresult-state (alsa/alsa-write-frames st (pcm 1 72))))
+         (w2 (alsa/alsastepresult-state (alsa/alsa-tick-period w1 1)))
+         (w3 (alsa/alsastepresult-state (alsa/alsa-write-frames w2 (pcm 2 48))))
+         (t2 (alsa/alsa-tick-period w3 2))
+         (t3 (alsa/alsa-tick-period (alsa/alsastepresult-state t2) 3))
+         (wrap-ok (and (= (alsa/alsapcmstate-write-pos w3) 24)
+                       (= (alsa/alsapcmstate-avail-frames w3) 72)
+                       (frames-tag? (alsa/alsastepresult-out-period t2) 0 0 24 1)
+                       (frames-tag? (alsa/alsastepresult-out-period t2) 24 0 24 2)
+                       (= (alsa/alsastepresult-code t3) (alsa/ALSA-ERR-XRUN))
+                       (= (alsa/alsastepresult-frames-transferred t3) 24)
+                       (frames-tag? (alsa/alsastepresult-out-period t3) 0 0 24 2)
+                       (frames-tag? (alsa/alsastepresult-out-period t3) 24 0 24 0)
+                       (alsa/alsa-buf-is-silent?
+                         (alsa/alsapcmstate-ring (alsa/alsastepresult-state t3))))))
+    (total (list (check "alsa ring takes an exact fill and refuses one frame more" full-ok)
+                 (check "alsa zeroes every slot it has played" zero-ok)
+                 (check "alsa wraparound keeps frames in the order they arrived" wrap-ok)))))
+
+;; Pacing on a fixed grid, and both ways a stream can run dry.
+(def- test-alsa-pacing-and-xrun () -> i64 !io
+  (let* ((st (alsa-granted 48 2))
+         (partial (alsa/alsastepresult-state (alsa/alsa-write-frames st (pcm 1 47))))
+         (waited (alsa/alsa-tick-period partial 10))
+         (topped (alsa/alsastepresult-state
+                   (alsa/alsa-write-frames (alsa/alsastepresult-state waited) (pcm 1 1))))
+         (partial-ok (and (= (alsa/alsapcmstate-state partial) (alsa/PCM-STATE-PREPARED))
+                          (= (alsa/alsastepresult-frames-transferred waited) 0)
+                          (alsa/alsa-buf-is-silent? (alsa/alsastepresult-out-period waited))
+                          (= (alsa/alsapcmstate-avail-frames (alsa/alsastepresult-state waited)) 47)
+                          (= (alsa/alsapcmstate-state topped) (alsa/PCM-STATE-RUNNING))
+                          (= (alsa/alsastepresult-frames-transferred (alsa/alsa-tick-period topped 10)) 0)
+                          (= (alsa/alsastepresult-frames-transferred (alsa/alsa-tick-period topped 11)) 48)))
+         (full (alsa/alsastepresult-state (alsa/alsa-write-frames st (pcm 1 96))))
+         (early (alsa/alsa-tick-period full 0))
+         (catch1 (alsa/alsa-tick-period full 2))
+         (catch2 (alsa/alsa-tick-period (alsa/alsastepresult-state catch1) 2))
+         (dry (alsa/alsa-tick-period (alsa/alsastepresult-state catch2) 3))
+         (grid-ok (and (= (alsa/alsastepresult-frames-transferred early) 0)
+                       (= (alsa/alsapcmstate-avail-frames (alsa/alsastepresult-state early)) 96)
+                       ;; Two periods due means two ticks at the same timestamp,
+                       ;; one period each, with the grid moving a period at a time.
+                       (= (alsa/alsastepresult-frames-transferred catch1) 48)
+                       (= (alsa/alsapcmstate-last-tick-ms (alsa/alsastepresult-state catch1)) 1)
+                       (= (alsa/alsastepresult-frames-transferred catch2) 48)
+                       (= (alsa/alsapcmstate-last-tick-ms (alsa/alsastepresult-state catch2)) 2)
+                       (= (alsa/alsastepresult-frames-transferred
+                            (alsa/alsa-tick-period (alsa/alsastepresult-state catch2) 2)) 0)
+                       (= (alsa/alsastepresult-code dry) (alsa/ALSA-ERR-XRUN))
+                       (= (alsa/alsapcmstate-periods-elapsed (alsa/alsastepresult-state catch2)) 2)))
+         (late (alsa/alsa-tick-period full 3))
+         (clock-ok (and (= (alsa/alsastepresult-code late) (alsa/ALSA-ERR-XRUN))
+                        (= (alsa/alsastepresult-frames-transferred late) 0)
+                        (alsa/alsa-buf-is-silent?
+                          (alsa/alsapcmstate-ring (alsa/alsastepresult-state late)))
+                        (= (alsa/alsastepresult-code (alsa/alsa-tick-period full -1))
+                           (alsa/ALSA-ERR-BAD-PARAMS))
+                        (= (alsa/alsastepresult-code (alsa/alsa-tick-period full (+ (U32MAX) 1)))
+                           (alsa/ALSA-ERR-BAD-PARAMS))
+                        (= (alsa/alsastepresult-code
+                             (alsa/alsa-tick-period (alsa/alsastepresult-state catch1) 0))
+                           (alsa/ALSA-ERR-BAD-PARAMS))
+                        (= (alsa/alsapcmstate-avail-frames
+                             (alsa/alsastepresult-state (alsa/alsa-tick-period full -1))) 96)))
+         (xst (alsa/alsastepresult-state dry))
+         (rec (alsa/alsa-recover-xrun xst))
+         (again (alsa/alsa-write-frames (alsa/alsastepresult-state rec) (pcm 2 48)))
+         (rec-ok (and (= (alsa/alsapcmstate-state xst) (alsa/PCM-STATE-XRUN))
+                      (= (alsa/alsastepresult-code (alsa/alsa-write-frames xst (pcm 2 48)))
+                         (alsa/ALSA-ERR-XRUN))
+                      (alsa/alsa-buf-is-silent?
+                        (alsa/alsastepresult-out-period (alsa/alsa-tick-period xst 9)))
+                      (= (alsa/alsapcmstate-state
+                           (alsa/alsastepresult-state (alsa/alsa-tick-period xst 9)))
+                         (alsa/PCM-STATE-XRUN))
+                      (alsa/alsastepresult-ok rec)
+                      (= (alsa/alsapcmstate-xrun-recoveries (alsa/alsastepresult-state rec)) 1)
+                      (= (alsa/alsapcmstate-xrun-count (alsa/alsastepresult-state rec)) 1)
+                      (alsa/alsa-buf-is-silent? (alsa/alsapcmstate-ring (alsa/alsastepresult-state rec)))
+                      (= (alsa/alsastepresult-code (alsa/alsa-recover-xrun (alsa/alsastepresult-state rec)))
+                         (alsa/ALSA-ERR-BAD-STATE))
+                      (= (alsa/alsastepresult-code (alsa/alsa-recover-xrun (alsa/alsa-init 48 2 1 1)))
+                         (alsa/ALSA-ERR-NOT-GRANTED))
+                      (alsa/alsastepresult-ok again)))
+         (muted (alsa/alsa-tick-period (alsa/alsa-set-mute full t) 1))
+         (synced (alsa/alsa-sync-clock st 100))
+         (sync-ok (and (alsa/alsa-buf-is-silent? (alsa/alsastepresult-out-period muted))
+                       (alsa/alsa-buf-is-silent?
+                         (alsa/alsapcmstate-ring (alsa/alsastepresult-state muted)))
+                       (= (alsa/alsapcmstate-avail-frames (alsa/alsastepresult-state muted)) 0)
+                       (= (alsa/alsapcmstate-last-tick-ms synced) 100)
+                       (= (alsa/alsapcmstate-last-tick-ms (alsa/alsa-sync-clock synced 99)) 100)
+                       (= (alsa/alsapcmstate-last-tick-ms
+                            (alsa/alsa-sync-clock synced (+ (U32MAX) 1))) 100)
+                       (= (alsa/alsapcmstate-last-tick-ms (alsa/alsa-sync-clock full 100)) 0))))
+    (total (list (check "alsa keeps a partial period until it can play it" partial-ok)
+                 (check "alsa pacing follows the grid without drifting" grid-ok)
+                 (check "alsa late ticks underrun and bad clocks change nothing" clock-ok)
+                 (check "alsa XRUN needs an explicit recovery before it plays again" rec-ok)
+                 (check "alsa muting silences the ring and idle clocks resync" sync-ok)))))
+
+;; Revocation, where the teardown and its acknowledgement have to agree.
+(def- test-alsa-revocation () -> i64 !io
+  (let* ((st (alsa-granted 48 2))
+         (full (alsa/alsastepresult-state (alsa/alsa-write-frames st (pcm 1 96))))
+         (bad (list (alsa/alsa-handle-revocation-barrier full 0 10 1)
+                    (alsa/alsa-handle-revocation-barrier full -1 10 1)
+                    (alsa/alsa-handle-revocation-barrier full (+ (amhal/U56-MAX) 1) 10 1)
+                    (alsa/alsa-handle-revocation-barrier full 1 -1 1)
+                    (alsa/alsa-handle-revocation-barrier full 1 (+ (U32MAX) 1) 1)
+                    (alsa/alsa-handle-revocation-barrier full 1 10 0)
+                    (alsa/alsa-handle-revocation-barrier full 1 10 (+ (U32MAX) 1))))
+         (kept (lambda ((r alsa/AlsaStepResult)) -> bool
+                 (and (= (alsa/alsastepresult-code r) (alsa/ALSA-ERR-BAD-PARAMS))
+                      (= (alsa/alsapcmstate-avail-frames (alsa/alsastepresult-state r)) 96)
+                      (alsa/alsapcmstate-cap-active (alsa/alsastepresult-state r)))))
+         (bad-ok (and (kept (at bad 0)) (kept (at bad 1)) (kept (at bad 2)) (kept (at bad 3))
+                      (kept (at bad 4)) (kept (at bad 5)) (kept (at bad 6))))
+         (rv (alsa/alsa-handle-revocation-barrier full 5 10 1))
+         (rst (alsa/alsastepresult-state rv))
+         (rv-ok (and (alsa/alsastepresult-ok rv)
+                     (= (wire-opcode (alsa/alsastepresult-wire-frame rv)) (amhal/OP-REVOKE-ACK))
+                     (not (null (alsa/alsastepresult-revoke-ack rv)))
+                     (alsa/alsa-buf-is-silent? (alsa/alsapcmstate-ring rst))
+                     (alsa/alsa-buf-is-silent? (alsa/alsastepresult-out-period rv))
+                     (= (alsa/alsapcmstate-state rst) (alsa/PCM-STATE-DISCONNECTED))
+                     (not (alsa/alsapcmstate-cap-active rst))
+                     (alsa/alsapcmstate-muted rst)
+                     (= (alsa/alsapcmstate-cap-grant-id rst) 0)
+                     (= (alsa/alsapcmstate-avail-frames rst) 0)
+                     (= (alsa/alsapcmstate-revoked-count rst) 1)
+                     ;; Rewinding the barrier clock does not rewind the stream.
+                     (= (alsa/alsapcmstate-last-tick-ms
+                          (alsa/alsastepresult-state
+                            (alsa/alsa-handle-revocation-barrier
+                              (alsa/alsastepresult-state (alsa/alsa-tick-period full 1)) 5 0 1))) 1)))
+         (after (alsa/alsa-tick-period rst 20))
+         (after-ok (and (= (alsa/alsastepresult-code (alsa/alsa-write-frames rst (pcm 1 48)))
+                           (alsa/ALSA-ERR-REVOKED))
+                        (= (alsa/alsastepresult-code (alsa/alsa-recover-xrun rst))
+                           (alsa/ALSA-ERR-REVOKED))
+                        (alsa/alsapcmstate-muted (alsa/alsa-set-mute rst nil))
+                        (alsa/alsa-buf-is-silent? (alsa/alsastepresult-out-period after))
+                        (= (alsa/alsastepresult-frames-transferred after) 0)
+                        (not (alsa/alsastepresult-ok (alsa/alsa-handle-revocation-barrier rst 5 20 2)))
+                        (not (alsa/alsastepresult-ok (alsa/alsa-handle-revocation-barrier rst 4 20 2)))
+                        (= (alsa/alsapcmstate-revoked-count
+                             (alsa/alsastepresult-state
+                               (alsa/alsa-handle-revocation-barrier rst 6 20 2))) 2)
+                        (alsa/alsastepresult-ok
+                          (alsa/alsa-handle-revocation-barrier full (amhal/U56-MAX) 10 (U32MAX)))))
+         (gen-ok (and (= (alsa/alsapcmstate-obj-gen (alsa/alsa-set-obj-gen full 1)) 1)
+                      (= (alsa/alsapcmstate-obj-gen (alsa/alsa-set-obj-gen full 0)) 1)
+                      (= (alsa/alsapcmstate-obj-gen (alsa/alsa-set-obj-gen full (U32MAX))) (U32MAX))
+                      (= (alsa/alsapcmstate-obj-gen (alsa/alsa-set-obj-gen full (+ (U32MAX) 1))) 1)
+                      (= (wire-opcode
+                           (alsa/alsastepresult-wire-frame
+                             (alsa/alsa-handle-revocation-barrier
+                               (alsa/alsa-set-obj-gen full (U32MAX)) 5 10 1)))
+                         (amhal/OP-REVOKE-ACK)))))
+    (total (list (check "alsa malformed barriers leave a live stream alone" bad-ok)
+                 (check "alsa revocation zeroes the ring and acknowledges it" rv-ok)
+                 (check "alsa a revoked stream plays and accepts nothing" after-ok)
+                 (check "alsa object generations stop at the wire ceiling" gen-ok)))))
+
+;; Run every driver section and exit 0 only when all of them pass.
+(def xa-cli-main () -> i64 !io
+  (let ((bad (total (list (test-drm-mode-bounds) (test-drm-negotiate-and-init)
+                          (test-drm-codecs) (test-drm-conversion)
+                          (test-drm-submit-guards) (test-drm-flip-machine)
+                          (test-drm-presentation) (test-drm-modeset-and-retire)
+                          (test-drm-damage-on-scanout)
+                          (test-evdev-codec-and-calibration) (test-evdev-protocol-b)
+                          (test-evdev-slot-bounds) (test-evdev-dropped-and-resync)
+                          (test-evdev-time-and-queue) (test-evdev-keys-and-epochs)
+                          (test-alsa-parameters) (test-alsa-gates) (test-alsa-ring)
+                          (test-alsa-pacing-and-xrun) (test-alsa-revocation)))))
+    (if (= bad 0) (progn (print "[PASS] test_linux_drivers") 0) 1)))

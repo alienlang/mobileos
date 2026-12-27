@@ -183,6 +183,7 @@ test-suite: check-toolchain build-web
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_browser.aln; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_hal_linux.aln; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_linux_init.aln; \
+	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_linux_drivers.aln; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_pkg_sandbox.aln; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_keychain.aln; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_a11y.aln
