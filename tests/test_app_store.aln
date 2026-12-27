@@ -1,0 +1,600 @@
+#!/usr/bin/env alien-run
+;;; tests/test_app_store.aln -- App Store lock fencing, consent intent binding, signed
+;;; package lifecycle, rendering and hit testing (14 checks).
+;;;
+;;; The authority states come from the public core.authority calls: lock frame, PIN,
+;;; neutral frame, focus, then a full consent prompt with source heartbeats. No test
+;;; builds an AuthorityState, a registry or a ConsentIntent by hand, because those
+;;; constructors stay private. Golden hashes were measured before the store learned
+;;; to ask the shared lock rule itself, so they pin fully locked and fully unlocked
+;;; behaviour across that change.
+
+(import result :as res)
+(import crypto :as c)
+(import os.consent_state :as cs)
+(import core.amhal :as amhal)
+(import core.authority :as auth)
+(import core.pkg_sandbox :as pkg)
+(import core.raster :as r)
+(import apps.app_store :as store)
+
+;; Print one test result line and return 0 on pass or 1 on failure.
+(def- check ((name str) (ok bool)) -> i64 !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") name))
+    (if ok 0 1)))
+
+;; ---------------------------------------------------------------------------
+;; Real authority states, from an accepted PIN to a live consent grant
+;; ---------------------------------------------------------------------------
+
+;; Attest the lock frame the display currently expects.
+(def- attest-lock ((a auth/AuthorityState) (tms i64) (sq i64)) -> auth/AuthorityState
+  (let ((sa (auth/authoritystate-scanout a)))
+    (auth/auth-on-lock-frame-presented (auth/auth-advance-trusted-ms a tms)
+                                       (cs/scanoutauthority-fence-gen sa)
+                                       (cs/scanoutauthority-scanout-gen sa) tms sq)))
+
+;; Attest the neutral frame the display currently expects.
+(def- attest-neutral ((a auth/AuthorityState) (tms i64) (sq i64)) -> auth/AuthorityState
+  (let ((sa (auth/authoritystate-scanout a)))
+    (auth/auth-on-neutral-frame-presented (auth/auth-advance-trusted-ms a tms)
+                                          (cs/scanoutauthority-handoff-token sa)
+                                          (cs/scanoutauthority-scanout-gen sa) tms sq)))
+
+;; Fresh state whose PIN was accepted while the display still owes its neutral frame.
+(def- pin-accepted () -> auth/AuthorityState
+  (auth/authresult-state
+    (auth/auth-verify-pin (attest-lock (auth/auth-init "1234") 80 1) "1234" 100)))
+
+;; Finish an accepted PIN: neutral frame, focus app-id, and a recent user gesture.
+(def- finish-unlock ((a auth/AuthorityState) (app-id str)) -> auth/AuthorityState
+  (let* ((a1 (attest-neutral a 110 2))
+         (a2 (auth/auth-focus-change a1 app-id 120 3)))
+    (auth/auth-record-user-gesture (auth/auth-advance-trusted-ms a2 150) 150)))
+
+;; Fully unlocked fresh state with app-id in the foreground.
+(def- unlocked ((app-id str)) -> auth/AuthorityState
+  (finish-unlock (pin-accepted) app-id))
+
+;; Deliver one source heartbeat for the pending decision, if there is one.
+(def- hb-one ((a auth/AuthorityState) (src i64) (tms i64) (seq i64)) -> auth/AuthorityState
+  (let ((pd (auth/authoritystate-pending-decision a)))
+    (if (null pd)
+      a
+      (auth/authresult-state
+        (auth/auth-on-source-heartbeat a src (auth/pendingdecision-query-id pd) tms seq tms)))))
+
+;; Deliver all five source heartbeats, which is what commits a tapped prompt.
+(def- hb-all ((a auth/AuthorityState) (tms i64) (seq i64)) -> auth/AuthorityState
+  (hb-one (hb-one (hb-one (hb-one (hb-one a 0 tms seq) 1 tms seq) 2 tms seq) 3 tms seq) 4 tms seq))
+
+;; Mint one real grant through the whole consent prompt: request, presented, dwell, tap, heartbeats.
+(def- grant-p4 ((a auth/AuthorityState) (app-id str) (cap-kind i64)
+                (t0 i64) (seq0 i64)) -> auth/AuthorityState
+  (let* ((a0 (auth/auth-record-user-gesture (auth/auth-advance-trusted-ms a t0) t0))
+         (a1 (auth/authresult-state
+               (auth/auth-request-consent a0 app-id cap-kind (auth/LIFE-WHILE-IN-USE)
+                                          "Sandbox cap request" (fx+ t0 50) seq0 24 210 312 340)))
+         (pr (auth/authoritystate-active-prompt a1))
+         (a2 (if (null pr)
+               a1
+               (auth/auth-on-presented (auth/auth-advance-trusted-ms a1 (fx+ t0 100))
+                                       (auth/promptrequest-present-gen pr)
+                                       (auth/promptrequest-content-digest pr)
+                                       (fx+ t0 100) (fx+ seq0 1) 360 800)))
+         (a3 (auth/authresult-state
+               (auth/auth-touch-down (auth/auth-advance-trusted-ms a2 (fx+ t0 700))
+                                     1 (auth/BTN-ALLOW) (fx+ t0 700) (fx+ seq0 2))))
+         (a4 (auth/authresult-state
+               (auth/auth-touch-up (auth/auth-advance-trusted-ms a3 (fx+ t0 750))
+                                   1 (auth/BTN-ALLOW) (fx+ t0 750) (fx+ seq0 3)))))
+    (hb-all a4 (fx+ t0 750) (fx+ seq0 3))))
+
+;; Grant id of the newest live grant, or 0 when there is none.
+(def- latest-grant-id ((a auth/AuthorityState)) -> i64
+  (let ((gs (auth/authoritystate-grants a)))
+    (if (null gs) 0 (auth/capgrant-grant-id (car gs)))))
+
+;; ---------------------------------------------------------------------------
+;; Signed test packages and small store readers
+;; ---------------------------------------------------------------------------
+
+;; Test-only root seed; production code ships no signing key.
+(def- seed-root () -> str "alienos-test-root-key-a-00000001")
+
+;; Registry trusting only the test root, for entries the bundled catalog does not carry.
+(def- test-registry () -> pkg/PkgRegistry
+  (let ((r0 (c/ed25519-public-key (seed-root))))
+    (pkg/pkgopresult-registry
+      (pkg/pkg-keyring-add (pkg/pkg-registry-init) "root-a"
+                           (if (res/ok-p r0) (res/ok-val r0) "") "Root A"))))
+
+;; One catalog entry signed by the test root, with metadata taken from its manifest.
+(def- signed-entry ((app-id str) (title str) (ver i64) (caps i64) (payload str)) -> store/CatalogEntry
+  (let* ((m (pkg/make-PkgManifest app-id ver (pkg/PKG-ABI-REV) caps 8192
+                                  (pkg/pkg-payload-sha256-hex payload) "root-a"))
+         (sr (pkg/pkg-sign-manifest-ed25519 (seed-root) m)))
+    (store/make-CatalogEntry app-id title "Test package" ver caps 8192
+                             (pkg/pkg-manifest-encode m) payload
+                             (if (res/ok-p sr) (res/ok-val sr) "") (r/rgba 56 189 248 255))))
+
+;; The same entry with the first signature character changed, so verification must fail.
+(def- tampered ((e store/CatalogEntry)) -> store/CatalogEntry
+  (let ((sig (store/catalogentry-signature e)))
+    (store/make-CatalogEntry (store/catalogentry-app-id e) (store/catalogentry-title e)
+                             (store/catalogentry-summary e) (store/catalogentry-version-code e)
+                             (store/catalogentry-requested-caps e) (store/catalogentry-quota-bytes e)
+                             (store/catalogentry-manifest-text e) (store/catalogentry-payload e)
+                             (cat (if (fx= (byte sig 0) 48) "1" "0") (sub sig 1 (len sig)))
+                             (store/catalogentry-accent-color e))))
+
+;; Installed app record for app-id, or nil.
+(def- app-of ((st store/AppStoreState) (app-id str)) -> (? pkg/InstalledApp)
+  (pkg/pkg-lookup-installed (store/appstorestate-registry st) app-id))
+
+;; Granted capability bits of app-id, or -1 when it is not installed.
+(def- granted ((st store/AppStoreState) (app-id str)) -> i64
+  (let ((a (app-of st app-id)))
+    (if (null a) -1 (pkg/installedapp-granted-caps a))))
+
+;; Installed version of app-id, or -1 when it is not installed.
+(def- version-of ((st store/AppStoreState) (app-id str)) -> i64
+  (let ((a (app-of st app-id)))
+    (if (null a) -1 (pkg/installedapp-version-code a))))
+
+;; Install generation of app-id, or -1 when it is not installed.
+(def- gen-of ((st store/AppStoreState) (app-id str)) -> i64
+  (let ((a (app-of st app-id)))
+    (if (null a) -1 (pkg/installedapp-install-gen a))))
+
+;; True when no capability bit works for app-id, declared or not.
+(def- no-caps? ((st store/AppStoreState) (app-id str)) -> bool
+  (let ((reg (store/appstorestate-registry st)))
+    (and (not (pkg/pkg-has-cap? reg app-id (pkg/PKG-CAP-STORAGE)))
+         (not (pkg/pkg-has-cap? reg app-id (pkg/PKG-CAP-CAMERA)))
+         (not (pkg/pkg-has-cap? reg app-id (pkg/PKG-CAP-MIC)))
+         (not (pkg/pkg-has-cap? reg app-id (pkg/PKG-CAP-NETWORK)))
+         (not (pkg/pkg-has-cap? reg app-id (pkg/PKG-CAP-LOCATION))))))
+
+;; True when both states carry the same pending intent, field for field.
+(def- intent-same? ((a store/AppStoreState) (b store/AppStoreState)) -> bool
+  (let ((x (store/appstorestate-pending-intent a))
+        (y (store/appstorestate-pending-intent b)))
+    (and (not (null x)) (not (null y))
+         (equal (store/consentintent-app-id x) (store/consentintent-app-id y))
+         (fx= (store/consentintent-cap-bit x) (store/consentintent-cap-bit y))
+         (fx= (store/consentintent-auth-cap-kind x) (store/consentintent-auth-cap-kind y))
+         (fx= (store/consentintent-install-gen x) (store/consentintent-install-gen y))
+         (fx= (store/consentintent-grant-id x) (store/consentintent-grant-id y)))))
+
+;; True when got refused with code and kept before's intent, registry and consent epoch.
+(def- refused-cleanly? ((before store/AppStoreState) (got store/AppStoreState) (code i64)) -> bool
+  (and (fx= (store/appstorestate-last-code got) code)
+       (intent-same? before got)
+       (equal (pkg/pkg-registry-hash (store/appstorestate-registry got))
+              (pkg/pkg-registry-hash (store/appstorestate-registry before)))
+       (fx= (store/appstorestate-next-consent-epoch got)
+            (store/appstorestate-next-consent-epoch before))))
+
+;; Notes upgraded to v2, which declares storage and network and holds neither.
+(def- notes-v2 () -> store/AppStoreState
+  (store/store-handle-tap (store/store-init) 100 640))
+
+;; Network pill tapped on notes v2, so an unbound consent intent is pending.
+(def- notes-intent () -> store/AppStoreState
+  (store/store-handle-tap (notes-v2) 240 595))
+
+;; That intent bound to grant 1, the id the first real consent prompt issues.
+(def- notes-bound () -> store/AppStoreState
+  (store/store-bind-intent-grant (notes-intent) 1))
+
+;; Fully unlocked authority holding the live network grant 1 for notes.
+(def- notes-grant () -> auth/AuthorityState
+  (grant-p4 (unlocked "org.alien.notes") "org.alien.notes" (auth/CAP-NETWORK) 1000 10))
+
+;; SHA-256 of the store's 360x800 pixels.
+(def- pixels-sha ((st store/AppStoreState)) -> str
+  (amhal/rgba-sha256-hex (r/surface-pixels (store/store-render st 360 800))))
+
+;; ---------------------------------------------------------------------------
+;; Init, signed lifecycle and revoked keys
+;; ---------------------------------------------------------------------------
+
+;; Check 01: the pre-installed app and the whole catalog start with no authority at all.
+(def- test-init () -> i64 !io
+  (let* ((st (store/store-init))
+         (a (app-of st "org.alien.notes"))
+         (e (store/store-selected-entry st)))
+    (check "01 Init gives zero ambient authority: notes v1 declares storage, holds no cap, no intent"
+           (and (fx= (pkg/pkg-installed-count (store/appstorestate-registry st)) 1)
+                (fx= (len (store/appstorestate-catalog st)) 4)
+                (fx= (store/appstorestate-selected st) 0)
+                (fx= (store/appstorestate-tab st) (store/TAB-CATALOG))
+                (null (store/appstorestate-pending-intent st))
+                (not (null a))
+                (fx= (pkg/installedapp-version-code a) 1)
+                (fx= (pkg/installedapp-requested-caps a) (pkg/PKG-CAP-STORAGE))
+                (fx= (pkg/installedapp-granted-caps a) 0)
+                (fx= (pkg/installedapp-install-gen a) 1)
+                (no-caps? st "org.alien.notes")
+                (no-caps? st "org.alien.weather")
+                (not (null e))
+                (equal (store/store-candidate-verify-label (store/appstorestate-registry st) e)
+                       "SIG: VERIFIED (alienos-root-2026)")))))
+
+;; Check 02: signed installs and upgrades land, and neither one grants a capability.
+(def- test-install-upgrade () -> i64 !io
+  (let* ((st0 (store/store-init))
+         (st-w (store/store-install-selected (store/store-select st0 1)))
+         (st-up (notes-v2))
+         (a-up (app-of st-up "org.alien.notes")))
+    (check "02 Signed install and upgrade succeed without granting the caps they declare"
+           (and (fx= (store/appstorestate-last-code st-w) (pkg/PKG-OK))
+                (fx= (pkg/pkg-installed-count (store/appstorestate-registry st-w)) 2)
+                (fx= (version-of st-w "org.alien.weather") 1)
+                (fx= (granted st-w "org.alien.weather") 0)
+                (no-caps? st-w "org.alien.weather")
+                (null (store/appstorestate-pending-intent st-w))
+                (fx= (store/appstorestate-last-code st-up) (pkg/PKG-OK))
+                (not (null a-up))
+                (fx= (pkg/installedapp-version-code a-up) 2)
+                (fx= (pkg/installedapp-requested-caps a-up) 9)
+                (fx= (pkg/installedapp-granted-caps a-up) 0)
+                (fx= (pkg/installedapp-install-gen a-up) 1)
+                (no-caps? st-up "org.alien.notes")))))
+
+;; Check 03: a downgrade, a same-version reinstall and a bad signature all refuse.
+(def- test-downgrade () -> i64 !io
+  (let* ((e2 (signed-entry "org.demo.alpha" "ALPHA" 2 1 "ALPHA-V2"))
+         (e1 (signed-entry "org.demo.alpha" "ALPHA" 1 1 "ALPHA-V1"))
+         (st0 (store/store-with-catalog (store/store-with-registry (store/store-init)
+                                                                    (test-registry))
+                                        (vec e2 e1)))
+         (st2 (store/store-install-selected st0))
+         (down (store/store-install-entry st2 e1))
+         (same (store/store-install-entry st2 e2))
+         (bad (store/store-install-entry st0 (tampered e2))))
+    (check "03 Downgrade and same version refuse as rollback; a tampered signature refuses too"
+           (and (fx= (store/appstorestate-last-code st2) (pkg/PKG-OK))
+                (fx= (version-of st2 "org.demo.alpha") 2)
+                (fx= (store/appstorestate-last-code down) (pkg/PKG-ERR-ROLLBACK))
+                (fx= (version-of down "org.demo.alpha") 2)
+                (fx= (store/appstorestate-last-code same) (pkg/PKG-ERR-ROLLBACK))
+                (fx= (store/appstorestate-last-code bad) (pkg/PKG-ERR-BAD-SIGNATURE))
+                (fx= (pkg/pkg-installed-count (store/appstorestate-registry bad)) 0)))))
+
+;; Check 04: once the signing key is revoked, install, upgrade and the cap pill all refuse.
+(def- test-revoked-key () -> i64 !io
+  (let* ((st0 (store/store-init))
+         (reg (pkg/pkgopresult-registry
+                (pkg/pkg-keyring-revoke (store/appstorestate-registry st0) "alienos-root-2026")))
+         (st (store/store-with-registry st0 reg))
+         (up (store/store-install-selected st))
+         (inst (store/store-install-selected (store/store-select st 1)))
+         (tog (store/store-toggle-cap st (pkg/PKG-CAP-STORAGE)))
+         (e (store/store-selected-entry st)))
+    (check "04 Revoked signing key blocks install, upgrade and the capability pill"
+           (and (fx= (store/appstorestate-last-code up) (pkg/PKG-ERR-REVOKED-SIGNER))
+                (fx= (version-of up "org.alien.notes") 1)
+                (fx= (store/appstorestate-last-code inst) (pkg/PKG-ERR-REVOKED-SIGNER))
+                (null (app-of inst "org.alien.weather"))
+                (fx= (store/appstorestate-last-code tog) (pkg/PKG-ERR-REVOKED-SIGNER))
+                (null (store/appstorestate-pending-intent tog))
+                (no-caps? tog "org.alien.notes")
+                (not (null e))
+                (equal (store/store-candidate-verify-label reg e) "SIG: REVOKED (alienos-root-2026)")))))
+
+;; Check 05: uninstall keeps the rollback record, and a reinstall starts clean at a new generation.
+(def- test-uninstall () -> i64 !io
+  (let* ((st0 (store/store-init))
+         (st-un (store/store-uninstall-selected st0))
+         (rec (pkg/pkg-lookup-gen-record (store/appstorestate-registry st-un) "org.alien.notes"))
+         (again (store/store-uninstall-selected st-un))
+         (st-re (store/store-install-selected st-un)))
+    (check "05 Uninstall clears the app but keeps its record; reinstall gets a new generation, no caps"
+           (and (fx= (store/appstorestate-last-code st-un) (pkg/PKG-OK))
+                (fx= (pkg/pkg-installed-count (store/appstorestate-registry st-un)) 0)
+                (not (null rec))
+                (fx= (pkg/genrecord-max-version-code rec) 1)
+                (fx= (store/appstorestate-last-code again) (pkg/PKG-ERR-NOT-INSTALLED))
+                (fx= (store/appstorestate-next-consent-epoch again)
+                     (store/appstorestate-next-consent-epoch st-un))
+                (fx= (store/appstorestate-last-code st-re) (pkg/PKG-OK))
+                (fx= (version-of st-re "org.alien.notes") 2)
+                (fx> (gen-of st-re "org.alien.notes") 1)
+                (fx= (granted st-re "org.alien.notes") 0)
+                (no-caps? st-re "org.alien.notes")))))
+
+;; ---------------------------------------------------------------------------
+;; Capability pills, one-shot binding and mismatched grants
+;; ---------------------------------------------------------------------------
+
+;; Check 06: a pill tap only ever asks. It never mints a grant, and bad pills ask for nothing.
+(def- test-pill-intent () -> i64 !io
+  (let* ((st1 (notes-v2))
+         (st2 (notes-intent))
+         (pi (store/appstorestate-pending-intent st2))
+         (undeclared (store/store-toggle-cap st1 (pkg/PKG-CAP-CAMERA)))
+         (bad-bit (store/store-toggle-cap st1 3))
+         (zero-bit (store/store-toggle-cap st1 0))
+         (not-inst (store/store-toggle-cap (store/store-select st1 1) (pkg/PKG-CAP-NETWORK))))
+    (check "06 Pill tap emits an unbound intent and grants nothing; undeclared or invalid caps refuse"
+           (and (not (null pi))
+                (equal (store/consentintent-app-id pi) "org.alien.notes")
+                (fx= (store/consentintent-cap-bit pi) (pkg/PKG-CAP-NETWORK))
+                (fx= (store/consentintent-auth-cap-kind pi) (auth/CAP-NETWORK))
+                (fx= (store/consentintent-install-gen pi) 1)
+                (fx= (store/consentintent-grant-id pi) 0)
+                (fx= (granted st2 "org.alien.notes") 0)
+                (no-caps? st2 "org.alien.notes")
+                (equal (pkg/pkg-registry-hash (store/appstorestate-registry st2))
+                       (pkg/pkg-registry-hash (store/appstorestate-registry st1)))
+                (fx= (store/appstorestate-next-consent-epoch st2)
+                     (store/appstorestate-next-consent-epoch st1))
+                (fx= (store/appstorestate-last-code undeclared) (pkg/PKG-ERR-CAP-NOT-DECLARED))
+                (null (store/appstorestate-pending-intent undeclared))
+                (fx= (store/appstorestate-last-code bad-bit) (pkg/PKG-ERR-INVALID-CAPS))
+                (fx= (store/appstorestate-last-code zero-bit) (pkg/PKG-ERR-INVALID-CAPS))
+                (fx= (store/appstorestate-last-code not-inst) (pkg/PKG-ERR-NOT-INSTALLED))
+                (null (store/appstorestate-pending-intent not-inst))))))
+
+;; Check 07: binding works once, on a positive id, and a second binding changes nothing.
+(def- test-bind () -> i64 !io
+  (let* ((st2 (notes-intent))
+         (missing (store/store-bind-intent-grant (notes-v2) 1))
+         (zero (store/store-bind-intent-grant st2 0))
+         (negative (store/store-bind-intent-grant st2 -5))
+         (bound (notes-bound))
+         (rebind (store/store-bind-intent-grant bound 2))
+         (rebind-same (store/store-bind-intent-grant bound 1))
+         (pi (store/appstorestate-pending-intent bound)))
+    (check "07 Binding is one-shot: no intent, zero or negative ids and rebinding all refuse"
+           (and (fx= (store/appstorestate-last-code missing) (pkg/PKG-ERR-INVALID-CONSENT))
+                (null (store/appstorestate-pending-intent missing))
+                (refused-cleanly? st2 zero (pkg/PKG-ERR-INVALID-CONSENT))
+                (refused-cleanly? st2 negative (pkg/PKG-ERR-INVALID-CONSENT))
+                (fx= (store/appstorestate-last-code bound) (pkg/PKG-OK))
+                (not (null pi))
+                (fx= (store/consentintent-grant-id pi) 1)
+                (refused-cleanly? bound rebind (pkg/PKG-ERR-INVALID-CONSENT))
+                (refused-cleanly? bound rebind-same (pkg/PKG-ERR-INVALID-CONSENT))
+                (fx= (granted bound "org.alien.notes") 0)))))
+
+;; Check 08: applying a grant needs the exact intent, and every mismatch keeps the intent.
+(def- test-apply-mismatches () -> i64 !io
+  (let* ((a (notes-grant))
+         (bound (notes-bound))
+         (net (pkg/PKG-CAP-NETWORK))
+         (bad (pkg/PKG-ERR-INVALID-CONSENT))
+         (no-intent (store/store-apply-authority-grant (notes-v2) a "org.alien.notes" net 1))
+         (unbound (store/store-apply-authority-grant (notes-intent) a "org.alien.notes" net 1))
+         (wrong-gid (store/store-apply-authority-grant bound a "org.alien.notes" net 2))
+         (zero-gid (store/store-apply-authority-grant bound a "org.alien.notes" net 0))
+         (neg-gid (store/store-apply-authority-grant bound a "org.alien.notes" net -1))
+         (wrong-cap (store/store-apply-authority-grant bound a "org.alien.notes"
+                                                       (pkg/PKG-CAP-STORAGE) 1))
+         (multi-cap (store/store-apply-authority-grant bound a "org.alien.notes" 9 1))
+         (not-inst (store/store-apply-authority-grant bound a "org.alien.camera" net 1))
+         ;; Both apps installed, so the wrong app id reaches the intent check itself.
+         (both0 (store/store-install-selected (store/store-select (notes-v2) 1)))
+         (both (store/store-bind-intent-grant
+                 (store/store-handle-tap (store/store-select both0 0) 240 595) 1))
+         (wrong-app (store/store-apply-authority-grant both a "org.alien.weather" net 1)))
+    (check "08 Apply refuses missing, unbound and mismatched intents, keeping the intent each time"
+           (and (fx= (latest-grant-id a) 1)
+                (fx= (store/appstorestate-last-code no-intent) bad)
+                (fx= (granted no-intent "org.alien.notes") 0)
+                (refused-cleanly? (notes-intent) unbound bad)
+                (refused-cleanly? bound wrong-gid bad)
+                (refused-cleanly? bound zero-gid bad)
+                (refused-cleanly? bound neg-gid bad)
+                (refused-cleanly? bound wrong-cap bad)
+                (refused-cleanly? bound multi-cap bad)
+                (refused-cleanly? bound not-inst (pkg/PKG-ERR-NOT-INSTALLED))
+                (fx> (gen-of both "org.alien.weather") (gen-of both "org.alien.notes"))
+                (refused-cleanly? both wrong-app bad)
+                (fx= (granted wrong-app "org.alien.weather") 0)
+                (fx= (granted wrong-app "org.alien.notes") 0)))))
+
+;; Check 09: an intent belongs to one install generation, and reinstalling cannot revive it.
+;; Every public call that changes the registry also clears the intent, so a caller cannot
+;; build a state whose intent generation has drifted from the installed app on its own. This
+;; is the reachable form of that check; the exact comparison in the store stays as a backstop.
+(def- test-install-gen () -> i64 !io
+  (let* ((bound (notes-bound))
+         (pi (store/appstorestate-pending-intent bound))
+         (st-un (store/store-uninstall-selected bound))
+         (st-re (store/store-install-selected st-un))
+         (replay (store/store-apply-authority-grant st-re (notes-grant) "org.alien.notes"
+                                                    (pkg/PKG-CAP-NETWORK) 1))
+         (fresh (store/store-handle-tap st-re 240 595))
+         (fresh-pi (store/appstorestate-pending-intent fresh)))
+    (check "09 Install generation: uninstall drops the bound intent and the old grant cannot replay"
+           (and (not (null pi))
+                (fx= (store/consentintent-install-gen pi) (gen-of bound "org.alien.notes"))
+                (null (store/appstorestate-pending-intent st-un))
+                (fx> (gen-of st-re "org.alien.notes") (store/consentintent-install-gen pi))
+                (fx= (store/appstorestate-last-code replay) (pkg/PKG-ERR-INVALID-CONSENT))
+                (fx= (granted replay "org.alien.notes") 0)
+                (not (null fresh-pi))
+                (fx= (store/consentintent-install-gen fresh-pi) (gen-of st-re "org.alien.notes"))
+                (fx= (store/consentintent-grant-id fresh-pi) 0)))))
+
+;; ---------------------------------------------------------------------------
+;; The shared lock rule
+;; ---------------------------------------------------------------------------
+
+;; True when applying the bound grant under each state in as gives exactly the locked refusal.
+(def- all-fenced-refuse? ((bound store/AppStoreState) (want-hash str)
+                          (as (list auth/AuthorityState))) -> bool
+  (if (null as)
+    t
+    (let* ((a (car as))
+           (got (store/store-apply-authority-grant bound a "org.alien.notes"
+                                                   (pkg/PKG-CAP-NETWORK) 1)))
+      (and (auth/lock-fenced? a)
+           (refused-cleanly? bound got (pkg/PKG-ERR-AUTHORITY-DENIED))
+           (equal (store/store-state-hash got) want-hash)
+           (fx= (granted got "org.alien.notes") 0)
+           (all-fenced-refuse? bound want-hash (cdr as))))))
+
+;; Check 10: the store asks the shared lock rule itself. The package layer only sees the
+;; locked flag and a waiting revocation, so it cannot tell that the display still owes its
+;; neutral frame after an accepted PIN. Authority also revokes live grants before it fences,
+;; which means these states carry no grant either. The guard is what keeps that from
+;; mattering, and the hash below is the fully locked hash measured before the guard existed.
+(def- test-lock-fenced () -> i64 !io
+  (let* ((bound (notes-bound))
+         (want "3ebc0c41d637b22239d284616ea7d57ac418a1a2f1be3f8ec792c4cf97091670")
+         (a-pin (pin-accepted))
+         (sa (auth/authoritystate-scanout a-pin))
+         (a-ok (notes-grant))
+         (a-rev (auth/auth-revoke-all-grants a-ok))
+         (bg (auth/authoritystate-barrier-gen a-rev))
+         (waiting (list a-pin
+                        (auth/auth-on-neutral-frame-presented a-pin 999 999 140 6)
+                        (auth/auth-on-lock-frame-presented a-pin
+                                                           (cs/scanoutauthority-fence-gen sa)
+                                                           (cs/scanoutauthority-scanout-gen sa)
+                                                           140 6)))
+         (locked (list (auth/auth-init "1234")
+                       (attest-lock (auth/auth-init "1234") 80 1)
+                       (auth/auth-lock-immediate a-ok nil 2000)
+                       (auth/auth-restart a-ok 2000)
+                       (auth/authresult-state (auth/auth-verify-pin a-ok "9999" 2000))))
+         (revoking (list a-rev
+                         (auth/auth-focus-change a-ok "org.alien.other" 2000 40)
+                         (auth/authresult-state
+                           (auth/auth-quarantine-service a-rev (auth/SVC-NET) bg)))))
+    (check "10 Every fenced state refuses the grant, post-PIN included, with the locked hash"
+           (and (not (auth/authoritystate-locked a-pin))
+                (not (auth/authoritystate-revocation-pending a-pin))
+                (auth/auth-scanout-needs-neutral-latch? a-pin)
+                (all-fenced-refuse? bound want waiting)
+                (all-fenced-refuse? bound want locked)
+                (all-fenced-refuse? bound want revoking)))))
+
+;; Check 11: the same bound intent works once the neutral frame lands and consent is given.
+(def- test-neutral-then-grant () -> i64 !io
+  (let* ((bound (notes-bound))
+         (a-pin (pin-accepted))
+         (waited (store/store-apply-authority-grant bound a-pin "org.alien.notes"
+                                                    (pkg/PKG-CAP-NETWORK) 1))
+         (a-open (finish-unlock a-pin "org.alien.notes"))
+         (a-ok (grant-p4 a-open "org.alien.notes" (auth/CAP-NETWORK) 1000 10))
+         (done (store/store-apply-authority-grant waited a-ok "org.alien.notes"
+                                                  (pkg/PKG-CAP-NETWORK) 1))
+         (app (app-of done "org.alien.notes"))
+         (revoked (store/store-handle-tap done 240 595)))
+    (check "11 Neutral frame then consent: the kept intent grants, clears, and the pill revokes"
+           (and (fx= (store/appstorestate-last-code waited) (pkg/PKG-ERR-AUTHORITY-DENIED))
+                (not (auth/lock-fenced? a-open))
+                (fx= (latest-grant-id a-ok) 1)
+                (fx= (store/appstorestate-last-code done) (pkg/PKG-OK))
+                (null (store/appstorestate-pending-intent done))
+                (pkg/pkg-has-cap? (store/appstorestate-registry done)
+                                  "org.alien.notes" (pkg/PKG-CAP-NETWORK))
+                (not (null app))
+                (fx= (at (pkg/installedapp-cap-grant-ids app) 3) 1)
+                (fx> (store/appstorestate-next-consent-epoch done)
+                     (store/appstorestate-next-consent-epoch bound))
+                (fx= (store/appstorestate-last-code revoked) (pkg/PKG-OK))
+                (null (store/appstorestate-pending-intent revoked))
+                (fx= (granted revoked "org.alien.notes") 0)
+                (no-caps? revoked "org.alien.notes")))))
+
+;; Check 12: unlocked is not enough on its own, and a fresher grant never stands in.
+(def- test-exact-live-grant () -> i64 !io
+  (let* ((bound (notes-bound))
+         (a-none (unlocked "org.alien.notes"))
+         (no-grant (store/store-apply-authority-grant bound a-none "org.alien.notes"
+                                                      (pkg/PKG-CAP-NETWORK) 1))
+         (a-both (grant-p4 (notes-grant) "org.alien.notes" (auth/CAP-NETWORK) 3000 30))
+         (fresher (store/store-apply-authority-grant bound a-both "org.alien.notes"
+                                                     (pkg/PKG-CAP-NETWORK) 2))
+         (exact (store/store-apply-authority-grant bound a-both "org.alien.notes"
+                                                   (pkg/PKG-CAP-NETWORK) 1))
+         (app (app-of exact "org.alien.notes")))
+    (check "12 Unlocked without a live grant refuses; a fresher live grant cannot substitute"
+           (and (not (auth/lock-fenced? a-none))
+                (refused-cleanly? bound no-grant (pkg/PKG-ERR-AUTHORITY-DENIED))
+                (fx= (latest-grant-id a-both) 2)
+                (refused-cleanly? bound fresher (pkg/PKG-ERR-INVALID-CONSENT))
+                (fx= (store/appstorestate-last-code exact) (pkg/PKG-OK))
+                (not (null app))
+                (fx= (at (pkg/installedapp-cap-grant-ids app) 3) 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Rendering and hit testing
+;; ---------------------------------------------------------------------------
+
+;; Check 13: state and pixel hashes for init, the locked refusal and the granted store.
+;; These come from the base commit, so they show the lock guard moved nothing that
+;; was already fully locked or fully unlocked.
+(def- test-rendering () -> i64 !io
+  (let* ((st0 (store/store-init))
+         (bound (notes-bound))
+         (locked (store/store-apply-authority-grant bound (auth/auth-init "1234")
+                                                    "org.alien.notes" (pkg/PKG-CAP-NETWORK) 1))
+         (done (store/store-apply-authority-grant bound (notes-grant) "org.alien.notes"
+                                                  (pkg/PKG-CAP-NETWORK) 1))
+         (sf (store/store-render st0 360 800))
+         (bad1 (store/store-render st0 0 800))
+         (bad2 (store/store-render st0 360 -4)))
+    (check "13 Rendering is deterministic and keeps the base hashes, locked and unlocked alike"
+           (and (equal (store/store-state-hash st0)
+                       "1ae8f4c7d48a83bde2dd9d49a88e8823cbd6d0411182d302bcaab71913e4e237")
+                (equal (pixels-sha st0)
+                       "f887836376ce9f3d33f4a252314886251fd859f590d97b484da15cdca3168c99")
+                (equal (store/store-state-hash locked)
+                       "3ebc0c41d637b22239d284616ea7d57ac418a1a2f1be3f8ec792c4cf97091670")
+                (equal (pixels-sha locked)
+                       "2875f4a1b90fa525990eabadff9323113d7423236121d26f3e4cc2366d484eab")
+                (equal (store/store-state-hash done)
+                       "fdce2638ee0036f6b0f63bb30206dfd4475438065663c978c54b7ca00caeae19")
+                (equal (pixels-sha done)
+                       "817f5305a1ff86eac45aafe085731648f1ad669d305eae8efb406bc0f9cf9784")
+                (equal (pixels-sha done) (pixels-sha done))
+                (not (equal (pixels-sha locked) (pixels-sha done)))
+                (fx= (r/surface-w sf) 360) (fx= (r/surface-h sf) 800)
+                (fx= (u8-vec-len (r/surface-pixels sf)) 1152000)
+                (fx= (r/surface-w bad1) 0) (fx= (r/surface-h bad1) 0)
+                (fx= (r/surface-w bad2) 0) (fx= (r/surface-h bad2) 0)))))
+
+;; Check 14: taps land on tabs, cards and buttons, and the gaps between them do nothing.
+(def- test-hit-testing () -> i64 !io
+  (let* ((st0 (store/store-init))
+         (card (store/store-handle-tap st0 100 220))
+         (inst (store/store-handle-tap card 100 640))
+         (tab (store/store-handle-tap inst 260 105))
+         (back (store/store-handle-tap tab 90 105))
+         (un (store/store-handle-tap (store/store-select inst 1) 250 640))
+         (empty (store/store-handle-tap (store/store-uninstall-selected st0) 260 105))
+         (h0 (store/store-state-hash st0)))
+    (check "14 Hit testing: tabs, cards and buttons work, gaps and an empty installed tab are inert"
+           (and (fx= (store/appstorestate-selected card) 1)
+                (fx= (version-of inst "org.alien.weather") 1)
+                (fx= (store/appstorestate-tab tab) (store/TAB-INSTALLED))
+                (fx= (len (store/store-visible-indices tab)) 2)
+                (fx= (store/appstorestate-tab back) (store/TAB-CATALOG))
+                (fx= (len (store/store-visible-indices back)) 4)
+                (null (app-of un "org.alien.weather"))
+                (equal (store/store-state-hash (store/store-handle-tap st0 100 203)) h0)
+                (equal (store/store-state-hash (store/store-handle-tap st0 180 640)) h0)
+                (equal (store/store-state-hash (store/store-handle-tap st0 10 10)) h0)
+                (fx= (store/appstorestate-selected empty) -1)
+                (null (store/store-selected-entry empty))
+                (equal (store/store-state-hash (store/store-handle-tap empty 100 640))
+                       (store/store-state-hash empty))))))
+
+;; Run every App Store check and report the count.
+(def xa-cli-main () -> i64 !io
+  (let* ((s1 (+ (+ (test-init) (test-install-upgrade)) (+ (test-downgrade) (test-revoked-key))))
+         (s2 (+ (+ (test-uninstall) (test-pill-intent)) (+ (test-bind) (test-apply-mismatches))))
+         (s3 (+ (+ (test-install-gen) (test-lock-fenced))
+                (+ (test-neutral-then-grant) (test-exact-live-grant))))
+         (bad (+ (+ s1 s2) (+ s3 (+ (test-rendering) (test-hit-testing))))))
+    (if (= bad 0)
+      (progn (print "[PASS] test_app_store (14/14 checks passed)") 0)
+      (progn (print (cat "[FAIL] test_app_store (" (str bad) " checks failed)")) 1))))
