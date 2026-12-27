@@ -7,8 +7,9 @@ provides a basic Settings view with theme and touch-ring switches. The standalon
 suite exercises the full tabbed `apps/settings.aln` UI and `core/notifications.aln`.
 
 The repository also has standalone app and core modules for Mobile AlienBrowser, Terminal, media, Files and VFS,
-communications, accessibility, keyboard and gestures, window management, and system policy. Tests cover these
-modules and the Linux and AArch64 HAL adapters. See Section 8 for gate status.
+communications, accessibility, keyboard and gestures, window management, and system policy. The preview shell also
+uses the accessibility module and, in Notes, the keyboard. Tests cover these modules and the Linux and AArch64 HAL
+adapters. See Section 8 for gate status.
 
 The sections below describe the target architecture and note current implementation where it differs. **Measured**
 facts were observed on a running system. **Unproven** plans need a named gate to pass before anyone may claim them.
@@ -219,8 +220,8 @@ Backend W runs its bundled apps as reducers in the shell's Wasm instance. The pe
   logs. Completed PIN candidate submissions are sent to `authority`, which alone verifies the PIN, charges the retry
   counter and returns an unlock result. Routing keypad input directly to `authority` is a later hardening option.
 
-The on-screen keyboard in `core/ime.aln` has its own rendering and text-session tests. The preview shell uses the
-separate PIN keypad and browser key events. Connecting the system keyboard to app text input is pending.
+The on-screen keyboard in `core/ime.aln` has its own rendering and text-session tests. The preview shell uses it for
+Notes, alongside the separate PIN keypad and browser key events. Connecting it to text input in other apps is pending.
 
 ### 3.7 Accessibility
 
@@ -233,8 +234,8 @@ separate PIN keypad and browser key events. Connecting the system keyboard to ap
   comes later.
 
 `core/a11y.aln` implements semantic-tree support. Host tests exercise the tree and trusted accessible activation.
-The standalone accessibility suite also checks native-vs-Wasm32 parity. Wiring a semantic tree into every preview
-view is pending.
+The standalone accessibility suite also checks native-vs-Wasm32 parity. `shell-a11y-tree` in `core/shell.aln`
+describes every preview view. Exposing that tree to assistive technology on the preview page is pending.
 
 ## 4. Capabilities and prompts
 

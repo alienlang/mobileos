@@ -164,7 +164,7 @@ const cancelPointer = (e) => {
 canvas.addEventListener("pointerdown", (e) => {
   activePtrs.add(e.pointerId);
   try { canvas.setPointerCapture(e.pointerId); } catch {}
-  canvas.focus();
+  canvas.focus({ preventScroll: true });
   const [x, y] = pointerPos(e);
   sendTouch(e.pointerId, x, y, 1n);
 });
@@ -186,22 +186,30 @@ function blurTextSession() {
   blitAndAttest();
 }
 
-canvas.addEventListener("blur", blurTextSession);
-window.addEventListener("blur", () => {
+// Release every pointer and end text input when the page can no longer see them finish.
+function stopInput() {
   for (const id of Array.from(activePtrs)) {
     activePtrs.delete(id);
     sendTouch(id, 0n, 0n, 4n);
   }
   blurTextSession();
-});
+}
 
-// Keys reach the shell only while the canvas has focus, for PIN entry and every app alike.
+canvas.addEventListener("blur", blurTextSession);
+window.addEventListener("blur", stopInput);
+document.addEventListener("visibilitychange", () => { if (document.hidden) stopInput(); });
+
+// Keys reach the shell only while the canvas has focus, for PIN entry and every app alike. Composed text is
+// not supported, so the keys of a composition are ignored (229 marks them in browsers that do not set
+// isComposing yet).
 canvas.addEventListener("keydown", (e) => {
-  if (!wasm || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (!wasm || e.ctrlKey || e.metaKey || e.altKey || e.isComposing || e.keyCode === 229) return;
   const code = e.key === "Backspace" ? 8 : e.key === "Enter" ? 13 : e.key === "Escape" ? 27
     : e.key.length === 1 ? e.key.charCodeAt(0) : 0;
-  if (!code || code > 126) return;
+  if (!code || code > 126 || (e.key.length === 1 && code < 32)) return;
   e.preventDefault();
+  // A held key types once, so a PIN digit cannot run on into an app or use up the PIN attempts.
+  if (e.repeat && code !== 8) return;
   const t = nowMs();
   wasm.step_host_tick(t, nextSeq());
   wasm.step_event(EV_KEY, BigInt(code), 0n, 0n, 0n, t, nextSeq(), MODE_EPOCH);
@@ -226,6 +234,7 @@ document.getElementById("btn-lock").addEventListener("click", () => {
   wasm.step_host_tick(t, nextSeq());
   wasm.step_event(EV_LOCK, 0n, 0n, 0n, 0n, t, nextSeq(), MODE_EPOCH);
   blitAndAttest();
+  canvas.focus({ preventScroll: true });
 });
 
 document.getElementById("btn-reset").addEventListener("click", () => {
@@ -235,6 +244,7 @@ document.getElementById("btn-reset").addEventListener("click", () => {
   wasm.init(W, H);
   blitAndAttest();
   statusEl.textContent = "Reset OK";
+  canvas.focus({ preventScroll: true });
 });
 
 async function boot() {
@@ -247,7 +257,7 @@ async function boot() {
   blitAndAttest();
   statusEl.textContent = "Ready (Wasm32 0 imports)";
   // Let the PIN be typed right after load, without taking focus from another control.
-  if (document.activeElement === document.body) canvas.focus({ preventScroll: true });
+  if (!document.activeElement || document.activeElement === document.body) canvas.focus({ preventScroll: true });
   setInterval(() => {
     wasm.step_host_tick(nowMs(), nextSeq());
     blitAndAttest();
