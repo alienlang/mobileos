@@ -42,10 +42,11 @@ opinions from different families, not particular providers. The lists named here
 - **Families:** Gemini, Claude, OpenAI and `muse` are the four designated families. Any three of them make a full
   review, and a fourth is welcome. Only literal lowercase `muse` names its family. Some reviewer names count as a
   review but fill none of the three seats.
-- **Who may take a seat:** if a reviewer model refuses, errors or is not available, another family or another accepted
-  version may take its seat. The trailer names the model that really ran. The author's own family may fill one of the
-  three seats, but it is not an independent opinion, so at least two seats go to other families. The gate counts
-  families and cannot see who wrote a change.
+- **Who may take a seat:** if a reviewer model refuses, errors or is not available, another family or another version
+  that fills a seat may take its seat. Being an accepted reviewer name is not enough, because a secondary version
+  counts as a review without filling one. The trailer names the model that really ran. The author's own family may
+  fill one of the three seats, but it is not an independent opinion, so at least two seats go to other families. The
+  gate counts families and cannot see who wrote a change.
 - **Critical paths** need three distinct families, even when only one path in the commit is critical. They are:
   - `Makefile`, `ALIEN_REV`, everything under `.github/`, `.githooks/`, `tools/` and `hal/`, and files in `core/` named
     for consent, PIN, sandbox, security or capability.
@@ -106,8 +107,9 @@ opinions from different families, not particular providers. The lists named here
   a row in `tools/test_review_rule.aln`.
 - Write each review as one line, `Reviewed-By: <name>[, ...] (0C/0H/0M[/NL])`, with single spaces, no tabs and no
   indented next line. Keep all trailers together in Git's final trailer block, which is what
-  `git interpret-trailers --parse` reads: the last paragraph, not counting blank lines or `#` comments after it. A review
-  line above that block is refused. The gate reads the raw message and ignores every Git setting that could change it.
+  `git interpret-trailers --parse --no-divider` reads: the last paragraph, not counting blank lines or `#` comments
+  after it. A review line above that block is refused. The gate reads the raw message and ignores every Git setting
+  that could change it.
 - Merges into `main` via pull request rely on the active GitHub repository ruleset (`main`, enforcing linear history,
   no branch deletion, and no force pushes) alongside the base-pinned `.github/workflows/pre-push-gate.yml` check
   (`Pure-Alien Pre-Push Gate (Trusted Base)`) and `.github/workflows/ci.yml` (`Hygiene Gate, Source Checks, and Tests`).
