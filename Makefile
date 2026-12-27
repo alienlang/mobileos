@@ -161,6 +161,7 @@ test-suite: check-toolchain build-web
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_p1_determinism.aln; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_p2_render.aln; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_p3_authority.aln; \
+	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_shell_lock_fence.aln; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_p4_consent.aln; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_wasm_parity.aln; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_terminal.aln; \
