@@ -67,5 +67,5 @@ This file adds only `alienlang/mobileos`-specific boundaries and gates. Read
   During CI push runs where `ALIEN_REV` changes relative to the trusted base commit, `.github/workflows/ci.yml` also
   runs the base-pinned gate with `--skip-compile` (enforcing all IP, OSS, ASCII, identity, trailer, format, and size
   rules) and immediately compile-checks and tests all candidate sources against the new `ALIEN_REV` toolchain via
-  `make check-sources` and `make test`.
+  `make check-sources` and `make test-suite`; the gate regressions run as parallel `make test-gate GATE_SHARD=K/N` jobs.
 - Mark plans as plans and never report a skipped gate as passed.
