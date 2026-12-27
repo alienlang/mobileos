@@ -7,6 +7,11 @@ export GIT_NO_REPLACE_OBJECTS := 1
 ifneq (,$(findstring i,$(filter-out --%,$(firstword -$(MAKEFLAGS)))))
 $(error [FAIL] make -i (--ignore-errors) would report failed checks as passed; run make without it)
 endif
+# On the command line, MAKEFLAGS=... replaces the options that the check above reads, and GNUMAKEFLAGS=... is applied
+# only after this file is read. Refuse both. This guards against accidents: the hooks and CI are the trusted gate.
+ifneq (,$(filter command,$(origin MAKEFLAGS) $(origin GNUMAKEFLAGS)))
+$(error [FAIL] MAKEFLAGS=... or GNUMAKEFLAGS=... on the command line can hide make -i; pass the options themselves)
+endif
 
 # Check commits that are not on refs/remotes/origin/main yet. With none, or before the first push, check the whole history.
 # Override BASE to verify an explicit push range; HEAD must match the checked-out commit.
