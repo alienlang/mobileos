@@ -1,25 +1,28 @@
 # AlienMobile OS
 
-A capability-secure mobile operating system written in [Alien](https://github.com/alienlang/alien).
+A mobile operating system designed around capabilities, written in [Alien](https://github.com/alienlang/alien).
 
 **Status: Milestone 1a foundation preview.** The pure-Alien (`--caps none`) mobile core, AMHAL-1 protocol codec,
 authority and consent adapter (reusing upstream `os.consent_state` and `os.ui_access`), 32-bit RGBA software compositor
-(reusing upstream `os.ui_font`), bundled starter apps (Clock, Calculator, Notes, Settings), Backend W Wasm32 browser
-preview, and P1-P4 verification gates are working. Remaining Milestone 1a deliverables are Terminal, AlienBrowser
-integration, the on-screen system keyboard, and multi-touch shell gestures. See the
-[architecture](docs/ARCHITECTURE.md) for the full multi-host plan.
+(reusing upstream `os.ui_font`), and Backend W Wasm32 browser preview are implemented. The preview runs Clock,
+Calculator, Notes, and Settings. Terminal, the Mobile AlienBrowser app, the on-screen keyboard, and multi-touch
+gesture handling have implementations and tests. Wiring them into the preview shell is pending.
+
+Host tests cover headless frame cost, replay, decoding, and consent. Live browser presentation and phone-class
+scanout are unverified. The Linux and bare-metal AArch64 adapters have host tests. Their QEMU boot gates (P5 and P6)
+still need emulator runs. P7 isolation testing is in progress. See the [architecture](docs/ARCHITECTURE.md).
 
 ## The idea
 
-One phone userspace, written in pure Alien, on three hosts:
+The goal is one phone userspace, written in pure Alien, on three hosts:
 
 - **Bare metal (Backend A):** the AlienOS microkernel, with no Linux. First target: QEMU AArch64.
 - **Real phones (Backend B):** a Linux kernel for drivers and process isolation, with no Android userspace.
 - **Browser (Backend W):** the same userspace compiled to WebAssembly (`wasm32-unknown-unknown`, zero imports).
 
-Apps start with no ambient authority. Capability access requires an attested, dwell-checked user consent decision bound
-to focus and session epochs, `present-gen`, SHA-256 `content-digest`, and atomic per-source completeness watermarks.
-Apps cannot cover the system status strip or forge a prompt.
+The capability design gives apps no ambient authority. Capability access requires an attested, dwell-checked user
+consent decision bound to focus and session epochs, `present-gen`, SHA-256 `content-digest`, and atomic per-source
+completeness watermarks. The shell owns the system status strip and prompt.
 
 ## Milestone 1a foundation layout
 
@@ -34,11 +37,16 @@ Apps cannot cover the system status strip or forge a prompt.
   `os.ui_font`.
 - `core/shell.aln`: Pure `shell-step`, `shell-step-wire`, and `shell-render` with isolated PIN contact ownership,
   replay recording off by default, static prompt pixels, and complete canonical replay state hashing.
-- `apps/`: Pure `--caps none` bundled starter apps (`clock.aln`, `calc.aln`, `notes.aln`, `settings.aln`).
+- `apps/`: Pure `--caps none` app modules. The preview uses `clock.aln`, `calc.aln`, `notes.aln`, and `settings.aln`.
+  Terminal and Mobile AlienBrowser have standalone tests.
+- `core/ime.aln` and `core/gestures.aln`: System keyboard and multi-touch gesture logic with standalone host
+  and Wasm32 parity tests.
 - `hal/web/`: Zero-import Wasm32 entry (`wasm_entry.aln`) exposing `ShellCmd` queues and minimal browser preview host
-  (`index.html`, `app.mjs`, `style.css`).
-- `tests/`: P1 frame-cost and determinism/codec tests, P2 render/mask tests, P3 authority/lock-fence tests, P4
-  consent exact-code and property tests, and full 1,152,000-byte native-vs-Wasm32 RGBA SHA-256 parity test.
+  (`index.html`, `app.mjs`, `style.css`). The separate `wasm_ime_gestures.aln` entry serves parity tests.
+- `hal/linux/` and `hal/a64/`: Linux loopback and AArch64 VirtIO adapters with host tests.
+- `tests/`: P1 headless frame-cost, P2 render and mask checks and native-vs-Wasm32 replay parity over the full
+  1,152,000-byte RGBA frame, P3 decoder mutations, and P4 consent exact-code and property tests. The authority and
+  lock-fence suite covers additional shell regressions.
 
 ## Plan
 

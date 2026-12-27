@@ -1,11 +1,14 @@
 # AlienMobile OS Architecture
 
-Status: **Milestone 1a foundation preview** in progress. Core pure-Alien (`--caps none`) AMHAL-1 codec, authority and
-consent adapter (reusing upstream `os.consent_state` and `os.ui_access`), 32-bit RGBA software compositor (reusing
-upstream `os.ui_font`), starter apps (Clock, Calculator, Notes, Settings), Backend W Wasm32 preview, and P1-P4
-verification suites are implemented; Terminal, AlienBrowser integration, on-screen keyboard, multi-touch shell
-gestures, Backend B (Linux), and Backend A (bare metal) remain unimplemented. **Measured** facts were observed on a
-running system. **Unproven** plans need a named gate to pass before anyone may claim them.
+Status: **Milestone 1a foundation preview** in progress. The pure-Alien (`--caps none`) AMHAL-1 codec, authority and
+consent adapter (reusing upstream `os.consent_state` and `os.ui_access`), and 32-bit RGBA software compositor (reusing
+upstream `os.ui_font`) are implemented. The Backend W Wasm32 preview wires in Clock, Calculator, Notes, and Settings.
+Terminal, the Mobile AlienBrowser app, the on-screen keyboard, and multi-touch gesture handling have implementations
+and tests. Wiring them into the preview shell is pending. Backend B (Linux) and Backend A (bare metal) have
+adapter code and host tests. See Section 8 for gate status.
+
+The sections below describe the target architecture and note current implementation where it differs. **Measured**
+facts were observed on a running system. **Unproven** plans need a named gate to pass before anyone may claim them.
 
 ## 1. Goal
 
@@ -50,8 +53,8 @@ Reused, with the upstream extensions listed:
 
 ### 2.1 Measured facts that shape the design
 
-These come from building upstream `0f79e4c9abd` and booting it under `qemu-system-aarch64` 11.1.1 (TCG, `virt-8.2`,
-GICv3).
+The following historical observations are from the upstream kernel at `0f79e4c9abd` under `qemu-system-aarch64`
+11.1.1 (TCG, `virt-8.2`, GICv3).
 
 - **The kernel boots live, then stalls.** It passes verified boot, enters EL0, and `init` spawns three more signed
   services. They never run. A 12 s trace shows roughly 3,700 to 4,500 `SVC` entries, all from `init`, and no EL1 fault.
@@ -65,10 +68,13 @@ GICv3).
 - **No console.** The kernel has no UART driver, so a failed boot is silent.
 - **Domains are tiny.** A domain has a 2 MiB address window, 268 KiB of pool RAM and a 256 KiB program limit. There
   are four pool slots and four fixed service ids. IPC moves one 4 KiB page per message. Floating point and SIMD trap.
-- **Garbage-collected Alien cannot run on bare metal today.** `--target aarch64-none` accepts only Typed Alien-S.
+- **Garbage-collected Alien could not run on bare metal.** `--target aarch64-none` accepted only Typed Alien-S.
 - **The runtime needs few system calls but a lot of address space.** One allocation-heavy `aarch64-linux` program used
   eight kinds of call and reserved two 1 GiB regions with lazy commit. Other programs also call `getrandom` at start.
   The runtime reads `RLIMIT_AS` and adapts. The limit it can live with depends on the program.
+
+The pinned upstream kernel suite now includes live QEMU SMP boot and VirtIO media tests with UART readiness checks.
+Those tests cover the upstream kernel and its signed services. MobileOS boot evidence is tracked under P6.
 
 ## 3. Structure
 
@@ -98,6 +104,9 @@ GICv3).
   depend on the host. Finite fixture parity is regression evidence, not a formal proof over all inputs.
 - Recording is off by default. Raw and derived PIN and secure-field events are never recorded.
 - Replay checks determinism. It is not evidence that a real user approved anything.
+
+The current tests build replay traces in code and compare state and pre-presentation RGBA hashes. The versioned
+fixture file is part of the design.
 
 ### 3.3 AMHAL-1
 
@@ -178,6 +187,9 @@ The `store`, `net` and `audio` ports are named here and specified before the sta
   options are a lower internal resolution, hardware planes for scrolling, or a GPU backend behind `display`.
 - The reference preview is 360 x 800 at scale 1. Layout uses density-independent units.
 
+Backend W renders the full display list into a reusable RGBA buffer. The damage-copy path above describes the target
+scanout design.
+
 ### 3.5 Process model
 
 - System roles: `init`, `compositor` (with mobile core and input routing), `authority`, `store`, `net`, `audio`.
@@ -190,6 +202,8 @@ The `store`, `net` and `audio` ports are named here and specified before the sta
   `authority` role creates service channels. Apps never receive a raw device, network, or service-owned file descriptor.
 - An app crash returns to the launcher. A compositor crash restarts it in the locked state.
 
+Backend W runs its bundled apps as reducers in the shell's Wasm instance. The per-app process model above is planned.
+
 ### 3.6 Text input
 
 - The keyboard is a system surface. Milestone 1 has no third-party keyboards.
@@ -201,6 +215,9 @@ The `store`, `net` and `audio` ports are named here and specified before the sta
   logs. Completed PIN candidate submissions are sent to `authority`, which alone verifies the PIN, charges the retry
   counter and returns an unlock result. Routing keypad input directly to `authority` is a later hardening option.
 
+The on-screen keyboard in `core/ime.aln` has its own rendering and text-session tests. The preview shell uses the
+separate PIN keypad and browser key events. Connecting the system keyboard to app text input is pending.
+
 ### 3.7 Accessibility
 
 - Every view carries a semantic tree (role, label, actions) beside its display list, as upstream `browser.a11y` does.
@@ -208,7 +225,11 @@ The `store`, `net` and `audio` ports are named here and specified before the sta
   `accessible-activate(request-id, button-id, present-gen, content-digest, action-time, event-seq)` in the same
   trusted ordering domain, under the same exposure dwell, watermark, generation/digest binding, cancellation and
   single-use rules as a touch tap. Apps can never issue it.
-- Milestone 1 ships the tree and tests accessible activation from the system harness. A full screen reader comes later.
+- Milestone 1 calls for the tree and tests of accessible activation from the system harness. A full screen reader
+  comes later.
+
+`core/a11y.aln` implements semantic-tree support. Host tests exercise the tree and trusted accessible activation.
+Wiring a semantic tree into every preview view is pending.
 
 ## 4. Capabilities and prompts
 
@@ -282,6 +303,10 @@ engine.
 
 ## 5. Backend A: bare metal
 
+`hal/a64/amhal_a64.aln` implements the AMHAL-1 adapter for VirtIO-GPU, VirtIO-Input and VirtIO-Sound. Host tests
+exercise the adapter with synthetic device events and a fixed parity digest. The adapter's landing commit records
+an AArch64 test ELF run under QEMU. A MobileOS boot on `unified_a64` still requires P6.
+
 ### 5.1 Running the shared userspace
 
 - **Chosen: A1, a runtime port.** A compiler target whose platform layer calls AlienOS directly.
@@ -312,6 +337,10 @@ Raspberry Pi 4 and 5 and PinePhone need new interrupt, display and storage drive
 hardware is not a Backend A target: its display, touch and modem have no open bare-metal description.
 
 ## 6. Backend B: Linux
+
+`hal/linux/` implements DRM/KMS, evdev and ALSA PCM adapter logic. The AMHAL-1 facade drives the shell in a
+host-tested loopback with in-memory scanout and simulated device events. The native device path and PID 1 boot
+described below still require P5.
 
 - Our `init` is PID 1. It mounts the minimum, opens devices, and starts each role with only the descriptors it needs.
 - **Display:** DRM/KMS atomic modesetting with dumb buffers, through `ioctl`. No Mesa, no Wayland.
@@ -352,7 +381,9 @@ transport. This is a direction, not a commitment, and it has two hard parts:
   unchanged, and never draws text or shapes with Canvas2D. Pointer events become touch frames.
 - Browser `putImageData` scanout attestation (`step_presented`) and the Preview A11y button (`step_a11y`) are simulated
   Backend W preview triggers, not hardware KMS/DRM scanout or OS-authenticated accessibility services.
-- It is the fastest way to develop, and it runs the same replay fixtures.
+- Headless parity tests drive the same scripted trace through the native shell and the Backend W Wasm32 entry.
+- A separate Wasm32 entry exercises the keyboard and gesture modules in parity tests. The preview page currently
+  loads only the shell entry.
 - It is not a security boundary. The preview relies on the browser's isolation, not ours.
 
 ## 8. Gates
@@ -398,13 +429,17 @@ except for the board-only 1080 x 2400 half of P1 noted below.
 P5 and P6 inject touch through the emulated device and read frames from QEMU screendump, so no production build
 contains an input-injection or screenshot-capture API.
 
+Current coverage includes the P1 headless frame-cost test, the P2 native and Wasm32 replay comparison, P3 decoder
+mutations, and P4 consent tests. Live browser presentation and phone-class scanout are unverified. P5 and P6 still
+need the full QEMU boot and capture run. P7 isolation testing is in progress.
+
 ## 9. Repository rules
 
 - Userspace is `.aln`. Typed Alien-S is only for device, kernel and C-ABI boundaries.
 - Non-Alien code has one home each: page glue in `hal/web/`, boot assembly and linker scripts in `hal/bare/`. Together
   they may hold 600 lines and 48 KiB in Milestone 1.
 - General improvements go to `alienlang/alien` first. This repo then moves `ALIEN_REV` forward.
-- Planned layout: `core/`, `apps/`, `hal/`, `tests/`, `tools/`, `docs/`.
+- Repository layout includes `core/`, `apps/`, `hal/`, `tests/`, `tools/`, and `docs/`.
 
 ## 10. Milestone 1
 
@@ -415,6 +450,8 @@ Each stage is useful alone, so kernel delays cannot block the userspace.
   Gates P1 (360 x 800), P2 (Wasm32 and x86-64), P3 and P4.
 - **M1b, Linux:** the same userspace on QEMU AArch64 with Linux. Adds P2 on AArch64, P5 and P7.
 - **M1c, bare metal:** the same userspace on `unified_a64`. Needs K1 to K6. Adds P2 on A1, P6, and P7 on Backend A.
+
+The current Terminal implements built-in commands in memory. App storage integration is planned.
 
 M1c carries the most risk. If K5 fails, the fallback is a Typed Alien-S compositor on bare metal. That would break the
 single-userspace goal and needs a new design review.
