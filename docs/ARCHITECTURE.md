@@ -1,15 +1,15 @@
 # AlienMobile OS Architecture
 
-Status: **Milestone 1a foundation preview** in progress. The pure-Alien (`--caps none`) AMHAL-1 codec, authority and
-consent adapter (reusing upstream `os.consent_state` and `os.ui_access`), and 32-bit RGBA software compositor (reusing
-upstream `os.ui_font`) are implemented. The Backend W Wasm32 preview shell wires in Clock, Calculator, and Notes and
-provides a basic Settings view with theme and touch-ring switches. The standalone Settings and Notification Center
-suite exercises the full tabbed `apps/settings.aln` UI and `core/notifications.aln`.
+Status: **Milestone 1a foundation preview**, in progress. These parts run together in the Backend W Wasm32 browser
+preview: the AMHAL-1 codec (version 1 of the message protocol between userspace and its host backend), the authority
+and consent module, the 32-bit RGBA software compositor, and a shell with a lock screen, a launcher, permission
+prompts, an on-screen keyboard in Notes, and four apps (Clock, Calculator, Notes and a basic Settings view).
+`core/` and `apps/` are pure Alien (`--caps none`, no host capabilities).
 
-The repository also has standalone app and core modules for Mobile AlienBrowser, Terminal, media, Files and VFS,
-communications, accessibility, keyboard and gestures, window management, and system policy. The preview shell also
-uses the accessibility module and, in Notes, the keyboard. Tests cover these modules and the Linux and AArch64 HAL
-adapters. See Section 8 for gate status.
+Other modules have their own tests but are not connected to the preview: the tabbed Settings app, the notification
+center, Clock and Calendar, Mobile AlienBrowser, Terminal, media, Files, communications, launcher and window manager,
+App Store, gestures, keychain, and power and network policy. The Linux and AArch64 HAL adapters are tested on a host
+with simulated devices. Section 2.1 lists what comes from upstream, and Section 8 gives the gate status.
 
 The sections below describe the target architecture and note current implementation where it differs. **Measured**
 facts were observed on a running system. **Unproven** plans need a named gate to pass before anyone may claim them.
@@ -34,28 +34,70 @@ three hosts:
 ## 2. Starting point: what upstream provides
 
 Upstream is [`alienlang/alien`](https://github.com/alienlang/alien). This repo consumes it directly via
-`--lib-dir "$ALIEN_HOME/lib"` at the commit in `ALIEN_REV` and never copies, vendors, forks, or reimplements upstream
-libraries (`lib/browser/*`, `lib/os/*`, `lib/media_*.aln`, `lib/db_mobile/*`, `lib/ml_mobile/*`, `lib/touch/*`, or stdlib modules such as
-`browser.*`, `os.*`, `html5`, `doc.markdown`, and `crypto*`), so upstream improvements arrive with each reviewed `ALIEN_REV`
-bump.
+`--lib-dir "$ALIEN_HOME/lib"` at the commit in `ALIEN_REV`, so upstream improvements arrive with each reviewed
+`ALIEN_REV` bump. The rule is to never copy, vendor, fork or reimplement upstream libraries (`lib/browser/*`,
+`lib/os/*`, `lib/media_*.aln`, `lib/db_mobile/*`, `lib/ml_mobile/*`, `lib/touch/*`, and stdlib modules such as `html5`,
+`doc.markdown` and `crypto*`). Section 2.1 lists the older modules that are still local.
+`tools/scripts/check_anti_vendor.aln`, part of the hygiene gate, refuses upstream module names, reserved paths and
+copied file headers.
 
 Any general OS capability that is not mobile-specific MUST live in `alienlang/alien` under `lib/os/` (using nested
-subdirectories as needed to comply with the `<= 50` files-per-dir rule) as a UI-free headless library so AlienOS
-Desktop and other form factors reuse it without duplicating code. Pre-existing general
-modules in `core/` are tracked for upstream migration into `alienlang/alien` `lib/os/` and are not precedent for adding
-new general OS libraries here. `alienlang/mobileos` holds only mobile-specific UI/UX views (`apps/*.aln`), mobile
-shell/touch composition, and mobile HAL bindings.
+subdirectories as needed to comply with the `<= 50` files-per-dir rule) as a UI-free headless library so AlienOS Desktop
+and other form factors reuse it without duplicating code. `alienlang/mobileos` holds only mobile-specific UI/UX views
+(`apps/*.aln`), mobile shell/touch composition, and mobile HAL bindings.
 
-Reused, with the upstream extensions listed:
+### 2.1 What this repository imports today
 
-- **`lib/os/`** (display scenes, input routing, consent, shell model, AlienFS, network, keystore). Needs: framebuffer
-  height above the current 2160 limit, multi-contact touch, and phone capability kinds with "while in use" grants.
+Most general modules in `core/` are adapters. Each one imports an upstream library and keeps the parts listed here:
+
+- **`core/a11y.aln`** uses `os.a11y`. Local: the prompt layout and the translation from authority state.
+- **`core/authority.aln`** uses `os.consent_state` and `os.ui_access`. Local: see Section 4.2.
+- **`core/calendar_math.aln`** uses `os.calendar`. Local: alarm, tick and serialization behaviour that differs upstream,
+  and some small operations kept for speed.
+- **`core/gestures.aln`** uses `os.gestures`. Local: the mobile edge policy, cancelling touches while the phone is
+  locked or a prompt is open, and the state hash.
+- **`core/ime.aln`** uses `os.ime`. Local: AMHAL-1 touch input, the state hash, keyboard drawing, and the
+  SHIFT-after-SPACE rule (SPACE leaves SHIFT active; a character key releases it).
+- **`core/net_policy.aln`** uses `os.net_policy`. Local: the bindings to authority and power state, the state hash and
+  the replay fences.
+- **`core/notifications.aln`** uses `os.notifications`. Local: authority fencing, shade layout, drawing and summaries.
+- **`core/pkg_sandbox.aln`** uses `os.pkg_sandbox`, `os.pkg_install` and `os.boot_codec`. Local: private registry and
+  handle types, the binding to authority state, the signature checks before each signed install or publisher rotation,
+  refusal codes, refusal order and messages, and the 56-bit state hash.
+- **`core/power_thermal.aln`** uses `os.power_thermal`. Local: lock sync with the authority, the state hash and one
+  stricter telemetry rule.
+- **`core/raster.aln`** and **`hal/web/wasm_entry.aln`** use the glyphs in `os.ui_font`. The rasterizers are local.
+- **`core/shell.aln`** reads display lock state through `os.consent_state`.
+- **`core/vfs.aln`** uses the path rules in `os.vfs` (canonical form, containment, join, immutable prefixes). Local: the
+  file tree, capabilities, quotas and tighter path limits.
+- **`core/window_mgr.aln`** uses `os.widget_host`. Local: the authority adapter and the MobileOS state hash.
+- **`hal/linux/init_linux.aln`** uses `os.init` for the PID 1 supervisor.
+- **`apps/media.aln`** uses `os.media`, `os.media_ops`, `os.media_session`, `os.media_sm` and `os.access` for the camera
+  and its privacy indicator, plus `image` and `png_decode`.
+- **`apps/terminal.aln`** uses `os.vt100` for the parser, screen, scrollback, line editor and history.
+- **`apps/browser.aln`** uses `browser.sec_url`, `browser.verify_sec`, `browser.web_v18_bidi`, `browser.web_v18_rrect`,
+  `html5`, `doc.markdown`, `doc.markdown_lines` and `doc.markdown_text`. It does not use the upstream painter.
+
+Three `core/` modules import no `os.*` library:
+
+- `core/amhal.aln` is mobile-specific.
+- `core/comms_store.aln` and `core/keychain.aln` do not import the pinned `os.comms_store` and `os.keychain` yet.
+  `core/keychain.aln` takes its cryptography from upstream `crypto` and `crypto_safe`.
+
+General modules that are still local are tracked for upstream migration. They are not precedent for adding new general
+OS libraries here.
+
+Planned, not imported yet:
+
 - **`lib/touch/`** (UI tree, layout, animation). `touch.desktop_host` redraws the whole tree into a new full-frame
   buffer on each call, so it serves as a reference image only. Needs: a damage-clipped renderer.
-- **`lib/browser/`** (engine, painter, glyph atlas), **`lib/db_mobile/`** and **`lib/audio_rt/`**.
-- **`examples/alien_os/unified_a64/`:** the AArch64 microkernel, with hybrid post-quantum verified boot.
+- **The `lib/browser/` painter and glyph atlas**, **`lib/db_mobile/`** and **`lib/audio_rt/`**.
+- **The AlienOS microkernel** in `examples/alien_os/unified_a64/`, with hybrid post-quantum verified boot.
 
-### 2.1 Measured facts that shape the design
+Still needed in `lib/os/`: framebuffer height above the current 2160 limit in `os.display_paint`, and network and
+location capability kinds with "while in use" grants in `os.consent_state`.
+
+### 2.2 Measured facts that shape the design
 
 The following historical observations are from the upstream kernel at `0f79e4c9abd` under `qemu-system-aarch64`
 11.1.1 (TCG, `virt-8.2`, GICv3).
@@ -70,16 +112,20 @@ The following historical observations are from the upstream kernel at `0f79e4c9a
 - **The `unified_a64` suite had no live boot test.** It accepted `--require-a64-qemu` and only checked for tools.
 - **No console.** The kernel had no UART driver, so a failed boot was silent.
 - **Domains were tiny.** A domain had a 2 MiB address window, 268 KiB of pool RAM and a 256 KiB program limit. There
-  were four pool slots and four fixed service ids. IPC moved one 4 KiB page per message. Floating point and SIMD trapped.
+  were four pool slots and four fixed service ids. IPC moved one 4 KiB page per message. Floating point and SIMD
+  trapped.
 - **Bare-metal target support was limited to Typed Alien-S.** `--target aarch64-none` accepted only Typed Alien-S.
 - **The runtime needed few system calls and a large address space.** One allocation-heavy `aarch64-linux` program used
   eight kinds of call and reserved two 1 GiB regions with lazy commit. Other programs also called `getrandom` at start.
   The runtime read `RLIMIT_AS` and adapted to a program-dependent limit.
 
-Garbage-collected Alien on bare metal remains unproven (K5). At the pinned `ALIEN_REV`, the upstream
-`alienlang/alien` kernel suite runs QEMU SMP boot and VirtIO media tests with UART readiness checks when QEMU and
-the upstream boot artifacts are available. Those tests exercise the upstream kernel and its signed services
-outside MobileOS CI. MobileOS boot evidence is tracked under P6.
+At the pinned `ALIEN_REV` some of this has changed. The upstream kernel logs to a UART and has code to start CPUs 1 to
+3, and its documentation gives the boot-info address as `0x43fff000`. Its test suite has QEMU tests that check UART
+markers for SMP boot with all four services, and for VirtIO-GPU, VirtIO-Input and VirtIO-Sound. They report SKIP when
+QEMU or the boot artifacts are missing. A domain still keeps its own CPU while it waits. These tests cover the upstream
+kernel and its signed services. MobileOS CI does not run them, and MobileOS boot evidence is tracked under P6.
+
+Garbage-collected Alien on bare metal remains unproven (K5): `--target aarch64-none` still accepts only Typed Alien-S.
 
 ## 3. Structure
 
@@ -91,6 +137,8 @@ outside MobileOS CI. MobileOS boot evidence is tracked under P6.
 - **Compositor:** pure `.aln`. Takes validated display lists, produces damaged pixel rectangles.
 - **HAL port (AMHAL-1):** the only boundary between userspace and a backend.
 - **Backend:** Typed Alien-S and thin `.aln` adapters. The only code that differs between hosts.
+
+There is no Typed Alien-S file in this repository yet. The adapters in `hal/` are `.aln`, plus the preview page.
 
 ### 3.2 The pure core and replay
 
@@ -110,8 +158,9 @@ outside MobileOS CI. MobileOS boot evidence is tracked under P6.
 - Recording is off by default. Raw and derived PIN and secure-field events are never recorded.
 - Replay checks determinism. It is not evidence that a real user approved anything.
 
-The current tests build replay traces in code and compare state and pre-presentation RGBA hashes. The versioned
-fixture file is part of the design.
+In `core/shell.aln` these are `shell-step`, which returns the new state and a list of `ShellCmd`, and
+`shell-display-list`. The current tests build replay traces in code and compare state and pre-presentation RGBA hashes.
+The versioned fixture file is part of the design.
 
 ### 3.3 AMHAL-1
 
@@ -121,7 +170,8 @@ in-process on W, Unix sockets with shared memory on B, kernel IPC on A.
 **Framing**
 
 - A session starts with `hello(version, features)`. Unknown features are off. Unknown opcodes return an error.
-- Headers are fixed-size little-endian: port, opcode, sequence number, payload length, generation.
+- Headers are fixed-size little-endian: port, opcode, sequence number, payload length, session generation and object
+  generation.
 - The peer's identity comes from the transport, never from the message. Both requests and object handles carry
   session and object generations; any request or handle with an old generation is rejected.
 - Payloads and queues have per-opcode bounds. A full queue refuses the sender instead of growing.
@@ -178,7 +228,16 @@ in-process on W, Unix sockets with shared memory on B, kernel IPC on A.
 - Events: `memory-pressure(level)`. Reserved: `suspend`, `resume`.
 
 The `store`, `net` and `audio` ports are named here and specified before the stage that first uses them. `radio`,
-`camera` and `sensor` are reserved numbers only.
+`camera` and `sensor` are reserved names only. None of these six has a port number in the code yet.
+
+**Current codec**
+
+- `core/amhal.aln` implements the 20-byte header, a payload bound for each opcode, and payload codecs for touch, key,
+  clock tick, mode change, presented, heartbeat, lock and revocation acknowledgement. Its other opcodes, including
+  `hello`, have only a number and a bound.
+- The assigned ports are `control`, `display`, `input`, `clock`, `power`, `a11y` and `authority`.
+- The mode-change payload carries size, mode epoch, time and `event-seq`, but not scale, rotation or insets. The touch
+  payload has no contact size, pressure or tool type.
 
 ### 3.4 Rendering
 
@@ -192,8 +251,9 @@ The `store`, `net` and `audio` ports are named here and specified before the sta
   options are a lower internal resolution, hardware planes for scrolling, or a GPU backend behind `display`.
 - The reference preview is 360 x 800 at scale 1. Layout uses density-independent units.
 
-Backend W renders the full display list into a reusable RGBA buffer. The damage-copy path above describes the target
-scanout design.
+Backend W renders the full display list into a reusable RGBA buffer. The Linux and AArch64 adapters copy damaged
+rectangles, in host tests only. The shell builds one display list for the whole preview, and the standalone apps draw
+into an RGBA buffer through `core/raster.aln`. Per-app display lists and frame budgets are planned.
 
 ### 3.5 Process model
 
@@ -220,8 +280,9 @@ Backend W runs its bundled apps as reducers in the shell's Wasm instance. The pe
   logs. Completed PIN candidate submissions are sent to `authority`, which alone verifies the PIN, charges the retry
   counter and returns an unlock result. Routing keypad input directly to `authority` is a later hardening option.
 
-The on-screen keyboard in `core/ime.aln` has its own rendering and text-session tests. The preview shell uses it for
-Notes, alongside the separate PIN keypad and browser key events. Connecting it to text input in other apps is pending.
+The on-screen keyboard in `core/ime.aln` takes its layout, key handling and text sessions from upstream `os.ime`. The
+preview shell uses it for Notes, alongside the separate PIN keypad and browser key events. Connecting it to text input
+in other apps is pending.
 
 ### 3.7 Accessibility
 
@@ -233,9 +294,9 @@ Notes, alongside the separate PIN keypad and browser key events. Connecting it t
 - Milestone 1 calls for the tree and tests of accessible activation from the system harness. A full screen reader
   comes later.
 
-`core/a11y.aln` implements semantic-tree support. Host tests exercise the tree and trusted accessible activation.
-The standalone accessibility suite also checks native-vs-Wasm32 parity. `shell-a11y-tree` in `core/shell.aln`
-describes every preview view. Exposing that tree to assistive technology on the preview page is pending.
+`core/a11y.aln` adapts the semantic tree in upstream `os.a11y`. `shell-a11y-tree` in `core/shell.aln` describes every
+preview view, and drawing and touch use the same layout. Tests cover the tree, trusted accessible activation and
+native-vs-Wasm32 parity. Exposing the tree to assistive technology on the preview page is pending.
 
 ## 4. Capabilities and prompts
 
@@ -262,6 +323,22 @@ describes every preview view. Exposing that tree to assistive technology on the 
     `authority` restart.
   - `while in use` ends when the app leaves the foreground, the screen locks, the app exits, or `authority` restarts.
   - Services drop all live grants and streams when `authority` restarts. There is no silent permanent grant.
+
+**Shared lock rule.** `core/authority.aln` exports one rule for "the device counts as locked", `lock-fenced?`
+(`auth/lock-fenced?` in callers). It is true while any of these holds:
+
+- the authority is locked;
+- a revocation is still waiting for a service;
+- the display lock state is anything but unlocked. After an accepted PIN, this lasts until the display confirms the
+  matching neutral frame;
+- the display is quarantined, which means any display state except running, so a pending quarantine and a recovery count
+  too.
+
+While the rule is true, a caller must refuse everything that needs an unlocked device and show its locked view. New
+callers should ask the rule, not the single fields. The authority itself uses it to refuse new prompts, prompt
+decisions, grant checks and single-use grants. Outside the authority, only `apps/clock_cal.aln` calls it so far. A
+quarantined service is not part of the rule. That is checked separately, for the capability the service enforces. The
+comment on the function gives the exact scope.
 
 ### 4.2 Prompt integrity
 
@@ -294,20 +371,26 @@ nothing, and gives the user a recognizable system strip and gesture to spot a fa
 - The system supplies the app name and all prompt wording. Text from an app is one quoted, length-limited line with
   control and direction-override characters removed.
 
-These rules extend upstream `os.consent_state`, `os.ui_access`, `os.consent_admit`, `os.input` and `os.display`.
-`core/authority.aln` imports upstream `os.consent_state` (ledger states, cooldown backoff, label sanitizer,
-`ScanoutAuthority` lock-fence helpers) and `os.ui_access` (`os-ui-consent-admit-core`), adding only the thin
-MobileOS-specific extensions (idle-source completeness heartbeat, authenticated `accessible-activate`, phone
-`while in use` grants, and prompt-scoped SHA-256 `content-digest` / `present-gen`). We do not write a second consent
-engine.
+`core/authority.aln` builds on two upstream modules. `os.consent_state` provides the prompt ledger states, the cooldown
+backoff, the label sanitizer and the `ScanoutAuthority` display lock state machine. `os.ui_access` provides the
+admission check for a new prompt (`os-ui-consent-admit-core`). The MobileOS additions are PIN verification with retry
+lockout, service revocation barriers, tracking of touch contacts, completeness watermarks with idle-source heartbeats,
+authenticated `accessible-activate`, `once` and `while in use` grants, and the prompt's SHA-256 `content-digest` and
+`present-gen`. We do not write a second consent engine.
 
 ### 4.3 App identity
 
 - An app id is bound to a publisher signing key. A signed manifest lists the capabilities the app may ask for.
 - Storage and grants belong to the app id, never to a process slot.
-- An update must have the same key and a higher version. A key change is a different app. Uninstall deletes storage
-  and grants.
-- Milestone 1 apps are bundled and use the same id format. Signature formats and verification come from upstream.
+- An update must have a higher version and a signature from the app's pinned publisher. A rotation certificate signed by
+  the old key, the new key and the store can move the app to a new key. Uninstall deletes storage and grants.
+- Milestone 1 apps are bundled under `app.*` ids, which an installed package may not claim. Signature formats and
+  verification come from upstream.
+
+`core/pkg_sandbox.aln` and `apps/app_store.aln` implement manifests, signed install and update, publisher rotation,
+uninstall and grants on an in-memory registry with a bundled test catalog. After an uninstall the registry keeps the
+app's version and publisher, so an older version or another publisher cannot take its id. The preview does not use these
+modules yet.
 
 ## 5. Backend A: bare metal
 
@@ -340,6 +423,9 @@ boot harness are unimplemented, and P6 has not run.
   process quotas.
 - **K7, later:** VirtIO-Net and VirtIO-Snd for userspace.
 
+At the pinned `ALIEN_REV`, upstream has a QEMU test for the K1 exit condition, and kernel drivers for VirtIO-GPU,
+VirtIO-Input and VirtIO-Sound that are tested with a 256 x 256 framebuffer. MobileOS has not run any of K1 to K7.
+
 ### 5.3 Boards
 
 Raspberry Pi 4 and 5 and PinePhone need new interrupt, display and storage drivers, and come after QEMU works. Pixel
@@ -348,8 +434,10 @@ hardware is not a Backend A target: its display, touch and modem have no open ba
 ## 6. Backend B: Linux
 
 `hal/linux/` provides DRM/KMS, evdev and ALSA PCM protocol codecs and state machines. The AMHAL-1 facade drives
-the shell in a host-tested loopback with in-memory scanout and simulated device events. PID 1 init, real device
-access, and the P5 QEMU boot harness are unimplemented, and P5 has not run. The design below describes the target.
+the shell in a host-tested loopback with in-memory scanout and simulated device events. `hal/linux/init_linux.aln`
+implements the PID 1 boot planner, supervisor state machine and thin system layer. Host tests use a simulated system;
+missing system calls fail closed. Live device access and the P5 QEMU boot harness remain unverified. P5 has not run.
+The design below describes the target.
 
 - Our `init` is PID 1. It mounts the minimum, opens devices, and starts each role with only the descriptors it needs.
 - **Display:** DRM/KMS atomic modesetting with dumb buffers, through `ioctl`. No Mesa, no Wayland.
@@ -386,10 +474,12 @@ transport. This is a direction, not a commitment, and it has two hard parts:
 
 ## 7. Backend W: browser preview
 
-- The core, compositor and apps compile to Wasm32. The page blits compositor RGBA bytes to a canvas via `putImageData`
-  unchanged, and never draws text or shapes with Canvas2D. Pointer events become touch frames.
-- Browser `putImageData` scanout attestation (`step_presented`) and the Preview A11y button (`step_a11y`) are simulated
-  Backend W preview triggers, not hardware KMS/DRM scanout or OS-authenticated accessibility services.
+- The core, the compositor and the four preview apps compile to one Wasm32 module with zero imports. The page blits
+  compositor RGBA bytes to a canvas via `putImageData` unchanged, and never draws text or shapes with Canvas2D. Pointer
+  events become touch frames.
+- The page simulates the trusted host channels it uses: display confirmation (`step_presented`, `step_presented_frame`),
+  the Preview A11y button (`step_a11y`), source heartbeats, and service revocation replies. None of them is hardware
+  KMS/DRM scanout or an OS-authenticated service.
 - Headless parity tests drive the same scripted trace through the native shell and the Backend W Wasm32 entry.
 - A separate Wasm32 entry exercises the keyboard and gesture modules in parity tests. The preview page currently
   loads only the shell entry.
@@ -438,18 +528,35 @@ except for the board-only 1080 x 2400 half of P1 noted below.
 P5 and P6 inject touch through the emulated device and read frames from QEMU screendump, so no production build
 contains an input-injection or screenshot-capture API.
 
-Current coverage includes the P1 headless frame-cost test, the P2 native and Wasm32 replay comparison, P3 decoder
-mutations, and P4 consent tests. Live browser presentation and phone-class scanout are unverified. P5 and P6 have
-not been implemented or run. The planned P7 hostile-app isolation tests are on hold and remain unimplemented.
-Current host isolation checks exercise in-process policy only.
+### 8.1 Status
+
+`make test-suite` runs the tests named here on x86-64 in CI, with the Wasm32 parts in Node.js.
+
+- **P1, partly tested:** `tests/test_p1_frame_cost.aln` paces a scripted 200-frame trace at 360 x 800 (opening apps, a
+  drag in Notes, a prompt and a lock), native and in headless Wasm32. It requires p99 below 16.0 ms and no late frame.
+  It does not use the recorded scroll and animation described above yet. Live browser presentation and phone-class
+  scanout report `[SKIP]`.
+- **P2, tested on x86-64 and Wasm32:** `tests/test_p1_determinism.aln` and `tests/test_p2_render.aln` check state and
+  rendering on x86-64. `tests/test_wasm_parity.aln` compares both targets at scripted checkpoints. Most standalone modules
+  have their own parity check. Terminal and the two HAL adapters have no native-versus-Wasm32 check. The A64 adapter
+  compares a fixed parity digest instead. The shell flows of P2 do not run on AArch64.
+- **P3, tested:** `tests/test_p1_determinism.aln` round-trips the implemented codecs, applies nine wire mutations and
+  checks that a decode error leaves the state unchanged. Despite its name, `tests/test_p3_authority.aln` checks the
+  lock, PIN entry, revocation and the shared lock rule.
+- **P4, tested:** `tests/test_p4_consent.aln` checks exact refusal codes and sweeps 24 adversarial event schedules.
+- **P5 and P6:** not implemented or run.
+- **P7:** the hostile bundled app is not implemented. Current host isolation checks exercise in-process policy only.
 
 ## 9. Repository rules
 
 - Userspace is `.aln`. Typed Alien-S is only for device, kernel and C-ABI boundaries.
-- Non-Alien code has one home each: page glue in `hal/web/`, boot assembly and linker scripts in `hal/bare/`. Together
-  they may hold 600 lines and 48 KiB in Milestone 1.
+- Non-Alien code has one home each: page glue in `hal/web/`, boot assembly and linker scripts in `hal/bare/`, which does
+  not exist yet. Together they may hold 600 lines and 48 KiB in Milestone 1, with at most 240 bytes per line.
 - General improvements go to `alienlang/alien` first. This repo then moves `ALIEN_REV` forward.
 - Repository layout includes `core/`, `apps/`, `hal/`, `tests/`, `tools/`, and `docs/`.
+- `make check` runs the hygiene gate and compile-checks every source. `make test-suite` runs the product tests, and
+  `make test-gate` tests the gate itself. The [README](../README.md#development) describes these commands and the CI
+  workflows.
 
 ## 10. Milestone 1
 
@@ -461,7 +568,13 @@ Each stage is useful alone, so kernel delays cannot block the userspace.
 - **M1b, Linux:** the same userspace on QEMU AArch64 with Linux. Adds P2 on AArch64, P5 and P7.
 - **M1c, bare metal:** the same userspace on `unified_a64`. Needs K1 to K6. Adds P2 on A1, P6, and P7 on Backend A.
 
-The current Terminal implements built-in commands in memory. App storage integration is planned.
+Where each stage stands:
+
+- **M1a is in progress.** The preview has the lock screen, launcher, permission prompt, Notes and the keyboard in Notes.
+  Gestures, Terminal and AlienBrowser have tested modules that the preview does not use yet. Terminal runs built-in
+  commands in memory, without app storage. P1 still skips live browser presentation.
+- **M1b has only the host-tested adapters** in `hal/linux/`. None of its added gates is implemented.
+- **M1c has only the host-tested adapter** in `hal/a64/`. None of its added gates is implemented.
 
 M1c carries the most risk. If K5 fails, the fallback is a Typed Alien-S compositor on bare metal. That would break the
 single-userspace goal and needs a new design review.
