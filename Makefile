@@ -38,7 +38,8 @@ check-sources check-pre-push: check-clean check-quick
 endif
 
 # Copy the committed gate into an isolated temp directory "$$gdir", removed on exit, so sibling files under
-# tools/scripts/ can never shadow stdlib modules (e.g. str.aln).
+# tools/scripts/ can never shadow stdlib modules (e.g. str.aln). The live test is needed by --self-test only, which
+# fails without it; the hooks never run --self-test, so they do not copy it.
 define GATE_COPY
 set -eu; \
 	ah="$$(cd "$(ALIEN_HOME)" && pwd -P)"; \
@@ -50,6 +51,9 @@ set -eu; \
 	git -c core.attributesFile=/dev/null show "$(HEAD):tools/scripts/check_pre_push.aln" > "$$gdir/check_pre_push.aln"; \
 	if git -c core.attributesFile=/dev/null cat-file -e "$(HEAD):tools/scripts/check_anti_vendor.aln" 2>/dev/null; then \
 		git -c core.attributesFile=/dev/null show "$(HEAD):tools/scripts/check_anti_vendor.aln" > "$$gdir/check_anti_vendor.aln"; \
+	fi; \
+	if git -c core.attributesFile=/dev/null cat-file -e "$(HEAD):tools/scripts/check_pre_push_live_test.aln" 2>/dev/null; then \
+		git -c core.attributesFile=/dev/null show "$(HEAD):tools/scripts/check_pre_push_live_test.aln" > "$$gdir/check_pre_push_live_test.aln"; \
 	fi
 endef
 
@@ -176,23 +180,26 @@ test-suite: check-toolchain build-web
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_a11y.aln
 
 # Run integration regressions for the hygiene gate in isolated temporary clones. Passing GATE_SHARD=K/N to make
-# runs one slice.
+# runs one slice. Slice 1 also runs the review rule tests, so a full set of slices runs them once.
 GATE_SHARD = 1/1
 test-gate: check-toolchain
 	@set -eu; \
 	ah="$$(cd "$(ALIEN_HOME)" && pwd -P)"; \
+	case "$(GATE_SHARD)" in \
+		1/*) "$$ah/build/alien-run" --lib-dir "$$ah/lib" tools/test_review_rule.aln "$$ah" ;; \
+	esac; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" tools/test_check_pre_push.aln "$$ah" --shard "$(GATE_SHARD)"
 
 # Install immutable trusted pre-commit & pre-push hooks outside the working tree under
 # `<git-common-dir>/alien-trusted-hooks.d/v-*` from committed INSTALL_HOOKS_REF along with pinned
 # Alien binaries (`alien`, `alien-run`, `alien-fmt`, `alien-compiler`), `lib/`, pinned `ALIEN_REV`,
-# and the trusted `tools/scripts/check_pre_push.aln` snapshot (`0555`/`0444`).
+# and the trusted `tools/scripts/check_pre_push.aln` snapshot with the live self-test it needs (`0555`/`0444`).
 # Refuses uncommitted hook/gate/ALIEN_REV edits, symlinked hook directories or toolchain files; never prunes live snapshots.
 install-hooks:
 	@set -eu; \
-	DIRTY="$$(git -c core.hooksPath=/dev/null status --porcelain --untracked-files=all -- .githooks tools/scripts/check_pre_push.aln tools/scripts/check_anti_vendor.aln ALIEN_REV)"; \
+	DIRTY="$$(git -c core.hooksPath=/dev/null status --porcelain --untracked-files=all -- .githooks tools/scripts/check_pre_push.aln tools/scripts/check_pre_push_live_test.aln tools/scripts/check_anti_vendor.aln ALIEN_REV)"; \
 	if [ -n "$$DIRTY" ]; then \
-		echo "[FAIL] install-hooks: uncommitted changes in .githooks/, tools/scripts/check_pre_push.aln, tools/scripts/check_anti_vendor.aln, or ALIEN_REV; commit them first" >&2; exit 1; \
+		echo "[FAIL] install-hooks: uncommitted changes in .githooks/, tools/scripts/check_pre_push.aln, its live self-test, tools/scripts/check_anti_vendor.aln, or ALIEN_REV; commit them first" >&2; exit 1; \
 	fi; \
 	REF="$$(git -c core.hooksPath=/dev/null rev-parse --verify --end-of-options "$(INSTALL_HOOKS_REF)^{commit}")"; \
 	PIN_REV="$$(git -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null show "$${REF}:ALIEN_REV" | tr -d '[:space:]')"; \
@@ -272,6 +279,9 @@ install-hooks:
 	git -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null show "$${REF}:tools/scripts/check_pre_push.aln" > "$$STAGE/tools/scripts/check_pre_push.aln"; \
 	if git -c core.attributesFile=/dev/null cat-file -e "$${REF}:tools/scripts/check_anti_vendor.aln" 2>/dev/null; then \
 		git -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null show "$${REF}:tools/scripts/check_anti_vendor.aln" > "$$STAGE/tools/scripts/check_anti_vendor.aln"; \
+	fi; \
+	if git -c core.attributesFile=/dev/null cat-file -e "$${REF}:tools/scripts/check_pre_push_live_test.aln" 2>/dev/null; then \
+		git -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null show "$${REF}:tools/scripts/check_pre_push_live_test.aln" > "$$STAGE/tools/scripts/check_pre_push_live_test.aln"; \
 	fi; \
 	printf '%s\n' "$$PIN_REV" > "$$STAGE/ALIEN_REV"; \
 	for b in alien alien-run alien-fmt alien-compiler; do \
