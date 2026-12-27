@@ -2,9 +2,14 @@
 ;;; tests/test_linux_init.aln -- Backend B init (hal.linux.init_linux) without privileges:
 ;;;   - boot plan: mounts and flags, start order, exact descriptors per role, app descriptors
 ;;;   - refusals: missing or malformed devices, unexplained mount flags, descriptors a role may not hold
+;;;   - PID 1 machine against a fake system: start order, exact descriptor hand-over, reaping, restarts in the locked
+;;;     state, authority deadline, grant drop, shutdown, and fail-closed stops
+;;; Nothing here mounts, forks, signals or reboots: the machine only ever talks to `fake-sys` below.
 
 (import result :as res)
 (import str :as s)
+(import os.init :as oi)
+(import sh :as sh)
 (import hal.linux.init_linux :as li)
 
 ;; Print one test result line and return 0 on pass or 1 on failure.
@@ -49,7 +54,7 @@
 (def- fds-str ((fds (list li/FdPlan))) -> str
   (if (null fds) ""
     (let* ((f (car fds)) (n (str (li/fdplan-num f))) (p (li/fdplan-path f)))
-      (cat (if (= (li/fdplan-kind f) (li/FD-CHAN)) (cat n "=<" p ">") (cat n "=" p "/" (str (li/fdplan-flags f))))
+      (cat (if (= (li/fdplan-kind f) (li/SRC-CHAN)) (cat n "=<" p ">") (cat n "=" p "/" (str (li/fdplan-flags f))))
            (if (null (cdr fds)) "" " ") (fds-str (cdr fds))))))
 
 ;; Role r of a plan, or an empty row (role 0, user id 0) that fails every comparison.
@@ -223,7 +228,7 @@
 (def- test-fd-refusals () -> i64 !io
   (let ((p (plan-of (full-devs))))
     (if (null p) (check "plan is made for the complete device set" nil)
-      (let* ((rs (li/bootplan-roles p)) (app (li/app-fds)) (op (li/FD-OPEN)) (ch (li/FD-CHAN))
+      (let* ((rs (li/bootplan-roles p)) (app (li/app-fds)) (op (li/SRC-OPEN)) (ch (li/SRC-CHAN))
              (st (li/roleplan-fds (role-of rs 4))) (au (li/roleplan-fds (role-of rs 6)))
              (ne (li/roleplan-fds (role-of rs 5))) (co (li/roleplan-fds (role-of rs 2))))
         (+ (check "an app is refused every descriptor of every system role" (app-refuses-roles? rs))
@@ -249,10 +254,533 @@
              (and (res/err-p (li/role-fds-check 4 nil))
                   (res/err-p (li/role-fds-check 4 (list (li/make-fdplan 0 "stdin" op "/dev/null" 64)))))))))))
 
+;; ---------------------------------------------------------------------------
+;; Fake system
+;; ---------------------------------------------------------------------------
+
+;; Fake kernel: open descriptors and what they are, live children, requests since the last tick (newest first), one
+;; optional injected failure, and `bad`, which records any call a real kernel would punish.
+(struct Fake
+  (now i64) (next i64) (open (map i64 str)) (kids (map i64 str)) (reqs (list li/SysReq)) (nodes (list li/DevNode))
+  (fail-op i64) (fail-name str) (fail-rc i64) (bad str))
+
+;; One simulated machine: init state, fake kernel, and whether init has finished.
+(struct Sim (st li/InitState) (fk Fake) (done bool))
+
+;; A plain result with first value rc.
+(def- rc-res ((fk Fake) (rc i64)) -> (pair Fake li/SysRes)
+  (cons fk (li/make-sysres rc -1 (fake-now fk) nil nil)))
+
+;; Record a call that must never happen.
+(def- flag ((fk Fake) (why str)) -> Fake
+  (fake-with-bad fk (cat (fake-bad fk) why ";")))
+
+;; Render the table a child receives, reading each descriptor from the fake kernel.
+(def- table-str ((fds (list (pair i64 i64))) (open (map i64 str))) -> str
+  (if (null fds) ""
+    (cat (str (car (car fds))) "=" (get-or open (cdr (car fds)) "CLOSED") (if (null (cdr fds)) "" " ")
+         (table-str (cdr fds) open))))
+
+;; Serve one request. Descriptors and pids are never reused, so a stale one is always noticed.
+(def- fake-sys ((fk0 Fake) (q li/SysReq)) -> (pair Fake li/SysRes)
+  (let* ((fk (fake-with-reqs fk0 (cons q (fake-reqs fk0)))) (op (li/sysreq-op q)) (n (li/sysreq-num q)) (id (fake-next fk))
+         (nm (li/sysreq-name q)) (open (fake-open fk)))
+    (cond
+      ((and (= op (fake-fail-op fk))
+            (or (equal (fake-fail-name fk) "") (equal (fake-fail-name fk) nm) (equal (fake-fail-name fk) (li/sysreq-path q))))
+       (rc-res fk (fake-fail-rc fk)))
+      ((= op (li/OP-SCAN)) (cons fk (li/make-sysres 0 -1 (fake-now fk) (fake-nodes fk) nil)))
+      ((= op (li/OP-OPEN)) (rc-res (fake-with-open (fake-with-next fk (+ id 1)) (put open id (li/sysreq-path q))) id))
+      ((= op (li/OP-PAIR))
+       (let ((d (cat "<" nm "#" (str id) ">")))
+         (cons (fake-with-open (fake-with-next fk (+ id 2)) (put (put open id d) (+ id 1) d))
+               (li/make-sysres id (+ id 1) (fake-now fk) nil nil))))
+      ((= op (li/OP-SPAWN))
+       (rc-res (fake-with-kids (fake-with-next fk (+ id 1)) (put (fake-kids fk) id (table-str (li/sysreq-fds q) open))) id))
+      ((= op (li/OP-CLOSE))
+       (if (has open n) (rc-res (fake-with-open fk (del open n)) 0) (rc-res (flag fk (cat "close " nm)) -9)))
+      ((= op (li/OP-PASS))
+       (let ((f (car (li/sysreq-fds q))))
+         (rc-res (if (and (has open (car f)) (has open (cdr f))) fk (flag fk (cat "pass " nm))) 0)))
+      ((= op (li/OP-TELL)) (rc-res (if (has open n) fk (flag fk (cat "tell " nm))) 0))
+      ((= op (li/OP-KILL)) (rc-res (if (and (> n 1) (has (fake-kids fk) n)) fk (flag fk (cat "kill " (str n)))) 0))
+      (t (rc-res fk 0)))))
+
+;; Run requests until init waits or finishes.
+(def- pump ((m Sim)) -> Sim
+  (let* ((n (li/init-next (sim-st m))) (q (cdr n)))
+    (cond ((null q) (make-sim (car n) (sim-fk m) t))
+          ((= (li/sysreq-op q) (li/OP-WAIT)) (make-sim (car n) (sim-fk m) nil))
+          (t (let ((x (fake-sys (sim-fk m) q))) (pump (make-sim (li/init-result (car n) q (cdr x)) (car x) nil)))))))
+
+;; Drop exited children from the fake kernel.
+(def- bury ((kids (map i64 str)) (es (list li/InitEvent))) -> (map i64 str)
+  (if (null es) kids
+    (bury (if (= (li/initevent-kind (car es)) (li/EV-EXIT)) (del kids (li/initevent-pid (car es))) kids) (cdr es))))
+
+;; Let dt ms pass, deliver events, and run init until it waits again.
+(def- tick ((m Sim) (dt i64) (es (list li/InitEvent))) -> Sim
+  (if (sim-done m) m
+    (let* ((f0 (sim-fk m)) (now (+ (fake-now f0) dt)) (n (li/init-next (sim-st m))) (q (cdr n))
+           (fk (fake-with-kids (fake-with-reqs (fake-with-now f0 now) nil) (bury (fake-kids f0) es))))
+      (if (null q) m (pump (make-sim (li/init-result (car n) q (li/make-sysres 0 -1 now nil es)) fk nil))))))
+
+;; A machine at power-on with the given devices and injected failure.
+(def- power-on ((nodes (list li/DevNode)) (fail-op i64) (fail-name str) (fail-rc i64)) -> Sim
+  (pump (make-sim (li/init-new 1000) (make-fake 1000 100 (map) (map) nil nodes fail-op fail-name fail-rc "") nil)))
+
+;; Pid of role r, or 0 when it does not run.
+(def- pid-of ((m Sim) (r i64)) -> i64
+  (let ((p (li/init-live (li/initstate-procs (sim-st m)) r))) (if (null p) 0 (li/roleproc-pid p))))
+
+;; Readiness version init expects from role r.
+(def- rver ((m Sim) (r i64)) -> i64
+  (let ((rt (oi/init-rt-of (li/initstate-sup (sim-st m)) r))) (if (null rt) 0 (oi/svcrt-ready-ver rt))))
+
+;; Event of kind k from role r.
+(def- ev ((m Sim) (k i64) (r i64) (n i64)) -> li/InitEvent (li/make-initevent k (pid-of m r) n))
+
+;; Ready events, with the expected version, for the roles in rs that run.
+(def- readies ((m Sim) (rs (list i64))) -> (list li/InitEvent)
+  (cond ((null rs) nil) ((= (pid-of m (car rs)) 0) (readies m (cdr rs)))
+        (t (cons (ev m (li/EV-READY) (car rs) (rver m (car rs))) (readies m (cdr rs))))))
+
+;; Heartbeats from the roles in rs that run.
+(def- beats ((m Sim) (rs (list i64))) -> (list li/InitEvent)
+  (cond ((null rs) nil) ((= (pid-of m (car rs)) 0) (beats m (cdr rs)))
+        (t (cons (ev m (li/EV-BEAT) (car rs) 0) (beats m (cdr rs))))))
+
+;; Let time pass in 500 ms steps with heartbeats from the roles in rs.
+(def- idle ((m Sim) (steps i64) (rs (list i64))) -> Sim
+  (if (<= steps 0) m (idle (tick m 500 (beats m rs)) (- steps 1) rs)))
+
+;; All role ids.
+(def- all-roles () -> (list i64) '(2 3 4 5 6))
+
+;; A fully started machine that is still locked.
+(def- started () -> Sim
+  (let* ((m0 (power-on (full-devs) 0 "" 0)) (m1 (tick m0 10 (readies m0 (all-roles)))))
+    (tick m1 10 (readies m1 '(4 5 6)))))
+
+;; Report a verified PIN from authority for the current epoch.
+(def- unlock ((m Sim)) -> Sim
+  (tick m 10 (list (ev m (li/EV-UNLOCK) 3 (li/initstate-epoch (sim-st m))))))
+
+;; True when init holds the system locked.
+(def- locked? ((m Sim)) -> bool (li/initstate-locked (sim-st m)))
+
+;; Render one request, or "" for a log line.
+(def- req-str ((q li/SysReq)) -> str
+  (let ((op (li/sysreq-op q)) (n (li/sysreq-name q)) (p (li/sysreq-path q)) (r (li/role-name (li/sysreq-role q))))
+    (cond ((= op 1) "") ((= op 2) (cat "mount " p)) ((= op 3) "scan") ((= op 4) (cat "open " p)) ((= op 5) (cat "pair " n))
+          ((= op 6) (cat "spawn " (s/join-nonempty (li/sysreq-argv q) " "))) ((= op 7) (cat "close " n))
+          ((= op 8) (cat "pass " r " " (li/sysreq-data q))) ((= op 9) (cat "tell " r " " (li/sysreq-data q)))
+          ((= op 10) (cat "kill " r)) ((= op 11) (cat "oom " r " " (str (li/sysreq-flags q)))) ((= op 13) "sync")
+          ((= op 14) (cat "umount " p)) ((= op 15) (cat "reboot " (str (li/sysreq-num q)))) (t "?"))))
+
+;; Requests since the last tick, oldest first, joined by " | ". Kinds listed in `skip` are left out.
+(def- trace-of ((qs (list li/SysReq)) (skip (list i64)) (acc str)) -> str
+  (if (null qs) acc
+    (let ((x (if (null (member (li/sysreq-op (car qs)) skip)) (req-str (car qs)) "")))
+      (trace-of (cdr qs) skip (cond ((equal x "") acc) ((equal acc "") x) (t (cat x " | " acc)))))))
+
+;; Trace without opens, pairs and closes.
+(def- trace ((m Sim)) -> str (trace-of (fake-reqs (sim-fk m)) '(1 4 5 7) ""))
+
+;; True when a log line since the last tick contains txt.
+(def- logged-in? ((qs (list li/SysReq)) (txt str)) -> bool
+  (and (not (null qs))
+       (or (and (= (li/sysreq-op (car qs)) 1) (s/contains (li/sysreq-data (car qs)) txt)) (logged-in? (cdr qs) txt))))
+
+;; logged-in? for a machine.
+(def- logged? ((m Sim) (txt str)) -> bool (logged-in? (fake-reqs (sim-fk m)) txt))
+
+;; What init still holds open, in descriptor order.
+(def- held-of ((ks (list i64)) (open (map i64 str))) -> (list str)
+  (if (null ks) nil (cons (get open (car ks)) (held-of (cdr ks) open))))
+
+;; held-of for a machine.
+(def- held ((m Sim)) -> (list str)
+  (let ((o (fake-open (sim-fk m)))) (held-of (s/sort-i64s (map-keys o)) o)))
+
+;; Descriptor table of the running process of role r, as the fake kernel handed it over.
+(def- table ((m Sim) (r i64)) -> str (get-or (fake-kids (sim-fk m)) (pid-of m r) ""))
+
+;; True when the fake kernel saw no invalid close, message, hand-over or signal.
+(def- clean? ((m Sim)) -> bool (equal (fake-bad (sim-fk m)) ""))
+
+;; Remove the pair number from each channel, so "<ctl#103>" becomes "<ctl>".
+(def- unserial ((parts (list str)) (acc str)) -> str
+  (if (null parts) acc
+    (let ((x (car parts))) (unserial (cdr parts) (cat acc (sub x (s/index-of x ">") (len x)))))))
+
+;; Descriptor table of role r without pair numbers.
+(def- plain-table ((m Sim) (r i64)) -> str
+  (let ((ps (s/split-str (table m r) "#"))) (if (null ps) "" (unserial (cdr ps) (car ps)))))
+
+;; True when every string in xs starts with p.
+(def- all-start? ((xs (list str)) (p str)) -> bool
+  (or (null xs) (and (s/starts-with (car xs) p) (all-start? (cdr xs) p))))
+
+;; Make every later request of kind op to `name` fail with rc.
+(def- with-fail ((m Sim) (op i64) (name str) (rc i64)) -> Sim
+  (sim-with-fk m (fake-with-fail-rc (fake-with-fail-name (fake-with-fail-op (sim-fk m) op) name) rc)))
+
+;; Exit of role r with a wait status.
+(def- died ((m Sim) (r i64) (status i64)) -> (list li/InitEvent) (list (ev m (li/EV-EXIT) r status)))
+
+;; Exits of the roles in rs that run.
+(def- exits ((m Sim) (rs (list i64))) -> (list li/InitEvent)
+  (cond ((null rs) nil) ((= (pid-of m (car rs)) 0) (exits m (cdr rs)))
+        (t (cons (ev m (li/EV-EXIT) (car rs) 0) (exits m (cdr rs))))))
+
+;; True when the machine finished and reported failure.
+(def- failed? ((m Sim)) -> bool (and (sim-done m) (li/initstate-failed (sim-st m))))
+
+;; Number of times needle occurs in txt.
+(def- count-of ((txt str) (needle str)) -> i64 (- (len (s/split-str txt needle)) 1))
+
+;; ---------------------------------------------------------------------------
+;; PID 1 machine: boot
+;; ---------------------------------------------------------------------------
+
+;; Start order, exact hand-over of descriptors, and what init keeps.
+(def- test-boot-run () -> i64 !io
+  (let* ((m0 (power-on (full-devs) 0 "" 0)) (m1 (tick m0 10 (readies m0 (all-roles)))) (m2 (tick m1 10 (readies m1 '(4 5 6))))
+         (m3 (unlock m2)) (std "0=/dev/null 1=/dev/kmsg 2=/dev/kmsg 3=<ctl> "))
+    (+ (check "mounts, scan and data mount all finish before any role starts, and both trusted roles start locked"
+         (equal (trace m0)
+           (cat "mount / | mount /proc | mount /sys | mount /dev | scan | mount /data | "
+                "spawn /system/compositor --epoch=1 --ready=1 --locked | oom compositor -900 | "
+                "spawn /system/authority --epoch=1 --ready=1 --locked | oom authority -900")))
+       (check "services start only after authority is ready"
+         (and (= (pid-of m0 4) 0) (= (pid-of m0 5) 0) (= (pid-of m0 6) 0)
+              (equal (trace m1) (cat "spawn /system/store --epoch=1 --ready=1 | oom store -900 | "
+                                     "spawn /system/net --epoch=1 --ready=1 | oom net -900 | "
+                                     "spawn /system/audio --epoch=1 --ready=1 | oom audio -900"))))
+       (check "compositor process holds exactly its planned descriptors"
+         (equal (plain-table m2 2) (cat std "4=<compositor-authority> 5=/dev/dri/card0 6=/dev/input/event1 7=/dev/input/event0")))
+       (check "authority process holds exactly its planned descriptors"
+         (equal (plain-table m2 3) (cat std "4=<compositor-authority> 5=<authority-store> 6=<authority-net> "
+                                        "7=<authority-audio> 8=/data/authority")))
+       (check "store, net and audio processes hold exactly their planned descriptors"
+         (and (equal (plain-table m2 4) (cat std "4=<authority-store> 5=/data/store"))
+              (equal (plain-table m2 5) (cat std "4=<authority-net>"))
+              (equal (plain-table m2 6) (cat std "4=<authority-audio> 5=/dev/snd/pcmC0D0p 6=/dev/snd/controlC0"))))
+       (check "both ends of a channel come from one pair"
+         (and (s/contains (table m2 2) "4=<compositor-authority#105>") (s/contains (table m2 3) "4=<compositor-authority#105>")))
+       (check "init keeps only the five control sockets: no device, directory or role channel"
+         (and (= (len (held m2)) 5) (all-start? (held m2) "<ctl#")))
+       (check "system stays locked until authority reports a verified PIN"
+         (and (locked? m0) (locked? m2) (not (locked? m3)) (equal (trace m3) "tell compositor unlock 1")))
+       (check "boot makes no invalid close, message, hand-over or signal" (clean? m3)))))
+
+;; Every boot failure is logged and ends in a stop, not in a partial start.
+(def- test-boot-failures () -> i64 !io
+  (let* ((fd (full-devs)) (mnt (power-on fd (li/OP-MOUNT) "/proc" -1)) (nosys (power-on fd (li/OP-MOUNT) "" -38))
+         (touch (power-on (without fd (li/DEV-TOUCH)) 0 "" 0)) (scan (power-on fd (li/OP-SCAN) "" -5))
+         (d0 (power-on fd (li/OP-MOUNT) "/data" -6)) (d1 (tick d0 10 nil))
+         (c0 (power-on fd (li/OP-OPEN) "card" -19)) (c1 (tick c0 10 (readies c0 '(3)))) (c2 (idle c1 24 '(3 4 5 6)))
+         (c3 (tick c2 10 (exits c2 '(4 5 6)))) (c4 (tick c3 10 (exits c3 '(3))))
+         (s0 (power-on fd (li/OP-SPAWN) "" -38)) (s1 (tick s0 10 nil)) (p1 (power-on fd (li/OP-SPAWN) "compositor" 1))
+         (p0 (power-on fd (li/OP-SPAWN) "compositor" 0)) (rb (power-on nil (li/OP-REBOOT) "" -38)))
+    (+ (check "a failed mount stops the boot before the scan"
+         (and (failed? mnt) (equal (trace mnt) "mount / | mount /proc | sync | reboot 1") (logged? mnt "[FATAL] mount proc /proc: -1")))
+       (check "a mount call that does not exist stops the boot at the first mount"
+         (and (failed? nosys) (equal (trace nosys) "mount / | sync | reboot 1") (logged? nosys "[FATAL] mount none /: -38")))
+       (check "a missing touchscreen stops the boot by name and starts nothing"
+         (and (failed? touch) (logged? touch "[FATAL] boot refused: required device missing: touchscreen")
+              (equal (trace touch) "mount / | mount /proc | mount /sys | mount /dev | scan | sync | reboot 1")))
+       (check "a failed device scan stops the boot" (and (failed? scan) (logged? scan "[FATAL] device scan: -5")))
+       (check "a failed data mount starts no role and powers off without unmounting"
+         (and (failed? d1) (logged? d0 "[FATAL] mount /dev/vda2 /data: -6") (not (s/contains (trace d0) "spawn"))
+              (equal (trace d1) "sync | reboot 1")))
+       (check "a display that cannot be opened is logged and closes what was opened"
+         (and (= (pid-of c0 2) 0) (logged? c0 "[FAIL] start compositor: open card /dev/dri/card0: -19")
+              (equal (held c0) (list "<ctl#110>" "<compositor-authority#112>" "<authority-store#114>" "<authority-net#116>"
+                                     "<authority-audio#118>"))))
+       (check "a display that never opens powers off, still locked"
+         (and (failed? c4) (locked? c4) (equal (trace c4) "sync | umount /data | sync | reboot 1")))
+       (check "a start call that does not exist is not retried"
+         (and (failed? s1) (= (count-of (trace s0) "spawn") 1) (logged? s0 "[FATAL] start compositor: spawn: -38")
+              (equal (trace s1) "sync | umount /data | sync | reboot 1")))
+       (check "a start that returns pid 1 or 0 is a failure and is never signalled"
+         (and (= (pid-of p1 2) 0) (= (pid-of p0 2) 0) (logged? p1 "[FAIL] start compositor: spawn: 1")
+              (not (s/contains (trace (idle p1 4 nil)) "kill compositor"))))
+       (check "a failed power-off is reported" (and (failed? rb) (logged? rb "[FAIL] reboot: -38")))
+       (check "failed boots make no invalid close, message, hand-over or signal"
+         (and (clean? mnt) (clean? d1) (clean? c4) (clean? s1) (clean? p1) (clean? p0))))))
+
+;; ---------------------------------------------------------------------------
+;; PID 1 machine: reaping and restarts
+;; ---------------------------------------------------------------------------
+
+;; Every exited child is reaped; only roles restart, and only after their backoff.
+(def- test-reaping () -> i64 !io
+  (let* ((m (unlock (started))) (orphan (tick m 10 (list (li/make-initevent (li/EV-EXIT) 9999 0))))
+         (a1 (tick m 10 (died m 6 139))) (a2 (tick a1 50 nil)) (a3 (tick a2 100 nil))
+         (two (tick m 10 (append (died m 5 0) (died m 6 139)))) (two2 (tick two 200 nil))
+         (ghost (tick a1 10 (list (ev m (li/EV-READY) 6 1)))))
+    (+ (check "an orphan is reaped and changes nothing"
+         (and (logged? orphan "reaped orphan 9999") (equal (trace orphan) "") (not (locked? orphan))
+              (= (pid-of orphan 2) (pid-of m 2)) (= (len (li/initstate-procs (sim-st orphan))) 5)))
+       (check "a crashed service restarts after its backoff and not before"
+         (and (= (pid-of a1 6) 0) (= (pid-of a2 6) 0) (equal (trace a2) "") (> (pid-of a3 6) 0)
+              (equal (trace a3) "spawn /system/audio --epoch=1 --ready=2 | pass authority channel authority-audio 1 | oom audio -900")))
+       (check "a service crash leaves other roles running and the system unlocked"
+         (and (not (locked? a3)) (= (pid-of a3 2) (pid-of m 2)) (= (pid-of a3 3) (pid-of m 3)) (= (pid-of a3 4) (pid-of m 4))))
+       (check "two children that exit in one wait are both reaped and restarted, also after a clean exit"
+         (and (= (pid-of two 5) 0) (= (pid-of two 6) 0) (> (pid-of two2 5) 0) (> (pid-of two2 6) 0)))
+       (check "a restarted service gets fresh descriptors and exactly its plan"
+         (and (equal (plain-table a3 6) (plain-table m 6)) (not (equal (table a3 6) (table m 6)))
+              (= (len (held a3)) 5) (all-start? (held a3) "<ctl#")))
+       (check "a message from a reaped process is dropped" (and (logged? ghost "dropped from process") (= (pid-of ghost 6) 0)))
+       (check "reaping makes no invalid close, message, hand-over or signal" (and (clean? orphan) (clean? a3) (clean? two2))))))
+
+;; A crashed compositor comes back locked, and nothing from before the crash can unlock it.
+(def- test-compositor-restart () -> i64 !io
+  (let* ((m (unlock (started))) (c1 (tick m 10 (died m 2 139))) (c2 (idle c1 1 '(3 4 5 6)))
+         (early (unlock c2)) (c3 (tick c2 10 (readies c2 '(2)))) (stale (tick c3 10 (list (ev c3 (li/EV-UNLOCK) 3 1)))) (ok (unlock c3)))
+    (+ (check "a compositor crash locks at once, before any restart, and tells authority the new epoch"
+         (and (not (locked? m)) (locked? c1) (= (pid-of c1 2) 0) (= (li/initstate-epoch (sim-st c1)) 2)
+              (equal (trace c1) "tell authority lock 2")))
+       (check "the compositor restarts with --locked and authority gets a fresh channel"
+         (and (locked? c2)
+              (equal (trace c2) (cat "spawn /system/compositor --epoch=2 --ready=2 --locked | "
+                                     "pass authority channel compositor-authority 2 | oom compositor -900"))))
+       (check "display and input are opened again, so no old frame or input survives"
+         (let ((x (trace-of (fake-reqs (sim-fk c2)) '(1) "")))
+           (and (s/contains x "open /dev/dri/card0") (s/contains x "open /dev/input/event1")
+                (equal (plain-table c2 2) (plain-table m 2)) (all-start? (held c2) "<ctl#"))))
+       (check "unlock is refused until the new compositor is ready" (and (locked? early) (logged? early "compositor is not ready")))
+       (check "an unlock report from before the crash is refused" (and (locked? stale) (logged? stale "stale lock epoch")))
+       (check "a new PIN check unlocks the restarted compositor"
+         (and (not (locked? ok)) (equal (trace ok) "tell compositor unlock 2")))
+       (check "compositor restart makes no invalid close, message, hand-over or signal" (clean? ok)))))
+
+;; A crashed authority comes back with no grants, and unlock waits until every old service dropped its own.
+(def- test-authority-restart () -> i64 !io
+  (let* ((m (unlock (started))) (a1 (tick m 10 (died m 3 139))) (a2 (idle a1 1 '(2 4 5 6))) (a3 (tick a2 10 (readies a2 '(3))))
+         (wait1 (unlock a3)) (old (unlock (tick a3 10 (list (ev a3 (li/EV-READY) 4 1) (ev a3 (li/EV-READY) 5 1) (ev a3 (li/EV-READY) 6 1)))))
+         (some (tick a3 10 (readies a3 '(5 6)))) (wait2 (unlock some)) (all (tick some 10 (readies some '(4)))) (ok (unlock all))
+         (silent (idle some 12 (all-roles)))
+         (n1 (tick m 10 (died m 5 1))) (n2 (tick n1 200 (beats n1 (all-roles)))) (fresh (unlock (tick n2 10 (list (ev n2 (li/EV-LOCK) 3 0))))))
+    (+ (check "an authority crash locks at once and orders every service to drop its grants"
+         (and (not (locked? m)) (locked? a1)
+              (equal (trace a1) (cat "tell compositor lock 2 | tell audio drop-grants 2 | tell net drop-grants 2 | "
+                                     "tell store drop-grants 2"))))
+       (check "authority restarts under a new epoch, locked, and every peer gets a fresh channel"
+         (and (locked? a2)
+              (equal (trace a2)
+                (cat "spawn /system/authority --epoch=2 --ready=2 --locked | pass compositor channel compositor-authority 2 | "
+                     "pass store channel authority-store 2 | pass net channel authority-net 2 | "
+                     "pass audio channel authority-audio 2 | oom authority -900"))))
+       (check "the compositor keeps running, so the lock screen stays up" (= (pid-of a3 2) (pid-of m 2)))
+       (check "each service is told which confirmation the new authority needs"
+         (equal (trace a3) "tell audio rebind 3 | tell net rebind 3 | tell store rebind 3"))
+       (check "unlock is refused while any old service has not confirmed the drop"
+         (and (locked? wait1) (logged? wait1 "has not dropped its old grants") (locked? wait2)
+              (logged? wait2 "has not dropped its old grants")))
+       (check "a confirmation for an older authority does not count" (locked? old))
+       (check "unlock works again once every service confirmed" (not (locked? ok)))
+       (check "a service that never confirms is killed at its deadline"
+         (and (= (li/initstate-phase (sim-st silent)) (li/PH-RUN)) (locked? silent)
+              (or (= (pid-of silent 4) 0) (not (= (li/roleproc-kill-kind (or (li/init-live (li/initstate-procs (sim-st silent)) 4)
+                                                                            (li/make-roleproc 0 0 0 0 0 nil))) 0)))))
+       (check "a service started after this authority holds no old grant and does not block unlock"
+         (and (> (pid-of n2 5) 0) (not (locked? fresh))))
+       (check "authority restart makes no invalid close, message, hand-over or signal" (and (clean? ok) (clean? silent) (clean? fresh))))))
+
+;; Authority that misses its heartbeat or ready deadline is killed, and the system stays locked until a new PIN check.
+(def- test-authority-deadline () -> i64 !io
+  (let* ((m (unlock (started))) (others '(2 4 5 6)) (d1 (idle m 3 others)) (d2 (idle d1 1 others))
+         (talk (tick d2 10 (list (ev d2 (li/EV-BEAT) 3 0) (ev d2 (li/EV-UNLOCK) 3 (li/initstate-epoch (sim-st d2))))))
+         (d3 (idle d2 4 others)) (d4 (tick d3 10 (died d3 3 9))) (d5 (idle d4 1 others)) (d6 (tick d5 10 (readies d5 '(3))))
+         (d7 (tick d6 10 (readies d6 '(4 5 6)))) (ok (unlock d7))
+         (late (tick m 2100 (beats m (all-roles)))) (lateu (tick (started) 2100 (list (ev m (li/EV-UNLOCK) 3 1))))
+         (b0 (power-on (full-devs) 0 "" 0)) (b1 (tick b0 10 (readies b0 '(2)))) (b2 (idle b1 10 '(2))))
+    (+ (check "authority within its deadline keeps the system unlocked" (and (not (locked? d1)) (equal (trace d1) "")))
+       (check "a missed heartbeat deadline locks, kills authority and drops all grants, in one step"
+         (and (locked? d2) (logged? d2 "authority killed: missed its heartbeat deadline")
+              (equal (trace d2) (cat "kill authority | tell compositor lock 2 | tell audio drop-grants 2 | "
+                                     "tell net drop-grants 2 | tell store drop-grants 2"))))
+       (check "a killed authority can no longer unlock or keep itself alive"
+         (and (locked? talk) (logged? talk "dropped from process") (= (li/initstate-epoch (sim-st talk)) 2)))
+       (check "authority is killed once, and not restarted before the old process is reaped"
+         (and (locked? d3) (equal (trace d3) "") (= (pid-of d3 3) (pid-of m 3))))
+       (check "the system stays locked through the restart until a new PIN check"
+         (and (locked? d4) (locked? d5) (locked? d6) (locked? d7) (not (= (pid-of d5 3) (pid-of m 3))) (> (pid-of d5 3) 0)
+              (not (locked? ok))))
+       (check "a heartbeat that arrives after the deadline does not save authority"
+         (and (locked? late) (logged? late "authority killed: missed its heartbeat deadline")))
+       (check "an unlock report that arrives after the deadline is never passed on"
+         (and (locked? lateu) (logged? lateu "dropped from process") (not (s/contains (trace lateu) "tell compositor unlock"))))
+       (check "authority that never becomes ready is killed and the system stays locked"
+         (and (locked? b2) (logged? b2 "authority killed: missed its ready deadline") (= (pid-of b2 4) 0)))
+       (check "deadline handling makes no invalid close, message, hand-over or signal" (and (clean? ok) (clean? late) (clean? b2))))))
+
+;; Only the roles that own a decision may ask for it, and an undelivered lock never leaves the screen open.
+(def- test-requests () -> i64 !io
+  (let* ((s0 (started)) (m (unlock s0)) (lk (tick m 10 (list (ev m (li/EV-LOCK) 2 0)))) (no (tick m 10 (list (ev m (li/EV-LOCK) 4 0))))
+         (u2 (tick s0 10 (list (ev s0 (li/EV-UNLOCK) 2 1)))) (u4 (tick s0 10 (list (ev s0 (li/EV-UNLOCK) 4 1))))
+         (off (tick m 10 (list (ev m (li/EV-SHUTDOWN) 4 1)))) (b0 (power-on (full-devs) 0 "" 0))
+         (b1 (tick b0 10 (append (readies b0 '(2)) (list (ev b0 (li/EV-UNLOCK) 3 1)))))
+         (deaf (tick (with-fail m (li/OP-TELL) "compositor" -11) 10 (list (ev m (li/EV-LOCK) 3 0))))
+         (pass (tick (with-fail (tick m 10 (died m 3 139)) (li/OP-PASS) "authority-store" -32) 200 nil)))
+    (+ (check "the compositor may lock" (and (locked? lk) (equal (trace lk) "tell compositor lock 2 | tell authority lock 2")))
+       (check "a service may not lock" (and (not (locked? no)) (logged? no "refused from store")))
+       (check "only authority may unlock"
+         (and (locked? u2) (locked? u4) (logged? u2 "only authority may unlock") (logged? u4 "only authority may unlock")))
+       (check "authority may not unlock before it is ready" (and (locked? b1) (logged? b1 "authority is not ready")))
+       (check "a service may not stop the system"
+         (and (= (li/initstate-phase (sim-st off)) (li/PH-RUN)) (logged? off "refused from store")))
+       (check "a compositor that cannot be told to lock is killed"
+         (and (locked? deaf) (s/contains (trace deaf) "tell compositor lock 2 | tell authority lock 2 | kill compositor")))
+       (check "a service that cannot get its new authority channel is killed" (s/contains (trace pass) "kill store")))))
+
+;; Crash role r once, let its backoff pass, and make it ready again.
+(def- crash-cycle ((m Sim) (r i64)) -> Sim
+  (let* ((m1 (tick m 10 (died m r 139))) (m2 (idle m1 4 (all-roles)))) (tick m2 10 (readies m2 (all-roles)))))
+
+;; Repeat crash-cycle n times, idling `gap` half seconds after each.
+(def- crash-times ((m Sim) (r i64) (n i64) (gap i64)) -> Sim
+  (if (or (<= n 0) (sim-done m) (= (pid-of m r) 0)) m (crash-times (idle (crash-cycle m r) gap (all-roles)) r (- n 1) gap)))
+
+;; Six crashes in a minute end the restarts: a critical role stops the system, a service just stays down.
+(def- test-give-up () -> i64 !io
+  (let* ((m (unlock (started))) (c5 (crash-times m 2 5 0)) (c6 (tick c5 10 (died c5 2 139))) (c7 (tick c6 10 (exits c6 '(4 5 6))))
+         (c8 (tick c7 10 (exits c7 '(3)))) (a6 (crash-times m 6 6 0)) (a7 (idle a6 20 (all-roles))) (slow (crash-times m 6 8 40)))
+    (+ (check "five compositor crashes in a minute are restarted, always locked" (and (> (pid-of c5 2) 0) (locked? c5)))
+       (check "the sixth stops the system, still locked, and reports failure"
+         (and (logged? c6 "[FATAL] compositor failed too often") (locked? c6) (not (s/contains (trace c6) "spawn")) (failed? c8)
+              (locked? c8) (equal (trace c8) "sync | umount /data | sync | reboot 1")))
+       (check "a service that crashes six times stays down while the rest runs unlocked"
+         (and (= (pid-of a7 6) 0) (not (locked? a7)) (= (pid-of a7 2) (pid-of m 2)) (not (sim-done a7)) (equal (trace a7) "")))
+       (check "rare crashes never use up the restarts" (> (pid-of slow 6) 0))
+       (check "giving up makes no invalid close, message, hand-over or signal" (and (clean? c8) (clean? a7) (clean? slow))))))
+
+;; ---------------------------------------------------------------------------
+;; PID 1 machine: shutdown
+;; ---------------------------------------------------------------------------
+
+;; Services stop before authority, data is flushed and unmounted last, and a stuck process cannot block the stop.
+(def- test-shutdown () -> i64 !io
+  (let* ((m (unlock (started))) (s1 (tick m 10 (list (ev m (li/EV-SHUTDOWN) 2 1)))) (s2 (tick s1 10 (exits s1 '(2 4 5))))
+         (s3 (tick s2 10 (exits s2 '(6)))) (s4 (tick s3 10 (exits s3 '(3))))
+         (rb0 (tick m 10 (list (li/make-initevent (li/EV-SHUTDOWN) 0 2)))) (rb1 (tick rb0 10 (exits rb0 '(2 4 5 6)))) (rb2 (tick rb1 10 (exits rb1 '(3))))
+         (bad (tick s1 10 (append (died s1 6 139) (list (ev s1 (li/EV-UNLOCK) 3 2))))) (bad2 (tick bad 500 nil))
+         (k1 (tick s2 3100 nil)) (k2 (tick k1 10 (died k1 6 9)))
+         (h1 (tick (tick s2 3100 nil) 13000 nil))
+         (ac (tick (tick s1 10 (died s1 3 139)) 10 (exits s1 '(2 4 5 6))))
+         (um (tick (with-fail s3 (li/OP-UMOUNT) "" -16) 10 (exits s3 '(3)))))
+    (+ (check "a stop locks first, then asks services and the compositor, not authority"
+         (and (locked? s1) (equal (trace s1) (cat "tell compositor lock 2 | tell authority lock 2 | tell audio stop | tell net stop | "
+                                                  "tell store stop | tell compositor stop"))))
+       (check "authority is asked only after the last service is gone" (and (equal (trace s2) "") (equal (trace s3) "tell authority stop")))
+       (check "a clean stop flushes, unmounts, flushes and powers off, and reports success"
+         (and (sim-done s4) (not (li/initstate-failed (sim-st s4))) (equal (trace s4) "sync | umount /data | sync | reboot 1")
+              (null (held s4))))
+       (check "a hardware restart request ends in a restart" (and (sim-done rb2) (equal (trace rb2) "sync | umount /data | sync | reboot 2")))
+       (check "nothing restarts and nothing unlocks during a stop"
+         (and (locked? bad) (locked? bad2) (= (pid-of bad2 6) 0) (not (s/contains (trace bad2) "spawn"))))
+       (check "an authority crash during a stop does not hold up the stop"
+         (and (sim-done ac) (locked? ac) (equal (trace ac) "sync | umount /data | sync | reboot 1")))
+       (check "a role that ignores the stop is killed at its deadline, then authority stops"
+         (and (equal (trace k1) "kill audio") (equal (trace k2) "tell authority stop")))
+       (check "a process that survives the kill cannot block the stop, and the stop is reported as failed"
+         (and (failed? h1) (logged? h1 "did not exit") (equal (trace h1) "sync | umount /data | sync | reboot 1")))
+       (check "a failed unmount is reported and still ends in power-off"
+         (and (failed? um) (logged? um "[FAIL] unmount /data: -16") (s/ends-with (trace um) "sync | reboot 1")))
+       (check "shutdown makes no invalid close, message, hand-over or signal" (and (clean? s4) (clean? rb2) (clean? k2) (clean? h1) (clean? ac))))))
+
+;; ---------------------------------------------------------------------------
+;; Whole life through init-drive, and the Linux layer
+;; ---------------------------------------------------------------------------
+
+;; Pids of fake children whose table names channel c.
+(def- pids-with ((ks (list i64)) (kids (map i64 str)) (c str)) -> (list i64)
+  (cond ((null ks) nil) ((s/contains (get kids (car ks)) c) (cons (car ks) (pids-with (cdr ks) kids c))) (t (pids-with (cdr ks) kids c))))
+
+;; One event of kind k for each pid.
+(def- to-all ((ps (list i64)) (k i64) (n i64)) -> (list li/InitEvent)
+  (if (null ps) nil (cons (li/make-initevent k (car ps) n) (to-all (cdr ps) k n))))
+
+;; fake-sys that also answers waits: ready, ready, stop request, service exits, authority exit, then nothing.
+(def- life-sys ((fk Fake) (q li/SysReq)) -> (pair Fake li/SysRes)
+  (if (not (= (li/sysreq-op q) (li/OP-WAIT))) (fake-sys fk q)
+    (let* ((now (+ (fake-now fk) 10)) (step (/ (- now 1000) 10)) (kids (fake-kids fk)) (ks (map-keys kids))
+           (es (cond ((<= step 2) (to-all ks (li/EV-READY) 1))
+                     ((= step 3) (list (li/make-initevent (li/EV-SHUTDOWN) 0 1)))
+                     ((= step 4) (append (to-all (pids-with ks kids "/dev/dri") 1 0) (to-all (pids-with ks kids "4=<authority-") 1 0)))
+                     ((= step 5) (to-all ks 1 0)) (t nil))))
+      (cons (fake-with-kids (fake-with-now fk now) (bury kids es)) (li/make-sysres 0 -1 now nil es)))))
+
+;; The same loop that runs on Linux takes the fake system from power-on to power-off.
+(def- test-drive () -> i64 !io
+  (let* ((fk (make-fake 1000 100 (map) (map) nil (full-devs) 0 "" 0 "")) (r (li/init-drive (li/init-new 1000) fk life-sys 1000))
+         (st (car r)) (f (cdr r)))
+    (check "init-drive boots, stops and powers off a fake system"
+      (and (= (li/initstate-phase st) (li/PH-END)) (null (li/initstate-queue st)) (not (li/initstate-failed st))
+           (null (li/initstate-procs st)) (= (len (map-keys (fake-open f))) 0) (equal (fake-bad f) "")
+           (s/ends-with (trace-of (fake-reqs f) '(1) "") "sync | umount /data | sync | reboot 1")))))
+
+;; Render devices as "kind:path" in sorted order.
+(def- dev-strs ((ds (list li/DevNode)) (acc (list str))) -> (list str)
+  (if (null ds) (s/sort-strings acc)
+    (dev-strs (cdr ds) (cons (cat (str (li/devnode-kind (car ds))) ":" (li/devnode-path (car ds))) acc))))
+
+;; Shell script that builds a device tree in $1. Links to /dev/null stand in for character devices.
+(def- tree-script () -> str
+  (cat "set -e; cd \"$1\"; mkdir -p dev/dri/by-path dev/input dev/snd sys/class/net/lo sys/class/net/eth0/device "
+       "sys/class/net/dummy0 sys/class/block/vda1 sys/class/block/vda2; "
+       "for n in null kmsg tty vda2 dri/card0 dri/renderD128 input/event0 input/event1 input/event2 input/mice snd/pcmC0D0p "
+       "snd/pcmC0D0c snd/controlC0 snd/timer; do ln -s /dev/null dev/$n; done; : > dev/input/event3; : > dev/dri/card1; "
+       "for n in 0 1 2 3; do mkdir -p sys/class/input/event$n/device/capabilities; done; cd sys/class/input; "
+       "echo 0 > event0/device/capabilities/abs; echo '10000000000000 0' > event0/device/capabilities/key; "
+       "echo 260800000000003 > event1/device/capabilities/abs; echo '400 0 0 0 0 0' > event1/device/capabilities/key; "
+       "echo 3 > event2/device/capabilities/abs; echo 0 > event2/device/capabilities/key; "
+       "echo 260800000000003 > event3/device/capabilities/abs; echo 0 > event3/device/capabilities/key; "
+       "cd ../block; echo PARTNAME=boot > vda1/uevent; echo PARTNAME=mobileos-data > vda2/uevent"))
+
+;; The read-only scanner on a private directory tree. The real /dev is not touched.
+(def- test-scan () -> i64 (!io !exec !fs)
+  (let ((mk (sh/exec-cmd (list "mktemp" "-d") nil)))
+    (if (not (= (at mk 0) 0)) (check "device scanner finds exactly the usable devices" nil)
+      (let* ((td (s/trim (at mk 1))) (rc (at (sh/exec-cmd (list "sh" "-c" (tree-script) "sh" td) nil) 0))
+             (x (li/scan-devices td)) (none (li/scan-devices (cat td "/absent"))) (_ (sh/exec-cmd (list "rm" "-rf" td) nil)))
+        (+ (check "device scanner finds exactly the usable devices"
+             (and (= rc 0) (= (car x) 0)
+                  (equal (dev-strs (cdr x) nil)
+                         (list "1:/dev/dri/card0" "2:/dev/input/event1" "3:/dev/input/event0" "4:/dev/snd/pcmC0D0p"
+                               "5:/dev/snd/controlC0" "7:eth0" "8:/dev/null" "9:/dev/kmsg"))))
+           (check "a data volume that is not a block device is not accepted"
+             (equal (refusal (cdr x)) "required device missing: data volume"))
+           (check "directories that do not exist scan as empty" (and (= (car none) 0) (null (cdr none)))))))))
+
+;; Calls Alien lacks are named, and init refuses to run on a machine that is already up. linux-sys itself is not
+;; called here, so this test stays harmless when those calls are added.
+(def- test-linux-layer () -> i64 !io
+  (+ (check "every request without a kernel call in Alien names the missing call"
+       (and (equal (li/init-missing-call (li/OP-MOUNT)) "mount") (equal (li/init-missing-call (li/OP-PAIR)) "socketpair")
+            (s/contains (li/init-missing-call (li/OP-SPAWN)) "close_range") (s/contains (li/init-missing-call (li/OP-PASS)) "SCM_RIGHTS")
+            (equal (li/init-missing-call (li/OP-KILL)) "kill") (s/contains (li/init-missing-call (li/OP-WAIT)) "wait4")
+            (equal (li/init-missing-call (li/OP-SYNC)) "sync") (equal (li/init-missing-call (li/OP-UMOUNT)) "umount2")
+            (equal (li/init-missing-call (li/OP-REBOOT)) "reboot")))
+     (check "requests that Alien can carry out are not listed as missing"
+       (and (equal (li/init-missing-call (li/OP-LOG)) "") (equal (li/init-missing-call (li/OP-SCAN)) "")
+            (equal (li/init-missing-call (li/OP-OPEN)) "") (equal (li/init-missing-call (li/OP-CLOSE)) "")
+            (equal (li/init-missing-call (li/OP-TELL)) "") (equal (li/init-missing-call (li/OP-OOM)) "")))
+     (check "init refuses to run where /proc is already mounted"
+       (and (equal (li/init-boot-refusal nil) "") (s/contains (li/init-boot-refusal "1234") "refused")
+            (s/contains (li/init-boot-refusal "1") "refused")))))
+
 ;; Run every suite; exit 0 iff every check passes.
-(def xa-cli-main () -> i64 !io
-  (let ((bad (+ (test-plan-shape) (test-role-fds) (test-device-choice) (test-classify) (test-device-refusals)
-                (test-mount-refusals) (test-fd-refusals))))
+(def xa-cli-main () -> i64 (!io !exec !fs)
+  (let ((bad (+ (+ (test-plan-shape) (test-role-fds) (test-device-choice) (test-classify) (test-device-refusals)
+                   (test-mount-refusals) (test-fd-refusals))
+                (+ (test-boot-run) (test-boot-failures) (test-reaping) (test-compositor-restart) (test-authority-restart)
+                   (test-authority-deadline) (test-requests) (test-give-up) (test-shutdown) (test-drive) (test-scan)
+                   (test-linux-layer)))))
     (progn
       (print "[SKIP] real boot as PID 1 (gate P5): no QEMU on this machine, so nothing here shows that it boots")
       (if (= bad 0) (progn (print "[PASS] test_linux_init") 0) 1))))
