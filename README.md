@@ -4,13 +4,15 @@ A mobile operating system designed around capabilities, written in [Alien](https
 
 **Status: Milestone 1a foundation preview.** The pure-Alien (`--caps none`) mobile core, AMHAL-1 protocol codec,
 authority and consent adapter (reusing upstream `os.consent_state` and `os.ui_access`), 32-bit RGBA software compositor
-(reusing upstream `os.ui_font`), and Backend W Wasm32 browser preview are implemented. The preview runs Clock,
-Calculator, Notes, and Settings. Terminal, the Mobile AlienBrowser app, the on-screen keyboard, and multi-touch
-gesture handling have implementations and tests. Wiring them into the preview shell is pending.
+(reusing upstream `os.ui_font`), and Backend W Wasm32 browser preview are implemented. The preview shell runs Clock,
+Calculator, and Notes and provides a basic Settings view with theme and touch-ring switches. Additional apps and
+system features have standalone tests, including the full Settings and Notification Center suite.
 
 Host tests cover headless frame cost, replay, decoding, and consent. Live browser presentation and phone-class
-scanout are unverified. The Linux and bare-metal AArch64 adapters have host tests. Their QEMU boot gates (P5 and P6)
-still need emulator runs. P7 isolation testing is in progress. See the [architecture](docs/ARCHITECTURE.md).
+scanout are unverified. The Linux and AArch64 HAL code provides host-tested protocol codecs, state machines, and
+loopback adapters. This branch has no Linux PID 1, real device access, bare-metal integration, or QEMU boot harness.
+P5 and P6 have not been implemented or run. The planned P7 hostile-app isolation tests are on hold and remain
+unimplemented. Current host isolation checks exercise in-process policy only. See the [architecture](docs/ARCHITECTURE.md).
 
 ## The idea
 
@@ -37,16 +39,18 @@ completeness watermarks. The shell owns the system status strip and prompt.
   `os.ui_font`.
 - `core/shell.aln`: Pure `shell-step`, `shell-step-wire`, and `shell-render` with isolated PIN contact ownership,
   replay recording off by default, static prompt pixels, and complete canonical replay state hashing.
-- `apps/`: Pure `--caps none` app modules. The preview uses `clock.aln`, `calc.aln`, `notes.aln`, and `settings.aln`.
-  Terminal and Mobile AlienBrowser have standalone tests.
-- `core/ime.aln` and `core/gestures.aln`: System keyboard and multi-touch gesture logic with standalone host
-  and Wasm32 parity tests.
+- `apps/` holds pure `--caps none` app modules for the preview and standalone apps, including Mobile AlienBrowser,
+  Terminal, Files, Media, and communications. The shell uses basic Settings state from `apps/settings.aln`. The
+  standalone Settings and Notification Center suite exercises the full tabbed app and `core/notifications.aln`.
+- `core/` also holds the system keyboard, multi-touch gestures, accessibility, window management, storage, and
+  system policy modules.
 - `hal/web/`: Zero-import Wasm32 entry (`wasm_entry.aln`) exposing `ShellCmd` queues and minimal browser preview host
   (`index.html`, `app.mjs`, `style.css`). The separate `wasm_ime_gestures.aln` entry serves parity tests.
-- `hal/linux/` and `hal/a64/`: Linux loopback and AArch64 VirtIO adapters with host tests.
-- `tests/`: P1 headless frame-cost, P2 render and mask checks and native-vs-Wasm32 replay parity over the full
-  1,152,000-byte RGBA frame, P3 decoder mutations, and P4 consent exact-code and property tests. The authority and
-  lock-fence suite covers additional shell regressions.
+- `hal/linux/` and `hal/a64/` hold Linux and AArch64 device protocol and adapter logic exercised by host tests.
+- `tests/` covers the P1-P4 checks, shell regressions, and standalone app, core, and HAL behavior. Native-vs-Wasm32
+  parity covers shell replay, keyboard and gestures, Settings and Notification Center, media, Files and VFS,
+  Clock and Calendar, launcher and window management, system daemons, communications, Mobile AlienBrowser,
+  package sandbox and App Store, keychain, and accessibility. The Terminal suite runs on the host only.
 
 ## Plan
 
@@ -69,9 +73,9 @@ make test-gate ALIEN_HOME=/path/to/alien
 make install-hooks ALIEN_HOME=/path/to/alien
 ```
 
-- `make build-web` compiles `hal/web/wasm_entry.aln` to `build/web/mobileos.wasm` and copies the browser preview files
-  into `build/web/`. Run `make serve` (or serve `build/web/` with any static HTTP server) and unlock with preview demo
-  PIN `1234`. Run `make clean` to remove `build/`.
+- `make build-web` writes the preview shell (`mobileos.wasm`) and the keyboard and gesture parity module
+  (`ime_gestures.wasm`) to `build/web/` and copies the preview page assets there. Run `make serve` (or serve
+  `build/web/` with any static HTTP server) and unlock with preview demo PIN `1234`. Run `make clean` to remove `build/`.
 - `make test` runs P1 frame-cost (360 x 800 native and headless Wasm32), P1-P4 verification gates, the full
   1,152,000-byte native-vs-Wasm32 RGBA SHA-256 parity check, and the hygiene gate integration regression suite.
 - `make check` verifies the commits you have not pushed (or the whole history when nothing is ahead of `origin/main`),

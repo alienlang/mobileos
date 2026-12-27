@@ -2,10 +2,13 @@
 
 Status: **Milestone 1a foundation preview** in progress. The pure-Alien (`--caps none`) AMHAL-1 codec, authority and
 consent adapter (reusing upstream `os.consent_state` and `os.ui_access`), and 32-bit RGBA software compositor (reusing
-upstream `os.ui_font`) are implemented. The Backend W Wasm32 preview wires in Clock, Calculator, Notes, and Settings.
-Terminal, the Mobile AlienBrowser app, the on-screen keyboard, and multi-touch gesture handling have implementations
-and tests. Wiring them into the preview shell is pending. Backend B (Linux) and Backend A (bare metal) have
-adapter code and host tests. See Section 8 for gate status.
+upstream `os.ui_font`) are implemented. The Backend W Wasm32 preview shell wires in Clock, Calculator, and Notes and
+provides a basic Settings view with theme and touch-ring switches. The standalone Settings and Notification Center
+suite exercises the full tabbed `apps/settings.aln` UI and `core/notifications.aln`.
+
+The repository also has standalone app and core modules for Mobile AlienBrowser, Terminal, media, Files and VFS,
+communications, accessibility, keyboard and gestures, window management, and system policy. Tests cover these
+modules and the Linux and AArch64 HAL adapters. See Section 8 for gate status.
 
 The sections below describe the target architecture and note current implementation where it differs. **Measured**
 facts were observed on a running system. **Unproven** plans need a named gate to pass before anyone may claim them.
@@ -56,25 +59,26 @@ Reused, with the upstream extensions listed:
 The following historical observations are from the upstream kernel at `0f79e4c9abd` under `qemu-system-aarch64`
 11.1.1 (TCG, `virt-8.2`, GICv3).
 
-- **The kernel boots live, then stalls.** It passes verified boot, enters EL0, and `init` spawns three more signed
-  services. They never run. A 12 s trace shows roughly 3,700 to 4,500 `SVC` entries, all from `init`, and no EL1 fault.
-- **Cause of the stall.** The kernel gives each service its own CPU and spins in place on a blocking receive. The
-  design needs four CPUs, but no code starts CPUs 1 to 3. There is also no saved register state per domain, so one CPU
-  cannot switch between domains.
-- **The documented launcher does not work.** QEMU assigns `-device` entries from the top MMIO slot down, while the
-  kernel expects slots 0, 1 and 2. The documented boot-info address (`0x40006200`) is also stale: the kernel reads
-  `0x43fff000`.
-- **The `unified_a64` suite has no live boot test.** It accepts `--require-a64-qemu` but only checks that tools exist.
-- **No console.** The kernel has no UART driver, so a failed boot is silent.
-- **Domains are tiny.** A domain has a 2 MiB address window, 268 KiB of pool RAM and a 256 KiB program limit. There
-  are four pool slots and four fixed service ids. IPC moves one 4 KiB page per message. Floating point and SIMD trap.
-- **Garbage-collected Alien could not run on bare metal.** `--target aarch64-none` accepted only Typed Alien-S.
-- **The runtime needs few system calls but a lot of address space.** One allocation-heavy `aarch64-linux` program used
-  eight kinds of call and reserved two 1 GiB regions with lazy commit. Other programs also call `getrandom` at start.
-  The runtime reads `RLIMIT_AS` and adapts. The limit it can live with depends on the program.
+- **The kernel booted live, then stalled.** It passed verified boot, entered EL0, and `init` spawned three more signed
+  services. They never ran. A 12 s trace showed roughly 3,700 to 4,500 `SVC` entries, all from `init`, and no EL1 fault.
+- **Cause of the stall.** The kernel gave each service its own CPU and spun in place on a blocking receive. The
+  design needed four CPUs, and there was no code to start CPUs 1 to 3. The kernel saved no register state per domain,
+  so one CPU could not switch between domains.
+- **The documented launcher did not work.** QEMU assigned `-device` entries from the top MMIO slot down, while the
+  kernel expected slots 0, 1 and 2. The documented boot-info address was `0x40006200` and the kernel read `0x43fff000`.
+- **The `unified_a64` suite had no live boot test.** It accepted `--require-a64-qemu` and only checked for tools.
+- **No console.** The kernel had no UART driver, so a failed boot was silent.
+- **Domains were tiny.** A domain had a 2 MiB address window, 268 KiB of pool RAM and a 256 KiB program limit. There
+  were four pool slots and four fixed service ids. IPC moved one 4 KiB page per message. Floating point and SIMD trapped.
+- **Bare-metal target support was limited to Typed Alien-S.** `--target aarch64-none` accepted only Typed Alien-S.
+- **The runtime needed few system calls and a large address space.** One allocation-heavy `aarch64-linux` program used
+  eight kinds of call and reserved two 1 GiB regions with lazy commit. Other programs also called `getrandom` at start.
+  The runtime read `RLIMIT_AS` and adapted to a program-dependent limit.
 
-The pinned upstream kernel suite now includes live QEMU SMP boot and VirtIO media tests with UART readiness checks.
-Those tests cover the upstream kernel and its signed services. MobileOS boot evidence is tracked under P6.
+Garbage-collected Alien on bare metal remains unproven (K5). At the pinned `ALIEN_REV`, the upstream
+`alienlang/alien` kernel suite runs QEMU SMP boot and VirtIO media tests with UART readiness checks when QEMU and
+the upstream boot artifacts are available. Those tests exercise the upstream kernel and its signed services
+outside MobileOS CI. MobileOS boot evidence is tracked under P6.
 
 ## 3. Structure
 
@@ -229,7 +233,8 @@ separate PIN keypad and browser key events. Connecting the system keyboard to ap
   comes later.
 
 `core/a11y.aln` implements semantic-tree support. Host tests exercise the tree and trusted accessible activation.
-Wiring a semantic tree into every preview view is pending.
+The standalone accessibility suite also checks native-vs-Wasm32 parity. Wiring a semantic tree into every preview
+view is pending.
 
 ## 4. Capabilities and prompts
 
@@ -303,9 +308,10 @@ engine.
 
 ## 5. Backend A: bare metal
 
-`hal/a64/amhal_a64.aln` implements the AMHAL-1 adapter for VirtIO-GPU, VirtIO-Input and VirtIO-Sound. Host tests
-exercise the adapter with synthetic device events and a fixed parity digest. The adapter's landing commit records
-an AArch64 test ELF run under QEMU. A MobileOS boot on `unified_a64` still requires P6.
+`hal/a64/amhal_a64.aln` provides AMHAL-1 protocol codecs and state machines for VirtIO-GPU, VirtIO-Input and
+VirtIO-Sound. Host tests exercise the adapter with synthetic device events and a fixed parity digest. The adapter's
+landing commit records a standalone AArch64 test ELF run under QEMU. MobileOS bare-metal integration and the P6 QEMU
+boot harness are unimplemented, and P6 has not run.
 
 ### 5.1 Running the shared userspace
 
@@ -338,9 +344,9 @@ hardware is not a Backend A target: its display, touch and modem have no open ba
 
 ## 6. Backend B: Linux
 
-`hal/linux/` implements DRM/KMS, evdev and ALSA PCM adapter logic. The AMHAL-1 facade drives the shell in a
-host-tested loopback with in-memory scanout and simulated device events. The native device path and PID 1 boot
-described below still require P5.
+`hal/linux/` provides DRM/KMS, evdev and ALSA PCM protocol codecs and state machines. The AMHAL-1 facade drives
+the shell in a host-tested loopback with in-memory scanout and simulated device events. PID 1 init, real device
+access, and the P5 QEMU boot harness are unimplemented, and P5 has not run. The design below describes the target.
 
 - Our `init` is PID 1. It mounts the minimum, opens devices, and starts each role with only the descriptors it needs.
 - **Display:** DRM/KMS atomic modesetting with dumb buffers, through `ioctl`. No Mesa, no Wayland.
@@ -430,8 +436,9 @@ P5 and P6 inject touch through the emulated device and read frames from QEMU scr
 contains an input-injection or screenshot-capture API.
 
 Current coverage includes the P1 headless frame-cost test, the P2 native and Wasm32 replay comparison, P3 decoder
-mutations, and P4 consent tests. Live browser presentation and phone-class scanout are unverified. P5 and P6 still
-need the full QEMU boot and capture run. P7 isolation testing is in progress.
+mutations, and P4 consent tests. Live browser presentation and phone-class scanout are unverified. P5 and P6 have
+not been implemented or run. The planned P7 hostile-app isolation tests are on hold and remain unimplemented.
+Current host isolation checks exercise in-process policy only.
 
 ## 9. Repository rules
 
