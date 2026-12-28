@@ -89,6 +89,8 @@ function drainCommands(pendingFrames) {
     items.push([wasm.cmd_kind(i), wasm.cmd_arg0(i), wasm.cmd_arg1(i), wasm.cmd_arg2(i), wasm.cmd_arg3(i)]);
   }
   wasm.cmd_clear();
+  // The authority refuses an ack from a service it wants killed for the same barrier, so send only the teardown.
+  const killed = new Set(items.filter(([kind]) => kind === CMD_FORCE_KILL).map(([, svc, gen]) => `${svc}:${gen}`));
   let acted = false;
   for (const [kind, a0, a1, a2, a3] of items) {
     if (kind === CMD_QUERY_HB) {
@@ -98,7 +100,9 @@ function drainCommands(pendingFrames) {
       acted = true;
     } else if (kind === CMD_REVOKE) {
       for (let s = 1n; s <= 3n; s += 1n) {
-        if ((a1 & (1n << (s - 1n))) !== 0n) { const t = nowMs(); wasm.step_revoke_ack(s, a0, t, nextSeq(), t); }
+        if ((a1 & (1n << (s - 1n))) === 0n || killed.has(`${s}:${a0}`)) continue;
+        const t = nowMs();
+        wasm.step_revoke_ack(s, a0, t, nextSeq(), t);
       }
       acted = true;
     } else if (kind === CMD_FORCE_KILL) {
