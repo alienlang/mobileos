@@ -2,7 +2,8 @@
 ;;; Bridges the pure --caps none core/shell reducer, AMHAL-1 wire codec, and software
 ;;; DisplayList compositor directly to Wasm linear memory via zero-import export-c functions:
 ;;;   - Single persistent pre-allocated linear-memory framebuffer (reallocated ONLY on (w, h)
-;;;     change; zero per-frame framebuffer allocation and zero per-frame host-record churn)
+;;;     change; zero per-frame host-record churn). core.raster draws each frame in short
+;;;     arena-scoped strips that are copied in, so no drawing rule lives in this file
 ;;;   - Pre-allocated wire input buffer (wire_buf_ptr/wire_buf_cap) validated before any FFI
 ;;;     memory read so out-of-range spans return -2 cleanly without Wasm traps
 ;;;   - Sealed untrusted ingress: step_wire and step_event reject privileged display,
@@ -14,7 +15,6 @@
 ;;;     CMD-REVOKE-SERVICES, CMD-PRESENT-LOCK, and CMD-PRESENT-NEUTRAL so live revocation
 ;;;     generations and scanout latch requests can never be dropped
 
-(import os.ui_font :as font)
 (import core.amhal :as amhal)
 (import core.authority :as auth)
 (import core.raster :as r)
@@ -25,6 +25,10 @@
 
 ;; Fixed byte capacity of the pre-allocated linear-memory prompt digest buffer.
 (def- DIG-BUF-CAP () -> i64 64)
+
+;; Rows drawn per strip. A whole-frame back buffer (1,152,000 bytes at 360x800) fills the GC nursery and makes linear
+;; memory grow during steady rendering, which test_p1_frame_cost rejects; shorter strips cost more time.
+(def- STRIP-H () -> i64 64)
 
 ;; Host state persisted across synchronous Wasm32 calls in ffi-state.
 (struct WasmHostState
@@ -95,366 +99,6 @@
         ((fx>= (count-other-cmds v 0 0) 52) (push-cmds v (cdr xs)))
         (t (push-cmds (vec-push v cmd) (cdr xs)))))))
 
-;; ---------------------------------------------------------------------------
-;; Zero-allocation persistent linear-memory DisplayList rasterizer (bit-exact
-;; parity with core/raster dl-exec-u8! over the same shared DisplayList)
-;; ---------------------------------------------------------------------------
-
-;; Binary-doubling in-place fill of linear memory [ptr..ptr+total) from seeded prefix [ptr..ptr+made).
-(def- lin-double-fill! ((ptr i64) (made i64) (total i64)) -> i64 !ffi
-  (if (fx>= made total)
-    0
-    (let* ((rem (fx- total made))
-           (take (if (fx< made rem) made rem)))
-      (ffi-memcpy (ffi-ptr-add ptr made) ptr take)
-      (lin-double-fill! ptr (fx+ made take) total))))
-
-;; Convert packed 0xRRGGBBAA color c into signed 32-bit little-endian RGBA i32 for ffi-write-i32.
-(def- color-le-i32 ((c i64)) -> i64
-  (let ((u (r/color-le-u32 c)))
-    (if (fx>= u 2147483648) (fx- u 4294967296) u)))
-
-;; Clear persistent linear-memory framebuffer to opaque RGBA color bg (zero allocations).
-(def- lin-clear! ((ptr i64) (w i64) (h i64) (bg i64)) -> i64 !ffi
-  (let ((total (fxshl (fx* w h) 2)))
-    (ffi-write-i32 ptr 0 (color-le-i32 bg))
-    (lin-double-fill! ptr 4 total)))
-
-;; Copy an 8-row full-width block across rows y..y1-1 directly into linear memory.
-(def- lin-fill-blocks! ((ptr i64) (w i64) (y i64) (y1 i64)
-                        (row str) (rlen i64) (blk8 str) (blen8 i64)) -> i64 !ffi
-  (cond
-    ((fx>= y y1) 0)
-    ((fx<= (fx+ y 8) y1)
-     (progn
-       (ffi-write-bytes (ffi-ptr-add ptr (fxshl (fx* y w) 2)) blen8 blk8)
-       (lin-fill-blocks! ptr w (fx+ y 8) y1 row rlen blk8 blen8)))
-    (t
-     (progn
-       (ffi-write-bytes (ffi-ptr-add ptr (fxshl (fx* y w) 2)) rlen row)
-       (lin-fill-blocks! ptr w (fx+ y 1) y1 row rlen blk8 blen8)))))
-
-;; Copy a prebuilt opaque row string across rows y..y1-1 at horizontal offset x0 into linear memory.
-(def- lin-fill-rows! ((ptr i64) (w i64) (x0 i64) (y i64) (y1 i64) (row str) (rlen i64)) -> i64 !ffi
-  (if (fx>= y y1)
-    0
-    (progn
-      (ffi-write-bytes (ffi-ptr-add ptr (fxshl (fx+ (fx* y w) x0) 2)) rlen row)
-      (lin-fill-rows! ptr w x0 (fx+ y 1) y1 row rlen))))
-
-;; Alpha-blend one horizontal span x..x1-1 on row y directly in linear memory.
-(def- lin-blend-span! ((ptr i64) (w i64) (y i64) (x i64) (x1 i64)
-                       (sr i64) (sg i64) (sb i64) (sa i64) (inv i64)) -> i64 !ffi
-  (if (fx>= x x1)
-    0
-    (let* ((off (fxshl (fx+ (fx* y w) x) 2))
-           (dr (ffi-read-u8 ptr off))
-           (dg (ffi-read-u8 ptr (fx+ off 1)))
-           (db (ffi-read-u8 ptr (fx+ off 2)))
-           (nr (fxshr (fx+ (fx+ (fx* sr sa) (fx* dr inv)) 128) 8))
-           (ng (fxshr (fx+ (fx+ (fx* sg sa) (fx* dg inv)) 128) 8))
-           (nb (fxshr (fx+ (fx+ (fx* sb sa) (fx* db inv)) 128) 8)))
-      (ffi-write-u8 ptr off nr)
-      (ffi-write-u8 ptr (fx+ off 1) ng)
-      (ffi-write-u8 ptr (fx+ off 2) nb)
-      (ffi-write-u8 ptr (fx+ off 3) 255)
-      (lin-blend-span! ptr w y (fx+ x 1) x1 sr sg sb sa inv))))
-
-;; Alpha-blend rows y..y1-1 over horizontal span x0..x1-1 directly in linear memory.
-(def- lin-blend-rows! ((ptr i64) (w i64) (x0 i64) (x1 i64) (y i64) (y1 i64)
-                       (sr i64) (sg i64) (sb i64) (sa i64)) -> i64 !ffi
-  (if (fx>= y y1)
-    0
-    (progn
-      (lin-blend-span! ptr w y x0 x1 sr sg sb sa (fx- 255 sa))
-      (lin-blend-rows! ptr w x0 x1 (fx+ y 1) y1 sr sg sb sa))))
-
-;; Fill a clipped rectangle (x, y, rw, rh) directly in persistent linear memory.
-(def- lin-fill-rect! ((ptr i64) (w i64) (h i64) (x i64) (y i64) (rw i64) (rh i64) (c i64)) -> i64 !ffi
-  (let* ((x0 (r/clampi x 0 w))
-         (y0 (r/clampi y 0 h))
-         (x1 (r/clampi (fx+ x rw) 0 w))
-         (y1 (r/clampi (fx+ y rh) 0 h))
-         (sa (fxand c 255)))
-    (cond
-      ((or (fx>= x0 x1) (fx>= y0 y1) (fx= sa 0)) 0)
-      ((fx= sa 255)
-       (let* ((span (fx- x1 x0))
-              (row (r/repeat-px (r/color-px c) span))
-              (rlen (fxshl span 2)))
-         (if (and (fx= x0 0) (fx= span w) (fx>= (fx- y1 y0) 8))
-           (let* ((r2 (cat row row)) (r4 (cat r2 r2)) (blk8 (cat r4 r4)))
-             (lin-fill-blocks! ptr w y0 y1 row rlen blk8 (fxshl rlen 3)))
-           (lin-fill-rows! ptr w x0 y0 y1 row rlen))))
-      (t
-       (lin-blend-rows! ptr w x0 x1 y0 y1
-                        (fxand (fxshr c 24) 255)
-                        (fxand (fxshr c 16) 255)
-                        (fxand (fxshr c 8) 255)
-                        sa)))))
-
-;; Write exactly nbytes from prefix of row into linear memory at dst (slices only when nbytes < len(row)).
-(def- lin-write-span! ((dst i64) (nbytes i64) (row str)) -> i64 !ffi
-  (let ((seg (if (fx= nbytes (len row)) row (sub row 0 nbytes))))
-    (ffi-write-bytes dst nbytes seg)))
-
-;; Draw visible opaque rounded rectangle scanlines row..row-end-1 directly into linear memory.
-(def- lin-rrect-opaque! ((ptr i64) (w i64) (x i64) (y i64) (rw i64) (rh i64)
-                        (rad i64) (row i64) (row-end i64) (full-row str)) -> i64 !ffi
-  (if (fx>= row row-end)
-    0
-    (let* ((py (fx+ y row))
-           (ins (cond
-                  ((fx< row rad) (r/corner-inset rad row))
-                  ((fx>= row (fx- rh rad)) (r/corner-inset rad (fx- (fx- rh 1) row)))
-                  (t 0)))
-           (x0 (r/clampi (fx+ x ins) 0 w))
-           (x1 (r/clampi (fx- (fx+ x rw) ins) 0 w))
-           (span (fx- x1 x0)))
-      (if (fx> span 0)
-        (lin-write-span! (ffi-ptr-add ptr (fxshl (fx+ (fx* py w) x0) 2)) (fxshl span 2) full-row)
-        0)
-      (lin-rrect-opaque! ptr w x y rw rh rad (fx+ row 1) row-end full-row))))
-
-;; Draw visible translucent rounded rectangle scanlines directly into linear memory.
-(def- lin-rrect-blend! ((ptr i64) (w i64) (h i64) (x i64) (y i64) (rw i64) (rh i64)
-                       (rad i64) (row i64) (row-end i64) (c i64)) -> i64 !ffi
-  (if (fx>= row row-end)
-    0
-    (let* ((ins (cond
-                  ((fx< row rad) (r/corner-inset rad row))
-                  ((fx>= row (fx- rh rad)) (r/corner-inset rad (fx- (fx- rh 1) row)))
-                  (t 0)))
-           (rx (fx+ x ins))
-           (rrw (fx- rw (fxshl ins 1))))
-      (if (fx> rrw 0) (lin-fill-rect! ptr w h rx (fx+ y row) rrw 1 c) 0)
-      (lin-rrect-blend! ptr w h x y rw rh rad (fx+ row 1) row-end c))))
-
-;; Fill a clipped rounded rectangle directly in persistent linear memory.
-(def- lin-fill-rrect! ((ptr i64) (w i64) (h i64) (x i64) (y i64) (rw i64) (rh i64)
-                      (rad i64) (c i64)) -> i64 !ffi
-  (if (or (fx<= rw 0) (fx<= rh 0) (fx<= (fx+ x rw) 0) (fx>= x w) (fx<= (fx+ y rh) 0) (fx>= y h))
-    0
-    (let* ((half-w (fxshr rw 1))
-           (half-h (fxshr rh 1))
-           (rmax0 (if (fx< half-w half-h) half-w half-h))
-           (rmax (if (fx> rmax0 4096) 4096 rmax0))
-           (rad1 (r/clampi rad 0 rmax))
-           (row0 (if (fx< y 0) (fx- 0 y) 0))
-           (row1 (let ((lim (fx- h y))) (if (fx< lim rh) lim rh))))
-      (cond
-        ((fx>= row0 row1) 0)
-        ((fx<= rad1 0) (lin-fill-rect! ptr w h x y rw rh c))
-        ((fx= (fxand c 255) 255)
-         (let* ((cap (if (fx< rw w) rw w))
-                (full-row (r/repeat-px (r/color-px c) cap)))
-           (lin-rrect-opaque! ptr w x y rw rh rad1 row0 row1 full-row)))
-        (t (lin-rrect-blend! ptr w h x y rw rh rad1 row0 row1 c))))))
-
-;; Draw visible rounded rectangle border scanlines directly into linear memory.
-(def- lin-stroke-rrect-loop! ((ptr i64) (w i64) (x i64) (y i64) (rw i64) (rh i64)
-                              (rad i64) (thick i64) (row i64) (row-end i64)
-                              (full-row str)) -> i64 !ffi
-  (if (fx>= row row-end)
-    0
-    (let* ((py (fx+ y row))
-           (ins (cond
-                  ((fx< row rad) (r/corner-inset rad row))
-                  ((fx>= row (fx- rh rad)) (r/corner-inset rad (fx- (fx- rh 1) row)))
-                  (t 0)))
-           (rx (fx+ x ins))
-           (rrw (fx- rw (fxshl ins 1))))
-      (cond
-        ((fx<= rrw 0) 0)
-        ((or (fx< row thick) (fx>= row (fx- rh thick)))
-         (let* ((x0 (r/clampi rx 0 w))
-                (x1 (r/clampi (fx+ rx rrw) 0 w))
-                (sp (fx- x1 x0)))
-           (if (fx> sp 0)
-             (lin-write-span! (ffi-ptr-add ptr (fxshl (fx+ (fx* py w) x0) 2)) (fxshl sp 2) full-row)
-             0)))
-        (t
-         (let* ((lx0 (r/clampi rx 0 w))
-                (lx1 (r/clampi (fx+ rx thick) 0 w))
-                (lsp (fx- lx1 lx0))
-                (rx0 (r/clampi (fx- (fx+ rx rrw) thick) 0 w))
-                (rx1 (r/clampi (fx+ rx rrw) 0 w))
-                (rsp (fx- rx1 rx0)))
-           (if (fx> lsp 0)
-             (lin-write-span! (ffi-ptr-add ptr (fxshl (fx+ (fx* py w) lx0) 2)) (fxshl lsp 2) full-row)
-             0)
-           (if (fx> rsp 0)
-             (lin-write-span! (ffi-ptr-add ptr (fxshl (fx+ (fx* py w) rx0) 2)) (fxshl rsp 2) full-row)
-             0))))
-      (lin-stroke-rrect-loop! ptr w x y rw rh rad thick (fx+ row 1) row-end full-row))))
-
-;; Stroke a clipped rounded rectangle border directly in persistent linear memory.
-(def- lin-stroke-rrect! ((ptr i64) (w i64) (h i64) (x i64) (y i64) (rw i64) (rh i64)
-                        (rad i64) (thick i64) (c i64)) -> i64 !ffi
-  (if (or (fx<= rw 0) (fx<= rh 0) (fx<= thick 0)
-          (fx<= (fx+ x rw) 0) (fx>= x w) (fx<= (fx+ y rh) 0) (fx>= y h))
-    0
-    (let* ((rmax0 (let ((hw (fxshr rw 1)) (hh (fxshr rh 1))) (if (fx< hw hh) hw hh)))
-           (rmax (if (fx> rmax0 4096) 4096 rmax0))
-           (rad1 (r/clampi rad 0 rmax))
-           (row0 (if (fx< y 0) (fx- 0 y) 0))
-           (row1 (let ((lim (fx- h y))) (if (fx< lim rh) lim rh)))
-           (rcap (if (fx< rw w) rw w))
-           (full-row (r/repeat-px (r/color-px c) rcap)))
-      (if (fx>= row0 row1)
-        0
-        (lin-stroke-rrect-loop! ptr w x y rw rh rad1 thick row0 row1 full-row)))))
-
-;; Draw visible opaque circle scanlines directly into linear memory.
-(def- lin-circle-opaque! ((ptr i64) (w i64) (cx i64) (cy i64)
-                          (rad i64) (dy i64) (dy-end i64) (drow str)) -> i64 !ffi
-  (if (fx> dy dy-end)
-    0
-    (let* ((py (fx+ cy dy))
-           (dx (r/circle-dx rad dy))
-           (x0 (r/clampi (fx- cx dx) 0 w))
-           (x1 (r/clampi (fx+ (fx+ cx dx) 1) 0 w))
-           (sp (fx- x1 x0)))
-      (if (fx> sp 0)
-        (lin-write-span! (ffi-ptr-add ptr (fxshl (fx+ (fx* py w) x0) 2)) (fxshl sp 2) drow)
-        0)
-      (lin-circle-opaque! ptr w cx cy rad (fx+ dy 1) dy-end drow))))
-
-;; Draw visible translucent circle scanlines directly into linear memory.
-(def- lin-circle-blend! ((ptr i64) (w i64) (h i64) (cx i64) (cy i64)
-                         (rad i64) (dy i64) (dy-end i64) (c i64)) -> i64 !ffi
-  (if (fx> dy dy-end)
-    0
-    (let ((dx (r/circle-dx rad dy)))
-      (lin-fill-rect! ptr w h (fx- cx dx) (fx+ cy dy) (fx+ (fxshl dx 1) 1) 1 c)
-      (lin-circle-blend! ptr w h cx cy rad (fx+ dy 1) dy-end c))))
-
-;; Fill a clipped circle directly in persistent linear memory.
-(def- lin-fill-circle! ((ptr i64) (w i64) (h i64) (cx i64) (cy i64) (rad i64) (c i64)) -> i64 !ffi
-  (if (or (fx<= rad 0) (fx> rad 4096)
-          (fx< (fx+ cx rad) 0) (fx>= (fx- cx rad) w)
-          (fx< (fx+ cy rad) 0) (fx>= (fx- cy rad) h))
-    0
-    (let* ((dy0 (let ((lo (fx- 0 cy))) (if (fx> lo (fx- 0 rad)) lo (fx- 0 rad))))
-           (dy1 (let ((hi (fx- (fx- h 1) cy))) (if (fx< hi rad) hi rad))))
-      (cond
-        ((fx> dy0 dy1) 0)
-        ((fx= (fxand c 255) 255)
-         (let* ((diam (fx+ (fxshl rad 1) 1))
-                (rcap (if (fx< diam w) diam w))
-                (drow (r/repeat-px (r/color-px c) rcap)))
-           (lin-circle-opaque! ptr w cx cy rad dy0 dy1 drow)))
-        (t (lin-circle-blend! ptr w h cx cy rad dy0 dy1 c))))))
-
-;; Dim one RGBA pixel in linear memory to 50% RGB brightness.
-(def- lin-dim-px! ((ptr i64) (off i64)) -> i64 !ffi
-  (progn
-    (ffi-write-u8 ptr off (fxshr (ffi-read-u8 ptr off) 1))
-    (ffi-write-u8 ptr (fx+ off 1) (fxshr (ffi-read-u8 ptr (fx+ off 1)) 1))
-    (ffi-write-u8 ptr (fx+ off 2) (fxshr (ffi-read-u8 ptr (fx+ off 2)) 1))
-    0))
-
-;; Dim horizontal byte span [off..end-off) in linear memory (4x unrolled).
-(def- lin-dim-span! ((ptr i64) (off i64) (end-off i64)) -> i64 !ffi
-  (cond
-    ((fx>= off end-off) 0)
-    ((fx<= (fx+ off 16) end-off)
-     (progn
-       (lin-dim-px! ptr off)
-       (lin-dim-px! ptr (fx+ off 4))
-       (lin-dim-px! ptr (fx+ off 8))
-       (lin-dim-px! ptr (fx+ off 12))
-       (lin-dim-span! ptr (fx+ off 16) end-off)))
-    (t
-     (progn
-       (lin-dim-px! ptr off)
-       (lin-dim-span! ptr (fx+ off 4) end-off)))))
-
-;; Dim rows y..y1-1 over horizontal span x0..x1-1 directly in linear memory.
-(def- lin-dim-rows! ((ptr i64) (w i64) (x0 i64) (x1 i64) (y i64) (y1 i64)) -> i64 !ffi
-  (if (fx>= y y1)
-    0
-    (progn
-      (lin-dim-span! ptr (fxshl (fx+ (fx* y w) x0) 2) (fxshl (fx+ (fx* y w) x1) 2))
-      (lin-dim-rows! ptr w x0 x1 (fx+ y 1) y1))))
-
-;; Dim a clipped rectangle directly in persistent linear memory.
-(def- lin-dim-rect! ((ptr i64) (w i64) (h i64) (x i64) (y i64) (rw i64) (rh i64)) -> i64 !ffi
-  (let ((x0 (r/clampi x 0 w)) (y0 (r/clampi y 0 h))
-        (x1 (r/clampi (fx+ x rw) 0 w)) (y1 (r/clampi (fx+ y rh) 0 h)))
-    (if (or (fx>= x0 x1) (fx>= y0 y1)) 0 (lin-dim-rows! ptr w x0 x1 y0 y1))))
-
-;; Write one opaque little-endian RGBA pixel directly into linear memory if in bounds.
-(def- lin-set-px! ((ptr i64) (w i64) (h i64) (px i64) (py i64) (le32 i64)) -> i64 !ffi
-  (if (or (fx< px 0) (fx>= px w) (fx< py 0) (fx>= py h))
-    0
-    (progn (ffi-write-i32 ptr (fxshl (fx+ (fx* py w) px) 2) le32) 0)))
-
-;; Draw one bitmap glyph column gx..7 directly into linear memory.
-(def- lin-glyph-cols! ((ptr i64) (w i64) (h i64) (x i64) (y i64)
-                       (m i64) (gx i64) (scale i64) (le32 i64)) -> i64 !ffi
-  (if (fx>= gx 8)
-    0
-    (progn
-      (if (not (fx= (fxand (fxshr m (fx- 7 gx)) 1) 0))
-        (let ((px (fx+ x (fx* gx scale))))
-          (if (fx= scale 1)
-            (lin-set-px! ptr w h px y le32)
-            (progn
-              (lin-set-px! ptr w h px y le32)
-              (lin-set-px! ptr w h (fx+ px 1) y le32)
-              (lin-set-px! ptr w h px (fx+ y 1) le32)
-              (lin-set-px! ptr w h (fx+ px 1) (fx+ y 1) le32))))
-        0)
-      (lin-glyph-cols! ptr w h x y m (fx+ gx 1) scale le32))))
-
-;; Draw all 16 glyph rows of upstream os.ui_font directly into linear memory.
-(def- lin-glyph-rows! ((ptr i64) (w i64) (h i64) (x i64) (y i64)
-                       (ch i64) (gy i64) (scale i64) (le32 i64)) -> i64 !ffi
-  (if (fx>= gy 16)
-    0
-    (let ((m (font/os-ui-font-row ch gy)))
-      (if (not (fx= m 0))
-        (lin-glyph-cols! ptr w h x (fx+ y (fx* gy scale)) m 0 scale le32)
-        0)
-      (lin-glyph-rows! ptr w h x y ch (fx+ gy 1) scale le32))))
-
-;; Render ASCII text bytes i..n-1 directly into linear memory.
-(def- lin-text-loop! ((ptr i64) (w i64) (h i64) (x i64) (y i64)
-                      (text str) (i i64) (n i64) (scale i64) (le32 i64)) -> i64 !ffi
-  (if (fx>= i n)
-    0
-    (let* ((step (fx* 8 scale))
-           (cx (fx+ x (fx* i step))))
-      (if (and (fx< cx w) (fx> (fx+ cx step) 0))
-        (lin-glyph-rows! ptr w h cx y (byte text i) 0 scale le32)
-        0)
-      (lin-text-loop! ptr w h x y text (fx+ i 1) n scale le32))))
-
-;; Execute an ordered DisplayList directly into persistent linear-memory framebuffer ptr.
-(def- lin-exec-dl! ((ptr i64) (w i64) (h i64) (ops (list r/DrawOp))) -> i64 !ffi
-  (if (null ops)
-    0
-    (let* ((op (car ops))
-           (k (r/drawop-kind op)))
-      (cond
-        ((fx= k 1) (lin-clear! ptr w h (r/drawop-a op)))
-        ((fx= k 2) (lin-fill-rect! ptr w h (r/drawop-a op) (r/drawop-b op) (r/drawop-c op) (r/drawop-d op) (r/drawop-e op)))
-        ((fx= k 3) (lin-fill-rrect! ptr w h (r/drawop-a op) (r/drawop-b op) (r/drawop-c op) (r/drawop-d op) (r/drawop-e op) (r/drawop-f op)))
-        ((fx= k 4)
-         (let ((rad (fxand (r/drawop-e op) 65535))
-               (thick (fxand (fxshr (r/drawop-e op) 16) 65535)))
-           (lin-stroke-rrect! ptr w h (r/drawop-a op) (r/drawop-b op) (r/drawop-c op) (r/drawop-d op) rad thick (r/drawop-f op))))
-        ((fx= k 5) (lin-fill-circle! ptr w h (r/drawop-a op) (r/drawop-b op) (r/drawop-c op) (r/drawop-d op)))
-        ((fx= k 6) (lin-dim-rect! ptr w h (r/drawop-a op) (r/drawop-b op) (r/drawop-c op) (r/drawop-d op)))
-        ((fx= k 7)
-         (let* ((c (r/drawop-c op))
-                (le32 (color-le-i32 (fxor (fxand c -256) 255))))
-           (lin-text-loop! ptr w h (r/drawop-a op) (r/drawop-b op) (r/drawop-text op)
-                           0 (len (r/drawop-text op)) (r/drawop-d op) le32)))
-        (t 0))
-      (lin-exec-dl! ptr w h (cdr ops)))))
-
 ;; Compute exact dual-lane 56-bit pre-host RGBA FNV-1a hash directly from linear memory ptr
 ;; (bit-identical to core/amhal rgba-fnv1a-56 without allocating any intermediate buffer).
 (def- lin-fnv56-loop ((ptr i64) (i i64) (n i64) (h1 i64) (h2 i64)) -> i64 !ffi
@@ -466,14 +110,27 @@
            (x2 (fxand (fx* (fxxor h2 (fxand (fx+ px i) 65535)) 16777619) 4294967295)))
       (lin-fnv56-loop ptr (fx+ i 4) n x1b x2))))
 
-;; Render shell state directly into persistent linear-memory framebuffer ptr and update hash-ptr
-;; (zero per-frame framebuffer allocation and zero per-frame WasmHostState record churn).
+;; Draw rows y..h-1 through core.raster in strips of STRIP-H rows, copying each strip into framebuffer ptr
+;; (a u8-vec has no stable address to give the host, so core.raster cannot draw there directly).
+;; Precondition: ops begins with DL-CLEAR and contains only per-pixel operations (no cross-row reads).
+(def- render-strips! ((ops (list r/DrawOp)) (w i64) (h i64) (ptr i64) (y i64)) -> i64 !ffi
+  (if (fx>= y h)
+    0
+    (let* ((rows (if (fx< (fx- h y) (STRIP-H)) (fx- h y) (STRIP-H)))
+           (n (fxshl (fx* w rows) 2)))
+      (with-arena
+        (ffi-write-bytes (ffi-ptr-add ptr (fxshl (fx* y w) 2)) n
+                         (r/dl-exec-u8! (u8-vec-make n 0) w rows (r/dl-shift-up ops y))))
+      (render-strips! ops w h ptr (fx+ y rows)))))
+
+;; Render shell state into persistent linear-memory framebuffer ptr and update hash-ptr
+;; (zero per-frame WasmHostState record churn).
 (def- render-to-linear! ((sh-st sh/ShellState) (w i64) (h i64)
                          (ptr i64) (blen i64) (hash-ptr i64)) -> i64 !ffi
   (if (or (fx<= ptr 0) (fx<= hash-ptr 0) (not (fx= blen (fxshl (fx* w h) 2))))
     -1
     (let ((hv (with-arena
-                (lin-exec-dl! ptr w h (sh/shell-display-list sh-st w h))
+                (render-strips! (sh/shell-display-list sh-st w h) w h ptr 0)
                 (lin-fnv56-loop ptr 0 blen 2166136261 2463534242))))
       (ffi-write-i64 hash-ptr 0 hv)
       blen)))
@@ -848,7 +505,7 @@
       (commit-step st (sh/shell-step-host-tick
                         (wasmhoststate-shell st) (int->fx receipt-mono-ms) (int->fx event-seq))))))
 
-;; Render the current shell state directly into the persistent RGBA framebuffer (zero per-frame alloc/churn).
+;; Render the current shell state into the persistent RGBA framebuffer (zero per-frame host-record churn).
 (def- wasm-render-frame () -> i64 !ffi
   (let ((st (ffi-state-get)))
     (if (not (wasmhoststate-p st))

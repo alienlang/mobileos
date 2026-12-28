@@ -44,7 +44,7 @@ prompt.
   density-independent pixels, and per-source completeness watermarks.
 - `core/authority.aln`: consent, grants, PIN check with retry lockout, revocation barriers, and the shared lock rule
   `lock-fenced?`.
-- `core/raster.aln`: 32-bit RGBA software rasterizer with bounds checks and replay surface hashing.
+- `core/raster.aln`: 32-bit RGBA software rasterizer with bounds checks and `0xFF202020` replay masking.
 - `core/shell.aln`: the shell reducer (`shell-step`, `shell-step-wire`), its display list and its accessibility tree.
   Replay recording is off by default.
 - Other `core/` modules: accessibility, calendar, keyboard, gestures, notifications, window management, virtual file
@@ -71,7 +71,7 @@ MobileOS imports Alien libraries at the commit in `ALIEN_REV` and does not copy 
 - `core/notifications.aln`: `os.notifications`
 - `core/pkg_sandbox.aln`: `os.pkg_sandbox`, `os.pkg_install`, `os.boot_codec`
 - `core/power_thermal.aln`: `os.power_thermal`
-- `core/raster.aln` and `hal/web/wasm_entry.aln`: `os.ui_font`
+- `core/raster.aln`: `os.raster_2d`, `os.ui_font`
 - `core/shell.aln`: `os.consent_state`
 - `core/vfs.aln`: `os.vfs` (path rules only)
 - `core/window_mgr.aln`: `os.widget_host`

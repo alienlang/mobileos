@@ -66,7 +66,8 @@ Most general modules in `core/` are adapters. Each one imports an upstream libra
   refusal codes, refusal order and messages, and the 56-bit state hash.
 - **`core/power_thermal.aln`** uses `os.power_thermal`. Local: lock sync with the authority, the state hash and one
   stricter telemetry rule.
-- **`core/raster.aln`** and **`hal/web/wasm_entry.aln`** use the glyphs in `os.ui_font`. The rasterizers are local.
+- **`core/raster.aln`** uses `os.raster_2d` and the glyphs in `os.ui_font`. Local: the replay mask color binding,
+  text and stroke rules, and DisplayList execution.
 - **`core/shell.aln`** reads display lock state through `os.consent_state`.
 - **`core/vfs.aln`** uses the path rules in `os.vfs` (canonical form, containment, join, immutable prefixes). Local: the
   file tree, capabilities, quotas and tighter path limits.
@@ -251,9 +252,10 @@ The `store`, `net` and `audio` ports are named here and specified before the sta
   options are a lower internal resolution, hardware planes for scrolling, or a GPU backend behind `display`.
 - The reference preview is 360 x 800 at scale 1. Layout uses density-independent units.
 
-Backend W renders the full display list into a reusable RGBA buffer. The Linux and AArch64 adapters copy damaged
-rectangles, in host tests only. The shell builds one display list for the whole preview, and the standalone apps draw
-into an RGBA buffer through `core/raster.aln`. Per-app display lists and frame budgets are planned.
+Backend W draws the shell's display list through `core/raster.aln` in short strips and copies them into a reusable
+RGBA buffer. The Linux and AArch64 adapters copy damaged rectangles, in host tests only. Standalone apps draw into
+an RGBA buffer through `core/raster.aln`, which also paints the replay mask. Per-app display lists and frame budgets
+are planned.
 
 ### 3.5 Process model
 
