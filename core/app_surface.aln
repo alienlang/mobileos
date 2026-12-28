@@ -1,0 +1,1215 @@
+;;; core/app_surface.aln -- Versioned app-frame message, total decoder, validator and clipped drawing.
+;;;
+;;; Status: standalone candidate for the app-to-shell boundary (docs/ARCHITECTURE.md 3.3 to 3.5). Nothing calls it.
+;;;
+;;; Pipeline. The first two steps return Accepted or Refused. The last two return the buffer they draw into:
+;;;   message buffer and length -> app-surface-validate -> ValidFrame -> app-surface-place -> PlacedFrame
+;;;   PlacedFrame and message buffer -> app-surface-render! -> layer -> app-surface-copy! -> target
+;;; app-surface-decode alone checks a message without caller state. Only app-surface-validate can also see that a
+;;; message names a generation or epoch that was never issued, so callers use it and not the decoder.
+;;; The constructors of AppFrame, ValidFrame and PlacedFrame are not exported. That prevents mistakes by callers. It is
+;;; not a security boundary against other code in the same process.
+;;;
+;;; Message, version 1. All fields are little-endian. A later version keeps the version field at offset 0.
+;;;   header, 24 bytes:
+;;;     0 u16 version (1)      2 u16 flags (0)        4 u32 generation     8 u32 sequence
+;;;     12 u32 mode epoch      16 u32 background      20 u16 hint count    22 u16 operation count
+;;;   damage hint, 8 bytes each: u16 x, u16 y, u16 w, u16 h
+;;;   operation record: 0 u16 opcode, 2 u16 length of the whole record in bytes, 4 i32 x, 8 i32 y, 12 u16 p, 14 u16 q,
+;;;   16 u32 color, then by opcode:
+;;;     2 fill rectangle         length 20, p = w, q = h
+;;;     3 fill rounded rectangle length 22, p = w, q = h, 20 u16 radius
+;;;     4 stroke rounded border  length 24, p = w, q = h, 20 u16 radius, 22 u16 thickness
+;;;     7 text                   length 20 + text bytes, p = scale (1 or 2), q = 0, 20 text bytes
+;;;   Colors are 0xRRGGBBAA with AA = FF. Coordinates are relative to the top left of the app viewport.
+;;;   Every record has at least the first 20 bytes, also one with an unknown opcode. The lengths alone lead from record
+;;;   to record, so a later version can add operations without changing how records are found. Version 1 refuses unknown
+;;;   opcodes and does not skip them.
+;;;
+;;; Sequence rules, per surface generation:
+;;;   - Numbers start at 1. The caller passes the last accepted number, or 0 before the first frame.
+;;;   - Repeated or older: refused as recoverable. Nothing changes.
+;;;   - Skipped: accepted up to SEQ-STEP-MAX above the last number, because every frame is a complete picture. The gap
+;;;     is reported and the damage hints are dropped, because they describe a change from a frame that was never shown.
+;;;   - Further ahead: refused as recoverable, so one frame cannot use up the generation. A refused frame does not use
+;;;     up its number, so an app stays in step by numbering its next frame from the last accepted one.
+;;;   - Wrapped: numbers never wrap. After 4294967295 every frame is refused as fatal. As with every fatal refusal the
+;;;     caller closes the channel, and a new channel gets a new generation that starts at 1.
+;;;
+;;; Refusal classes, so the caller can choose what to do. A refusal never carries a partial result. When several apply,
+;;; the first class in this list wins, whatever the order of the bytes in the message:
+;;;   - caller error: the caller passed bad state, sizes or buffers. The app did nothing wrong. Fix the caller.
+;;;   - fatal: framing is broken, or the message names state the system never issued. Close the channel.
+;;;   - recoverable: drop this message and keep the channel open. The caller also closes a channel that keeps failing
+;;;     (docs/ARCHITECTURE.md 3.3, repeated overflow).
+;;;   - over budget: well formed but too expensive. Keep showing the last good frame.
+;;; The only exception is an unknown version, after which nothing else can be read. It is reported alone. Framing is
+;;; broken when a record length is below 20, or when the records do not end exactly at the end of the message. A record
+;;; whose length is wrong for its opcode is recoverable, because the next record can still be found.
+;;;
+;;; Memory. No step builds anything for an operation, a text or a hint, except that app-surface-hints returns a list. A
+;;; message of any size leaves only its small result objects behind for the garbage collector. Measured on Wasm32:
+;;;   - 288 bytes for a frame that is accepted, placed and drawn, and 40 bytes for a refused one. The runtime cannot
+;;;     return a value with a status without such an object. The expected state and profile of the caller add 88 bytes
+;;;     when they are built again for each message.
+;;;   - At the pixel limit memory goes from 88 MiB to 156 MiB in the first two collections. Then it stays flat over
+;;;     100,000 of the longest messages, accepted and refused, and over 100 million blank frames. That holds only while
+;;;     the caller makes no other garbage, so it does not mean that such a screen fits. See the next section.
+;;;   - The message buffer is what makes this safe. A message held in a new string for each frame is garbage of up to
+;;;     64 KiB. An app can choose its message size so that every collection finds the string in use and moves it to the
+;;;     old heap. At the pixel limit that ended in an out-of-memory trap after about 130,000 messages.
+;;;   - The digest also needs the message as a string, but frees that copy at once, so the copy does not bring collections
+;;;     closer: with no other garbage there is one in about 11,000 frames. Only a collection just at that moment moves
+;;;     one copy to the old heap. An app that picks its message sizes for this can add up to 64 KiB per collection, and
+;;;     cause a full collection after hours. The rule below allows for that. Do not make the space for new objects
+;;;     (--gc-size) much smaller than its default of 4 MiB: at 64 KiB such messages caused full collections all the time.
+;;;
+;;; Memory that a screen needs. A full collection copies everything that is alive, so a screen needs many times the size
+;;; of its buffers. The module cannot see how much memory the host has, and accepts every viewport up to PIXELS-MAX. So
+;;; the caller adds up, in bytes:
+;;;   - target: 4 x width x height
+;;;   - each layer it keeps, one for each app: app-surface-layer-size, which is 4 x width x (height + 1) of the viewport
+;;;   - each message buffer: MSG-MAX
+;;;   - all else that is alive at the same time, including the largest temporary objects
+;;; On Wasm32 the sum must be at most 1/16 of the memory limit: 16 MiB in the default 256 MiB, 32 MiB in 512 MiB
+;;; (--wasm-max-pages 8192) and 64 MiB in 1 GiB (--wasm-max-pages 16384). One app on the full screen needs 2.3 MiB at
+;;; 360 x 800, 15.9 MiB at 1080 x 1920, 19.8 MiB at 1080 x 2400, 35.2 MiB at 1440 x 3200 and 48.1 MiB at 2048 x 3072,
+;;; without the last item. So 1080 x 1920 leaves almost nothing for the rest in 256 MiB, 1080 x 2400 leaves 12 MiB in
+;;; 512 MiB, and the pixel limit leaves 15 MiB in 1 GiB.
+;;;   - The rule comes from about 6,500 runs with random buffer sizes and garbage that forced full collections, at limits
+;;;     from 256 MiB to 2 GiB. No run within the rule failed. Above it the first ones ran out of memory at 17 MiB in
+;;;     256 MiB and at 42 MiB in 512 MiB. Some larger sums worked, so one good run above the rule proves nothing.
+;;;   - The factor belongs to the runtime. Measure it again when ALIEN_REV changes the garbage collector.
+;;;
+;;; Drawing. The caller owns three buffers and reuses them for every frame: the message, the target, and a layer of
+;;; app-surface-layer-size bytes. app-surface-render! draws into the layer, where everything is clipped to the viewport,
+;;; and app-surface-copy! copies the viewport rows into the target as one bounded block. Neither leaves garbage behind.
+;;;   - Text, clearing, colors and corner curves come from core.raster. Shapes are copied from a spare row at the end of
+;;;     the layer, because core.raster builds a temporary string for every shape and shortened row. The result must stay
+;;;     equal to core.raster pixel for pixel. When core.raster can draw shapes without garbage, use it here instead.
+;;;   - app-surface-render! first compares the SHA3-256 digest of the message with the one in the ValidFrame. So it only
+;;;     draws the very bytes that were validated as this frame, even when the caller mixed up or overwrote its message
+;;;     buffer and the other message is valid too. app-surface-hints does the same.
+;;;   - An affine buffer cannot be returned together with a status. So app-surface-place reports a wrong size, and
+;;;     app-surface-draw-check a wrong size or message. app-surface-render! then returns the layer unchanged, and
+;;;     app-surface-copy! the target when a size is wrong. They never raise an error. app-surface-copy! cannot see that
+;;;     app-surface-render! refused a changed message, and would copy the older picture in the layer.
+;;;   - Target and layer are checked by byte length only. A 50 x 60 target passes for 60 x 50, so the caller must keep
+;;;     the dimensions right.
+;;;
+;;; Cost and time. The budget counts the work of app-surface-render! and app-surface-copy!, so it limits their time. On
+;;; the development host, frames filled up to the budget with one repeated operation took at most 5 ms with the default
+;;; profile and 10 ms with the largest one, on native x86-64 and on Wasm32. These are medians on a machine that was not
+;;; short of memory bandwidth, not a promise for a phone. Checking a message is limited by MSG-MAX and OPS-MAX instead.
+;;; app-surface-validate checks every field and makes the digest. app-surface-render!, app-surface-draw-check and
+;;; app-surface-hints each make the digest again. For the longest message each of the four took at most 0.2 ms on native
+;;; x86-64 and 0.7 ms on Wasm32, and for the Calculator screen (811 bytes) 3 and 12 microseconds.
+;;;
+;;; What AMHAL-1 needs before it can carry a frame. No AMHAL-1 opcode can today: the largest payload limit in
+;;; opcode-max-payload (core/amhal.aln) is 256 bytes, and present is limited to 96. Needed there:
+;;;   - A new display request opcode for app frames, for example present-ops on PORT-DISPLAY, with MSG-MAX (65516) as
+;;;     its limit in opcode-max-payload. With the 20-byte AMHAL-1 header the largest message is 65536 bytes, exactly
+;;;     sixteen 4 KiB pages.
+;;;   - A transport that moves up to 16 pages as one message. Backend A moves one page per message today.
+;;;   - A way to receive the payload into a buffer that is reused. AMHAL-1 frames hold it in a new string today.
+;;;   - An exact object generation check. amhal-decode-header only refuses generations below a minimum.
+;;;   - One owner for each field. The transport owns the app identity. The AMHAL-1 header owns payload length, session
+;;;     generation, object generation and channel sequence. This header owns version, flags, mode epoch and frame
+;;;     sequence, which counts frames of one surface and is not the channel sequence.
+;;;   - A cross check. The generation here must equal the AMHAL-1 object generation, and the payload length must equal
+;;;     the message length. A mismatch is fatal, and neither header is preferred.
+;;;
+;;; Requirements on the caller. This module does NOT implement or check any of these:
+;;;   - Take the app identity from the transport and pass it in. The message has no identity field.
+;;;   - Copy the message out of memory the app can still write before validating it, into one message buffer that is
+;;;     allocated once, and leave that buffer unchanged until the frame is drawn. A buffer of MSG-MAX bytes is enough:
+;;;     pass a longer length on without copying, and the message is refused as too long.
+;;;   - Raise the expected generation and mode epoch before telling any app the new value. Otherwise an honest app is
+;;;     refused as fatal.
+;;;   - Issue a new surface generation whenever the viewport changes size or position, for example when the keyboard
+;;;     opens or closes, the screen rotates or a window moves.
+;;;   - Compare identity, generation, sequence, epoch, and viewport size and position with current state again right
+;;;     before drawing.
+;;;   - Store the sequence number of each accepted frame as the new last number, and tell the app about refusals.
+;;;   - Limit frame rate, queue length and total cost over all apps. The budget here covers one frame of one app.
+;;;     Refused messages cost the time to check them, so limit how many an app may send.
+;;;   - Never let an app viewport overlap the status strip, navigation bar, keyboard, PIN keypad, lock screen, a prompt
+;;;     or any other system surface. The caller chooses the placement and draw order.
+;;;   - Copy only a layer that was just rendered for the same frame, and never share a layer between apps or
+;;;     generations without zeroing it. If the message buffer may have changed since validation, call
+;;;     app-surface-draw-check first and draw only when it accepts.
+;;;   - Enforce the memory rule yourself, before allocating any buffer for a screen. Add up everything that is alive
+;;;     at the same time, as described under "Memory that a screen needs", and count the layers of all apps. On
+;;;     Wasm32 that sum must stay at or below 1/16 of the heap memory limit, also for a large surface that this
+;;;     module accepts: 16 MiB in the default 256 MiB. Above the limit, use a lower resolution, keep fewer layers,
+;;;     or raise the memory limit. Nothing here checks the sum, so a screen above it is not refused. The rule is
+;;;     conservative, so such a screen can still work, but it can also run out of memory in a later collection.
+;;;   - Allocate the message buffer, target and layer once and keep them, and keep other garbage small. Do not make
+;;;     the space for new objects (the nursery, --gc-size) much smaller than its default of 4 MiB, because a very
+;;;     small nursery, such as 64 KiB, can cause frequent full collections with long messages. See Memory.
+;;;   - Never call app-surface-render! or app-surface-copy! inside with-arena. Buffers that were allocated before
+;;;     the arena cannot be updated in place inside it, so the runtime copies whole buffers instead, and the memory
+;;;     and time measured above do not hold. The arenas this module opens for one digest need nothing from the caller.
+;;;   - Compute the real repaint area. Damage hints come from the app and may be wrong. They are also meaningless when
+;;;     the frame before this one was accepted but not drawn.
+;;;
+;;; 100% pure (--caps none): zero I/O, filesystem, network, exec, or FFI effects.
+
+(module core.app_surface
+  (export
+    APP-SURFACE-VERSION HEADER-SIZE HINT-SIZE OP-MIN-SIZE
+    MSG-MAX OPS-MAX HINTS-MAX TEXT-MAX COORD-MAX SIZE-MAX THICK-MAX SEQ-MAX SEQ-STEP-MAX ID-MAX PIXELS-MAX
+    COST-PIXEL COST-OP COST-SHAPE COST-ROW COST-EDGE COST-CHAR COST-GLYPH COST-GLYPH2 COST-DEFAULT COST-MAX
+    CLASS-RECOVERABLE CLASS-FATAL CLASS-OVER-BUDGET CLASS-CALLER
+    ERR-TRUNCATED ERR-TRAILING ERR-TOO-LONG ERR-VERSION ERR-FLAGS ERR-STAMP
+    ERR-HINT-COUNT ERR-HINT ERR-OP-COUNT ERR-OPCODE ERR-COORD ERR-SIZE ERR-SHAPE
+    ERR-NOT-OPAQUE ERR-SCALE ERR-TEXT-LEN ERR-TEXT-BYTE ERR-UNUSED-FIELD
+    ERR-IDENTITY ERR-VIEWPORT ERR-GEN-OLD ERR-GEN-UNKNOWN ERR-EPOCH-OLD ERR-EPOCH-UNKNOWN
+    ERR-SEQ-OLD ERR-SEQ-EXHAUSTED ERR-BUDGET ERR-TARGET-SIZE ERR-PLACEMENT
+    ERR-EXPECT ERR-PROFILE ERR-LAYER-SIZE ERR-SEQ-STEP ERR-OP-SHORT ERR-OP-LEN ERR-MESSAGE
+    Outcome Accepted Refused
+    DamageHint make-damagehint damagehint-p damagehint-x damagehint-y damagehint-w damagehint-h
+    SurfaceExpect make-surfaceexpect surfaceexpect-p
+    surfaceexpect-app-id surfaceexpect-generation surfaceexpect-last-seq surfaceexpect-mode-epoch
+    BudgetProfile make-budgetprofile budgetprofile-p budgetprofile-cost budgetprofile-ops budget-default
+    AppFrame appframe-p appframe-generation appframe-seq appframe-mode-epoch
+    appframe-background appframe-hint-count appframe-op-count
+    ValidFrame validframe-p validframe-app-id validframe-generation validframe-seq
+    validframe-mode-epoch validframe-skipped validframe-vw validframe-vh
+    validframe-background validframe-op-count validframe-cost
+    PlacedFrame placedframe-p placedframe-frame placedframe-w placedframe-h placedframe-vx placedframe-vy
+    app-surface-err-class app-surface-encode app-surface-decode app-surface-validate app-surface-hints
+    app-surface-layer-size app-surface-place app-surface-draw-check app-surface-render! app-surface-copy!)
+
+  (import core.amhal :as amhal)
+  (import core.raster :as r)
+  (import crypto_sha3 :as sha3)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Limits
+  ;; ---------------------------------------------------------------------------
+
+  ;; Message format version understood by this module.
+  (def APP-SURFACE-VERSION () -> i64 1)
+
+  ;; Fixed header size in bytes.
+  (def HEADER-SIZE () -> i64 24)
+
+  ;; Size in bytes of one damage hint.
+  (def HINT-SIZE () -> i64 8)
+
+  ;; Size in bytes of the shortest operation record, which is also the prefix that every record shares.
+  (def OP-MIN-SIZE () -> i64 20)
+
+  ;; Largest message in bytes: with the 20-byte AMHAL-1 header it fills exactly sixteen 4 KiB pages. A worst-case
+  ;; Terminal screen needs about 30 KB.
+  (def MSG-MAX () -> i64 65516)
+
+  ;; Most operations per frame: a Terminal screen with a new color in each of its 44 x 32 cells needs 1422.
+  (def OPS-MAX () -> i64 2048)
+
+  ;; Most damage hints per frame. An app with more changes can send none, which means the whole viewport.
+  (def HINTS-MAX () -> i64 8)
+
+  ;; Most text bytes per operation: 136 is the most 8-pixel glyphs that can touch a 1080-pixel row.
+  (def TEXT-MAX () -> i64 136)
+
+  ;; Largest distance of an x or y coordinate from the viewport origin, in either direction.
+  (def COORD-MAX () -> i64 4096)
+
+  ;; Largest width or height of a shape, equal to the largest core.raster surface side.
+  (def SIZE-MAX () -> i64 4096)
+
+  ;; Largest border thickness. Current apps use 1 and 2.
+  (def THICK-MAX () -> i64 64)
+
+  ;; Last usable sequence number of a surface generation.
+  (def SEQ-MAX () -> i64 4294967295)
+
+  ;; Largest step from the last accepted sequence number to the next: 17 seconds of lost frames at 60 per second.
+  ;; Using up a generation then takes over four million accepted frames.
+  (def SEQ-STEP-MAX () -> i64 1024)
+
+  ;; Longest app identity in bytes, equal to the longest package id that core.authority accepts.
+  (def ID-MAX () -> i64 64)
+
+  ;; Most pixels in a viewport: enough for a 1440 x 3200 phone or a 2048 x 2732 tablet. Larger buffers cost more per pixel
+  ;; than the weights below. This is not a memory limit: the default 256 MiB of a Wasm32 module are too small for a
+  ;; screen of this size, and even for 1080 x 2400. The caller must check that, see the module header.
+  (def PIXELS-MAX () -> i64 6291456)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Cost model. It follows the loops of app-surface-render! and of draw-text! in core.raster, and must be measured
+  ;; again when those change. One unit is one pixel written. The other weights are measured times on the slower of
+  ;; native and Wasm32, in the same unit, rounded up.
+  ;; ---------------------------------------------------------------------------
+
+  ;; Each pixel written to the layer or the target.
+  (def COST-PIXEL () -> i64 1)
+
+  ;; Any operation, even when it is clipped away or offscreen.
+  (def COST-OP () -> i64 1024)
+
+  ;; Setup of a visible shape.
+  (def COST-SHAPE () -> i64 2048)
+
+  ;; Each visible row of a shape.
+  (def COST-ROW () -> i64 128)
+
+  ;; Each visible row that is drawn on its own, with its own corner curve search.
+  (def COST-EDGE () -> i64 640)
+
+  ;; Each text byte, even when its glyph is offscreen.
+  (def COST-CHAR () -> i64 16)
+
+  ;; Each glyph drawn at scale 1, whatever its shape.
+  (def COST-GLYPH () -> i64 2048)
+
+  ;; Each glyph drawn at scale 2, which writes four times as many pixels.
+  (def COST-GLYPH2 () -> i64 5120)
+
+  ;; Total cost per frame in the default profile.
+  (def COST-DEFAULT () -> i64 16777216)
+
+  ;; Largest total cost per frame that any profile may allow.
+  (def COST-MAX () -> i64 33554432)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Refusal classes and codes
+  ;; ---------------------------------------------------------------------------
+
+  ;; Refusal class: drop this message and keep the channel open.
+  (def CLASS-RECOVERABLE () -> i64 1)
+
+  ;; Refusal class: the app broke the protocol, so its channel must be closed.
+  (def CLASS-FATAL () -> i64 2)
+
+  ;; Refusal class: the frame is too expensive, so the last good frame stays up.
+  (def CLASS-OVER-BUDGET () -> i64 3)
+
+  ;; Refusal class: the caller passed something invalid. Never the app's fault, so never a reason to close its channel.
+  (def CLASS-CALLER () -> i64 4)
+
+  ;; Fatal: the message ends inside the header, a hint or an operation.
+  (def ERR-TRUNCATED () -> i64 201)
+
+  ;; Fatal: bytes remain after the last operation.
+  (def ERR-TRAILING () -> i64 202)
+
+  ;; Fatal: the message is longer than MSG-MAX.
+  (def ERR-TOO-LONG () -> i64 203)
+
+  ;; Recoverable: the version is not one this module understands.
+  (def ERR-VERSION () -> i64 204)
+
+  ;; Recoverable: a reserved flag bit is set.
+  (def ERR-FLAGS () -> i64 205)
+
+  ;; Recoverable: generation, sequence or mode epoch is outside 1..4294967295.
+  (def ERR-STAMP () -> i64 206)
+
+  ;; Recoverable: more than HINTS-MAX damage hints.
+  (def ERR-HINT-COUNT () -> i64 207)
+
+  ;; Recoverable: a damage hint has an out-of-range position or size.
+  (def ERR-HINT () -> i64 208)
+
+  ;; Over budget: more operations than OPS-MAX or than the profile allows.
+  (def ERR-OP-COUNT () -> i64 209)
+
+  ;; Recoverable: unknown opcode.
+  (def ERR-OPCODE () -> i64 210)
+
+  ;; Recoverable: x or y is further than COORD-MAX from the origin.
+  (def ERR-COORD () -> i64 211)
+
+  ;; Recoverable: width or height is outside 1..SIZE-MAX.
+  (def ERR-SIZE () -> i64 212)
+
+  ;; Recoverable: radius or thickness does not fit the shape, so core.raster would silently change it.
+  (def ERR-SHAPE () -> i64 213)
+
+  ;; Recoverable: a color is not fully opaque.
+  (def ERR-NOT-OPAQUE () -> i64 214)
+
+  ;; Recoverable: text scale is not 1 or 2.
+  (def ERR-SCALE () -> i64 215)
+
+  ;; Recoverable: the text bytes of a record are more than TEXT-MAX.
+  (def ERR-TEXT-LEN () -> i64 216)
+
+  ;; Recoverable: text has a byte outside printable ASCII 32..126.
+  (def ERR-TEXT-BYTE () -> i64 217)
+
+  ;; Recoverable: a field that the operation does not use is not 0, or the encoder got one that a record cannot carry.
+  (def ERR-UNUSED-FIELD () -> i64 218)
+
+  ;; Caller error: the app identity is empty or longer than ID-MAX.
+  (def ERR-IDENTITY () -> i64 219)
+
+  ;; Caller error: the viewport has a side outside 1..4096 or more than PIXELS-MAX pixels.
+  (def ERR-VIEWPORT () -> i64 220)
+
+  ;; Recoverable: the frame belongs to an earlier surface generation.
+  (def ERR-GEN-OLD () -> i64 221)
+
+  ;; Fatal: the frame names a surface generation that was never issued.
+  (def ERR-GEN-UNKNOWN () -> i64 222)
+
+  ;; Recoverable: the frame was built for an earlier display mode.
+  (def ERR-EPOCH-OLD () -> i64 223)
+
+  ;; Fatal: the frame names a mode epoch that was never issued.
+  (def ERR-EPOCH-UNKNOWN () -> i64 224)
+
+  ;; Recoverable: the sequence number repeats or goes backwards.
+  (def ERR-SEQ-OLD () -> i64 225)
+
+  ;; Fatal: the generation already used SEQ-MAX and needs replacing.
+  (def ERR-SEQ-EXHAUSTED () -> i64 226)
+
+  ;; Over budget: the frame costs more than the profile allows.
+  (def ERR-BUDGET () -> i64 227)
+
+  ;; Caller error: the target buffer is not exactly width x height x 4 bytes.
+  (def ERR-TARGET-SIZE () -> i64 228)
+
+  ;; Caller error: the viewport does not lie fully inside the target.
+  (def ERR-PLACEMENT () -> i64 229)
+
+  ;; Caller error: the expected generation or mode epoch is outside 1..SEQ-MAX, or the last sequence outside 0..SEQ-MAX.
+  (def ERR-EXPECT () -> i64 230)
+
+  ;; Caller error: a profile limit is below 1 or above its maximum, or too small for a blank frame of this viewport.
+  (def ERR-PROFILE () -> i64 231)
+
+  ;; Caller error: the layer buffer is not exactly viewport width x (height + 1) x 4 bytes, counting the spare row
+  ;; that app-surface-layer-size includes.
+  (def ERR-LAYER-SIZE () -> i64 232)
+
+  ;; Recoverable: the sequence number is more than SEQ-STEP-MAX above the last accepted one.
+  (def ERR-SEQ-STEP () -> i64 233)
+
+  ;; Fatal: a record length is below OP-MIN-SIZE, so the start of the next record cannot be trusted.
+  (def ERR-OP-SHORT () -> i64 234)
+
+  ;; Recoverable: the length of a shape record is not the one its opcode needs.
+  (def ERR-OP-LEN () -> i64 235)
+
+  ;; Caller error: the message buffer is shorter than the given message length, or it no longer holds the message that
+  ;; was validated.
+  (def ERR-MESSAGE () -> i64 236)
+
+  ;; True when code belongs to CLASS-CALLER.
+  (def- caller-err? ((code i64)) -> bool
+    (or (fx= code (ERR-IDENTITY)) (fx= code (ERR-VIEWPORT)) (fx= code (ERR-EXPECT)) (fx= code (ERR-PROFILE))
+        (fx= code (ERR-TARGET-SIZE)) (fx= code (ERR-LAYER-SIZE)) (fx= code (ERR-PLACEMENT)) (fx= code (ERR-MESSAGE))))
+
+  ;; True when code belongs to CLASS-RECOVERABLE.
+  (def- recoverable-err? ((code i64)) -> bool
+    (or (fx= code (ERR-VERSION)) (fx= code (ERR-FLAGS)) (fx= code (ERR-STAMP)) (fx= code (ERR-HINT-COUNT))
+        (fx= code (ERR-HINT)) (fx= code (ERR-OPCODE)) (fx= code (ERR-OP-LEN)) (fx= code (ERR-COORD))
+        (fx= code (ERR-SIZE)) (fx= code (ERR-SHAPE)) (fx= code (ERR-NOT-OPAQUE)) (fx= code (ERR-SCALE))
+        (fx= code (ERR-TEXT-LEN)) (fx= code (ERR-TEXT-BYTE)) (fx= code (ERR-UNUSED-FIELD))
+        (fx= code (ERR-GEN-OLD)) (fx= code (ERR-EPOCH-OLD)) (fx= code (ERR-SEQ-OLD)) (fx= code (ERR-SEQ-STEP))))
+
+  ;; Map a refusal code to its class. An unknown code counts as fatal, so a mistake here never keeps a channel open.
+  (def app-surface-err-class ((code i64)) -> i64
+    (cond
+      ((or (fx= code (ERR-OP-COUNT)) (fx= code (ERR-BUDGET))) (CLASS-OVER-BUDGET))
+      ((caller-err? code) (CLASS-CALLER))
+      ((recoverable-err? code) (CLASS-RECOVERABLE))
+      (t (CLASS-FATAL))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Types
+  ;; ---------------------------------------------------------------------------
+
+  ;; Result of a check: an accepted value, or a refusal with its class and code.
+  (data (Outcome a)
+    (Accepted (value a))
+    (Refused (class i64) (code i64)))
+
+  ;; App-reported changed rectangle in viewport coordinates. Only a hint.
+  (struct DamageHint
+    (x i64)
+    (y i64)
+    (w i64)
+    (h i64))
+
+  ;; Caller-supplied state to check a frame against. app-id must come from the transport, never from the app.
+  (struct SurfaceExpect
+    (app-id str)
+    (generation i64)
+    (last-seq i64)
+    (mode-epoch i64))
+
+  ;; Caller-supplied limits for one frame: total cost in 1..COST-MAX and operation count in 1..OPS-MAX.
+  (struct BudgetProfile
+    (cost i64)
+    (ops i64))
+
+  ;; Header of a well-formed message that was not yet checked against any expected state. It holds no operations: they
+  ;; stay in the message bytes.
+  (struct AppFrame
+    (generation i64)
+    (seq i64)
+    (mode-epoch i64)
+    (background i64)
+    (hint-count i64)
+    (op-count i64))
+
+  ;; Frame that passed validation, keeping its identity and stamps so the caller can compare them again. The operations
+  ;; stay in the message buffer of the caller. d0 to d4 hold the SHA3-256 digest of those bytes, as numbers because
+  ;; a string would leave more garbage per frame. hint-count is 0 when the hints must be ignored.
+  (struct ValidFrame
+    (app-id str)
+    (generation i64)
+    (seq i64)
+    (mode-epoch i64)
+    (skipped i64)
+    (vw i64)
+    (vh i64)
+    (background i64)
+    (msg-len i64)
+    (d0 i64)
+    (d1 i64)
+    (d2 i64)
+    (d3 i64)
+    (d4 i64)
+    (hint-count i64)
+    (op-count i64)
+    (cost i64))
+
+  ;; Valid frame bound to a target size and a viewport position that fits inside it.
+  (struct PlacedFrame
+    (frame ValidFrame)
+    (w i64)
+    (h i64)
+    (vx i64)
+    (vy i64))
+
+  ;; Profile for a foreground app on a phone-sized viewport.
+  (def budget-default () -> BudgetProfile
+    (make-BudgetProfile (COST-DEFAULT) (OPS-MAX)))
+
+  ;; Build a refusal, filling in the class that belongs to code.
+  (def- (refuse a) ((code i64)) -> (Outcome a)
+    (Refused (app-surface-err-class code) code))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Field rules, shared by the encoder and the decoder so both accept the same messages
+  ;; ---------------------------------------------------------------------------
+
+  ;; Opcode: fill rectangle. The four opcodes are fixed by the message format. They equal the core.raster kinds of the
+  ;; operations that Terminal, Notes and Calculator use, and the tests fail if core.raster ever renumbers its kinds.
+  (def- OP-RECT () -> i64 2)
+
+  ;; Opcode: fill rounded rectangle.
+  (def- OP-RRECT () -> i64 3)
+
+  ;; Opcode: stroke rounded border.
+  (def- OP-STROKE () -> i64 4)
+
+  ;; Opcode: text.
+  (def- OP-TEXT () -> i64 7)
+
+  ;; Record length of an opcode in bytes, without text bytes. 0 means the opcode is unknown.
+  (def- record-size ((opcode i64)) -> i64
+    (cond
+      ((fx= opcode (OP-RECT)) 20)
+      ((fx= opcode (OP-RRECT)) 22)
+      ((fx= opcode (OP-STROKE)) 24)
+      ((fx= opcode (OP-TEXT)) 20)
+      (t 0)))
+
+  ;; True when v lies in lo..hi.
+  (def- in-range? ((v i64) (lo i64) (hi i64)) -> bool
+    (and (fx>= v lo) (fx<= v hi)))
+
+  ;; Smaller of two integers.
+  (def- min2 ((a i64) (b i64)) -> i64
+    (if (fx< a b) a b))
+
+  ;; Larger of two integers.
+  (def- max2 ((a i64) (b i64)) -> i64
+    (if (fx> a b) a b))
+
+  ;; True when a generation, sequence number or mode epoch lies in 1..SEQ-MAX.
+  (def- stamp-ok? ((v i64)) -> bool
+    (in-range? v 1 (SEQ-MAX)))
+
+  ;; True when packed color c fits 32 bits and is fully opaque.
+  (def- opaque? ((c i64)) -> bool
+    (and (in-range? c 0 4294967295) (fx= (fxand c 255) 255)))
+
+  ;; True when both coordinates are at most COORD-MAX from the origin.
+  (def- coords-ok? ((x i64) (y i64)) -> bool
+    (and (in-range? x (fx- 0 (COORD-MAX)) (COORD-MAX)) (in-range? y (fx- 0 (COORD-MAX)) (COORD-MAX))))
+
+  ;; Check a text operation of n bytes, all but the bytes themselves. Returns 0 or a refusal code.
+  (def- text-code ((scale i64) (n i64) (color i64)) -> i64
+    (cond
+      ((not (in-range? scale 1 2)) (ERR-SCALE))
+      ((fx> n (TEXT-MAX)) (ERR-TEXT-LEN))
+      ((not (opaque? color)) (ERR-NOT-OPAQUE))
+      (t 0)))
+
+  ;; Check size, radius, thickness and color of a shape of opcode k. Returns 0 or a refusal code.
+  ;; Radius and thickness may be at most half the shorter side, so core.raster draws exactly what was asked.
+  (def- shape-code ((k i64) (w i64) (h i64) (rad i64) (thick i64) (color i64)) -> i64
+    (let ((half (fxshr (min2 w h) 1)))
+      (cond
+        ((not (and (in-range? w 1 (SIZE-MAX)) (in-range? h 1 (SIZE-MAX)))) (ERR-SIZE))
+        ((and (fx= k (OP-RRECT)) (not (in-range? rad 1 half))) (ERR-SHAPE))
+        ((and (fx= k (OP-STROKE)) (not (in-range? rad 0 half))) (ERR-SHAPE))
+        ((and (fx= k (OP-STROKE)) (not (in-range? thick 1 (min2 (THICK-MAX) half)))) (ERR-SHAPE))
+        ((not (opaque? color)) (ERR-NOT-OPAQUE))
+        (t 0))))
+
+  ;; True when a damage hint starts at 0..COORD-MAX and is 1..SIZE-MAX on each side.
+  (def- hint-ok? ((x i64) (y i64) (w i64) (h i64)) -> bool
+    (and (in-range? x 0 (COORD-MAX)) (in-range? y 0 (COORD-MAX)) (in-range? w 1 (SIZE-MAX)) (in-range? h 1 (SIZE-MAX))))
+
+  ;; Combine the header fields with the first hint code hcode and the first operation code ocode. Returns 0 or a refusal
+  ;; code. The operation count comes last because a frame is only over budget when it is well formed.
+  (def- content-code ((gen i64) (seq i64) (epoch i64) (bg i64) (nhints i64) (hcode i64) (nops i64) (ocode i64)) -> i64
+    (cond
+      ((not (and (stamp-ok? gen) (stamp-ok? seq) (stamp-ok? epoch))) (ERR-STAMP))
+      ((not (opaque? bg)) (ERR-NOT-OPAQUE))
+      ((fx> nhints (HINTS-MAX)) (ERR-HINT-COUNT))
+      ((not (fx= hcode 0)) hcode)
+      ((not (fx= ocode 0)) ocode)
+      ((fx> nops (OPS-MAX)) (ERR-OP-COUNT))
+      (t 0)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Encoder. Apps use it. It works on lists, so its memory use grows with the frame.
+  ;; ---------------------------------------------------------------------------
+
+  ;; Corner radius of an operation, 0 for a plain rectangle.
+  (def- op-radius ((op r/DrawOp)) -> i64
+    (cond
+      ((fx= (r/drawop-kind op) (OP-RRECT)) (r/drawop-e op))
+      ((fx= (r/drawop-kind op) (OP-STROKE)) (fxand (r/drawop-e op) 65535))
+      (t 0)))
+
+  ;; Border thickness of an operation, 0 when the shape is filled.
+  (def- op-thick ((op r/DrawOp)) -> i64
+    (if (fx= (r/drawop-kind op) (OP-STROKE)) (fxshr (r/drawop-e op) 16) 0))
+
+  ;; True when bytes i..n-1 of s are printable ASCII.
+  (def- printable-str? ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((in-range? (byte s i) 32 126) (printable-str? s (fx+ i 1) n))
+      (t nil)))
+
+  ;; True when an operation sets nothing that its record cannot carry.
+  (def- op-fits? ((op r/DrawOp)) -> bool
+    (let ((k (r/drawop-kind op)))
+      (cond
+        ((fx= k (OP-TEXT)) (and (fx= (r/drawop-e op) 0) (fx= (r/drawop-f op) 0)))
+        ((fx= k (OP-RECT)) (and (equal (r/drawop-text op) "") (fx= (r/drawop-f op) 0)))
+        (t (equal (r/drawop-text op) "")))))
+
+  ;; Check one operation against every field rule, in the same order as record-code. Returns 0 or a refusal code.
+  (def- op-code ((op r/DrawOp)) -> i64
+    (let* ((k (r/drawop-kind op))
+           (text? (fx= k (OP-TEXT)))
+           (s (r/drawop-text op))
+           (code (if text?
+                   (text-code (r/drawop-d op) (len s) (r/drawop-c op))
+                   (shape-code k (r/drawop-c op) (r/drawop-d op) (op-radius op) (op-thick op)
+                               (if (fx= k (OP-RECT)) (r/drawop-e op) (r/drawop-f op))))))
+      (cond
+        ((fx= (record-size k) 0) (ERR-OPCODE))
+        ((not (coords-ok? (r/drawop-a op) (r/drawop-b op))) (ERR-COORD))
+        ((not (fx= code 0)) code)
+        ((and text? (not (printable-str? s 0 (len s)))) (ERR-TEXT-BYTE))
+        ((not (op-fits? op)) (ERR-UNUSED-FIELD))
+        (t 0))))
+
+  ;; First refusal code among the operations, or 0.
+  (def- ops-code ((ops (list r/DrawOp))) -> i64
+    (if (null ops)
+      0
+      (let ((code (op-code (car ops))))
+        (if (fx= code 0) (ops-code (cdr ops)) code))))
+
+  ;; First refusal code among the hints, or 0.
+  (def- hints-code ((hints (list DamageHint))) -> i64
+    (if (null hints)
+      0
+      (let ((d (car hints)))
+        (if (hint-ok? (damagehint-x d) (damagehint-y d) (damagehint-w d) (damagehint-h d))
+          (hints-code (cdr hints))
+          (ERR-HINT)))))
+
+  ;; Encoded size in bytes of all operations. Only text operations carry text bytes.
+  (def- ops-size ((ops (list r/DrawOp)) (acc i64)) -> i64
+    (if (null ops)
+      acc
+      (let* ((op (car ops)) (fixed (record-size (r/drawop-kind op))))
+        (ops-size (cdr ops) (fx+ acc (fx+ fixed (len (r/drawop-text op))))))))
+
+  ;; Append the damage hints.
+  (def- push-hints! ((sb !strbuf) (hints (list DamageHint))) -> !strbuf
+    (if (null hints)
+      sb
+      (let* ((d (car hints))
+             ((s1 !strbuf) (amhal/le-push-u16! sb (damagehint-x d)))
+             ((s2 !strbuf) (amhal/le-push-u16! s1 (damagehint-y d)))
+             ((s3 !strbuf) (amhal/le-push-u16! s2 (damagehint-w d)))
+             ((s4 !strbuf) (amhal/le-push-u16! s3 (damagehint-h d))))
+        (push-hints! s4 (cdr hints)))))
+
+  ;; Append the 20-byte record prefix that every operation shares, with the length of the whole record.
+  (def- push-prefix! ((sb !strbuf) (op r/DrawOp) (p i64) (q i64) (color i64)) -> !strbuf
+    (let* (((s1 !strbuf) (amhal/le-push-u16! sb (r/drawop-kind op)))
+           ((s2 !strbuf) (amhal/le-push-u16! s1 (fx+ (record-size (r/drawop-kind op)) (len (r/drawop-text op)))))
+           ((s3 !strbuf) (amhal/le-push-i32! s2 (r/drawop-a op)))
+           ((s4 !strbuf) (amhal/le-push-i32! s3 (r/drawop-b op)))
+           ((s5 !strbuf) (amhal/le-push-u16! s4 p))
+           ((s6 !strbuf) (amhal/le-push-u16! s5 q)))
+      (amhal/le-push-u32! s6 color)))
+
+  ;; Append one operation that already passed op-code.
+  (def- push-op! ((sb !strbuf) (op r/DrawOp)) -> !strbuf
+    (let* ((k (r/drawop-kind op))
+           (c (r/drawop-c op))
+           (d (r/drawop-d op))
+           (e (r/drawop-e op))
+           (f (r/drawop-f op)))
+      (cond
+        ((fx= k (OP-RECT)) (push-prefix! sb op c d e))
+        ((fx= k (OP-RRECT)) (amhal/le-push-u16! (push-prefix! sb op c d f) e))
+        ((fx= k (OP-STROKE)) (amhal/le-push-u32! (push-prefix! sb op c d f) e))
+        (t (strbuf-push-str! (push-prefix! sb op d 0 c) (r/drawop-text op))))))
+
+  ;; Append every operation in order.
+  (def- push-ops! ((sb !strbuf) (ops (list r/DrawOp))) -> !strbuf
+    (if (null ops)
+      sb
+      (let (((s1 !strbuf) (push-op! sb (car ops))))
+        (push-ops! s1 (cdr ops)))))
+
+  ;; Encode one frame from in-order operations built with the core.raster dl-* builders.
+  ;; Refuses anything app-surface-decode would refuse, and also fields that a record cannot carry.
+  (def app-surface-encode ((gen i64) (seq i64) (epoch i64) (bg i64)
+                           (hints (list DamageHint)) (ops (list r/DrawOp))) -> (Outcome str)
+    (let* ((nhints (len hints))
+           (size (ops-size ops (fx+ (HEADER-SIZE) (fx* nhints (HINT-SIZE)))))
+           (code (if (fx> size (MSG-MAX))
+                   (ERR-TOO-LONG)
+                   (content-code gen seq epoch bg nhints (hints-code hints) (len ops) (ops-code ops)))))
+      (if (not (fx= code 0))
+        (refuse code)
+        (let* (((s0 !strbuf) (strbuf-new size))
+               ((s1 !strbuf) (amhal/le-push-u16! s0 (APP-SURFACE-VERSION)))
+               ((s2 !strbuf) (amhal/le-push-u16! s1 0))
+               ((s3 !strbuf) (amhal/le-push-u32! s2 gen))
+               ((s4 !strbuf) (amhal/le-push-u32! s3 seq))
+               ((s5 !strbuf) (amhal/le-push-u32! s4 epoch))
+               ((s6 !strbuf) (amhal/le-push-u32! s5 bg))
+               ((s7 !strbuf) (amhal/le-push-u16! s6 nhints))
+               ((s8 !strbuf) (amhal/le-push-u16! s7 (len ops)))
+               ((s9 !strbuf) (push-hints! s8 hints))
+               ((s10 !strbuf) (push-ops! s9 ops)))
+          (Accepted (strbuf-to-str s10))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Decoder. It only reads integers from the message and builds nothing for a hint, an operation or a text.
+  ;; ---------------------------------------------------------------------------
+
+  ;; Unsigned 16-bit field at off. This and the next two raise an error past the end of msg, so callers first make sure
+  ;; that the field is there: framing-code for the header, and records-code for hints and operations.
+  (def- u16-at ((msg &u8-vec) (off i64)) -> i64
+    (u8-vec-u16-at msg off))
+
+  ;; Unsigned 32-bit field at off.
+  (def- u32-at ((msg &u8-vec) (off i64)) -> i64
+    (u8-vec-u32-at msg off))
+
+  ;; Signed 32-bit field at off, in two's complement.
+  (def- i32-at ((msg &u8-vec) (off i64)) -> i64
+    (let ((u (u8-vec-u32-at msg off)))
+      (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+  ;; Length of the operation record at off.
+  (def- record-len ((msg &u8-vec) (off i64)) -> i64
+    (u16-at msg (fx+ off 2)))
+
+  ;; Corner radius of the record of opcode k at off, 0 for a plain rectangle.
+  (def- record-radius ((msg &u8-vec) (off i64) (k i64)) -> i64
+    (if (or (fx= k (OP-RRECT)) (fx= k (OP-STROKE))) (u16-at msg (fx+ off 20)) 0))
+
+  ;; Border thickness of the record of opcode k at off, 0 when the shape is filled.
+  (def- record-thick ((msg &u8-vec) (off i64) (k i64)) -> i64
+    (if (fx= k (OP-STROKE)) (u16-at msg (fx+ off 22)) 0))
+
+  ;; Check that left operations starting at off fill the message exactly. It looks at the record lengths alone, so an
+  ;; unknown opcode or a bad field never hides broken framing behind it. Returns 0 or a refusal code. avail is below 0
+  ;; when the hints or the record before ran past the end, so the first test finds those too.
+  (def- records-code ((msg &u8-vec) (n i64) (off i64) (left i64)) -> i64
+    (let ((avail (fx- n off)))
+      (cond
+        ((fx< avail (fx* left (OP-MIN-SIZE))) (ERR-TRUNCATED))
+        ((fx<= left 0) (if (fx= avail 0) 0 (ERR-TRAILING)))
+        (t
+         (let ((size (record-len msg off)))
+           (if (fx< size (OP-MIN-SIZE)) (ERR-OP-SHORT) (records-code msg n (fx+ off size) (fx- left 1))))))))
+
+  ;; Offset of the first operation, right after the hints.
+  (def- ops-offset ((msg &u8-vec)) -> i64
+    (fx+ (HEADER-SIZE) (fx* (u16-at msg 20) (HINT-SIZE))))
+
+  ;; Check size, version and framing before any other field, so broken framing is never reported as a lesser problem.
+  ;; Returns 0 or a refusal code.
+  (def- framing-code ((msg &u8-vec) (n i64)) -> i64
+    (cond
+      ((fx> n (MSG-MAX)) (ERR-TOO-LONG))
+      ((fx< n 2) (ERR-TRUNCATED))
+      ((not (fx= (u16-at msg 0) (APP-SURFACE-VERSION))) (ERR-VERSION))
+      ((fx< n (HEADER-SIZE)) (ERR-TRUNCATED))
+      (t (records-code msg n (ops-offset msg) (u16-at msg 22)))))
+
+  ;; First refusal code among left hints starting at off, or 0. Only used after framing-code accepted the message.
+  (def- hint-records-code ((msg &u8-vec) (off i64) (left i64)) -> i64
+    (cond
+      ((fx<= left 0) 0)
+      ((hint-ok? (u16-at msg off) (u16-at msg (fx+ off 2))
+                 (u16-at msg (fx+ off 4)) (u16-at msg (fx+ off 6)))
+       (hint-records-code msg (fx+ off (HINT-SIZE)) (fx- left 1)))
+      (t (ERR-HINT))))
+
+  ;; True when all 7 bytes of w are printable ASCII: none has bit 7 set or reaches 128 when 1 is added, so all are below
+  ;; 127, and each has bit 5 or bit 6 set, so all are at least 32.
+  (def- printable-word? ((w i64)) -> bool
+    (and (fx= (fxand (fxor w (fx+ w 282578800148737)) 36170086419038336) 0)
+         (fx= (fxand (fxor w (fxshl w 1)) 18085043209519168) 18085043209519168)))
+
+  ;; True when bytes i..end-1 of msg are printable ASCII. Reads seven bytes at a time, because most of a message can be
+  ;; text.
+  (def- printable-bytes? ((msg &u8-vec) (i i64) (end i64)) -> bool
+    (cond
+      ((fx>= (fx- end i) 7) (if (printable-word? (u8-vec-u56-at msg i)) (printable-bytes? msg (fx+ i 7) end) nil))
+      ((fx>= i end) t)
+      ((in-range? (u8-vec-ref msg i) 32 126) (printable-bytes? msg (fx+ i 1) end))
+      (t nil)))
+
+  ;; Check the operation record of size bytes at off against every field rule, in the same order as op-code. Only used
+  ;; after framing-code accepted the message. Returns 0 or a refusal code.
+  (def- record-code ((msg &u8-vec) (off i64) (size i64)) -> i64
+    (let* ((k (u16-at msg off))
+           (text? (fx= k (OP-TEXT)))
+           (p (u16-at msg (fx+ off 12)))
+           (q (u16-at msg (fx+ off 14)))
+           (color (u32-at msg (fx+ off 16))))
+      (cond
+        ((fx= (record-size k) 0) (ERR-OPCODE))
+        ((and (not text?) (not (fx= size (record-size k)))) (ERR-OP-LEN))
+        ((not (coords-ok? (i32-at msg (fx+ off 4)) (i32-at msg (fx+ off 8)))) (ERR-COORD))
+        (text?
+         (let ((code (text-code p (fx- size (OP-MIN-SIZE)) color)))
+           (cond
+             ((not (fx= code 0)) code)
+             ((not (printable-bytes? msg (fx+ off (OP-MIN-SIZE)) (fx+ off size))) (ERR-TEXT-BYTE))
+             ((not (fx= q 0)) (ERR-UNUSED-FIELD))
+             (t 0))))
+        (t (shape-code k p q (record-radius msg off k) (record-thick msg off k) color)))))
+
+  ;; First refusal code among left operations starting at off, or 0. Only used after framing-code accepted the message.
+  (def- op-records-code ((msg &u8-vec) (off i64) (left i64)) -> i64
+    (if (fx<= left 0)
+      0
+      (let* ((size (record-len msg off)) (code (record-code msg off size)))
+        (if (fx= code 0) (op-records-code msg (fx+ off size) (fx- left 1)) code))))
+
+  ;; True when msg holds all n bytes of a message. A message above MSG-MAX need not be there, because its length alone
+  ;; refuses it.
+  (def- message-there? ((msg &u8-vec) (n i64)) -> bool
+    (and (fx>= n 0) (or (fx> n (MSG-MAX)) (fx<= n (u8-vec-len msg)))))
+
+  ;; Check everything about a message of n bytes that needs no caller state. Returns 0 or a refusal code.
+  (def- message-code ((msg &u8-vec) (n i64)) -> i64
+    (let ((fcode (framing-code msg n)))
+      (cond
+        ((not (fx= fcode 0)) fcode)
+        ((not (fx= (u16-at msg 2) 0)) (ERR-FLAGS))
+        (t
+         (let ((nhints (u16-at msg 20)) (nops (u16-at msg 22)))
+           (content-code (u32-at msg 4) (u32-at msg 8) (u32-at msg 12)
+                         (u32-at msg 16)
+                         nhints (hint-records-code msg (HEADER-SIZE) nhints)
+                         nops (op-records-code msg (ops-offset msg) nops)))))))
+
+  ;; Decode the first n bytes of msg as one message. Total: every input gives a complete AppFrame or a refusal, never a
+  ;; trap or a partial frame.
+  (def app-surface-decode ((msg &u8-vec) (n i64)) -> (Outcome AppFrame)
+    (let ((code (if (message-there? msg n) (message-code msg n) (ERR-MESSAGE))))
+      (if (not (fx= code 0))
+        (refuse code)
+        (Accepted (make-AppFrame (u32-at msg 4) (u32-at msg 8) (u32-at msg 12)
+                                 (u32-at msg 16) (u16-at msg 20) (u16-at msg 22))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Cost
+  ;; ---------------------------------------------------------------------------
+
+  ;; Number of integers of a..a+n-1 that lie in 0..lim-1.
+  (def- overlap ((a i64) (n i64) (lim i64)) -> i64
+    (max2 0 (fx- (min2 (fx+ a n) lim) (max2 a 0))))
+
+  ;; Number of n glyphs of width step starting at x that core.raster walks in a vw-pixel row.
+  ;; A glyph is walked when any of its columns is in the row, whatever its vertical position.
+  (def- glyphs-walked ((x i64) (n i64) (step i64) (vw i64)) -> i64
+    (let ((first (if (fx< x 0) (/ (fx- 0 x) step) 0))
+          (stop (if (fx< x vw) (/ (fx+ (fx- vw x) (fx- step 1)) step) 0)))
+      (max2 0 (fx- (min2 stop n) first))))
+
+  ;; Cost of a text of n glyphs at x. The fields are already limited by text-code.
+  (def- text-cost ((x i64) (n i64) (scale i64) (vw i64)) -> i64
+    (let ((glyphs (glyphs-walked x n (fx* 8 scale) vw)))
+      (fx+ (fx* n (COST-CHAR)) (fx* glyphs (if (fx= scale 1) (COST-GLYPH) (COST-GLYPH2))))))
+
+  ;; Number of rows at the top and bottom of a shape at y, each n rows high, that lie in a vh-row viewport.
+  (def- edge-rows ((y i64) (h i64) (n i64) (vh i64)) -> i64
+    (fx+ (overlap y n vh) (overlap (fx- (fx+ y h) n) n vh)))
+
+  ;; Cost of a w x h shape at row y with cols x rows visible pixels, at least one each, and edge curved or border rows
+  ;; at each end. Counts the color row, every visible row, the rows drawn one by one, and the pixels written.
+  (def- shape-cost ((y i64) (w i64) (h i64) (thick i64) (edge i64) (vw i64) (vh i64) (cols i64) (rows i64)) -> i64
+    (let* ((full (if (fx= thick 0) rows (edge-rows y h thick vh)))
+           (pixels (fx+ (fx* full cols) (fx* (fx- rows full) (min2 cols (fxshl thick 1))))))
+      (fx+ (fx+ (COST-SHAPE) (fx* rows (COST-ROW)))
+           (fx+ (fx* (edge-rows y h edge vh) (COST-EDGE))
+                (fx* (fx+ pixels (min2 w vw)) (COST-PIXEL))))))
+
+  ;; Cost of the operation record of size bytes at off in a vw x vh viewport. Offscreen shapes are skipped.
+  (def- record-cost ((msg &u8-vec) (off i64) (size i64) (vw i64) (vh i64)) -> i64
+    (let ((k (u16-at msg off))
+          (x (i32-at msg (fx+ off 4)))
+          (y (i32-at msg (fx+ off 8)))
+          (p (u16-at msg (fx+ off 12)))
+          (q (u16-at msg (fx+ off 14))))
+      (if (fx= k (OP-TEXT))
+        (fx+ (COST-OP) (text-cost x (fx- size (OP-MIN-SIZE)) p vw))
+        (let ((cols (overlap x p vw)) (rows (overlap y q vh)) (thick (record-thick msg off k)))
+          (if (or (fx= cols 0) (fx= rows 0))
+            (COST-OP)
+            (fx+ (COST-OP) (shape-cost y p q thick (max2 (record-radius msg off k) thick) vw vh cols rows)))))))
+
+  ;; Cost of a frame without operations: clearing the layer and copying it into the target.
+  (def- blank-cost ((vw i64) (vh i64)) -> i64
+    (fx* 2 (fx* (fx* vw vh) (COST-PIXEL))))
+
+  ;; Add up the cost of left operations starting at off. At most OPS-MAX operations of limited size, so the sum cannot
+  ;; overflow.
+  (def- ops-cost ((msg &u8-vec) (off i64) (left i64) (vw i64) (vh i64) (acc i64)) -> i64
+    (if (fx<= left 0)
+      acc
+      (let ((size (record-len msg off)))
+        (ops-cost msg (fx+ off size) (fx- left 1) vw vh (fx+ acc (record-cost msg off size vw vh))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Message digest
+  ;; ---------------------------------------------------------------------------
+
+  ;; Append bytes i..end-1 of msg, seven at a time.
+  (def- push-bytes! ((sb !strbuf) (msg &u8-vec) (i i64) (end i64)) -> !strbuf
+    (cond
+      ((fx>= (fx- end i) 7) (push-bytes! (strbuf-push-u56! sb (u8-vec-u56-at msg i)) msg (fx+ i 7) end))
+      ((fx>= i end) sb)
+      (t (push-bytes! (strbuf-push-byte! sb (u8-vec-ref msg i)) msg (fx+ i 1) end))))
+
+  ;; SHA3-256 of the first n bytes of msg, which must be there. Apps choose the bytes, so with a plain checksum one app
+  ;; could build a message that passes for the message of another. SHA-256 is as strong, but takes four times as long on
+  ;; Wasm32. Both only read strings, so this copies the message. Call it inside with-arena, which frees the copy.
+  (def- message-digest ((msg &u8-vec) (n i64)) -> str
+    (sha3/sha3-256 (strbuf-to-str (push-bytes! (strbuf-new n) msg 0 n))))
+
+  ;; Part k of a digest: 7 bytes each for parts 0 to 3, and the last 4 bytes for part 4.
+  (def- digest-part ((digest str) (k i64)) -> i64
+    (if (fx= k 4) (bytes-u32-at digest 28) (bytes-u56-at digest (fx* k 7))))
+
+  ;; True when msg still holds exactly the bytes that were validated as this frame. Equal bytes need no other check: they
+  ;; pass every rule again and cost the same.
+  (def- message-kept? ((msg &u8-vec) (frame ValidFrame)) -> bool
+    (let ((n (validframe-msg-len frame)))
+      (if (fx> n (u8-vec-len msg))
+        nil
+        (with-arena
+          (let ((d (message-digest msg n)))
+            (and (fx= (digest-part d 0) (validframe-d0 frame)) (fx= (digest-part d 1) (validframe-d1 frame))
+                 (fx= (digest-part d 2) (validframe-d2 frame)) (fx= (digest-part d 3) (validframe-d3 frame))
+                 (fx= (digest-part d 4) (validframe-d4 frame))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Validator
+  ;; ---------------------------------------------------------------------------
+
+  ;; Read left hints starting at off, clip them to the viewport and drop the ones that miss it.
+  (def- read-hints ((msg &u8-vec) (off i64) (left i64) (vw i64) (vh i64) (acc (list DamageHint))) -> (list DamageHint)
+    (if (fx<= left 0)
+      (reverse acc)
+      (let* ((x (u16-at msg off))
+             (y (u16-at msg (fx+ off 2)))
+             (w (overlap x (u16-at msg (fx+ off 4)) vw))
+             (h (overlap y (u16-at msg (fx+ off 6)) vh)))
+        (read-hints msg (fx+ off (HINT-SIZE)) (fx- left 1) vw vh
+                    (if (or (fx= w 0) (fx= h 0)) acc (cons (make-DamageHint x y w h) acc))))))
+
+  ;; Damage hints of a valid frame, clipped to its viewport. An empty result means no usable hint, also when msg no
+  ;; longer holds the message of the frame. This checks the message again and builds a new list of at most HINTS-MAX
+  ;; hints, so call it only when repainting uses hints.
+  (def app-surface-hints ((frame ValidFrame) (msg &u8-vec)) -> (list DamageHint)
+    (let ((count (validframe-hint-count frame)))
+      (if (or (fx= count 0) (not (message-kept? msg frame)))
+        nil
+        (read-hints msg (HEADER-SIZE) count (validframe-vw frame) (validframe-vh frame) nil))))
+
+  ;; Check everything the caller passed in, before looking at the message. Returns 0 or a refusal code.
+  (def- caller-code ((msg &u8-vec) (n i64) (ex SurfaceExpect) (profile BudgetProfile) (vw i64) (vh i64)) -> i64
+    (cond
+      ((not (in-range? (len (surfaceexpect-app-id ex)) 1 (ID-MAX))) (ERR-IDENTITY))
+      ((not (and (stamp-ok? (surfaceexpect-generation ex)) (stamp-ok? (surfaceexpect-mode-epoch ex))
+                 (in-range? (surfaceexpect-last-seq ex) 0 (SEQ-MAX))))
+       (ERR-EXPECT))
+      ((not (viewport-ok? vw vh)) (ERR-VIEWPORT))
+      ((not (and (in-range? (budgetprofile-cost profile) (blank-cost vw vh) (COST-MAX))
+                 (in-range? (budgetprofile-ops profile) 1 (OPS-MAX))))
+       (ERR-PROFILE))
+      ((not (message-there? msg n)) (ERR-MESSAGE))
+      (t 0)))
+
+  ;; Compare the stamps of a message with the expected ones, fatal reasons first. Returns 0 or a refusal code.
+  ;; The last sequence number belongs to the expected generation, so an older frame cannot exhaust it.
+  (def- stamp-code ((gen i64) (seq i64) (epoch i64) (ex SurfaceExpect)) -> i64
+    (let ((want (surfaceexpect-generation ex)) (last (surfaceexpect-last-seq ex)))
+      (cond
+        ((fx> gen want) (ERR-GEN-UNKNOWN))
+        ((fx> epoch (surfaceexpect-mode-epoch ex)) (ERR-EPOCH-UNKNOWN))
+        ((and (fx= gen want) (fx= last (SEQ-MAX))) (ERR-SEQ-EXHAUSTED))
+        ((fx< gen want) (ERR-GEN-OLD))
+        ((fx< epoch (surfaceexpect-mode-epoch ex)) (ERR-EPOCH-OLD))
+        ((fx<= seq last) (ERR-SEQ-OLD))
+        ((fx> (fx- seq last) (SEQ-STEP-MAX)) (ERR-SEQ-STEP))
+        (t 0))))
+
+  ;; Stamp check on the raw header of a refused message. An unreadable header gives 0: too short or too long, or another
+  ;; version.
+  (def- raw-stamp-code ((msg &u8-vec) (n i64) (ex SurfaceExpect)) -> i64
+    (if (or (not (in-range? n (HEADER-SIZE) (MSG-MAX))) (not (fx= (u16-at msg 0) (APP-SURFACE-VERSION))))
+      0
+      (stamp-code (u32-at msg 4) (u32-at msg 8) (u32-at msg 12) ex)))
+
+  ;; How serious a code found in a message is: 0 no problem, 1 over budget, 2 recoverable, 3 fatal.
+  (def- severity ((code i64)) -> i64
+    (let ((class (app-surface-err-class code)))
+      (cond
+        ((fx= code 0) 0)
+        ((fx= class (CLASS-OVER-BUDGET)) 1)
+        ((fx= class (CLASS-RECOVERABLE)) 2)
+        (t 3))))
+
+  ;; The more serious of two codes, or a when they are equally serious.
+  (def- worse-code ((a i64) (b i64)) -> i64
+    (if (fx> (severity b) (severity a)) b a))
+
+  ;; Check a well-formed message against caller state, then its cost against the profile.
+  (def- validate-stamps ((msg &u8-vec) (n i64) (ex SurfaceExpect) (profile BudgetProfile)
+                         (vw i64) (vh i64)) -> (Outcome ValidFrame)
+    (let* ((gen (u32-at msg 4))
+           (seq (u32-at msg 8))
+           (epoch (u32-at msg 12))
+           (nops (u16-at msg 22))
+           (last (surfaceexpect-last-seq ex))
+           (code (stamp-code gen seq epoch ex))
+           (skipped (fx- (fx- seq last) 1)))
+      (cond
+        ((not (fx= code 0)) (refuse code))
+        ((fx> nops (budgetprofile-ops profile)) (refuse (ERR-OP-COUNT)))
+        (t
+         ;; Hints describe a change from the frame before, so they need one that was accepted and not skipped over.
+         (let ((cost (ops-cost msg (ops-offset msg) nops vw vh (blank-cost vw vh)))
+               (nhints (if (and (fx> last 0) (fx= skipped 0)) (u16-at msg 20) 0)))
+           (if (fx> cost (budgetprofile-cost profile))
+             (refuse (ERR-BUDGET))
+             (with-arena
+               (let ((d (message-digest msg n)))
+                 (Accepted (make-ValidFrame (surfaceexpect-app-id ex) gen seq epoch skipped vw vh (u32-at msg 16) n
+                                            (digest-part d 0) (digest-part d 1) (digest-part d 2) (digest-part d 3)
+                                            (digest-part d 4) nhints nops cost))))))))))
+
+  ;; Check the first n bytes of msg as one message against caller state, a vw x vh viewport and a budget profile. Total
+  ;; for every input. The most serious reason is reported even when the decoder stops at a lesser one.
+  (def app-surface-validate ((msg &u8-vec) (n i64) (ex SurfaceExpect) (profile BudgetProfile)
+                             (vw i64) (vh i64)) -> (Outcome ValidFrame)
+    (let ((ccode (caller-code msg n ex profile vw vh)))
+      (if (not (fx= ccode 0))
+        (refuse ccode)
+        (let ((code (message-code msg n)))
+          (if (fx= code 0)
+            (validate-stamps msg n ex profile vw vh)
+            (refuse (worse-code code (raw-stamp-code msg n ex))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Drawing
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when a viewport has sides that core.raster can draw and at most PIXELS-MAX pixels.
+  (def- viewport-ok? ((vw i64) (vh i64)) -> bool
+    (and (r/surface-dims-ok? vw vh) (fx<= (fx* vw vh) (PIXELS-MAX))))
+
+  ;; Byte length of the layer for a vw x vh viewport, or 0 when the viewport is invalid. The layer has one spare row
+  ;; after the last viewport row, which holds the color of the shape being drawn.
+  (def app-surface-layer-size ((vw i64) (vh i64)) -> i64
+    (if (viewport-ok? vw vh) (fxshl (fx* vw (fx+ vh 1)) 2) 0))
+
+  ;; True when a buffer of blen bytes is exactly the layer of a frame.
+  (def- layer-fits? ((blen i64) (frame ValidFrame)) -> bool
+    (fx= blen (app-surface-layer-size (validframe-vw frame) (validframe-vh frame))))
+
+  ;; True when a buffer of blen bytes is exactly the target a frame was placed on.
+  (def- target-fits? ((blen i64) (placed PlacedFrame)) -> bool
+    (fx= blen (fxshl (fx* (placedframe-w placed) (placedframe-h placed)) 2)))
+
+  ;; Check both drawing buffers of a placed frame by byte length. Returns 0 or a refusal code.
+  (def- buffers-code ((placed PlacedFrame) (target &u8-vec) (layer &u8-vec)) -> i64
+    (cond
+      ((not (target-fits? (u8-vec-len target) placed)) (ERR-TARGET-SIZE))
+      ((not (layer-fits? (u8-vec-len layer) (placedframe-frame placed))) (ERR-LAYER-SIZE))
+      (t 0)))
+
+  ;; Check both drawing buffers and the message buffer of a placed frame. app-surface-render! refuses a wrong layer or
+  ;; message by itself and app-surface-copy! a wrong size, but neither can say so.
+  (def app-surface-draw-check ((placed PlacedFrame) (target &u8-vec) (layer &u8-vec)
+                               (msg &u8-vec)) -> (Outcome PlacedFrame)
+    (let ((code (buffers-code placed target layer)))
+      (cond
+        ((not (fx= code 0)) (refuse code))
+        ((not (message-kept? msg (placedframe-frame placed))) (refuse (ERR-MESSAGE)))
+        (t (Accepted placed)))))
+
+  ;; Bind a valid frame to a w x h target with the viewport's top left corner at (vx, vy).
+  ;; Refuses buffers of any other byte length, and a viewport that is not fully inside the target.
+  (def app-surface-place ((frame ValidFrame) (target &u8-vec) (layer &u8-vec)
+                          (w i64) (h i64) (vx i64) (vy i64)) -> (Outcome PlacedFrame)
+    (cond
+      ((not (r/surface-dims-ok? w h)) (refuse (ERR-TARGET-SIZE)))
+      ((not (and (in-range? vx 0 (fx- w (validframe-vw frame))) (in-range? vy 0 (fx- h (validframe-vh frame)))))
+       (refuse (ERR-PLACEMENT)))
+      (t
+       (let* ((placed (make-PlacedFrame frame w h vx vy)) (code (buffers-code placed target layer)))
+         (if (fx= code 0) (Accepted placed) (refuse code))))))
+
+  ;; Double the first made bytes at off until total bytes are filled.
+  (def- double-row! ((buf !u8-vec) (off i64) (made i64) (total i64)) -> !u8-vec
+    (if (fx>= made total)
+      buf
+      (let* ((n (min2 made (fx- total made)))
+             ((b1 !u8-vec) (u8-vec-copy buf (fx+ off made) buf off n)))
+        (double-row! b1 off (fx+ made n) total))))
+
+  ;; Fill the first n pixels of the spare row with color c. Shapes copy their spans from there, so drawing them creates
+  ;; no garbage. core.raster builds temporary strings instead, and on Wasm32 the garbage collector then keeps growing
+  ;; the heap and pauses to copy the caller's buffers.
+  (def- set-color-row! ((buf !u8-vec) (vw i64) (vh i64) (n i64) (c i64)) -> !u8-vec
+    (let* ((off (fxshl (fx* vw vh) 2))
+           ((b1 !u8-vec) (u8-vec-set-u32 buf off (r/color-le-u32 c))))
+      (double-row! b1 off 4 (fxshl n 2))))
+
+  ;; Copy the color row into the part of the rectangle (x, y, w, h) that lies in the viewport.
+  (def- paint-rect! ((buf !u8-vec) (vw i64) (vh i64) (x i64) (y i64) (w i64) (h i64)) -> !u8-vec
+    (let ((cols (overlap x w vw)) (rows (overlap y h vh)))
+      (if (or (fx= cols 0) (fx= rows 0))
+        buf
+        (u8-vec-blit-2d buf (fxshl (fx+ (fx* (max2 y 0) vw) (max2 x 0)) 2) (fxshl vw 2)
+                        buf (fxshl (fx* vw vh) 2) 0 (fxshl cols 2) rows))))
+
+  ;; Draw visible rows k..end-1 of a shape one by one: a full span in the horizontal border or a filled shape, else the
+  ;; two sides of the border. Rows inside a corner are inset by the corner curve of core.raster.
+  (def- paint-rows! ((buf !u8-vec) (vw i64) (vh i64) (x i64) (y i64) (w i64) (h i64)
+                     (rad i64) (thick i64) (k i64) (end i64)) -> !u8-vec
+    (if (fx>= k end)
+      buf
+      (let* ((from-edge (min2 k (fx- (fx- h 1) k)))
+             (inset (r/corner-inset rad from-edge))
+             (rx (fx+ x inset))
+             (rw (fx- w (fxshl inset 1)))
+             (ry (fx+ y k))
+             ((b1 !u8-vec) (if (or (fx= thick 0) (fx< from-edge thick) (fx<= rw 0))
+                             (paint-rect! buf vw vh rx ry rw 1)
+                             (paint-rect! (paint-rect! buf vw vh rx ry thick 1)
+                                          vw vh (fx- (fx+ rx rw) thick) ry thick 1))))
+        (paint-rows! b1 vw vh x y w h rad thick (fx+ k 1) end))))
+
+  ;; Draw a visible shape: the top and bottom edge rows one by one, and the straight part between them as blocks.
+  (def- paint-shape! ((buf !u8-vec) (vw i64) (vh i64) (x i64) (y i64) (w i64) (h i64)
+                      (rad i64) (thick i64) (color i64)) -> !u8-vec
+    (let* ((edge (max2 rad thick))
+           (first (max2 0 (fx- 0 y)))
+           (last (min2 h (fx- vh y)))
+           (low (fx- h edge))
+           ((b1 !u8-vec) (set-color-row! buf vw vh (min2 w vw) color))
+           ((b2 !u8-vec) (paint-rows! b1 vw vh x y w h rad thick first (min2 last edge)))
+           ((b3 !u8-vec) (paint-rows! b2 vw vh x y w h rad thick (max2 first low) last)))
+      (if (fx= thick 0)
+        (paint-rect! b3 vw vh x (fx+ y edge) w (fx- low edge))
+        (paint-rect! (paint-rect! b3 vw vh x (fx+ y edge) thick (fx- low edge))
+                     vw vh (fx- (fx+ x w) thick) (fx+ y edge) thick (fx- low edge)))))
+
+  ;; Draw bytes i..end-1 of msg as text, one glyph at a time with the first one at x. core.raster needs a string, and
+  ;; the one-byte strings of bytes-byte are constants of the runtime, so no text is copied out of the message.
+  (def- draw-glyphs! ((buf !u8-vec) (vw i64) (vh i64) (x i64) (y i64) (msg &u8-vec) (i i64) (end i64)
+                      (color i64) (scale i64)) -> !u8-vec
+    (if (or (fx>= i end) (fx>= x vw))
+      buf
+      (let* ((next (fx+ x (fx* 8 scale)))
+             ((b1 !u8-vec) (if (fx<= next 0)
+                             buf
+                             (r/draw-text! buf vw vh x y (bytes-byte (u8-vec-ref msg i)) color scale))))
+        (draw-glyphs! b1 vw vh next y msg (fx+ i 1) end color scale))))
+
+  ;; Draw the operation record of size bytes at off into the layer.
+  (def- draw-record! ((buf !u8-vec) (vw i64) (vh i64) (msg &u8-vec) (off i64) (size i64)) -> !u8-vec
+    (let ((k (u16-at msg off))
+          (x (i32-at msg (fx+ off 4)))
+          (y (i32-at msg (fx+ off 8)))
+          (p (u16-at msg (fx+ off 12)))
+          (q (u16-at msg (fx+ off 14)))
+          (color (u32-at msg (fx+ off 16))))
+      (cond
+        ((fx= k (OP-TEXT)) (draw-glyphs! buf vw vh x y msg (fx+ off (OP-MIN-SIZE)) (fx+ off size) color p))
+        ((or (fx= (overlap x p vw) 0) (fx= (overlap y q vh) 0)) buf)
+        (t (paint-shape! buf vw vh x y p q (record-radius msg off k) (record-thick msg off k) color)))))
+
+  ;; Draw left operations starting at off, in order, into the layer.
+  (def- draw-records! ((buf !u8-vec) (vw i64) (vh i64) (msg &u8-vec) (off i64) (left i64)) -> !u8-vec
+    (if (fx<= left 0)
+      buf
+      (let* ((size (record-len msg off)) ((b1 !u8-vec) (draw-record! buf vw vh msg off size)))
+        (draw-records! b1 vw vh msg (fx+ off size) (fx- left 1)))))
+
+  ;; Draw the opaque background and every operation in msg into the layer and return it. All of these clip to the
+  ;; viewport. The layer is returned unchanged when it has the wrong size or msg no longer holds the message.
+  (def app-surface-render! ((layer !u8-vec) (msg &u8-vec) (placed PlacedFrame)) -> !u8-vec
+    (let* ((frame (placedframe-frame placed)) (vw (validframe-vw frame)) (vh (validframe-vh frame)))
+      (if (not (and (layer-fits? (u8-vec-len layer) frame) (message-kept? msg frame)))
+        layer
+        (let (((b1 !u8-vec) (r/surface-clear-into! layer vw vh (validframe-background frame))))
+          (draw-records! b1 vw vh msg (ops-offset msg) (validframe-op-count frame))))))
+
+  ;; Copy a rendered layer into the viewport of the target and return the target. Bytes outside the viewport are never
+  ;; written. When either buffer has the wrong size, the target is returned unchanged.
+  (def app-surface-copy! ((target !u8-vec) (layer &u8-vec) (placed PlacedFrame)) -> !u8-vec
+    (let* ((frame (placedframe-frame placed))
+           (w (placedframe-w placed))
+           (vw (validframe-vw frame)))
+      (if (not (and (target-fits? (u8-vec-len target) placed) (layer-fits? (u8-vec-len layer) frame)))
+        target
+        (u8-vec-blit-2d target
+                        (fxshl (fx+ (fx* (placedframe-vy placed) w) (placedframe-vx placed)) 2)
+                        (fxshl w 2)
+                        layer 0 (fxshl vw 2) (fxshl vw 2) (validframe-vh frame))))))
