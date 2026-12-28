@@ -340,6 +340,29 @@ decisions, grant checks and single-use grants. Outside the authority, only `apps
 quarantined service is not part of the rule. That is checked separately, for the capability the service enforces. The
 comment on the function gives the exact scope.
 
+Terminal shows its grants from a snapshot of this ledger, and the shell that wires Terminal in owes that snapshot a
+contract. Unmodified `core/authority.aln` admits no consent for `app.terminal` today, so Terminal is grantless by
+design and a real sync shows zero grants. Widening that admission is its own reviewed authority change, not something
+a display test should do to reach a positive row.
+
+- **Refresh before showing or accepting anything.** The shell calls `terminal-sync-authority` before it presents
+  Terminal, before it routes a key or touch to Terminal, and again after every authority transition that could change
+  the answer, such as a lock, an unlock, a focus change, a grant, a consumption, a revocation, a quarantine or a
+  restart. Every call passes only the current `AuthorityState` value, never a kept copy, because the sync can't tell
+  the two apart and an older snapshot would restore the older epoch and grants over a newer one. The first sync binds
+  the state, so only a later sync can change its epoch or grants, while uptime arrives through `terminal-on-tick`.
+- **One lock rule for pixels and input.** Presentation and input both ask `auth/lock-fenced?`, never a single field
+  such as `locked`. While it holds, the shell covers Terminal and stops its input without waiting, which matters most
+  in the states where no single field says locked, such as an accepted PIN whose neutral frame hasn't arrived yet.
+- **Transcript lines are history, not current state.** A `grants` or `status` line records what the snapshot said when
+  it printed, and a later sync doesn't rewrite scrollback. The shell therefore can't treat an old transcript as
+  evidence about current grants, and it can't leave that transcript on show as if it were current once the fence
+  holds.
+- **A shell-level fence test comes before the wiring.** Terminal's own tests cover the snapshot, the projection and the
+  refusal of legacy setters, but they can't see whether the shell covers the app. Before Terminal joins the shell, a
+  shell test must drive each fenced state and show that Terminal isn't presented, that keys and touches don't reach its
+  editor or scrollback, and that the first presentation after the fence clears uses a freshly synced snapshot.
+
 ### 4.2 Prompt integrity
 
 An app can always draw something that looks like a prompt or a lock screen. The design makes a fake prompt grant
