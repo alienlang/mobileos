@@ -8,6 +8,11 @@ const W = 360, H = 800, MODE_EPOCH = 1n, TD = new TextDecoder();
 const EV_TOUCH = 1, EV_KEY = 2, EV_LOCK = 7;
 const CMD_QUERY_HB = 2, CMD_REVOKE = 3, CMD_FORCE_KILL = 4;
 const CMD_PRESENT_LOCK = 5, CMD_PRESENT_NEUTRAL = 6;
+// More commands than the module can queue: 52, and one slot for each reserved kind and service.
+const MAX_CMDS = 256;
+// Furthest pointer position, in preview pixels, that the page sends. This is a choice of the page, far inside the
+// module's own limit: its signed 32-bit 1/256 dip fields reach about 8.38 million pixels.
+const MAX_PX = 32767;
 
 const canvas = document.getElementById("screen");
 const ctx = canvas.getContext("2d", { alpha: false });
@@ -16,7 +21,7 @@ const stHashEl = document.getElementById("st-hash");
 const statusEl = document.getElementById("status");
 
 let wasm = null, digBuf = 0, seq = 0n, t0 = performance.now(), lastAttested = "", neutralKey = "";
-let handoffHostGen = 0, rafId1 = 0, rafId2 = 0;
+let handoffHostGen = 0, rafId1 = 0, rafId2 = 0, promptTimer = 0, stopped = false;
 const activePtrs = new Set();
 const nowMs = () => BigInt(Math.max(1, Math.floor(performance.now() - t0)));
 const nextSeq = () => (seq += 1n);
@@ -30,6 +35,42 @@ function cancelNeutralHandoff() {
   neutralKey = "";
 }
 
+// Drop what belongs to the current session: frames and the prompt timer still to run, and fingers still down.
+function endSession() {
+  cancelNeutralHandoff();
+  clearTimeout(promptTimer);
+  promptTimer = 0;
+  activePtrs.clear();
+}
+
+// Stop after an error. A module that trapped or gave an impossible answer may be half updated, so drop it, clear
+// the screen (setting the width does that) and both hashes so that no old frame looks live, and say so. Reset
+// loads a new copy.
+function halt(err) {
+  console.error(err);
+  wasm = null; stopped = true;
+  endSession();
+  canvas.width = W;
+  fbHashEl.textContent = stHashEl.textContent = "--";
+  statusEl.textContent = `Stopped: ${err}. Press Reset to reload.`;
+}
+
+// Wrap an event or timer callback: it does nothing without a running module, and any error in it stops the preview.
+const guarded = (fn) => (e) => {
+  if (!wasm) return;
+  try { fn(e); } catch (err) { halt(err); }
+};
+
+// View len bytes of module memory at ptr. Null, or a range that is not wholly inside the memory, is an error.
+function memView(View, ptr, len) {
+  const { buffer } = wasm.memory, at = ptr >>> 0;
+  if (at === 0 || len > buffer.byteLength - at) throw new RangeError(`bad module memory range ${at}+${len}`);
+  return new View(buffer, at, len);
+}
+
+// Limit a pointer position to MAX_PX either way. A value that is not a number counts as far off the canvas.
+const boundPx = (px) => (px >= -MAX_PX ? Math.min(px, MAX_PX) : -MAX_PX);
+
 // Exact IEEE-754 round-half-even conversion from CSS pixels to AMHAL-1 1/256 fixed-point dip.
 function toFp256(px) {
   const s = px * 256, neg = s < 0, a = Math.abs(s), fl = Math.floor(a), f = a - fl;
@@ -41,7 +82,8 @@ function toFp256(px) {
 // Collects any CMD_PRESENT_LOCK / CMD_PRESENT_NEUTRAL to attest strictly AFTER putImageData.
 function drainCommands(pendingFrames) {
   const n = wasm.cmd_count();
-  if (n <= 0) return false;
+  if (!(n >= 0 && n <= MAX_CMDS)) throw new RangeError(`module queued ${n} commands`);
+  if (n === 0) return false;
   const items = [];
   for (let i = 0; i < n; i++) {
     items.push([wasm.cmd_kind(i), wasm.cmd_arg0(i), wasm.cmd_arg1(i), wasm.cmd_arg2(i), wasm.cmd_arg3(i)]);
@@ -72,20 +114,23 @@ function drainCommands(pendingFrames) {
   return acted;
 }
 
+// Text that identifies the open prompt, or "" when the module has none. Any other answer, such as -2 for a buffer
+// that it refuses, is an error: a prompt could be open that the page would never confirm.
 function readPromptDigest() {
   const n = wasm.prompt_digest_copy(digBuf, 64);
-  if (n !== 64) return "";
-  return TD.decode(new Uint8Array(wasm.memory.buffer, digBuf >>> 0, 64));
+  if (n === 0) return "";
+  if (n !== 64) throw new RangeError(`module prompt text has ${n} bytes`);
+  return TD.decode(memView(Uint8Array, digBuf, 64));
 }
 
+// Draw the current frame. The module gives a whole frame or -1, so every other size, 0 too, is an error: the frame
+// on the screen would be out of date.
 function blitCanvas() {
   const len = wasm.render_frame();
-  if (len !== W * H * 4) return false;
-  const ptr = wasm.fb_ptr() >>> 0;
-  ctx.putImageData(new ImageData(new Uint8ClampedArray(wasm.memory.buffer, ptr, len), W, H), 0, 0);
+  if (len !== W * H * 4) throw new RangeError(`module frame has ${len} bytes`);
+  ctx.putImageData(new ImageData(memView(Uint8ClampedArray, wasm.fb_ptr(), len), W, H), 0, 0);
   fbHashEl.textContent = hex56(wasm.fb_hash());
   stHashEl.textContent = hex56(wasm.state_hash());
-  return true;
 }
 
 // Blit RGBA pixels via Canvas 2D putImageData; in Backend W browser preview, post-blit
@@ -95,7 +140,7 @@ function blitCanvas() {
 function blitAndAttest() {
   const pendingFrames = [];
   if (drainCommands(pendingFrames)) drainCommands(pendingFrames);
-  if (!blitCanvas()) return;
+  blitCanvas();
   let reblit = false;
   for (const [fkind, arg0, arg1] of pendingFrames) {
     if (fkind === 2) {
@@ -107,14 +152,14 @@ function blitAndAttest() {
         rafId1 = requestAnimationFrame(() => {
           rafId1 = 0;
           if (!wasm || gen !== handoffHostGen || neutralKey !== nk) return;
-          rafId2 = requestAnimationFrame(() => {
+          rafId2 = requestAnimationFrame(guarded(() => {
             rafId2 = 0;
-            if (!wasm || gen !== handoffHostGen || neutralKey !== nk) return;
+            if (gen !== handoffHostGen || neutralKey !== nk) return;
             neutralKey = "";
             const t = nowMs();
             wasm.step_presented_frame(2, arg0, arg1, t, nextSeq(), t);
             blitAndAttest();
-          });
+          }));
         });
       }
     } else {
@@ -129,7 +174,8 @@ function blitAndAttest() {
     lastAttested = key;
     const t = nowMs();
     wasm.step_presented(pgen, digBuf, 64, t, nextSeq(), t);
-    setTimeout(() => { if (wasm) { wasm.step_host_tick(nowMs(), nextSeq()); blitAndAttest(); } }, 510);
+    clearTimeout(promptTimer);
+    promptTimer = setTimeout(tick, 510);
     reblit = true;
   } else if (pgen === 0n) {
     lastAttested = "";
@@ -141,47 +187,50 @@ function blitAndAttest() {
   }
 }
 
+// Advance the module clock and draw.
+const tick = guarded(() => {
+  wasm.step_host_tick(nowMs(), nextSeq());
+  blitAndAttest();
+});
+
 function pointerPos(e) {
   const r = canvas.getBoundingClientRect();
-  if (!r.width || !r.height) return [0n, 0n];
-  return [toFp256(((e.clientX - r.left) * W) / r.width), toFp256(((e.clientY - r.top) * H) / r.height)];
+  return [toFp256(boundPx(((e.clientX - r.left) * W) / r.width)), toFp256(boundPx(((e.clientY - r.top) * H) / r.height))];
 }
 
 function sendTouch(id, xfp, yfp, phase) {
-  if (!wasm) return;
   const t = nowMs();
   wasm.step_host_tick(t, nextSeq());
   wasm.step_event(EV_TOUCH, BigInt(id & 65535), xfp, yfp, phase, t, nextSeq(), MODE_EPOCH);
   blitAndAttest();
 }
 
-const cancelPointer = (e) => {
+const cancelPointer = guarded((e) => {
   if (!activePtrs.delete(e.pointerId)) return;
   const [x, y] = pointerPos(e);
   sendTouch(e.pointerId, x, y, 4n);
-};
+});
 
-canvas.addEventListener("pointerdown", (e) => {
+canvas.addEventListener("pointerdown", guarded((e) => {
   activePtrs.add(e.pointerId);
   try { canvas.setPointerCapture(e.pointerId); } catch {}
   canvas.focus({ preventScroll: true });
   const [x, y] = pointerPos(e);
   sendTouch(e.pointerId, x, y, 1n);
-});
-canvas.addEventListener("pointermove", (e) => {
+}));
+canvas.addEventListener("pointermove", guarded((e) => {
   if (!activePtrs.has(e.pointerId)) return;
   const [x, y] = pointerPos(e);
   sendTouch(e.pointerId, x, y, 2n);
-});
-canvas.addEventListener("pointerup", (e) => {
+}));
+canvas.addEventListener("pointerup", guarded((e) => {
   if (!activePtrs.delete(e.pointerId)) return;
   const [x, y] = pointerPos(e);
   sendTouch(e.pointerId, x, y, 3n);
-});
+}));
 canvas.addEventListener("pointercancel", cancelPointer);
 canvas.addEventListener("lostpointercapture", cancelPointer);
 function blurTextSession() {
-  if (!wasm) return;
   wasm.step_text_blur();
   blitAndAttest();
 }
@@ -195,15 +244,15 @@ function stopInput() {
   blurTextSession();
 }
 
-canvas.addEventListener("blur", blurTextSession);
-window.addEventListener("blur", stopInput);
-document.addEventListener("visibilitychange", () => { if (document.hidden) stopInput(); });
+canvas.addEventListener("blur", guarded(blurTextSession));
+window.addEventListener("blur", guarded(stopInput));
+document.addEventListener("visibilitychange", guarded(() => { if (document.hidden) stopInput(); }));
 
 // Keys reach the shell only while the canvas has focus, for PIN entry and every app alike. Composed text is
 // not supported, so the keys of a composition are ignored (229 marks them in browsers that do not set
 // isComposing yet).
-canvas.addEventListener("keydown", (e) => {
-  if (!wasm || e.ctrlKey || e.metaKey || e.altKey || e.isComposing || e.keyCode === 229) return;
+canvas.addEventListener("keydown", guarded((e) => {
+  if (typeof e.key !== "string" || e.ctrlKey || e.metaKey || e.altKey || e.isComposing || e.keyCode === 229) return;
   const code = e.key === "Backspace" ? 8 : e.key === "Enter" ? 13 : e.key === "Escape" ? 27
     : e.key.length === 1 ? e.key.charCodeAt(0) : 0;
   if (!code || code > 126 || (e.key.length === 1 && code < 32)) return;
@@ -214,54 +263,62 @@ canvas.addEventListener("keydown", (e) => {
   wasm.step_host_tick(t, nextSeq());
   wasm.step_event(EV_KEY, BigInt(code), 0n, 0n, 0n, t, nextSeq(), MODE_EPOCH);
   blitAndAttest();
-});
+}));
 
 // Simulated Backend W preview trigger for system accessible-activate (apps cannot call step_a11y).
-document.getElementById("btn-a11y").addEventListener("click", () => {
-  if (!wasm) return;
+document.getElementById("btn-a11y").addEventListener("click", guarded(() => {
   const reqId = wasm.prompt_req_id(), pgen = wasm.prompt_gen(), pdig = readPromptDigest();
   if (reqId <= 0n || pdig.length !== 64) { statusEl.textContent = "No open prompt for preview A11y"; return; }
   const t = nowMs();
   const rc = wasm.step_a11y(reqId, 2n, pgen, digBuf, 64, t, nextSeq(), t);
   blitAndAttest();
   statusEl.textContent = rc === 0 || rc === 10 ? "Preview A11y ALLOW processed" : `Preview A11y code ${rc}`;
-});
+}));
 
-document.getElementById("btn-lock").addEventListener("click", () => {
-  if (!wasm) return;
+document.getElementById("btn-lock").addEventListener("click", guarded(() => {
   cancelNeutralHandoff();
   const t = nowMs();
   wasm.step_host_tick(t, nextSeq());
   wasm.step_event(EV_LOCK, 0n, 0n, 0n, 0n, t, nextSeq(), MODE_EPOCH);
   blitAndAttest();
   canvas.focus({ preventScroll: true });
-});
+}));
 
-document.getElementById("btn-reset").addEventListener("click", () => {
-  if (!wasm) return;
-  cancelNeutralHandoff();
-  activePtrs.clear(); seq = 0n; t0 = performance.now(); lastAttested = "";
-  wasm.init(W, H);
+// Start the shell from its initial state, with every host counter back at its first value.
+function startSession() {
+  endSession();
+  seq = 0n; t0 = performance.now(); lastAttested = "";
+  if (wasm.init(W, H) !== 0) throw new Error("wasm init failed");
+  digBuf = wasm.dig_buf_ptr() >>> 0;
+  memView(Uint8Array, digBuf, 64); // All 64 bytes must be in the module memory before any prompt opens.
   blitAndAttest();
+}
+
+const reset = guarded(() => {
+  startSession();
   statusEl.textContent = "Reset OK";
   canvas.focus({ preventScroll: true });
 });
+const resetBtn = document.getElementById("btn-reset");
+resetBtn.addEventListener("click", () => (stopped ? boot(true) : reset()));
 
-async function boot() {
-  const res = await fetch("mobileos.wasm");
-  const { instance } = await WebAssembly.instantiate(await res.arrayBuffer(), {});
-  wasm = instance.exports;
-  if (wasm.init(W, H) !== 0) throw new Error("wasm init failed");
-  digBuf = wasm.dig_buf_ptr() >>> 0;
-  if (!digBuf) throw new Error("wasm dig_buf_ptr failed");
-  blitAndAttest();
-  statusEl.textContent = "Ready (Wasm32 0 imports)";
-  // Let the PIN be typed right after load, without taking focus from another control.
-  if (!document.activeElement || document.activeElement === document.body) canvas.focus({ preventScroll: true });
-  setInterval(() => {
-    wasm.step_host_tick(nowMs(), nextSeq());
-    blitAndAttest();
-  }, 1000);
+// Load the module and start. After an error this runs again on Reset, never while a load is still under way.
+async function boot(fromReset = false) {
+  stopped = false;
+  statusEl.textContent = "Loading mobileos.wasm...";
+  try {
+    const res = await fetch("mobileos.wasm");
+    if (res.ok === false) throw new Error(`mobileos.wasm: HTTP ${res.status}`);
+    const { instance } = await WebAssembly.instantiate(await res.arrayBuffer(), {});
+    wasm = instance.exports;
+    startSession();
+    statusEl.textContent = "Ready (Wasm32 0 imports)";
+    // Let the PIN be typed right after load, without taking focus from another control. A click on Reset leaves
+    // focus on that button, and asks for the preview, so then the button gives it up.
+    const at = document.activeElement;
+    if (!at || at === document.body || (fromReset && at === resetBtn)) canvas.focus({ preventScroll: true });
+  } catch (err) { halt(err); }
 }
 
-boot().catch((err) => { statusEl.textContent = String(err); });
+setInterval(tick, 1000);
+boot();
