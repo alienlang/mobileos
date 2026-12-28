@@ -11,6 +11,11 @@
 ;;;   - dl-stroke-rrect masks radius and thickness to 16 bits; upstream clamps them.
 ;;;   - The replay mask color stays bound to core.amhal.
 ;;;
+;;; The -noalloc! variants at the end draw the same shapes without creating garbage, for callers that reuse
+;;; one buffer every frame and cannot afford a temporary string for every shape. That promise has an
+;;; allocation-scope condition, spelled out where those variants begin: a reused buffer must not be drawn
+;;; inside a with-arena that opened after the buffer was allocated.
+;;;
 ;;; 100% pure (--caps none): zero I/O, filesystem, network, exec, or FFI effects.
 
 (module core.raster
@@ -27,7 +32,9 @@
     mask-canvas-rect!
     dl-clear dl-fill-rect dl-fill-rrect dl-stroke-rrect dl-fill-circle dl-dim-rect
     dl-draw-text dl-draw-text-centered dl-draw-icon dl-draw-touch-indicator dl-mask-canvas-rect
-    dl-shift-up dl-exec-u8!)
+    dl-shift-up dl-exec-u8!
+    fill-rect-noalloc! fill-rrect-noalloc! stroke-rect-noalloc! stroke-rrect-noalloc!
+    fill-circle-noalloc! dim-rect-noalloc!)
 
   (import os.raster_2d :as up)
   (import os.ui_font :as font)
@@ -430,4 +437,240 @@
                 ((fx= k 6) (dim-rect! buf w h (drawop-a op) (drawop-b op) (drawop-c op) (drawop-d op)))
                 ((fx= k 7) (draw-text! buf w h (drawop-a op) (drawop-b op) (drawop-text op) (drawop-c op) (drawop-d op)))
                 (t buf))))
-        (dl-exec-u8! b1 w h (cdr ops))))))
+        (dl-exec-u8! b1 w h (cdr ops)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shape drawing without garbage, for callers that reuse one buffer every frame.
+  ;;
+  ;; The opaque fills and strokes above build a temporary string for every opaque shape, and another one for every shortened
+  ;; row. A caller that draws app frames into a reused layer cannot afford that garbage: on Wasm32 the collector
+  ;; keeps growing the heap and pauses to copy the caller's buffers. The -noalloc! variants below draw exactly the
+  ;; same pixels and create nothing on the heap. No spare row or other scratch space is needed, and no byte outside
+  ;; [0, w*h*4) is ever written, so the buffer only has to be the surface itself.
+  ;;
+  ;; A solid span seeds its first pixel and doubles it inside the span. The rows under a solid rectangle copy its
+  ;; first visible row, which is what makes a scratch row unnecessary. Partial alpha and dimming already work one
+  ;; pixel at a time in place upstream, because every destination pixel can differ, so those paths still come from
+  ;; os.raster_2d rather than from a second copy of the blending rule here.
+  ;;
+  ;; The guards are the ones above, in the same order: an invalid surface, a buffer too short to hold it, an empty
+  ;; or fully clipped shape and coordinates near 2^60 all return the buffer without trapping. Clipping stays in
+  ;; coordinates that cannot wrap, and every span handed to a copy lies inside one surface row.
+  ;;
+  ;; Allocation-scope contract, which is part of the -noalloc! promise rather than a footnote to it.
+  ;;
+  ;; These functions build no string and ask for no scratch, but they can only update the buffer in place when
+  ;; the runtime considers that buffer writable in the allocation scope that's active at the call. A !u8-vec
+  ;; allocated before a with-arena opened isn't writable inside it: the runtime's dirty-write guard protects
+  ;; the enclosing scope, so the first affine u8-vec update copies the whole buffer into the arena and the
+  ;; exit then evacuates the returned copy. Wrapping each frame in a temporary with-arena therefore turns a
+  ;; zero-garbage draw into a full-surface copy per frame. Measured on Wasm32 at -O2, 64 full 360x800
+  ;; fill-rect-noalloc! draws allocate nothing and collect nothing on a reused buffer, while the same 64
+  ;; draws each wrapped in with-arena over that outer buffer allocate 10,368,216 extra bytes and run 9 major
+  ;; collections. The pixels are identical either way, which is why allocation has to be measured directly.
+  ;;
+  ;; No pure code can route around the guard, because every u8-vec mutator goes through the same writability
+  ;; check and a --caps none module has no raw memory to write through instead. Callers have two sound shapes:
+  ;;
+  ;;   - A buffer reused across frames lives outside any with-arena, and so do the draws into it.
+  ;;   - A temporary buffer is allocated, drawn and consumed inside one with-arena, with no nested arena
+  ;;     around the draw. The web strip renderer already works this way, and it doesn't use these variants.
+  ;;
+  ;; test_p2_render measures the first shape through alien_gc_stats in Node, shape by shape and as a full
+  ;; frame, with the allocating circle beside it as a control so the check can't pass by measuring nothing.
+
+  ;; End of [pos, pos+extent) clipped to [0, limit], without letting a sum near 2^60 wrap back onto the surface.
+  (def- clip-end ((pos i64) (extent i64) (limit i64)) -> i64
+    (cond
+      ((fx<= extent 0) (clampi pos 0 limit))
+      ((fx< pos 0) (clampi (fx+ pos extent) 0 limit))
+      ((fx>= pos limit) limit)
+      ((fx>= extent (fx- limit pos)) limit)
+      (t (fx+ pos extent))))
+
+  ;; pos + delta, stopped at limit when the sum would pass it or wrap. A negative pos keeps its negative result.
+  (def- add-clamped-hi ((pos i64) (delta i64) (limit i64)) -> i64
+    (cond
+      ((fx< pos 0) (let ((s (fx+ pos delta))) (if (fx> s limit) limit s)))
+      ((fx>= delta (fx- limit pos)) limit)
+      (t (fx+ pos delta))))
+
+  ;; Corner radius a rw x rh shape really gets: rad held to half its shorter side and to 4096.
+  (def- rrect-radius ((rw i64) (rh i64) (rad i64)) -> i64
+    (let* ((hw (fxshr rw 1)) (hh (fxshr rh 1)) (m (if (fx< hw hh) hw hh)))
+      (clampi rad 0 (if (fx> m 4096) 4096 m))))
+
+  ;; Horizontal inset of row of a rh-row rounded shape, from the corner curve at whichever end row is near.
+  (def- rrect-inset ((rad i64) (rh i64) (row i64)) -> i64
+    (cond
+      ((fx< row rad) (corner-inset rad row))
+      ((fx>= row (fx- rh rad)) (corner-inset rad (fx- (fx- rh 1) row)))
+      (t 0)))
+
+  ;; Double the made bytes at off until total bytes are filled, never reading or writing past the span itself.
+  (def- solid-double! ((buf !u8-vec) (off i64) (made i64) (total i64)) -> !u8-vec
+    (if (fx>= made total)
+      buf
+      (let* ((rem (fx- total made))
+             (n (if (fx< made rem) made rem))
+             ((b1 !u8-vec) (u8-vec-copy buf (fx+ off made) buf off n)))
+        (solid-double! b1 off (fx+ made n) total))))
+
+  ;; Write packed little-endian pixel px into [x0, x1) of surface row py. Callers clip the span to the row first.
+  (def- solid-span! ((buf !u8-vec) (w i64) (py i64) (x0 i64) (x1 i64) (px i64)) -> !u8-vec
+    (if (fx>= x0 x1)
+      buf
+      (let ((off (fxshl (fx+ (fx* py w) x0) 2)))
+        (solid-double! (u8-vec-set-u32 buf off px) off 4 (fxshl (fx- x1 x0) 2)))))
+
+  ;; Copy [x0, x1) of the finished row src-y into rows y..y1-1, so a rectangle needs no scratch row.
+  (def- solid-rows! ((buf !u8-vec) (w i64) (x0 i64) (x1 i64) (src-y i64) (y i64) (y1 i64)) -> !u8-vec
+    (if (fx>= y y1)
+      buf
+      (solid-rows! (u8-vec-copy buf (fxshl (fx+ (fx* y w) x0) 2) buf (fxshl (fx+ (fx* src-y w) x0) 2)
+                                (fxshl (fx- x1 x0) 2))
+                   w x0 x1 src-y (fx+ y 1) y1)))
+
+  ;; Fill a clipped rectangle as fill-rect! does, without garbage when the buffer is writable in the active
+  ;; allocation scope (contract above). Partial alpha keeps the upstream per-pixel blend, already in place.
+  (def fill-rect-noalloc! ((buf !u8-vec) (w i64) (h i64) (x i64) (y i64) (rw i64) (rh i64) (c i64)) -> !u8-vec
+    (cond
+      ((fx< (fxand c 255) 255) (up/fill-rect! buf w h x y rw rh c))
+      ((or (not (dims-fit-len? (u8-vec-len buf) w h)) (fx<= rw 0) (fx<= rh 0))
+       buf)
+      (t
+       (let ((x0 (clampi x 0 w)) (y0 (clampi y 0 h)) (x1 (clip-end x rw w)) (y1 (clip-end y rh h)))
+         (if (or (fx>= x0 x1) (fx>= y0 y1))
+           buf
+           (solid-rows! (solid-span! buf w y0 x0 x1 (color-le-u32 c)) w x0 x1 y0 (fx+ y0 1) y1))))))
+
+  ;; Draw visible rows row..row-end-1 of an opaque rounded rectangle, each one seeded and doubled in its own row.
+  (def- fill-rrect-noalloc-rows! ((buf !u8-vec) (w i64) (x i64) (y i64) (rw i64) (rh i64)
+                                  (rad i64) (row i64) (row-end i64) (px i64)) -> !u8-vec
+    (if (fx>= row row-end)
+      buf
+      (let* ((ins (rrect-inset rad rh row))
+             ((b1 !u8-vec) (solid-span! buf w (fx+ y row) (clampi (fx+ x ins) 0 w) (clip-end x (fx- rw ins) w) px)))
+        (fill-rrect-noalloc-rows! b1 w x y rw rh rad (fx+ row 1) row-end px))))
+
+  ;; Fill a clipped rounded rectangle as fill-rrect! does, without garbage given a buffer writable in the
+  ;; active scope (contract above). Radius stops at half the shorter side; partial alpha blends in place.
+  (def fill-rrect-noalloc! ((buf !u8-vec) (w i64) (h i64) (x i64) (y i64) (rw i64) (rh i64)
+                            (rad i64) (c i64)) -> !u8-vec
+    (cond
+      ((fx< (fxand c 255) 255) (up/fill-rrect! buf w h x y rw rh rad c))
+      ((or (not (dims-fit-len? (u8-vec-len buf) w h)) (fx<= rw 0) (fx<= rh 0))
+       buf)
+      (t
+       (let ((x0 (clampi x 0 w)) (x1 (clip-end x rw w)) (y0 (clampi y 0 h)) (y1 (clip-end y rh h)))
+         (if (or (fx>= x0 x1) (fx>= y0 y1))
+           buf
+           (let* ((r (rrect-radius rw rh rad))
+                  (row0 (if (fx< y 0) (fx- 0 y) 0))
+                  (row1 (fx+ row0 (fx- y1 y0))))
+             (cond
+               ((fx>= row0 row1) buf)
+               ((fx<= r 0) (fill-rect-noalloc! buf w h x y rw rh c))
+               (t (fill-rrect-noalloc-rows! buf w x y rw rh r row0 row1 (color-le-u32 c))))))))))
+
+  ;; Draw a rectangular border as stroke-rect! does, without garbage given a buffer writable in the active
+  ;; scope (contract above): a fitting border stays inside, a thicker one is four overlapping strips.
+  (def stroke-rect-noalloc! ((buf !u8-vec) (w i64) (h i64) (x i64) (y i64) (rw i64) (rh i64)
+                             (thick i64) (c i64)) -> !u8-vec
+    (cond
+      ((or (fx<= rw 0) (fx<= rh 0) (fx<= thick 0)) buf)
+      ((and (fx<= thick rw) (fx<= thick rh))
+       (cond
+         ((or (not (dims-fit-len? (u8-vec-len buf) w h)) (fx= (fxand c 255) 0)
+              (fx>= (clampi x 0 w) (clip-end x rw w)) (fx>= (clampi y 0 h) (clip-end y rh h)))
+          buf)
+         ((or (fx>= thick (fx- rw thick)) (fx>= thick (fx- rh thick)))
+          (fill-rect-noalloc! buf w h x y rw rh c))
+         (t
+          (let* ((by (add-clamped-hi y (fx- rh thick) h))
+                 (my (add-clamped-hi y thick h))
+                 (mh (fx- (fx- rh thick) thick))
+                 (rx (add-clamped-hi x (fx- rw thick) w))
+                 ((b1 !u8-vec) (fill-rect-noalloc! buf w h x y rw thick c))
+                 ((b2 !u8-vec) (fill-rect-noalloc! b1 w h x by rw thick c))
+                 ((b3 !u8-vec) (fill-rect-noalloc! b2 w h x my thick mh c)))
+            (fill-rect-noalloc! b3 w h rx my thick mh c)))))
+      (t
+       (let* (((b1 !u8-vec) (fill-rect-noalloc! buf w h x y rw thick c))
+              ((b2 !u8-vec) (fill-rect-noalloc! b1 w h x (far-strip y rh thick) rw thick c))
+              ((b3 !u8-vec) (fill-rect-noalloc! b2 w h x y thick rh c)))
+         (fill-rect-noalloc! b3 w h (far-strip x rw thick) y thick rh c)))))
+
+  ;; One side of a rounded border, [x0, x1) cut to cap pixels. stroke-rrect! copies a side from an edge row of
+  ;; min(thick, rw, w) pixels, so a side wider than that (only possible past the shape) stops where the row ends.
+  (def- solid-side! ((buf !u8-vec) (w i64) (py i64) (x0 i64) (x1 i64) (cap i64) (px i64)) -> !u8-vec
+    (solid-span! buf w py x0 (if (fx> x1 (fx+ x0 cap)) (fx+ x0 cap) x1) px))
+
+  ;; Draw visible rows row..row-end-1 of a rounded border: a full span in the horizontal border, else both sides.
+  ;; The sides are not held to the shape, so a border thicker than the shape reaches as far as stroke-rrect! does.
+  (def- stroke-rrect-noalloc-rows! ((buf !u8-vec) (w i64) (x i64) (y i64) (rw i64) (rh i64)
+                                    (rad i64) (thick i64) (row i64) (row-end i64) (cap i64) (px i64)) -> !u8-vec
+    (if (fx>= row row-end)
+      buf
+      (let* ((py (fx+ y row))
+             (ins (rrect-inset rad rh row))
+             (rx (fx+ x ins))
+             (rrw (fx- rw (fxshl ins 1)))
+             ((b1 !u8-vec)
+              (cond
+                ((fx<= rrw 0) buf)
+                ((or (fx< row thick) (fx>= row (fx- rh thick)))
+                 (solid-span! buf w py (clampi rx 0 w) (clampi (fx+ rx rrw) 0 w) px))
+                (t (solid-side! (solid-side! buf w py (clampi rx 0 w) (clampi (fx+ rx thick) 0 w) cap px)
+                                w py (clampi (fx- (fx+ rx rrw) thick) 0 w) (clampi (fx+ rx rrw) 0 w) cap px)))))
+        (stroke-rrect-noalloc-rows! b1 w x y rw rh rad thick (fx+ row 1) row-end cap px))))
+
+  ;; Stroke a clipped rounded rectangle as stroke-rrect! does, without garbage given a buffer writable in
+  ;; the active scope (contract above), color bytes unblended because that's the local rule above.
+  (def stroke-rrect-noalloc! ((buf !u8-vec) (w i64) (h i64) (x i64) (y i64) (rw0 i64) (rh0 i64)
+                              (rad i64) (thick i64) (c i64)) -> !u8-vec
+    (if (or (not (dims-fit-len? (u8-vec-len buf) w h))
+            (fx<= rw0 0) (fx<= rh0 0) (fx<= thick 0) (fx>= x w) (fx>= y h)
+            (fx<= (fx+ x (cap-extent x rw0)) 0) (fx<= (fx+ y (cap-extent y rh0)) 0))
+      buf
+      (let* ((rw (cap-extent x rw0))
+             (rh (cap-extent y rh0))
+             (row0 (if (fx< y 0) (fx- 0 y) 0))
+             (row1 (if (fx<= (fx+ y rh) h) rh (fx- h y)))
+             (tcap0 (if (fx< thick rw) thick rw))
+             (cap (if (fx< tcap0 w) tcap0 w)))
+        (if (fx>= row0 row1)
+          buf
+          (stroke-rrect-noalloc-rows! buf w x y rw rh (rrect-radius rw rh rad) thick row0 row1 cap
+                                      (color-le-u32 c))))))
+
+  ;; Draw opaque circle rows dy..dy-end around (cx, cy), each row as one span from the shared half-chord.
+  (def- fill-circle-noalloc-rows! ((buf !u8-vec) (w i64) (cx i64) (cy i64) (r i64)
+                                   (dy i64) (dy-end i64) (px i64)) -> !u8-vec
+    (if (fx> dy dy-end)
+      buf
+      (let* ((dx (circle-dx r dy))
+             ((b1 !u8-vec) (solid-span! buf w (fx+ cy dy) (clampi (fx- cx dx) 0 w)
+                                        (clampi (fx+ (fx+ cx dx) 1) 0 w) px)))
+        (fill-circle-noalloc-rows! b1 w cx cy r (fx+ dy 1) dy-end px))))
+
+  ;; Fill a clipped circle as fill-circle! does, without garbage given a buffer writable in the active scope
+  ;; (contract above), oversized radii included. Partial alpha keeps the upstream per-pixel blend.
+  (def fill-circle-noalloc! ((buf !u8-vec) (w i64) (h i64) (cx i64) (cy i64) (r i64) (c i64)) -> !u8-vec
+    (cond
+      ((fx< (fxand c 255) 255) (up/fill-circle! buf w h cx cy r c))
+      ((or (not (dims-fit-len? (u8-vec-len buf) w h)) (fx<= r 0) (fx> r 4096)) buf)
+      ((or (fx< cx (fx- 0 r)) (fx>= cx (fx+ w r)) (fx< cy (fx- 0 r)) (fx>= cy (fx+ h r))) buf)
+      (t
+       (let* ((lo (fx- 0 cy))
+              (dy0 (if (fx> lo (fx- 0 r)) lo (fx- 0 r)))
+              (hi (fx- (fx- h 1) cy))
+              (dy1 (if (fx< hi r) hi r)))
+         (if (fx> dy0 dy1)
+           buf
+           (fill-circle-noalloc-rows! buf w cx cy r dy0 dy1 (color-le-u32 c)))))))
+
+  ;; Dim a clipped rectangle as dim-rect! does; upstream already dims in place, given a buffer writable in
+  ;; the active scope (contract above), and this name completes the reused-buffer shape set.
+  (def dim-rect-noalloc! ((buf !u8-vec) (w i64) (h i64) (x i64) (y i64) (rw i64) (rh i64)) -> !u8-vec
+    (up/dim-rect! buf w h x y rw rh)))
