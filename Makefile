@@ -204,13 +204,14 @@ test-suite: check-toolchain build-web
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_a11y.aln
 
 # Run integration regressions for the hygiene gate in isolated temporary clones. Passing GATE_SHARD=K/N to make
-# runs one slice. Slice 1 also runs the review rule tests, so a full set of slices runs them once.
+# runs one slice. Slice 1 also runs the review rule and anti-vendor tests, so a full set of slices runs them once.
 GATE_SHARD = 1/1
 test-gate: check-toolchain
 	@set -eu; \
 	ah="$$(cd "$(ALIEN_HOME)" && pwd -P)"; \
 	case "$(GATE_SHARD)" in \
-		1/*) "$$ah/build/alien-run" --lib-dir "$$ah/lib" tools/test_review_rule.aln "$$ah" ;; \
+		1/*) "$$ah/build/alien-run" --lib-dir "$$ah/lib" tools/test_review_rule.aln "$$ah"; \
+			ALIEN_HOME="$$ah" "$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_anti_vendor.aln ;; \
 	esac; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" tools/test_check_pre_push.aln "$$ah" --shard "$(GATE_SHARD)"
 
