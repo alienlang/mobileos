@@ -1,0 +1,619 @@
+#!/usr/bin/env alien-run
+;;; tests/test_p5_boot_harness.aln -- The in-process half of gate P5 (docs/ARCHITECTURE.md
+;;; section 8, Backend B boot), plus the clock-masked capture normalizer and oracle that the
+;;; live capture will need.
+;;;
+;;; A scripted evdev multitouch protocol B trace drives the real Backend B loopback
+;;; (hal/linux/hal_linux over drm_kms and evdev_input, running core/shell) from a locked
+;;; boot through the four settled checkpoints the gate names: unlock on the PIN pad, open
+;;; Notes, type a line on the on-screen keyboard, and return Home. Every capture comes from
+;;; the DRM/KMS dumb buffer latched on scanout, not from the shell renderer, because a QEMU
+;;; screendump also shows scanout rather than a fresh render. The normalizer turns that
+;;; scanout into packed 32-bit RGBA with the status-strip clock masked, and the oracle is a
+;;; pinned SHA-256 per checkpoint under a P5 domain header, so it cannot be confused with a
+;;; P2 pure-core hash.
+;;;
+;;; This does not pass P5. The gate also needs QEMU AArch64 with a stock Linux kernel, our
+;;; PID 1 and real screendumps, and none of that exists here yet, so the test reports SKIP
+;;; for that half and never counts it. A stage is complete only with zero SKIP.
+;;;
+;;; One finding is baked into the schedule below. Home draws an unmasked HH:MM:SS clock
+;;; below the status strip, so masking the strip alone does not make a Home capture
+;;; time-independent: the first and last checkpoints differ only because their pinned
+;;; virtual times differ, and Notes text is not visible from Home at all. The two Home pins
+;;; therefore hold only for this in-process schedule, which sets the clock to the exact
+;;; millisecond. The two Notes pins do not depend on the capture time, because the strip clock
+;;; is the only clock on that screen and the mask covers it. How the live half should check
+;;; Home is still open: a live boot does not reach Home at a repeatable second, and a mask
+;;; that also covered the Home clock would cover the Notes title.
+
+(import apps.clock :as clk)
+(import apps.notes :as notes)
+(import core.a11y :as a11y)
+(import core.amhal :as amhal)
+(import core.authority :as auth)
+(import core.ime :as ime)
+(import core.raster :as r)
+(import core.shell :as sh)
+(import hal.linux.drm_kms :as drm)
+(import hal.linux.evdev_input :as ev)
+(import hal.linux.hal_linux :as hal)
+
+;; Fixed RTC for the gate: 2026-01-01T00:00:00Z as Unix seconds, matching -rtc base=2026-01-01,clock=vm.
+(def- RTC-BASE-SEC () -> i64 1767225600)
+
+;; Reference viewport width the Backend B loopback boots at.
+(def- VP-W () -> i64 360)
+
+;; Reference viewport height the Backend B loopback boots at.
+(def- VP-H () -> i64 800)
+
+;; Gate time limit from section 8, in milliseconds. The schedule below finishes in 7 s.
+(def- GATE-LIMIT-MS () -> i64 120000)
+
+;; The line the scripted trace types into Notes, space included.
+(def- TYPED-LINE () -> str "hello boot")
+
+;; Left edge of the status-strip clock. The mask checks prove this rect against the shell layout.
+(def- MASK-X () -> i64 12)
+
+;; Top edge of the status-strip clock, inside the 36 px strip.
+(def- MASK-Y () -> i64 10)
+
+;; Clock width: five HH:MM glyphs at 8 px each, which is also what the layout reserves.
+(def- MASK-W () -> i64 40)
+
+;; Clock height: one 16 px glyph row.
+(def- MASK-H () -> i64 16)
+
+;; Pinned oracle for checkpoint 1, Home settled after the neutral handoff at 1000 ms.
+(def- ORACLE-CP1 () -> str "0c852b6c0851075cadf8839a6a6b892e564a1d0f82571c1a2993916193ca3143")
+
+;; Pinned oracle for checkpoint 2, Notes settled at 2000 ms.
+(def- ORACLE-CP2 () -> str "b122932d0186f35e6bd68615df3473f5a80e6843be984c72e1b0cf1c383e08e7")
+
+;; Pinned oracle for checkpoint 3, the typed line settled in Notes at 6000 ms.
+(def- ORACLE-CP3 () -> str "1e7f54047ce2d0b3d9a775d58dd89d40aed65ac7c67ee427cbe8b51a785a0c75")
+
+;; Pinned oracle for checkpoint 4, Home settled again at 7000 ms with Notes preserved.
+(def- ORACLE-CP4 () -> str "b47266e06093aca52c5bc0522e9bcafd423d6682d9fc3e9c55150fac9133dcdc")
+
+;; Pinned SHA-256 of the neutral handoff frame between the PIN pad and Home. This is the raw RGBA
+;; with nothing masked, because the frame commits at a fixed time and must show nothing else.
+(def- NEUTRAL-RGBA () -> str "c7fd2b72bb431d40906a887bd335808bf28516ff1b4ebfd81f064e84ed77d6ac")
+
+;; Largest 61-bit fixnum, 2^60 - 1. A product above it wraps, so the normalizer bounds the pitch first.
+(def- FX-MAX () -> i64 1152921504606846975)
+
+;; The states worth keeping from one run of the trace. Captures happen at the four checkpoints,
+;; and the rest exist so the checks can show the handoff and the open keyboard rather than infer them.
+(struct P5Trace
+  (boot hal/HalLinuxState)
+  (pre-unlock hal/HalLinuxState)
+  (unlock-down hal/HalLinuxState)
+  (cleared hal/HalLinuxState)
+  (editing hal/HalLinuxState)
+  (typed hal/HalLinuxState)
+  (cp1 hal/HalLinuxState)
+  (cp2 hal/HalLinuxState)
+  (cp3 hal/HalLinuxState)
+  (cp4 hal/HalLinuxState))
+
+;; Print one test result line and return 0 on pass or 1 on failure.
+(def- check ((name str) (ok bool)) -> i64 !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") name))
+    (if ok 0 1)))
+
+;; ---------------------------------------------------------------------------
+;; Scripted evdev trace. Raw 24-byte input_event records go in through the same
+;; entry point a device owner would use, so nothing here can reach past the HAL.
+;; ---------------------------------------------------------------------------
+
+;; Build one evdev record at monotonic millisecond time ms. The kernel clock is monotonic,
+;; so it stays relative to boot while the RTC above carries the wall time.
+(def- mk-ev ((ms i64) (etype i64) (ecode i64) (val i64)) -> ev/EvdevEvent
+  (ev/make-EvdevEvent (/ ms 1000) (fx* (mod ms 1000) 1000) etype ecode val))
+
+;; Map a viewport pixel onto the loopback touchscreen, whose axes run 0..4095.
+(def- px-to-raw ((px i64) (vp i64)) -> i64
+  (/ (fx+ (fx* px 4095) (/ vp 2)) vp))
+
+;; Encode a list of evdev records into one raw read.
+(def- enc-all ((evs (list ev/EvdevEvent)) (acc str)) -> str
+  (if (null evs) acc (enc-all (cdr evs) (cat acc (ev/evdev-encode-event (car evs))))))
+
+;; Press one protocol B contact at a viewport pixel: slot, tracking id, both axes, SYN_REPORT.
+(def- tap-down ((h hal/HalLinuxState) (ms i64) (tid i64) (px i64) (py i64)) -> hal/HalLinuxState
+  (hal/hal-linux-feed-evdev-raw h
+    (enc-all (list (mk-ev ms (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                   (mk-ev ms (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) tid)
+                   (mk-ev ms (ev/EV-ABS) (ev/ABS-MT-POSITION-X) (px-to-raw px (VP-W)))
+                   (mk-ev ms (ev/EV-ABS) (ev/ABS-MT-POSITION-Y) (px-to-raw py (VP-H)))
+                   (mk-ev ms (ev/EV-SYN) (ev/SYN-REPORT) 0)) "")))
+
+;; Lift the contact in slot 0 the way the kernel reports it, with tracking id -1.
+(def- tap-up ((h hal/HalLinuxState) (ms i64)) -> hal/HalLinuxState
+  (hal/hal-linux-feed-evdev-raw h
+    (enc-all (list (mk-ev ms (ev/EV-ABS) (ev/ABS-MT-SLOT) 0)
+                   (mk-ev ms (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) -1)
+                   (mk-ev ms (ev/EV-SYN) (ev/SYN-REPORT) 0)) "")))
+
+;; Tap a viewport pixel, holding the contact for 40 ms so the trace reads like a finger.
+(def- tap ((h hal/HalLinuxState) (ms i64) (tid i64) (px i64) (py i64)) -> hal/HalLinuxState
+  (tap-up (tap-down h ms tid px py) (fx+ ms 40)))
+
+;; Tap one on-screen keyboard key by its label, using the same geometry the shell draws with.
+;; Guessing key centres here would let the trace rot silently the next time the layout moves.
+(def- key-tap ((h hal/HalLinuxState) (ms i64) (tid i64) (label str)) -> hal/HalLinuxState
+  (let ((xy (ime/ime-key-center-fp256 (VP-W) (VP-H) 0 (ime/ime-find-key-idx (VP-W) (VP-H) 0 label))))
+    (tap h ms tid (fxshr (car xy) 8) (fxshr (car (cdr xy)) 8))))
+
+;; Type a run of keyboard labels 200 ms apart, each with its own tracking id.
+(def- type-keys ((h hal/HalLinuxState) (labels (list str)) (ms i64) (tid i64)) -> hal/HalLinuxState
+  (if (null labels)
+    h
+    (type-keys (key-tap h ms tid (car labels)) (cdr labels) (fx+ ms 200) (fx+ tid 1))))
+
+;; Rebuild the HAL state around a different shell, keeping every device and counter as it was.
+(def- with-shell ((st hal/HalLinuxState) (shell sh/ShellState)) -> hal/HalLinuxState
+  (hal/make-HalLinuxState shell (hal/hallinuxstate-drm st) (hal/hallinuxstate-evdev st)
+    (hal/hallinuxstate-alsa st) (hal/hallinuxstate-session-gen st) (hal/hallinuxstate-obj-gen st)
+    (hal/hallinuxstate-next-seq st) (hal/hallinuxstate-clock-ms st) (hal/hallinuxstate-mode-epoch st)
+    (hal/hallinuxstate-queue-depths st) (hal/hallinuxstate-hw-watermark st)
+    (hal/hallinuxstate-service-timeout-mask st) (hal/hallinuxstate-wire-log st)
+    (hal/hallinuxstate-last-rgba-hash st) (hal/hallinuxstate-cmd-drain-count st)
+    (hal/hallinuxstate-heartbeat-replies-sent st) (hal/hallinuxstate-heartbeat-stalled-skips st)
+    (hal/hallinuxstate-revoke-acks-sent st) (hal/hallinuxstate-quarantines-sent st)
+    (hal/hallinuxstate-time-base-ms st)))
+
+;; Boot the loopback on the fixed RTC and present the locked frame the trace starts from.
+;; The HAL has no clock-base entry point of its own yet, which PID 1 will want when it reads
+;; the real RTC, so the harness seeds the shell clock before it reads any scanout.
+(def- boot () -> hal/HalLinuxState
+  (let ((h0 (hal/hal-linux-init)))
+    (hal/hal-linux-present-now
+      (with-shell h0 (sh/shell-set-clock-base-sec (hal/hallinuxstate-shell h0) (RTC-BASE-SEC))) 0)))
+
+;; Run the whole P5 scenario once. Each checkpoint ends with a clock tick at its pinned time,
+;; which is what makes the capture settled and repeatable rather than whatever the last tap left.
+(def- run-trace () -> P5Trace
+  (let* ((b0 (boot))
+         ;; PIN pad centres at 360x800: digits 1, 2, 3, then 4 on its own so the checks can
+         ;; see the handoff frames that the fourth digit commits.
+         (p1 (tap b0 100 1 84 366))
+         (p2 (tap p1 250 2 180 366))
+         (p3 (tap p2 400 3 276 366))
+         (down (tap-down p3 550 4 84 450))
+         (c1 (hal/hal-linux-tick-clock (tap-up down 590) 1000))
+         (c2 (hal/hal-linux-tick-clock (tap c1 1500 5 98 392) 2000))
+         (cleared (tap c2 2500 6 262 358))
+         (editing (tap cleared 2800 7 64 632))
+         (typed (type-keys editing
+                  (list "h" "e" "l" "l" "o" "SPACE" "b" "o" "o" "t") 3100 8))
+         (c3 (hal/hal-linux-tick-clock (key-tap typed 5200 18 "RET") 6000))
+         (c4 (hal/hal-linux-tick-clock (tap c3 6500 19 98 766) 7000)))
+    (make-P5Trace b0 p3 down cleared editing typed c1 c2 c3 c4)))
+
+;; ---------------------------------------------------------------------------
+;; Capture normalizer and oracle. This is the part the live harness reuses:
+;; scanout bytes in, masked RGBA and a pinned hash out, nothing else assumed.
+;; ---------------------------------------------------------------------------
+
+;; Copy a frame so a check can damage its own copy without touching the capture.
+(def- clone-frame ((src u8-vec)) -> !u8-vec
+  (u8-vec-copy (u8-vec-make (u8-vec-len src) 0) 0 src 0 (u8-vec-len src)))
+
+;; Convert scanline pixels x..w-1 from DRM scanout into packed RGBA with opaque alpha.
+;; XRGB8888 stores B,G,R,X and BGRX8888 stores X,R,G,B; scanout has no alpha to keep.
+(def- normalize-row! ((src u8-vec) (dst !u8-vec) (fmt i64) (s-off i64) (d-off i64) (rem i64)) -> !u8-vec
+  (if (fx<= rem 0)
+    dst
+    (let* ((bgrx? (fx= fmt (drm/DRM-FORMAT-BGRX8888)))
+           (red (u8-vec-ref src (fx+ s-off (if bgrx? 1 2))))
+           (green (u8-vec-ref src (fx+ s-off (if bgrx? 2 1))))
+           (blue (u8-vec-ref src (fx+ s-off (if bgrx? 3 0))))
+           ((d1 !u8-vec) (u8-vec-set dst d-off red))
+           ((d2 !u8-vec) (u8-vec-set d1 (fx+ d-off 1) green))
+           ((d3 !u8-vec) (u8-vec-set d2 (fx+ d-off 2) blue))
+           ((d4 !u8-vec) (u8-vec-set d3 (fx+ d-off 3) 255)))
+      (normalize-row! src d4 fmt (fx+ s-off 4) (fx+ d-off 4) (fx- rem 1)))))
+
+;; Convert scanlines y..h-1, dropping the pitch padding at the end of each one.
+(def- normalize-rows! ((src u8-vec) (dst !u8-vec) (w i64) (h i64) (pitch i64) (fmt i64) (y i64)) -> !u8-vec
+  (if (fx>= y h)
+    dst
+    (normalize-rows! src (normalize-row! src dst fmt (fx* y pitch) (fxshl (fx* y w) 2) w)
+                     w h pitch fmt (fx+ y 1))))
+
+;; Normalize one scanout buffer to packed 32-bit RGBA, or return nothing at all when the
+;; geometry, pitch, format or length does not add up. A capture the harness cannot read
+;; must fail the gate, so there is no best-effort frame here. The height is checked before it
+;; divides, and the pitch is bounded before it multiplies, so no input can wrap past the length check.
+(def- normalize-scanout ((px u8-vec) (w i64) (h i64) (pitch i64) (fmt i64)) -> u8-vec
+  (if (or (fx<= h 0) (fx<= w 0) (fx> w 4096) (fx> h 4096)
+          (fx< pitch (fxshl w 2)) (fx> pitch (/ (FX-MAX) h))
+          (fx< (u8-vec-len px) (fx* pitch h))
+          (fx< w (fx+ (MASK-X) (MASK-W))) (fx< h (fx+ (MASK-Y) (MASK-H)))
+          (not (or (fx= fmt (drm/DRM-FORMAT-XRGB8888)) (fx= fmt (drm/DRM-FORMAT-BGRX8888)))))
+    (u8-vec-make 0 0)
+    (normalize-rows! px (u8-vec-make (fxshl (fx* w h) 2) 0) w h pitch fmt 0)))
+
+;; Read the dumb buffer latched on scanout as packed RGBA. This is the in-process stand-in
+;; for a QEMU screendump, and the only frame source the oracle below ever sees.
+(def- capture ((h hal/HalLinuxState)) -> u8-vec
+  (let ((f (drm/drm-front-buffer (hal/hallinuxstate-drm h))))
+    (normalize-scanout (drm/dumbbuffer-pixels f) (drm/dumbbuffer-width f) (drm/dumbbuffer-height f)
+                       (drm/dumbbuffer-pitch f) (drm/dumbbuffer-pixel-format f))))
+
+;; Read the buffer that is not on scanout, which is where the neutral handoff frame lands
+;; once Home flips over it.
+(def- capture-back ((h hal/HalLinuxState)) -> u8-vec
+  (let ((f (drm/drm-back-buffer (hal/hallinuxstate-drm h))))
+    (normalize-scanout (drm/dumbbuffer-pixels f) (drm/dumbbuffer-width f) (drm/dumbbuffer-height f)
+                       (drm/dumbbuffer-pitch f) (drm/dumbbuffer-pixel-format f))))
+
+;; True when the normalizer returns nothing for this buffer and geometry.
+(def- refuses? ((px u8-vec) (w i64) (h i64) (pitch i64) (fmt i64)) -> bool
+  (fx= (u8-vec-len (normalize-scanout px w h pitch fmt)) 0))
+
+;; Paint pixels x..x1-1 of one row with the status-strip background.
+(def- mask-row! ((dst !u8-vec) (off i64) (rem i64)) -> !u8-vec
+  (if (fx<= rem 0)
+    dst
+    (let* (((d1 !u8-vec) (u8-vec-set dst off 2))
+           ((d2 !u8-vec) (u8-vec-set d1 (fx+ off 1) 6))
+           ((d3 !u8-vec) (u8-vec-set d2 (fx+ off 2) 23))
+           ((d4 !u8-vec) (u8-vec-set d3 (fx+ off 3) 255)))
+      (mask-row! d4 (fx+ off 4) (fx- rem 1)))))
+
+;; Paint the clock rect rows y..y1-1.
+(def- mask-rows! ((dst !u8-vec) (w i64) (y i64) (y1 i64)) -> !u8-vec
+  (if (fx>= y y1)
+    dst
+    (mask-rows! (mask-row! dst (fxshl (fx+ (fx* y w) (MASK-X)) 2) (MASK-W)) w (fx+ y 1) y1)))
+
+;; Mask the status-strip clock, and only the clock. The badge and the LOCK pill beside it
+;; stay in the hash, because a capture that lost them should not pass.
+(def- masked ((frame u8-vec)) -> u8-vec
+  (if (fx= (u8-vec-len frame) 0)
+    frame
+    (mask-rows! (clone-frame frame) (VP-W) (MASK-Y) (fx+ (MASK-Y) (MASK-H)))))
+
+;; Hash a masked capture as the P5 oracle. The header pins the gate, geometry, format and
+;; mask, but deliberately not the checkpoint name, so two checkpoints cannot look distinct
+;; just because the harness labelled them differently. The caller passes the size the capture
+;; reported, and only the reference viewport is accepted, so a transposed frame has no hash.
+(def- oracle-hash ((frame u8-vec) (w i64) (h i64)) -> str
+  (if (or (not (fx= w (VP-W))) (not (fx= h (VP-H)))
+          (not (fx= (u8-vec-len frame) (fxshl (fx* w h) 2))))
+    ""
+    (amhal/sha256-hex
+      (cat "mobileos-p5-capture-v1 " (str w) "x" (str h) " rgba8888 mask="
+           (str (MASK-X)) "," (str (MASK-Y)) "," (str (MASK-W)) "," (str (MASK-H))
+           " fill=020617ff\n" (amhal/rgba-sha256-hex (masked frame))))))
+
+;; Hash a frame captured from this state, with the size its scanout buffer reports.
+(def- hash-as ((h hal/HalLinuxState) (frame u8-vec)) -> str
+  (let ((f (drm/drm-front-buffer (hal/hallinuxstate-drm h))))
+    (oracle-hash frame (drm/dumbbuffer-width f) (drm/dumbbuffer-height f))))
+
+;; True when two frames hold the same bytes from i to the end.
+(def- bytes-equal-from? ((a u8-vec) (b u8-vec) (i i64) (n i64)) -> bool
+  (or (fx>= i n)
+      (and (fx= (u8-vec-ref a i) (u8-vec-ref b i)) (bytes-equal-from? a b (fx+ i 1) n))))
+
+;; True when two frames are byte-for-byte identical.
+(def- same-frame? ((a u8-vec) (b u8-vec)) -> bool
+  (and (fx= (u8-vec-len a) (u8-vec-len b)) (bytes-equal-from? a b 0 (u8-vec-len a))))
+
+;; True when pixel i differs in any channel.
+(def- pixel-differs? ((a u8-vec) (b u8-vec) (i i64)) -> bool
+  (let ((off (fxshl i 2)))
+    (or (not (fx= (u8-vec-ref a off) (u8-vec-ref b off)))
+        (not (fx= (u8-vec-ref a (fx+ off 1)) (u8-vec-ref b (fx+ off 1))))
+        (not (fx= (u8-vec-ref a (fx+ off 2)) (u8-vec-ref b (fx+ off 2))))
+        (not (fx= (u8-vec-ref a (fx+ off 3)) (u8-vec-ref b (fx+ off 3)))))))
+
+;; Count differing pixels inside and outside the clock rect, as a pair. Counting both sides
+;; is what turns "the hashes matched" into "the clock was the only thing that moved".
+(def- diff-counts ((a u8-vec) (b u8-vec) (i i64) (inside i64) (outside i64)) -> (list i64)
+  (if (fx>= i (fx* (VP-W) (VP-H)))
+    (list inside outside)
+    (let* ((x (mod i (VP-W)))
+           (y (/ i (VP-W)))
+           (in? (and (fx>= x (MASK-X)) (fx< x (fx+ (MASK-X) (MASK-W)))
+                     (fx>= y (MASK-Y)) (fx< y (fx+ (MASK-Y) (MASK-H)))))
+           (diff? (pixel-differs? a b i)))
+      (diff-counts a b (fx+ i 1)
+                   (fx+ inside (if (and diff? in?) 1 0))
+                   (fx+ outside (if (and diff? (not in?)) 1 0))))))
+
+;; Flip the low bit of one pixel's red channel in a copy of the frame. One bit is the
+;; smallest damage a capture can take, so it is the honest unit for the sensitivity checks.
+(def- flip-pixel ((frame u8-vec) (x i64) (y i64)) -> u8-vec
+  (let* ((off (fxshl (fx+ (fx* y (VP-W)) x) 2))
+         ((dst !u8-vec) (clone-frame frame)))
+    (u8-vec-set dst off (fxxor (u8-vec-ref frame off) 1))))
+
+;; Invert the red channel of every pixel in the clock rect, row by row.
+(def- invert-mask-rows! ((dst !u8-vec) (frame u8-vec) (x i64) (y i64)) -> !u8-vec
+  (cond
+    ((fx>= y (fx+ (MASK-Y) (MASK-H))) dst)
+    ((fx>= x (fx+ (MASK-X) (MASK-W))) (invert-mask-rows! dst frame (MASK-X) (fx+ y 1)))
+    (t (let ((off (fxshl (fx+ (fx* y (VP-W)) x) 2)))
+         (invert-mask-rows! (u8-vec-set dst off (fxxor (u8-vec-ref frame off) 255))
+                            frame (fx+ x 1) y)))))
+
+;; Damage every clock pixel at once, which the mask has to swallow whole.
+(def- invert-clock ((frame u8-vec)) -> u8-vec
+  (invert-mask-rows! (clone-frame frame) frame (MASK-X) (MASK-Y)))
+
+;; ---------------------------------------------------------------------------
+;; State questions the checkpoints ask.
+;; ---------------------------------------------------------------------------
+
+;; True when every trusted source reports an empty queue, flip and input packet included.
+(def- queues-idle? ((h hal/HalLinuxState) (src i64)) -> bool
+  (or (fx>= src (amhal/SRC-COUNT))
+      (and (fx= (hal/hal-linux-source-pending h src) 0) (queues-idle? h (fx+ src 1)))))
+
+;; True when a checkpoint is settled at its pinned time: nothing down, nothing pending, no
+;; prompt or handoff outstanding, and the buffer on scanout is the one the last vblank latched.
+(def- settled-at? ((h hal/HalLinuxState) (ms i64)) -> bool
+  (let* ((s (hal/hallinuxstate-shell h))
+         (d (hal/hallinuxstate-drm h))
+         (es (hal/hallinuxstate-evdev h))
+         (a (sh/shellstate-auth s)))
+    (and (fx= (hal/hallinuxstate-clock-ms h) ms)
+         (fx= (drm/drmstate-last-vblank-ms d) ms)
+         (fx= (drm/drmstate-flip-count d) (drm/drmstate-vblank-count d))
+         (fx> (drm/drmstate-flip-count d) 0)
+         (not (drm/drmstate-flip-pending d))
+         (drm/dumbbuffer-on-scanout (drm/drm-front-buffer d))
+         (fx= (ev/evdev-active-slot-count es) 0)
+         (not (ev/evdev-packet-pending? es))
+         (not (ev/evdev-hidden-contacts? es))
+         (not (sh/shellstate-touch-active s))
+         (not (sh/shell-prompt-open? s))
+         (not (auth/auth-scanout-needs-neutral-latch? a))
+         (not (auth/auth-scanout-needs-lock-latch? a))
+         (queues-idle? h 0))))
+
+;; Find the status-strip clock in the shell layout by what it says and where it sits, rather
+;; than by a private node id this test has no business knowing.
+(def- strip-clock-node ((ns (vec a11y/A11yNode)) (i i64) (hhmm str)) -> (? a11y/A11yNode)
+  (cond
+    ((fx>= i (len ns)) nil)
+    ((and (fx< (a11y/a11ynode-y (at ns i)) 36) (equal (a11y/a11ynode-label (at ns i)) hhmm))
+     (at ns i))
+    (t (strip-clock-node ns (fx+ i 1) hhmm))))
+
+;; True when the mask rect is exactly the clock rect the shell laid out for this screen.
+(def- mask-matches-layout? ((h hal/HalLinuxState)) -> bool
+  (let* ((s (hal/hallinuxstate-shell h))
+         (nd (strip-clock-node (sh/shell-a11y-nodes s) 0
+                               (clk/clock-format-hhmm (sh/shellstate-clock s)))))
+    (and (not (null nd))
+         (fx= (a11y/a11ynode-x nd) (MASK-X)) (fx= (a11y/a11ynode-y nd) (MASK-Y))
+         (fx= (a11y/a11ynode-w nd) (MASK-W)) (fx= (a11y/a11ynode-h nd) (MASK-H)))))
+
+;; True when some node on screen carries this label or hint, which is how the typed line
+;; shows up in the note card and in the editor.
+(def- node-says? ((ns (vec a11y/A11yNode)) (i i64) (text str)) -> bool
+  (and (fx< i (len ns))
+       (or (equal (a11y/a11ynode-label (at ns i)) text)
+           (equal (a11y/a11ynode-hint (at ns i)) text)
+           (node-says? ns (fx+ i 1) text))))
+
+;; The shell's current wall time as HH:MM:SS.
+(def- wall ((h hal/HalLinuxState)) -> str
+  (clk/clock-format-hhmmss (sh/shellstate-clock (hal/hallinuxstate-shell h))))
+
+;; The selected note's text.
+(def- note-text ((h hal/HalLinuxState)) -> str
+  (notes/notes-current-text (sh/shellstate-notes (hal/hallinuxstate-shell h))))
+
+;; True when the shell shows this view and the authority agrees about the foreground app.
+(def- showing? ((h hal/HalLinuxState) (view i64) (app str)) -> bool
+  (let ((s (hal/hallinuxstate-shell h)))
+    (and (fx= (sh/shellstate-view s) view)
+         (equal (auth/authoritystate-foreground-app (sh/shellstate-auth s)) app)
+         (not (auth/authoritystate-locked (sh/shellstate-auth s))))))
+
+;; True when scanout, once normalized, is the frame the shell rendered. The oracle reads
+;; scanout either way; this just proves the flip did not leave a stale buffer in front.
+(def- scanout-is-render? ((h hal/HalLinuxState) (frame u8-vec)) -> bool
+  (same-frame? frame (r/surface-pixels (sh/shell-render (hal/hallinuxstate-shell h) (VP-W) (VP-H)))))
+
+;; True when the scanout buffer has the geometry and format the normalizer was promised.
+(def- scanout-shape? ((h hal/HalLinuxState)) -> bool
+  (let* ((d (hal/hallinuxstate-drm h))
+         (f (drm/drm-front-buffer d))
+         (m (drm/drmstate-mode d)))
+    (and (fx= (drm/dumbbuffer-width f) (VP-W)) (fx= (drm/dumbbuffer-height f) (VP-H))
+         (fx= (drm/dumbbuffer-pitch f) (drm/drm-align-pitch (VP-W)))
+         (fx> (drm/dumbbuffer-pitch f) (fxshl (VP-W) 2))
+         (fx= (drm/dumbbuffer-pixel-format f) (drm/DRM-FORMAT-XRGB8888))
+         (fx= (u8-vec-len (drm/dumbbuffer-pixels f)) (fx* (drm/dumbbuffer-pitch f) (VP-H)))
+         (fx= (drm/drmmode-width m) (VP-W)) (fx= (drm/drmmode-height m) (VP-H)))))
+
+;; True when the fourth PIN digit commits exactly two frames in one input packet: the pinned neutral
+;; handoff, then Home once its vblank latches. Home flips over the handoff, so the back buffer still
+;; holds it. The pin says what the frame shows; the comparisons say it is neither neighbour.
+(def- handoff-ok? ((tr P5Trace)) -> bool
+  (let* ((pre (p5trace-pre-unlock tr))
+         (down (p5trace-unlock-down tr))
+         (neutral (capture-back down)))
+    (and (fx= (fx- (drm/drmstate-flip-count (hal/hallinuxstate-drm down))
+                   (drm/drmstate-flip-count (hal/hallinuxstate-drm pre))) 2)
+         (fx= (fx- (drm/drmstate-vblank-count (hal/hallinuxstate-drm down))
+                   (drm/drmstate-vblank-count (hal/hallinuxstate-drm pre))) 2)
+         (auth/authoritystate-locked (sh/shellstate-auth (hal/hallinuxstate-shell pre)))
+         (showing? down (sh/VIEW-HOME) "launcher")
+         (equal (amhal/rgba-sha256-hex neutral) (NEUTRAL-RGBA))
+         (not (same-frame? neutral (capture pre)))
+         (not (same-frame? neutral (capture down))))))
+
+;; True when every hash in the list differs from the ones after it.
+(def- all-distinct? ((xs (list str))) -> bool
+  (cond
+    ((null xs) t)
+    ((equal (car xs) "") nil)
+    (t (and (not (in-str? (car xs) (cdr xs))) (all-distinct? (cdr xs))))))
+
+;; True when a string appears in the list.
+(def- in-str? ((x str) (xs (list str))) -> bool
+  (and (not (null xs)) (or (equal x (car xs)) (in-str? x (cdr xs)))))
+
+;; Run the in-process P5 scenario twice, check the checkpoints, the oracle and the mask, and
+;; report the live QEMU half as SKIP because it cannot run here.
+(def xa-cli-main () -> i64 !io
+  (let* ((t1 (run-trace))
+         (t2 (run-trace))
+         (boot-h (p5trace-boot t1))
+         (c1 (p5trace-cp1 t1)) (c2 (p5trace-cp2 t1))
+         (c3 (p5trace-cp3 t1)) (c4 (p5trace-cp4 t1))
+         (f1 (capture c1)) (f2 (capture c2)) (f3 (capture c3)) (f4 (capture c4))
+         (h1 (hash-as c1 f1)) (h2 (hash-as c2 f2)) (h3 (hash-as c3 f3)) (h4 (hash-as c4 f4))
+         (r1 (p5trace-cp1 t2)) (r2 (p5trace-cp2 t2)) (r3 (p5trace-cp3 t2)) (r4 (p5trace-cp4 t2))
+         (repeat (list (hash-as r1 (capture r1)) (hash-as r2 (capture r2))
+                       (hash-as r3 (capture r3)) (hash-as r4 (capture r4))))
+         (handoff-ok (and (handoff-ok? t1) (handoff-ok? t2)))
+         ;; A real minute rollover on the Notes screen, where the strip clock is the only clock.
+         (rolled (hal/hal-linux-tick-clock c3 66000))
+         (f-rolled (capture rolled))
+         (roll-counts (diff-counts f3 f-rolled 0 0 0))
+         (roll-ok
+           (and (equal (wall c3) "00:00:06") (equal (wall rolled) "00:01:06")
+                (fx> (car roll-counts) 0) (fx= (car (cdr roll-counts)) 0)
+                (not (same-frame? f3 f-rolled))
+                (equal h3 (hash-as rolled f-rolled))))
+         ;; One flipped bit has to survive the mask everywhere except inside the clock rect:
+         ;; the four pixels just outside its edges, the strip badge, the Notes editor, a Home tile.
+         (outside-ok
+           (and (not (equal h3 (hash-as c3 (flip-pixel f3 (fx- (MASK-X) 1) 18))))
+                (not (equal h3 (hash-as c3 (flip-pixel f3 (fx+ (MASK-X) (MASK-W)) 18))))
+                (not (equal h3 (hash-as c3 (flip-pixel f3 32 (fx- (MASK-Y) 1)))))
+                (not (equal h3 (hash-as c3 (flip-pixel f3 32 (fx+ (MASK-Y) (MASK-H))))))
+                (not (equal h3 (hash-as c3 (flip-pixel f3 100 18))))
+                (not (equal h3 (hash-as c3 (flip-pixel f3 64 630))))
+                (not (equal h1 (hash-as c1 (flip-pixel f1 98 370))))))
+         (inside-ok
+           (and (equal h3 (hash-as c3 (flip-pixel f3 (MASK-X) (MASK-Y))))
+                (equal h3 (hash-as c3 (invert-clock f3)))
+                (not (same-frame? f3 (invert-clock f3)))))
+         ;; Home is the screen the strip mask alone cannot make time-independent.
+         (later-h (hal/hal-linux-tick-clock c4 8000))
+         (home-later (capture later-h))
+         (home-counts (diff-counts f4 home-later 0 0 0))
+         (home-pair (diff-counts f1 f4 0 0 0))
+         ;; The format and size refusals read a full pitch * height buffer, so the length check cannot
+         ;; stand in for the guard under test. pitch-max is the largest pitch that multiplies without
+         ;; wrapping, so the length check refuses it; anything above must stop at the pitch bound.
+         (pitch (drm/drm-align-pitch (VP-W)))
+         (xrgb (drm/DRM-FORMAT-XRGB8888))
+         (full (drm/rgba-to-xrgb8888-buf f3 (VP-W) (VP-H) pitch))
+         (pitch-max (/ (FX-MAX) (VP-H)))
+         (min-w (fx+ (MASK-X) (MASK-W)))
+         (min-h (fx+ (MASK-Y) (MASK-H)))
+         (pitch-ok
+           (and (refuses? full (VP-W) (VP-H) (fx- (fxshl (VP-W) 2) 4) xrgb)
+                (refuses? full (VP-W) (VP-H) pitch-max xrgb)
+                (refuses? full (VP-W) (VP-H) (fx+ pitch-max 1) xrgb)
+                (refuses? full (VP-W) (VP-H) (fxshl 1 59) xrgb)
+                (refuses? full (VP-W) (VP-H) (FX-MAX) xrgb)
+                (refuses? full (VP-W) 0 pitch xrgb)
+                (refuses? full (VP-W) 0 (FX-MAX) xrgb)))
+         ;; A screen that just fits the clock rect is read; one pixel less either way is refused.
+         (size-ok
+           (and (fx= (u8-vec-len (normalize-scanout full min-w min-h pitch xrgb)) (fxshl (fx* min-w min-h) 2))
+                (refuses? full (fx- min-w 1) (VP-H) pitch xrgb)
+                (refuses? full (VP-W) (fx- min-h 1) pitch xrgb)
+                (refuses? full 0 (VP-H) pitch xrgb)))
+         ;; Each wrong-size frame has the length its reported size asks for, so only the size can refuse
+         ;; it. The empty frame at the end is the one the length check has to refuse.
+         (oracle-size-ok
+           (and (equal (oracle-hash f3 (VP-W) (VP-H)) h3)
+                (equal (oracle-hash f3 (VP-H) (VP-W)) "")
+                (equal (oracle-hash (u8-vec-make (fxshl (fx* (fx- (VP-W) 1) (VP-H)) 2) 0)
+                                    (fx- (VP-W) 1) (VP-H)) "")
+                (equal (oracle-hash (u8-vec-make (fxshl (fx* (VP-W) (fx- (VP-H) 1)) 2) 0)
+                                    (VP-W) (fx- (VP-H) 1)) "")
+                (equal (oracle-hash (u8-vec-make 0 0) (VP-W) (VP-H)) "")))
+         (format-ok
+           (and (same-frame? f3 (normalize-scanout (drm/rgba-to-bgrx8888-buf f3 (VP-W) (VP-H) pitch)
+                                                   (VP-W) (VP-H) pitch (drm/DRM-FORMAT-BGRX8888)))
+                (same-frame? f3 (normalize-scanout full (VP-W) (VP-H) pitch xrgb))
+                (refuses? full (VP-W) (VP-H) pitch 12345)
+                (refuses? (u8-vec-make 64 0) (VP-W) (VP-H) pitch xrgb))))
+    (print (cat "[INFO] P5 in-process captures: cp1=" h1 " cp2=" h2))
+    (print (cat "[INFO] P5 in-process captures: cp3=" h3 " cp4=" h4))
+    (print (cat "[INFO] P5 schedule: RTC 2026-01-01T00:00:00Z, checkpoints at 1000/2000/6000/7000 ms"
+                " of virtual time, gate limit " (str (GATE-LIMIT-MS)) " ms; Notes minute rollover moved "
+                (str (car roll-counts)) " pixels inside the clock mask and "
+                (str (car (cdr roll-counts))) " outside it"))
+    (print (cat "[SKIP] P5 live QEMU AArch64 screendump capture with stock Linux and our PID 1: "
+                "this headless container has no Linux kernel image, no boot rootfs and no PID 1 init, "
+                "so the gate itself has not run"))
+    (let ((bad
+            (+ (+ (+ (check "P5 loopback seeded with the fixed 2026-01-01 RTC reaches a settled lock screen"
+                            (and (fx= (mod (RTC-BASE-SEC) 86400) 0)
+                                 (fx= (clk/clockstate-base-sec
+                                        (sh/shellstate-clock (hal/hallinuxstate-shell boot-h)))
+                                      (RTC-BASE-SEC))
+                                 (equal (wall boot-h) "00:00:00")
+                                 (fx= (sh/shellstate-view (hal/hallinuxstate-shell boot-h)) (sh/VIEW-LOCK))
+                                 (auth/authoritystate-locked
+                                   (sh/shellstate-auth (hal/hallinuxstate-shell boot-h)))
+                                 (settled-at? boot-h 0)))
+                     (check "P5 checkpoint 1: PIN pad taps commit the neutral handoff frame, then Home settles unlocked"
+                            (and handoff-ok (showing? c1 (sh/VIEW-HOME) "launcher")
+                                 (equal (wall c1) "00:00:01") (settled-at? c1 1000))))
+                  (+ (check "P5 checkpoint 2: the Notes tile opens Notes and the screen settles"
+                            (and (showing? c2 (sh/VIEW-NOTES) "app.notes")
+                                 (fx= (sh/shell-keyboard-height (hal/hallinuxstate-shell c2)) 0)
+                                 (settled-at? c2 2000)))
+                     (check "P5 checkpoint 3: keyboard taps type the line, RET ends the session, and Notes settles showing it"
+                            (and (showing? c3 (sh/VIEW-NOTES) "app.notes")
+                                 (fx> (sh/shell-keyboard-height
+                                        (hal/hallinuxstate-shell (p5trace-editing t1))) 0)
+                                 (equal (note-text (p5trace-typed t1)) (TYPED-LINE))
+                                 (equal (note-text c3) (TYPED-LINE))
+                                 (node-says? (sh/shell-a11y-nodes (hal/hallinuxstate-shell c3)) 0 (TYPED-LINE))
+                                 (fx> (car (cdr (diff-counts (capture (p5trace-cleared t1)) f3 0 0 0))) 0)
+                                 (fx= (sh/shell-keyboard-height (hal/hallinuxstate-shell c3)) 0)
+                                 (settled-at? c3 6000)))))
+               (+ (+ (check "P5 checkpoint 4: HOME returns to the launcher with the note preserved, inside the 120 s limit"
+                            (and (showing? c4 (sh/VIEW-HOME) "launcher")
+                                 (equal (note-text c4) (TYPED-LINE))
+                                 (fx= (notes/notesstate-selected
+                                        (sh/shellstate-notes (hal/hallinuxstate-shell c4))) 0)
+                                 (equal (wall c4) "00:00:07")
+                                 (fx<= (hal/hallinuxstate-clock-ms c4) (GATE-LIMIT-MS))
+                                 (settled-at? c4 7000)))
+                     (check "P5 captures are the DRM/KMS dumb buffer on scanout, normalized from padded XRGB8888"
+                            (and (scanout-shape? c1) (scanout-shape? c2) (scanout-shape? c3) (scanout-shape? c4)
+                                 (fx= (u8-vec-len f1) 1152000) (fx= (u8-vec-len f3) 1152000)
+                                 (scanout-is-render? c1 f1) (scanout-is-render? c2 f2)
+                                 (scanout-is-render? c3 f3) (scanout-is-render? c4 f4))))
+                  (+ (check "P5 masked captures match the pinned P5 capture oracle at all four checkpoints"
+                            (and (equal h1 (ORACLE-CP1)) (equal h2 (ORACLE-CP2))
+                                 (equal h3 (ORACLE-CP3)) (equal h4 (ORACLE-CP4))))
+                     (check "P5 checkpoint hashes are pairwise distinct and identical across a repeated run"
+                            (and (all-distinct? (list h1 h2 h3 h4))
+                                 (equal repeat (list h1 h2 h3 h4))))))
+               (+ (+ (check "P5 mask rect is the status-strip clock the shell laid out, on every checkpoint"
+                            (and (mask-matches-layout? c1) (mask-matches-layout? c2)
+                                 (mask-matches-layout? c3) (mask-matches-layout? c4)))
+                     (check "P5 a real minute rollover moves only clock pixels and leaves the masked hash unchanged"
+                            roll-ok))
+                  (+ (check "P5 clock damage is swallowed whole, while one flipped bit outside the mask always changes the hash"
+                            (and inside-ok outside-ok))
+                     (check "P5 Home keeps an unmasked seconds clock, so the oracle needs pinned virtual capture times"
+                            (and (fx> (car (cdr home-counts)) 0)
+                                 (fx= (car home-pair) 0) (fx> (car (cdr home-pair)) 0)
+                                 (not (equal h4 (hash-as later-h home-later)))))))
+               (check "P5 normalizer reads XRGB8888 and BGRX8888 alike and refuses captures it cannot read"
+                      (and format-ok pitch-ok size-ok oracle-size-ok)))))
+      (if (fx= bad 0) (progn (print "[PASS] test_p5_boot_harness") 0) 1))))

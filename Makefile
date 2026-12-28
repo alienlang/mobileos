@@ -153,7 +153,8 @@ clean:
 test: test-suite
 	@$(MAKE) test-gate GATE_SHARD=1/1
 
-# Run P1-P4 verification gates, P1 frame-cost check, native-vs-Wasm32 RGBA parity, and app/HAL tests.
+# Run P1-P4 verification gates, P1 frame-cost check, native-vs-Wasm32 RGBA parity, and app/HAL tests. The P5 harness
+# runs only its in-process half here; its live QEMU half reports SKIP, so gate P5 itself has not passed.
 test-suite: check-toolchain build-web
 	@set -eu; \
 	ah="$$(cd "$(ALIEN_HOME)" && pwd -P)"; \
@@ -163,6 +164,7 @@ test-suite: check-toolchain build-web
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_p3_authority.aln; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_shell_lock_fence.aln; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_p4_consent.aln; \
+	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_p5_boot_harness.aln; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_wasm_parity.aln; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_terminal.aln; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_ime_gestures.aln; \
