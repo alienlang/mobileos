@@ -1,0 +1,1415 @@
+#!/usr/bin/env alien-run
+;;; tests/test_hal_a64_drivers.aln -- Boundary suite for the Backend A device adapters in
+;;; hal/a64/amhal_a64.aln: VirtIO-GPU, VirtIO-Input, VirtIO-Sound and the heartbeat bridge.
+;;;
+;;; tests/test_hal_a64.aln owns the state machines, the shell round trips and the parity digest. This file pins the
+;;; edges: the last value every wire field accepts, the first one it must refuse, and what the state looks like after
+;;; a refusal. The rule behind most checks is that the adapter never reports success for a frame that did not encode.
+;;;
+;;; The adapter has no virtqueue ring, MMIO register, PCM ring, pacing clock or multi-touch slot table, so nothing
+;;; here claims to test one. The descriptor surface it does own is the backing entry list and the packet builders,
+;;; and those are tested directly. The tablet has one contact, so multi-touch events must change nothing.
+
+(import os.consent_state :as cs)
+(import core.amhal :as amhal)
+(import core.authority :as auth)
+(import hal.a64.amhal_a64 :as hal)
+
+;; Largest u32 wire value.
+(def- U32MAX () -> i64 4294967295)
+
+;; Largest u56 wire value.
+(def- U56MAX () -> i64 72057594037927935)
+
+;; Largest event number that anything but the power key may use. The last u56 number is kept for the lock.
+(def- SEQMAX () -> i64 (- (U56MAX) 1))
+
+;; Largest fixnum, where a careless addition or shift wraps negative.
+(def- FXMAX () -> i64 1152921504606846975)
+
+;; Print one test result line and return 0 on pass or 1 on failure.
+(def- check ((name str) (ok bool)) -> i64 !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") name))
+    (if ok 0 1)))
+
+;; Sum check results so a section can list its checks in reading order.
+(def- total ((xs (list i64))) -> i64
+  (if (null xs) 0 (+ (car xs) (total (cdr xs)))))
+
+;; True when every string in xs is empty, which is how a packet builder refuses.
+(def- all-empty? ((xs (list str))) -> bool
+  (or (null xs) (and (equal (car xs) "") (all-empty? (cdr xs)))))
+
+;; True when every byte in s[i..n) is zero.
+(def- zeros? ((s str) (i i64) (n i64)) -> bool
+  (or (>= i n) (and (= (byte s i) 0) (zeros? s (+ i 1) n))))
+
+;; n zero bytes.
+(def- zero-run ((n i64) (acc str)) -> str
+  (if (<= n 0) acc (zero-run (- n 4) (cat acc (hal/vsnd-encode-ctrl-status 0)))))
+
+;; Replace one byte of a frame.
+(def- poke ((s str) (i i64) (b i64)) -> str
+  (cat (sub s 0 i) (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) b)) (sub s (+ i 1) (len s))))
+
+;; Payload of a decodable frame with the expected opcode, or "" when there is none.
+(def- payload-of ((wf str) (opcode i64)) -> str
+  (let ((r (amhal/amhal-decode-frame wf 0 0)))
+    (cond
+      ((not (amhal/decoderesult-ok r)) "")
+      ((not (= (amhal/amhalheader-opcode (amhal/amhalframe-header (amhal/decoderesult-val r))) opcode)) "")
+      (t (amhal/amhalframe-payload (amhal/decoderesult-val r))))))
+
+;; Frame number of a decodable frame, or -1.
+(def- frame-number ((wf str)) -> i64
+  (let ((r (amhal/amhal-decode-frame wf 0 0)))
+    (if (amhal/decoderesult-ok r)
+      (amhal/amhalheader-seq (amhal/amhalframe-header (amhal/decoderesult-val r)))
+      -1)))
+
+;; Decoded touch frame, or one with phase 0 when the frame is not a touch.
+(def- touch-of ((wf str)) -> amhal/AmhalTouch
+  (let ((r (amhal/amhal-decode-touch (payload-of wf (amhal/OP-TOUCH)))))
+    (if (amhal/decoderesult-ok r) (amhal/decoderesult-val r) (amhal/make-AmhalTouch -1 -1 -1 -1 0 -1 -1))))
+
+;; Decoded lock frame, or one with mask -1 when the frame is not a lock.
+(def- lock-of ((wf str)) -> amhal/AmhalLockNow
+  (let ((r (amhal/amhal-decode-lock-now (payload-of wf (amhal/OP-LOCK-NOW)))))
+    (if (amhal/decoderesult-ok r) (amhal/decoderesult-val r) (amhal/make-AmhalLockNow -1 -1 -1))))
+
+;; Decoded revocation acknowledgement, or one with service -1.
+(def- ack-of ((wf str)) -> amhal/AmhalRevokeAck
+  (let ((r (amhal/amhal-decode-revoke-ack (payload-of wf (amhal/OP-REVOKE-ACK)))))
+    (if (amhal/decoderesult-ok r) (amhal/decoderesult-val r) (amhal/make-AmhalRevokeAck -1 -1 -1 -1))))
+
+;; True when no strict prefix of a frame decodes, so a partial read can never pass for a whole frame.
+(def- prefixes-refused? ((wf str) (n i64)) -> bool
+  (or (>= n (len wf))
+      (and (not (amhal/decoderesult-ok (amhal/amhal-decode-frame (sub wf 0 n) 0 0)))
+           (prefixes-refused? wf (+ n 1)))))
+
+;; ---------------------------------------------------------------------------
+;; 64-bit fields and response decoding
+;; ---------------------------------------------------------------------------
+
+;; Unsigned 64-bit fields keep every bit, carry across the halves, and never read outside the buffer.
+(def- test-u64-bounds () -> i64 !io
+  (let* ((top (hal/u64-from-u32s (U32MAX) (U32MAX)))
+         (s "0123456789")
+         (bad? (lambda ((off i64)) -> bool
+                 (and (not (hal/u64-valid? (hal/vgpu-le-read-u64 s off)))
+                      (not (amhal/decoderesult-ok (hal/vgpu-le-decode-u64 s off))))))
+         (arith-ok (and (hal/u64-eq? (hal/u64-inc top) (hal/u64-zero))
+                        (hal/u64-eq? (hal/u64-inc (hal/u64-from-i64 (U32MAX))) (hal/u64-from-u32s 0 1))
+                        (hal/u64-eq? (hal/u64-from-i64 (FXMAX)) (hal/u64-from-u32s (U32MAX) 268435455))
+                        (hal/u64-eq? (hal/u64-from-i64 -1) (hal/u64-zero))
+                        (= (hal/u64-cmp top (hal/u64-from-i64 (FXMAX))) 1)
+                        (= (hal/u64-cmp (hal/u64-from-u32s (U32MAX) 0) (hal/u64-from-u32s 0 1)) -1)
+                        (not (hal/u64-valid? (hal/make-U64Pair (+ (U32MAX) 1) 0)))
+                        (not (hal/u64-valid? (hal/make-U64Pair 0 -1)))))
+         (read-ok (and (hal/u64-valid? (hal/vgpu-le-read-u64 s 0)) (hal/u64-valid? (hal/vgpu-le-read-u64 s 2))
+                       (bad? 3) (bad? 10) (bad? -1) (bad? (FXMAX)) (bad? (- (FXMAX) 7)) (bad? (- (FXMAX)))
+                       (not (hal/u64-valid? (hal/vgpu-le-read-u64 "" 0))))))
+    (total (list (check "u64 values carry, compare and wrap as unsigned 64-bit numbers" arith-ok)
+                 (check "u64 reads refuse every offset outside the buffer, near the fixnum limit too" read-ok)))))
+
+;; Device replies: short buffers and bad indexes decode to an error, never to a partly read value.
+(def- test-gpu-replies () -> i64 !io
+  (let* ((hdr (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-OK-NODATA) 1 (hal/u64-from-i64 9) 3))
+         (short? (lambda ((n i64)) -> bool
+                   (not (amhal/decoderesult-ok (hal/vgpu-decode-resp-hdr (sub hdr 0 n))))))
+         (hdr-ok (and (short? 0) (short? 8) (short? 23)
+                      (amhal/decoderesult-ok (hal/vgpu-decode-resp-hdr hdr))
+                      (amhal/decoderesult-ok (hal/vgpu-decode-resp-hdr (cat hdr "tail")))
+                      (= (hal/vgpuresphdr-ctx-id (amhal/decoderesult-val (hal/vgpu-decode-resp-hdr hdr))) 3)))
+         (mode15 (strbuf-to-str
+                   (amhal/le-push-u32!
+                     (amhal/le-push-u32!
+                       (amhal/le-push-u32!
+                         (amhal/le-push-u32!
+                           (amhal/le-push-u32! (amhal/le-push-u32! (strbuf-new 24) 1) 2) 360) 800) 1) (U32MAX))))
+         (info (cat (hal/vgpu-encode-ctrl-hdr (hal/VIRTIO-GPU-RESP-OK-DISPLAY-INFO) 0 (hal/u64-zero) 0)
+                    (cat (zero-run 360 "")
+                         mode15)))
+         (info? (lambda ((buf str) (idx i64)) -> bool
+                  (amhal/decoderesult-ok (hal/vgpu-decode-display-info buf idx))))
+         (m (amhal/decoderesult-val (hal/vgpu-decode-display-info info 15)))
+         (info-ok (and (= (len info) 408) (info? info 0) (info? info 15)
+                       (= (hal/vgpudisplaymode-w m) 360) (= (hal/vgpudisplaymode-h m) 800)
+                       (= (hal/vgpudisplaymode-x m) 1) (= (hal/vgpudisplaymode-flags m) (U32MAX))
+                       (not (info? info -1)) (not (info? info 16)) (not (info? info (FXMAX)))
+                       (not (info? (sub info 0 407) 0)) (not (info? "" 0))
+                       (not (info? (poke info 0 0) 0)))))
+    (total (list (check "gpu reply headers need all 24 bytes" hdr-ok)
+                 (check "gpu display info needs all 16 entries, its own type and an index in range" info-ok)))))
+
+;; ---------------------------------------------------------------------------
+;; VirtIO-GPU geometry and command packets
+;; ---------------------------------------------------------------------------
+
+;; Damage rectangles: exact edges pass, one step past any edge fails, and huge values cannot wrap back inside.
+(def- test-gpu-geometry () -> i64 !io
+  (let* ((big (FXMAX))
+         (ok? (lambda ((w i64) (h i64) (x i64) (y i64) (rw i64) (rh i64)) -> bool
+                (hal/vgpu-rect-valid? w h x y rw rh)))
+         (edge-ok (and (ok? 1 1 0 0 1 1) (ok? 4096 4096 0 0 4096 4096) (ok? 4096 4096 4095 4095 1 1)
+                       (ok? 360 800 359 0 1 800) (ok? 360 800 0 799 360 1)))
+         (bad-ok (and (not (ok? 0 1 0 0 1 1)) (not (ok? 1 -1 0 0 1 1)) (not (ok? 4097 1 0 0 1 1))
+                      (not (ok? 1 4097 0 0 1 1)) (not (ok? big big 0 0 1 1)) (not (ok? 360 800 360 0 1 1))
+                      (not (ok? 360 800 0 800 1 1)) (not (ok? 360 800 1 0 360 1)) (not (ok? 360 800 0 0 361 1))
+                      (not (ok? 360 800 big 0 1 1)) (not (ok? 360 800 1 1 big big)) (not (ok? 360 800 big big big big))
+                      (not (ok? 360 800 -1 0 2 1)) (not (ok? 360 800 0 (- big) 1 1)) (not (ok? 360 800 0 0 1 0)))))
+    (total (list (check "gpu damage passes at every exact edge" edge-ok)
+                 (check "gpu damage fails one step past every edge and cannot wrap" bad-ok)))))
+
+;; Pixel copies touch exactly the damage, or nothing at all when a buffer is short or the damage is off screen.
+(def- test-gpu-blits () -> i64 !io
+  (let* ((big (FXMAX))
+         (src (u8-vec-make 16 9))
+         (code (lambda ((n i64) (w i64) (h i64) (x i64) (rw i64)) -> i64
+                 (hal/vgpublitresult-err-code (hal/vgpu-rgba-to-bgrx-patch (u8-vec-make n 9) w h x 0 rw 1))))
+         (px (hal/vgpublitresult-pixels (hal/vgpu-rgba-to-bgrx-patch src 2 2 1 1 1 1)))
+         (blit-ok (and (= (code 16 2 2 0 2) 0) (= (code 15 2 2 0 2) 2) (= (code 0 2 2 0 2) 2)
+                       (= (code 16 2 2 1 2) 1) (= (code 16 2 2 big big) 1) (= (code 16 4096 4096 0 1) 2)
+                       (= (u8-vec-len px) 4) (= (u8-vec-ref px 0) 9) (= (u8-vec-ref px 3) 255)))
+         (short-dst (hal/vgpu-apply-patch! px (u8-vec-make 15 7) 2 2 1 1 1 1))
+         (short-patch (hal/vgpu-apply-patch! (u8-vec-make 3 1) (u8-vec-make 16 7) 2 2 1 1 1 1))
+         (off-screen (hal/vgpu-apply-patch! px (u8-vec-make 16 7) 2 2 2 1 1 1))
+         (applied (hal/vgpu-apply-patch! px (u8-vec-make 16 7) 2 2 1 1 1 1))
+         (short-src (hal/vgpu-rgba-to-bgrx-rect! (u8-vec-make 15 9) (u8-vec-make 16 7) 2 2 0 0 2 2))
+         (apply-ok (and (= (u8-vec-ref short-dst 12) 7) (= (u8-vec-ref short-patch 12) 7)
+                        (= (u8-vec-ref off-screen 12) 7) (= (u8-vec-ref short-src 0) 7)
+                        (= (u8-vec-ref applied 11) 7) (= (u8-vec-ref applied 12) 9) (= (u8-vec-ref applied 15) 255))))
+    (total (list (check "gpu conversion refuses short sources and allocates only the damage" blit-ok)
+                 (check "gpu blits leave the destination alone when anything is short or off screen" apply-ok)))))
+
+;; Command packets keep their exact bytes at the field limits and come back empty past them.
+(def- test-gpu-commands () -> i64 !io
+  (let* ((over (+ (U32MAX) 1))
+         (f (hal/u64-from-i64 5))
+         (badf (hal/make-U64Pair -1 -1))
+         (create (lambda ((rid i64) (w i64) (h i64)) -> str (hal/vgpu-cmd-resource-create-2d rid 2 w h 1 f)))
+         (scan (lambda ((sid i64) (rid i64) (w i64)) -> str (hal/vgpu-cmd-set-scanout sid rid 0 0 w 4 1 f)))
+         (flush (lambda ((rid i64) (x i64) (w i64)) -> str (hal/vgpu-cmd-resource-flush rid x 0 w 4 1 f)))
+         (xfer (lambda ((rid i64) (off hal/U64Pair)) -> str (hal/vgpu-cmd-transfer-to-host-2d rid 0 0 4 4 off 1 f)))
+         (top (create (U32MAX) 4096 4096))
+         (exact-ok (and (= (len top) 40) (= (amhal/le-read-u32 top 24) (U32MAX)) (= (amhal/le-read-u32 top 32) 4096)
+                        (= (len (scan 15 0 (U32MAX))) 48) (= (amhal/le-read-u32 (scan 15 0 (U32MAX)) 40) 15)
+                        (= (amhal/le-read-u32 (scan 15 0 (U32MAX)) 32) (U32MAX))
+                        (= (len (flush 1 (U32MAX) 4)) 48) (= (len (xfer 1 (hal/u64-from-u32s (U32MAX) (U32MAX)))) 56)
+                        (= (len (hal/vgpu-cmd-get-display-info 0 f)) 24)))
+         (refuse-ok (all-empty? (list (create 0 4 4) (create -1 4 4) (create over 4 4) (create 1 0 4) (create 1 4 -4)
+                                      (create 1 4097 4) (create 1 4 (+ over 4))
+                                      (scan -1 1 4) (scan 16 1 4) (scan over 1 4) (scan 0 -1 4) (scan 0 over 4)
+                                      (scan 0 1 -4) (scan 0 1 over)
+                                      (flush 0 0 4) (flush over 0 4) (flush 1 -1 4) (flush 1 0 over)
+                                      (xfer 0 f) (xfer (+ over 1) f) (xfer 1 badf)
+                                      (hal/vgpu-cmd-resource-flush 1 0 0 4 4 1 badf)
+                                      (hal/vgpu-cmd-resource-flush 1 0 0 4 4 -1 f)
+                                      (hal/vgpu-cmd-get-display-info over f)
+                                      (hal/vgpu-encode-ctrl-hdr -1 0 f 0) (hal/vgpu-encode-ctrl-hdr 1 0 f over)
+                                      (hal/vgpu-encode-ctrl-hdr 1 0 badf 0)))))
+    (total (list (check "gpu commands keep their exact values at the 32-bit and 64-bit limits" exact-ok)
+                 (check "gpu commands come back empty instead of naming a wrapped id or size" refuse-ok)))))
+
+;; Backing memory: the device may reach exactly the bytes the caller listed, so a length or an end address that wraps
+;; must void the whole list.
+(def- test-gpu-backing () -> i64 !io
+  (let* ((f (hal/u64-from-i64 1))
+         (z (hal/u64-zero))
+         (page (hal/make-VgpuMemEntry (hal/u64-from-u32s 4096 1) 4096))
+         (one (lambda ((a hal/U64Pair) (n i64)) -> str (hal/vgpu-cmd-resource-attach-backing 7 a n 1 f)))
+         (sg (lambda ((xs (list hal/VgpuMemEntry))) -> str (hal/vgpu-cmd-resource-attach-backing-sg 7 xs 1 f)))
+         (last-byte (hal/u64-from-u32s (U32MAX) (U32MAX)))
+         (last-page (hal/u64-from-u32s 4294963200 (U32MAX)))
+         (two (sg (list page (hal/make-VgpuMemEntry z 1))))
+         (ok-ok (and (= (len (one z 1)) 48) (= (amhal/le-read-u32 (one z (U32MAX)) 40) (U32MAX))
+                     (= (len (one last-byte 1)) 48) (= (len (one last-page 4096)) 48)
+                     (= (len two) 64) (= (amhal/le-read-u32 two 28) 2)
+                     (hal/u64-eq? (hal/vgpu-le-read-u64 two 32) (hal/u64-from-u32s 4096 1))
+                     (= (amhal/le-read-u32 two 40) 4096) (= (amhal/le-read-u32 two 56) 1)))
+         (len-ok (all-empty? (list (one z 0) (one z -1) (one z (+ (U32MAX) 1)) (one z 4294971392)
+                                   (one z (FXMAX)) (one z (- (FXMAX))))))
+         (end-ok (all-empty? (list (one last-byte 2) (one last-page 4097) (one last-byte (U32MAX))
+                                   (one (hal/make-U64Pair -1 0) 16) (one (hal/make-U64Pair 0 (+ (U32MAX) 1)) 16))))
+         (list-ok (all-empty? (list (sg (list page (hal/make-VgpuMemEntry z -1)))
+                                    (sg (list (hal/make-VgpuMemEntry z 0) page)) (sg nil)
+                                    (hal/vgpu-cmd-resource-attach-backing 0 z 16 1 f)
+                                    (hal/vgpu-cmd-resource-attach-backing (+ (U32MAX) 8) z 16 1 f)))))
+    (total (list (check "gpu backing regions may end on the last byte of the address space" ok-ok)
+                 (check "gpu backing lengths never wrap into a region of another size" len-ok)
+                 (check "gpu backing regions never wrap past the end of the address space" end-ok)
+                 (check "gpu backing lists fail as a whole when empty or when any part is bad" list-ok)))))
+
+;; ---------------------------------------------------------------------------
+;; VirtIO-GPU scanout
+;; ---------------------------------------------------------------------------
+
+;; Canonical digest for prompt frames.
+(def- dig1 () -> str (amhal/sha256-hex "drivers-prompt-1"))
+
+;; A fresh 2x2 scanout with the given wire identity.
+(def- gpu-with ((sid i64) (rid i64) (epoch i64) (sgen i64) (ogen i64)) -> hal/VgpuScanoutState
+  (hal/vgpu-scanout-init sid rid 2 2 epoch sgen ogen))
+
+;; An ordinary 2x2 scanout.
+(def- gpu-fresh () -> hal/VgpuScanoutState (gpu-with 0 7 1 1 1))
+
+;; Copy a scanout state with another frame counter. No test can count to 2^32, and the exported constructor is the
+;; honest way in.
+(def- gpu-at-frame ((st hal/VgpuScanoutState) (n i64)) -> hal/VgpuScanoutState
+  (hal/make-VgpuScanoutState
+    (hal/vgpuscanoutstate-scanout-id st) (hal/vgpuscanoutstate-resource-id st)
+    (hal/vgpuscanoutstate-scanout-w st) (hal/vgpuscanoutstate-scanout-h st)
+    (hal/vgpuscanoutstate-mode-epoch st) (hal/vgpuscanoutstate-session-gen st) (hal/vgpuscanoutstate-obj-gen st)
+    (hal/vgpuscanoutstate-next-fence-id st) (hal/vgpuscanoutstate-active-prompt-req-id st)
+    (hal/vgpuscanoutstate-active-present-gen st) (hal/vgpuscanoutstate-active-content-digest st)
+    (hal/vgpuscanoutstate-max-seen-prompt-req-id st) (hal/vgpuscanoutstate-last-present-gen st)
+    (hal/vgpuscanoutstate-last-event-seq st) (hal/vgpuscanoutstate-last-time-ms st)
+    (hal/vgpuscanoutstate-last-content-digest st) n (hal/vgpuscanoutstate-pending-flushes st)
+    (hal/vgpuscanoutstate-surface-initialized st)))
+
+;; Submit a full 2x2 frame for prompt pid, or a plain frame when pid is 0.
+(def- gpu-frame ((st hal/VgpuScanoutState) (pid i64) (pgen i64)) -> hal/VgpuSubmitResult
+  (hal/vgpu-submit-damage st (u8-vec-make 16 5) 0 0 2 2 (hal/vgpuscanoutstate-mode-epoch st)
+                          pid pgen (if (= pid 0) "" (dig1))))
+
+;; Deliver one fenced reply of type rtype.
+(def- gpu-reply ((st hal/VgpuScanoutState) (rtype i64) (fence hal/U64Pair) (tms i64) (sq i64)) -> hal/VgpuFenceResult
+  (hal/vgpu-on-fence-resp st (hal/vgpu-encode-ctrl-hdr rtype 1 fence 0) tms sq))
+
+;; Acknowledge the transfer and scanout fences of sub at time tms, leaving only the flush to complete.
+(def- gpu-until-flush ((st hal/VgpuScanoutState) (sub hal/VgpuSubmitResult) (tms i64)) -> hal/VgpuScanoutState
+  (let* ((ok (hal/VIRTIO-GPU-RESP-OK-NODATA))
+         (sq (hal/vgpuscanoutstate-last-event-seq st))
+         (a (gpu-reply st ok (hal/vgpusubmitresult-transfer-fence-id sub) tms sq))
+         (b (gpu-reply (hal/vgpufenceresult-state a) ok (hal/vgpusubmitresult-scanout-fence-id sub) tms sq)))
+    (hal/vgpufenceresult-state b)))
+
+;; Complete the flush of sub at (tms, sq).
+(def- gpu-flush ((st hal/VgpuScanoutState) (sub hal/VgpuSubmitResult) (tms i64) (sq i64)) -> hal/VgpuFenceResult
+  (gpu-reply st (hal/VIRTIO-GPU-RESP-OK-NODATA) (hal/vgpusubmitresult-flush-fence-id sub) tms sq))
+
+;; True when a fence result failed with code and claimed nothing.
+(def- gpu-refused? ((r hal/VgpuFenceResult) (code i64)) -> bool
+  (and (not (hal/vgpufenceresult-ok r)) (= (hal/vgpufenceresult-err-code r) code)
+       (not (hal/vgpufenceresult-presented r)) (equal (hal/vgpufenceresult-wire-frame r) "")
+       (equal (hal/vgpufenceresult-binding-digest r) "")))
+
+;; A scanout whose own ids or generations have no wire form refuses frames instead of drawing on another resource or
+;; losing the presentation later.
+(def- test-gpu-identity () -> i64 !io
+  (let* ((over (+ (U32MAX) 1))
+         (code (lambda ((sid i64) (rid i64) (ep i64) (sg i64) (og i64)) -> i64
+                 (let ((r (gpu-frame (gpu-with sid rid ep sg og) 1 1)))
+                   (if (and (not (hal/vgpusubmitresult-ok r)) (equal (hal/vgpusubmitresult-flush-cmd r) "")
+                            (= (len (hal/vgpuscanoutstate-pending-flushes (hal/vgpusubmitresult-state r))) 0))
+                     (hal/vgpusubmitresult-err-code r)
+                     0))))
+         (bad-ok (and (= (code -1 7 1 1 1) 20) (= (code 16 7 1 1 1) 20) (= (code 0 0 1 1 1) 20)
+                      (= (code 0 (+ over 7) 1 1 1) 20) (= (code 0 -7 1 1 1) 20) (= (code 0 7 over 1 1) 20)
+                      (= (code 0 7 1 over 1) 20) (= (code 0 7 1 1 over) 20) (= (code 0 7 1 1 -1) 20)))
+         (top (gpu-with 15 (U32MAX) (U32MAX) (U32MAX) (U32MAX)))
+         (sub (gpu-frame top 1 1))
+         (r (gpu-flush (gpu-until-flush (hal/vgpusubmitresult-state sub) sub 5) sub 6 1))
+         (wf (hal/vgpufenceresult-wire-frame r))
+         (top-ok (and (hal/vgpusubmitresult-ok sub)
+                      (= (amhal/le-read-u32 (hal/vgpusubmitresult-set-scanout-cmd sub) 40) 15)
+                      (= (amhal/le-read-u32 (hal/vgpusubmitresult-set-scanout-cmd sub) 44) (U32MAX))
+                      (hal/vgpufenceresult-presented r)
+                      (= (len (payload-of wf (amhal/OP-PRESENTED))) 88)
+                      (= (amhal/le-read-u32 wf 12) (U32MAX)) (= (amhal/le-read-u32 wf 16) (U32MAX))
+                      (prefixes-refused? wf 0)
+                      (not (amhal/decoderesult-ok (amhal/amhal-decode-frame (cat wf "x") 0 0)))
+                      (not (amhal/decoderesult-ok (amhal/amhal-decode-frame (poke wf 0 7) 0 0))))))
+    (total (list (check "gpu submit refuses ids and generations that have no wire form" bad-ok)
+                 (check "gpu presents a whole frame with every id and generation at its limit" top-ok)))))
+
+;; Mode changes stop at the last epoch the wire can name, and a refusal leaves the live mode alone.
+(def- test-gpu-mode-epoch () -> i64 !io
+  (let* ((st (gpu-fresh))
+         (epoch (lambda ((w i64) (h i64) (ep i64)) -> i64
+                  (hal/vgpuscanoutstate-mode-epoch (hal/vgpu-set-mode st w h ep))))
+         (top (hal/vgpu-set-mode st 2 2 (U32MAX)))
+         (sub (gpu-frame top 1 1))
+         (r (gpu-flush (gpu-until-flush (hal/vgpusubmitresult-state sub) sub 5) sub 6 1))
+         (kept (hal/vgpu-set-mode (hal/vgpufenceresult-state r) 1 1 (+ (U32MAX) 1)))
+         (epoch-ok (and (= (epoch 2 2 2) 2) (= (epoch 2 2 1) 1) (= (epoch 2 2 -5) 1) (= (epoch 0 2 2) 1)
+                        (= (epoch 4097 2 2) 1) (= (epoch (FXMAX) (FXMAX) 2) 1) (= (epoch 2 2 (+ (U32MAX) 1)) 1)
+                        (= (epoch 2 2 (FXMAX)) 1)
+                        (hal/vgpufenceresult-presented r)
+                        (= (hal/vgpuscanoutstate-mode-epoch kept) (U32MAX)) (= (hal/vgpuscanoutstate-scanout-w kept) 2)
+                        (hal/vgpuscanoutstate-surface-initialized kept)))
+         ;; A flush already queued for the old mode retires without claiming the new one is on screen.
+         (old (gpu-frame st 1 1))
+         (moved (hal/vgpu-set-mode (hal/vgpusubmitresult-state old) 1 1 2))
+         (late (gpu-flush (gpu-until-flush moved old 5) old 6 1))
+         (late-ok (and (hal/vgpufenceresult-ok late) (hal/vgpufenceresult-superseded late)
+                       (not (hal/vgpufenceresult-presented late))
+                       (not (hal/vgpuscanoutstate-surface-initialized (hal/vgpufenceresult-state late)))
+                       (= (len (hal/vgpuscanoutstate-pending-flushes (hal/vgpufenceresult-state late))) 0))))
+    (total (list (check "gpu mode epochs stop at the u32 ceiling and bad modes change nothing" epoch-ok)
+                 (check "gpu flushes queued before a mode change never count as presented" late-ok)))))
+
+;; The presented record carries three 56-bit fields. Each works at its limit. One past it is refused, and the same
+;; fence can still complete with a good value.
+(def- test-gpu-presented-ceilings () -> i64 !io
+  (let* ((st (gpu-fresh))
+         (over (+ (U56MAX) 1))
+         (code (lambda ((g i64)) -> i64 (hal/vgpusubmitresult-err-code (gpu-frame st 1 g))))
+         (sub (gpu-frame st 1 (U56MAX)))
+         (ready (gpu-until-flush (hal/vgpusubmitresult-state sub) sub 5))
+         (done (gpu-flush ready sub (U56MAX) (U56MAX)))
+         (pr (amhal/decoderesult-val
+               (amhal/amhal-decode-presented (payload-of (hal/vgpufenceresult-wire-frame done) (amhal/OP-PRESENTED)))))
+         (top-ok (and (= (code 0) 14) (= (code -1) 14) (= (code over) 14) (= (code (FXMAX)) 14)
+                      (hal/vgpusubmitresult-ok sub) (hal/vgpufenceresult-presented done)
+                      (= (amhal/amhalpresented-present-gen pr) (U56MAX))
+                      (= (amhal/amhalpresented-time-ms pr) (U56MAX))
+                      (= (amhal/amhalpresented-event-seq pr) (U56MAX))
+                      (equal (amhal/amhalpresented-content-digest pr) (dig1))))
+         (bad-t (gpu-flush ready sub over 1))
+         (bad-s (gpu-flush ready sub 6 over))
+         (neg-s (gpu-flush ready sub 6 -1))
+         (again (gpu-flush (hal/vgpufenceresult-state bad-t) sub 6 1))
+         (retry-ok (and (gpu-refused? bad-t 2) (gpu-refused? bad-s 3) (gpu-refused? neg-s 3)
+                        (= (hal/vgpuscanoutstate-last-time-ms (hal/vgpufenceresult-state bad-t)) 5)
+                        (= (len (hal/vgpuscanoutstate-pending-flushes (hal/vgpufenceresult-state bad-s))) 1)
+                        (hal/vgpufenceresult-presented again)))
+         ;; A device error still retires the flush when its clock is nonsense, without moving our clock.
+         (err (gpu-reply (hal/vgpusubmitresult-state sub) (hal/VIRTIO-GPU-RESP-ERR-UNSPEC)
+                         (hal/vgpusubmitresult-transfer-fence-id sub) (FXMAX) 1))
+         (err-ok (and (gpu-refused? err 2)
+                      (= (len (hal/vgpuscanoutstate-pending-flushes (hal/vgpufenceresult-state err))) 0)
+                      (= (hal/vgpuscanoutstate-last-time-ms (hal/vgpufenceresult-state err)) 0))))
+    (total (list (check "gpu presents with generation, time and sequence at the 56-bit limit" top-ok)
+                 (check "gpu refuses a time or sequence past the limit and can still finish the fence" retry-ok)
+                 (check "gpu errors with an impossible time retire the flush and keep the clock" err-ok)))))
+
+;; The last frame number presents normally. After it nothing is reported as presented, and plain frames still draw.
+(def- test-gpu-frame-counter () -> i64 !io
+  (let* ((sub (gpu-frame (gpu-at-frame (gpu-fresh) (- (U32MAX) 1)) 1 1))
+         (r (gpu-flush (gpu-until-flush (hal/vgpusubmitresult-state sub) sub 5) sub 6 1))
+         (st1 (hal/vgpufenceresult-state r))
+         (sub2 (gpu-frame st1 1 2))
+         (spent (gpu-flush (gpu-until-flush (hal/vgpusubmitresult-state sub2) sub2 7) sub2 8 2))
+         (st2 (hal/vgpufenceresult-state spent))
+         (plain (gpu-frame st2 0 0))
+         (drawn (gpu-flush (gpu-until-flush (hal/vgpusubmitresult-state plain) plain 9) plain 10 3)))
+    (check "gpu never reports a presented frame once the frame numbers run out"
+           (and (hal/vgpufenceresult-presented r) (= (frame-number (hal/vgpufenceresult-wire-frame r)) (U32MAX))
+                (gpu-refused? spent 20) (= (len (hal/vgpuscanoutstate-pending-flushes st2)) 0)
+                (= (hal/vgpuscanoutstate-last-present-gen st2) 1)
+                (hal/vgpusubmitresult-ok plain) (hal/vgpufenceresult-ok drawn)
+                (not (hal/vgpufenceresult-presented drawn))
+                (= (hal/vgpuscanoutstate-last-event-seq (hal/vgpufenceresult-state drawn)) 3)))))
+
+;; Queue n plain full frames.
+(def- gpu-queue ((st hal/VgpuScanoutState) (n i64)) -> hal/VgpuScanoutState
+  (if (<= n 0) st (gpu-queue (hal/vgpusubmitresult-state (gpu-frame st 0 0)) (- n 1))))
+
+;; Sixteen flushes may be in flight. A plain frame, which is how the lock and neutral screens go out, takes the screen
+;; from a queued prompt for good, and a reset forgets every old fence.
+(def- test-gpu-queue () -> i64 !io
+  (let* ((full (gpu-queue (gpu-fresh) 15))
+         (last (gpu-frame full 0 0))
+         (extra (gpu-frame (hal/vgpusubmitresult-state last) 0 0))
+         (reset (hal/vgpu-reset-pending (hal/vgpusubmitresult-state last)))
+         (stale (gpu-reply reset (hal/VIRTIO-GPU-RESP-OK-NODATA) (hal/vgpusubmitresult-transfer-fence-id last) 5 1))
+         (cap-ok (and (hal/vgpusubmitresult-ok last) (not (hal/vgpusubmitresult-ok extra))
+                      (= (hal/vgpusubmitresult-err-code extra) 18)
+                      (= (len (hal/vgpuscanoutstate-pending-flushes (hal/vgpusubmitresult-state extra))) 16)
+                      (gpu-refused? stale 6) (hal/vgpusubmitresult-ok (gpu-frame reset 0 0))
+                      (hal/u64-eq? (hal/vgpuscanoutstate-next-fence-id reset) (hal/u64-from-i64 49))))
+         (prompt (gpu-frame (gpu-fresh) 1 1))
+         (plain (gpu-frame (hal/vgpusubmitresult-state prompt) 0 0))
+         (late (gpu-flush (gpu-until-flush (hal/vgpusubmitresult-state plain) prompt 5) prompt 6 1))
+         (shown (gpu-flush (gpu-until-flush (hal/vgpufenceresult-state late) plain 7) plain 8 1))
+         (back (gpu-frame (hal/vgpufenceresult-state shown) 1 2))
+         (plain-ok (and (hal/vgpufenceresult-superseded late) (not (hal/vgpufenceresult-presented late))
+                        (equal (hal/vgpufenceresult-wire-frame late) "")
+                        (hal/vgpufenceresult-ok shown) (not (hal/vgpufenceresult-superseded shown))
+                        (not (hal/vgpufenceresult-presented shown))
+                        (= (hal/vgpusubmitresult-err-code back) 17))))
+    (total (list (check "gpu holds sixteen flushes, refuses the next and forgets them all on reset" cap-ok)
+                 (check "gpu lets a plain frame replace a queued prompt, which can never come back" plain-ok)))))
+
+;; ---------------------------------------------------------------------------
+;; VirtIO-Input
+;; ---------------------------------------------------------------------------
+
+;; Encode one raw input event.
+(def- raw ((ty i64) (code i64) (v i64)) -> str (hal/vinp-encode-raw-event ty code v))
+
+;; End-of-frame marker.
+(def- syn () -> str (raw (hal/EV-SYN) (hal/SYN-REPORT) 0))
+
+;; Finger down, finger up, and finger moved to raw x, each as one complete batch.
+(def- down () -> str (cat (raw (hal/EV-KEY) (hal/BTN-TOUCH) 1) (syn)))
+(def- up () -> str (cat (raw (hal/EV-KEY) (hal/BTN-TOUCH) 0) (syn)))
+(def- move ((x i64)) -> str (cat (raw (hal/EV-ABS) (hal/ABS-X) x) (syn)))
+
+;; Power key press.
+(def- power () -> str (raw (hal/EV-KEY) (hal/KEY-POWER) 1))
+
+;; Lost-events marker.
+(def- dropped () -> str (raw (hal/EV-SYN) (hal/SYN-DROPPED) 0))
+
+;; An ordinary 360x800 input state.
+(def- inp () -> hal/VirtioInputState (hal/vinp-init 360 800 1 1 1))
+
+;; Copy an input state with another resync flag, next contact id and next frame number, for ceilings that no test can
+;; count to and for the finger that vinp-resync has to cancel although no event sequence leaves one down.
+(def- inp-with ((st hal/VirtioInputState) (resync? bool) (cid i64) (fseq i64)) -> hal/VirtioInputState
+  (hal/make-VirtioInputState
+    (hal/virtioinputstate-viewport-w st) (hal/virtioinputstate-viewport-h st)
+    (hal/virtioinputstate-mode-epoch st) (hal/virtioinputstate-session-gen st) (hal/virtioinputstate-obj-gen st)
+    (hal/virtioinputstate-active-contact-id st) cid
+    (hal/virtioinputstate-abs-x st) (hal/virtioinputstate-abs-y st) (hal/virtioinputstate-abs-dirty st)
+    (hal/virtioinputstate-btn-down st) (hal/virtioinputstate-pending-btn-down st)
+    (hal/virtioinputstate-pending-left-down st) (hal/virtioinputstate-pending-touch-down st)
+    (hal/virtioinputstate-btn-dirty st) (hal/virtioinputstate-held-cancelled st)
+    resync? (hal/virtioinputstate-left-shift st)
+    (hal/virtioinputstate-right-shift st) (hal/virtioinputstate-caps-lock st) (hal/virtioinputstate-pending-keys st)
+    (hal/virtioinputstate-last-time-ms st) (hal/virtioinputstate-last-event-seq st) fseq))
+
+;; The same without a pending resync.
+(def- inp-at ((st hal/VirtioInputState) (cid i64) (fseq i64)) -> hal/VirtioInputState (inp-with st nil cid fseq))
+
+;; Feed a batch and return the whole step, or only the state after it.
+(def- feed ((st hal/VirtioInputState) (s str) (tms i64) (sq i64)) -> hal/VirtioInputStep
+  (hal/vinp-feed-stream st s tms sq))
+(def- after ((r hal/VirtioInputStep)) -> hal/VirtioInputState (hal/virtioinputstep-state r))
+
+;; Number of frames in a step, and frame i or "".
+(def- nframes ((r hal/VirtioInputStep)) -> i64 (len (hal/virtioinputstep-frames r)))
+(def- frame ((r hal/VirtioInputStep) (i i64)) -> str
+  (if (< i (nframes r)) (at (hal/virtioinputstep-frames r) i) ""))
+
+;; Phase of the only touch frame in a successful step, or 0 when the step sent anything else.
+(def- phase-of ((r hal/VirtioInputStep)) -> i64
+  (if (and (hal/virtioinputstep-ok r) (= (nframes r) 1)) (amhal/amhaltouch-phase (touch-of (frame r 0))) 0))
+
+;; True when a step failed with code and sent nothing.
+(def- step-refused? ((r hal/VirtioInputStep) (code i64)) -> bool
+  (and (not (hal/virtioinputstep-ok r)) (= (hal/virtioinputstep-err-code r) code) (= (nframes r) 0)))
+
+;; True when a step succeeded without sending anything.
+(def- quiet? ((r hal/VirtioInputStep)) -> bool (and (hal/virtioinputstep-ok r) (= (nframes r) 0)))
+
+;; Raw events are exactly eight bytes, and coordinates clamp and scale without leaving the viewport.
+(def- test-input-codec () -> i64 !io
+  (let* ((e (hal/virtioinputraw-value
+              (amhal/decoderesult-val (hal/vinp-decode-raw-event (raw 65535 65535 -2147483648)))))
+         (len? (lambda ((s str)) -> bool (amhal/decoderesult-ok (hal/vinp-decode-raw-event s))))
+         (codec-ok (and (= e -2147483648) (= (len (raw 3 0 2147483647)) 8)
+                        (all-empty? (list (raw 65536 0 0) (raw 65537 116 1) (raw -1 0 0) (raw 1 65652 1) (raw 1 -1 1)
+                                          (raw 1 116 4294967297) (raw 3 0 2147483648) (raw 3 0 -2147483649)))
+                        (not (len? "")) (not (len? (sub (power) 0 7))) (not (len? (cat (power) "x")))
+                        (step-refused? (hal/vinp-feed-event (inp) "short" 1 1) 1)))
+         (fp (lambda ((v i64) (dim i64)) -> i64 (hal/vinp-abs-to-fp256 v dim)))
+         (rng (lambda ((v i64) (m i64) (dim i64)) -> i64 (hal/vinp-abs-to-fp256-range v m dim)))
+         (half 576460752303423488)
+         (scale-ok (and (= (fp -1 360) 0) (= (fp 0 360) 0) (= (fp 32767 360) 92160) (= (fp 32768 360) 92160)
+                        (= (fp (FXMAX) 360) 92160) (= (fp 5 0) 0) (= (fp 5 -1) 0) (= (rng 5 0 360) 0)
+                        (= (fp 32767 8388607) 2147483392)
+                        ;; A viewport whose scale would leave the fixnum range saturates and stays monotonic.
+                        (= (rng 2 2 (FXMAX)) (FXMAX)) (= (rng 1 2 (FXMAX)) half) (= (rng 1 2 18014398509481984) half)
+                        (= (rng 1 2 4503599627370495) 576460752303423360))))
+    (total (list (check "input events need exactly eight bytes and never wrap a field" codec-ok)
+                 (check "input coordinates clamp to the panel and saturate on a huge viewport" scale-ok)))))
+
+;; Times stop at the 56-bit wire limit and sequence numbers one before it. A refused event leaves the clock where it
+;; was, so one bad reading cannot silence the screen from then on.
+(def- test-input-ceilings () -> i64 !io
+  (let* ((st (inp))
+         (over (+ (U56MAX) 1))
+         (top (feed st (down) (U56MAX) (SEQMAX)))
+         (tt (touch-of (frame top 0)))
+         (top-ok (and (= (phase-of top) (amhal/TOUCH-DOWN)) (= (amhal/amhaltouch-time-ms tt) (U56MAX))
+                      (= (amhal/amhaltouch-event-seq tt) (SEQMAX)) (prefixes-refused? (frame top 0) 0)
+                      ;; No input can follow its last sequence number, and that is reported.
+                      (step-refused? (feed (after top) (up) (U56MAX) (SEQMAX)) 3)
+                      (step-refused? (feed (after top) (up) (U56MAX) (U56MAX)) 3)))
+         (bad-t (feed st (down) over 1))
+         (bad-s (feed st (down) 5 over))
+         (keys2 (cat (raw 1 30 1) (cat (raw 1 48 1) (syn))))
+         (split (feed st keys2 5 (SEQMAX)))
+         (bad-ok (and (step-refused? bad-t 3) (step-refused? bad-s 3)
+                      (step-refused? (feed st (move 9) (FXMAX) 1) 3) (step-refused? (feed st (move 9) 5 over) 3)
+                      (step-refused? (feed st (dropped) 5 over) 3)
+                      (= (hal/virtioinputstate-last-time-ms (after bad-t)) 0)
+                      (= (phase-of (feed (after bad-t) (down) 5 1)) (amhal/TOUCH-DOWN))
+                      ;; Two keys need two sequence numbers, and only one is left.
+                      (step-refused? split 3) (= (nframes (feed (after split) (syn) 5 (- (SEQMAX) 1))) 2)))
+         (held (after (feed st (down) 5 1)))
+         (mode-ok (and (step-refused? (hal/vinp-set-mode-epoch st 360 800 2 over 1) 3)
+                       (step-refused? (hal/vinp-set-mode-epoch st 360 800 2 6 over) 3)
+                       (step-refused? (hal/vinp-set-mode-epoch held 360 800 2 over 2) 3)
+                       (step-refused? (hal/vinp-set-mode-epoch held 360 800 2 6 over) 3)
+                       (step-refused? (hal/vinp-set-mode-epoch st 360 800 2 6 (U56MAX)) 3)
+                       (step-refused? (hal/vinp-set-mode-epoch held 360 800 2 6 (U56MAX)) 3)
+                       (= (phase-of (hal/vinp-set-mode-epoch held 360 800 2 (U56MAX) (SEQMAX))) (amhal/TOUCH-CANCEL))))
+         (lost (after (feed held (dropped) 6 2)))
+         (sync-ok (and (step-refused? (hal/vinp-resync lost 0 0 nil nil over 3) 3)
+                       (step-refused? (hal/vinp-resync lost 0 0 nil nil 7 over) 3)
+                       (step-refused? (hal/vinp-resync lost 0 0 nil nil 5 3) 3)
+                       (step-refused? (hal/vinp-resync held 0 0 nil nil 7 3) 7)
+                       (step-refused? (hal/vinp-resync lost 0 0 nil nil 7 (U56MAX)) 3)
+                       (quiet? (hal/vinp-resync lost -5 (FXMAX) nil nil (U56MAX) (SEQMAX)))
+                       (= (hal/virtioinputstate-abs-x (after (hal/vinp-resync lost -5 (FXMAX) nil nil 7 3))) 0)
+                       (= (hal/virtioinputstate-abs-y (after (hal/vinp-resync lost -5 (FXMAX) nil nil 7 3))) 32767))))
+    (total (list (check "input frames decode with time and sequence at their limits" top-ok)
+                 (check "input refuses times and sequences past the limit without moving its clock" bad-ok)
+                 (check "input mode changes keep the same limits" mode-ok)
+                 (check "input resync keeps the same limits and clamps the position" sync-ok)))))
+
+;; The power key must lock the phone whatever else is wrong.
+(def- test-input-power () -> i64 !io
+  (let* ((st (after (feed (inp) (move 9) 200 1)))
+         (held (after (feed st (down) 210 1)))
+         (over (+ (U56MAX) 1))
+         (bad-t (feed st (power) over 1))
+         (lk (lock-of (frame bad-t 0)))
+         (clock-ok (and (hal/virtioinputstep-ok bad-t) (= (nframes bad-t) 1) (= (amhal/amhallocknow-svc-mask lk) 7)
+                        (= (amhal/amhallocknow-time-ms lk) 200) (= (amhal/amhallocknow-event-seq lk) 1)
+                        (= (hal/virtioinputstate-last-time-ms (after bad-t)) 200)
+                        (= (phase-of (feed (after bad-t) (down) 220 2)) (amhal/TOUCH-DOWN))
+                        (= (amhal/amhallocknow-time-ms (lock-of (frame (feed st (power) (FXMAX) 1) 0))) 200)
+                        (= (amhal/amhallocknow-time-ms (lock-of (frame (feed st (power) -1 1) 0))) 200)))
+         (both (feed held (power) 220 2))
+         (last (feed held (power) 220 (U56MAX)))
+         (seq-ok (and (= (nframes both) 2) (= (amhal/amhaltouch-phase (touch-of (frame both 1))) (amhal/TOUCH-CANCEL))
+                      ;; One number left goes to the lock. The finger stays suppressed until it lifts.
+                      (hal/virtioinputstep-ok last) (= (nframes last) 1)
+                      (= (amhal/amhallocknow-event-seq (lock-of (frame last 0))) (U56MAX))
+                      (hal/virtioinputstate-held-cancelled (after last))
+                      (step-refused? (feed held (power) 220 over) 3) (step-refused? (feed held (power) 220 1) 3)))
+         (tail (feed (inp-at held 2 (U32MAX)) (power) 220 2))
+         (spent (feed (inp-at held 2 (+ (U32MAX) 1)) (power) 220 2))
+         (twice (feed (after spent) (power) 230 3))
+         (frame-ok (and (= (nframes tail) 1) (= (frame-number (frame tail 0)) (U32MAX))
+                        (= (nframes spent) 1) (= (frame-number (frame spent 0)) (U32MAX))
+                        (= (amhal/amhallocknow-svc-mask (lock-of (frame spent 0))) 7)
+                        (= (nframes twice) 1) (= (amhal/amhallocknow-event-seq (lock-of (frame twice 0))) 3)
+                        ;; The spent counter rests one past the last number instead of growing with every lock.
+                        (= (hal/virtioinputstate-next-frame-seq (after tail)) (+ (U32MAX) 1))
+                        (= (hal/virtioinputstate-next-frame-seq (after twice)) (+ (U32MAX) 1))))
+         (lost (feed held (dropped) over 2))
+         (lost-ok (and (= (phase-of lost) (amhal/TOUCH-CANCEL))
+                       (= (amhal/amhaltouch-time-ms (touch-of (frame lost 0))) 210)
+                       (hal/virtioinputstate-resync-required (after lost))
+                       (= (hal/virtioinputstate-last-time-ms (after lost)) 210)
+                       (= (nframes (feed (after lost) (cat (down) (power)) 220 3)) 1))))
+    (total (list (check "power locks at the last good time when the clock is impossible" clock-ok)
+                 (check "power spends the last sequence number on the lock, not on the cancel" seq-ok)
+                 (check "power still locks after the frame numbers run out" frame-ok)
+                 (check "lost events with an impossible clock still demand a resync" lost-ok)))))
+
+;; Only the power key may use the last sequence number, so whatever input came before, one press can still lock.
+(def- test-input-reserved-number () -> i64 !io
+  (let* ((st (inp))
+         (lock? (lambda ((wf str)) -> bool
+                  (and (= (amhal/amhallocknow-svc-mask (lock-of wf)) 7)
+                       (= (amhal/amhallocknow-event-seq (lock-of wf)) (U56MAX)))))
+         (locks? (lambda ((r hal/VirtioInputStep)) -> bool
+                   (and (hal/virtioinputstep-ok r) (= (nframes r) 1) (lock? (frame r 0)))))
+         (key (cat (raw 1 30 1) (syn)))
+         (held (after (feed st (down) 5 (SEQMAX))))
+         (one-ok (and (hal/virtioinputstate-btn-down held) (locks? (feed held (power) 6 (U56MAX)))
+                      (step-refused? (feed st (down) 5 (U56MAX)) 3) (step-refused? (feed st key 5 (U56MAX)) 3)
+                      (step-refused? (feed st (move 9) 5 (U56MAX)) 3)
+                      (locks? (feed (after (feed st (down) 5 (U56MAX))) (power) 6 (U56MAX)))
+                      (locks? (feed (after (feed st key 5 (U56MAX))) (power) 6 (U56MAX)))))
+         ;; In a batch each frame takes the next number, so the press may find only the last one left.
+         (tap (feed st (cat (down) (cat (up) (power))) 5 (SEQMAX)))
+         (typed (feed st (cat (raw 1 48 1) (cat key (power))) 5 (SEQMAX)))
+         (batch-ok (and (locks? (feed st (cat (down) (power)) 5 (U56MAX)))
+                        (locks? (feed st (cat key (power)) 5 (U56MAX)))
+                        (hal/virtioinputstep-ok tap) (= (nframes tap) 2)
+                        (= (amhal/amhaltouch-phase (touch-of (frame tap 0))) (amhal/TOUCH-DOWN)) (lock? (frame tap 1))
+                        (= (nframes typed) 1)
+                        (= (amhal/amhallocknow-event-seq (lock-of (frame typed 0))) (SEQMAX))
+                        (locks? (feed (after typed) (power) 6 (U56MAX)))))
+         ;; The cancel behind a lock must not take the kept number either.
+         (early (feed (after (feed st (down) 5 1)) (power) 6 (SEQMAX)))
+         (full (feed (after (feed st (down) 5 1)) (power) 6 (- (SEQMAX) 1)))
+         (again (feed (after early) (power) 7 (U56MAX)))
+         (cancel-ok (and (= (nframes early) 1) (hal/virtioinputstate-held-cancelled (after early)) (locks? again)
+                         (= (nframes full) 2) (= (amhal/amhaltouch-event-seq (touch-of (frame full 1))) (SEQMAX))
+                         (locks? (feed (after full) (power) 7 (U56MAX)))
+                         ;; Nothing can unlock the phone after the last lock, since no input has a number any more.
+                         (step-refused? (feed (after again) key 8 (U56MAX)) 3)
+                         (step-refused? (feed (after again) (down) 8 (U56MAX)) 3))))
+    (total (list (check "input leaves the last sequence number to the power key" one-ok)
+                 (check "power locks with the last sequence number inside a batch" batch-ok)
+                 (check "power keeps the last sequence number for the next press, not for a cancel" cancel-ok)))))
+
+;; Copy an input state with another viewport, which vinp-init and mode changes both refuse to set.
+(def- inp-viewport ((st hal/VirtioInputState) (w i64) (h i64)) -> hal/VirtioInputState
+  (hal/make-VirtioInputState
+    w h
+    (hal/virtioinputstate-mode-epoch st) (hal/virtioinputstate-session-gen st) (hal/virtioinputstate-obj-gen st)
+    (hal/virtioinputstate-active-contact-id st) (hal/virtioinputstate-next-contact-id st)
+    (hal/virtioinputstate-abs-x st) (hal/virtioinputstate-abs-y st) (hal/virtioinputstate-abs-dirty st)
+    (hal/virtioinputstate-btn-down st) (hal/virtioinputstate-pending-btn-down st)
+    (hal/virtioinputstate-pending-left-down st) (hal/virtioinputstate-pending-touch-down st)
+    (hal/virtioinputstate-btn-dirty st) (hal/virtioinputstate-held-cancelled st)
+    (hal/virtioinputstate-resync-required st) (hal/virtioinputstate-left-shift st)
+    (hal/virtioinputstate-right-shift st) (hal/virtioinputstate-caps-lock st) (hal/virtioinputstate-pending-keys st)
+    (hal/virtioinputstate-last-time-ms st) (hal/virtioinputstate-last-event-seq st)
+    (hal/virtioinputstate-next-frame-seq st)))
+
+;; Lost input always demands a resync, also when its cancel cannot be sent. Otherwise the next lift would be a tap.
+(def- test-input-lost () -> i64 !io
+  (let* ((held (after (feed (inp) (down) 5 1)))
+         (shut? (lambda ((r hal/VirtioInputStep)) -> bool
+                  (and (step-refused? r 3) (hal/virtioinputstate-resync-required (after r))
+                       (step-refused? (feed (after r) (up) 7 2) 4)
+                       (= (amhal/amhallocknow-svc-mask (lock-of (frame (feed (after r) (power) 7 2) 0))) 7))))
+         (far (after (feed held (raw 3 0 32767) 6 1)))
+         (stale (feed held (dropped) 6 1))
+         (spent (feed (inp-at held 2 (+ (U32MAX) 1)) (dropped) 6 2))
+         (latch-ok (and (shut? stale) (shut? spent) (shut? (feed held (dropped) 6 (U56MAX)))
+                        (shut? (feed held (dropped) 6 0))
+                        (shut? (feed (inp-viewport far 10000000 800) (dropped) 6 2))
+                        (shut? (feed (inp) (dropped) 6 (U56MAX)))))
+         ;; Inside a batch the mark must reach the events behind the lost ones.
+         (batch (feed held (cat (dropped) (up)) 6 1))
+         (tail (feed (inp-at held 2 (+ (U32MAX) 1)) (cat (dropped) (cat (up) (power))) 6 2))
+         (synced (hal/vinp-resync (after stale) 5 5 nil t 8 2))
+         (lifted (feed (after synced) (up) 9 2))
+         (batch-ok (and (shut? batch) (hal/virtioinputstep-ok tail) (= (nframes tail) 1)
+                        (= (amhal/amhallocknow-svc-mask (lock-of (frame tail 0))) 7)
+                        (hal/virtioinputstate-resync-required (after tail))
+                        ;; The resync sends the cancel that is still owed, and the finger has to lift before it counts.
+                        (= (phase-of synced) (amhal/TOUCH-CANCEL)) (quiet? lifted)
+                        (= (phase-of (feed (after lifted) (down) 10 3)) (amhal/TOUCH-DOWN)))))
+    (total (list (check "lost events demand a resync even when the cancel cannot be sent" latch-ok)
+                 (check "lost events in a batch shut out the rest and owe the cancel to the resync" batch-ok)))))
+
+;; A first viewport keeps the limits of a mode change. One outside them takes no touches until a valid mode arrives.
+(def- test-input-first-viewport () -> i64 !io
+  (let* ((start (lambda ((w i64) (h i64)) -> hal/VirtioInputState (hal/vinp-init w h 1 1 1)))
+         (bad? (lambda ((w i64) (h i64)) -> bool
+                 (let* ((r (feed (start w h) (down) 5 1))
+                        (fixed (hal/vinp-set-mode-epoch (start w h) 360 800 2 6 1)))
+                   (and (step-refused? r 3) (not (hal/virtioinputstate-btn-down (after r)))
+                        (= (hal/virtioinputstate-viewport-w (start w h)) 0)
+                        (= (hal/virtioinputstate-viewport-h (start w h)) 0)
+                        (= (nframes (feed (after r) (power) 6 1)) 1)
+                        (= (nframes (feed (start w h) (cat (raw 1 30 1) (syn)) 5 1)) 1)
+                        (quiet? fixed) (= (phase-of (feed (after fixed) (down) 7 1)) (amhal/TOUCH-DOWN))))))
+         (far (feed (start 8388607 8388607) (cat (raw 3 0 32767) (cat (raw 3 1 32767) (down))) 5 1)))
+    (check "input starts only with a viewport that a mode change would accept"
+           (and (bad? 10000000 800) (bad? 360 10000000) (bad? 8388608 800) (bad? 360 8388608) (bad? (FXMAX) (FXMAX))
+                (bad? 0 800) (bad? 360 0) (bad? -1 800)
+                (= (phase-of far) (amhal/TOUCH-DOWN)) (= (amhal/amhaltouch-x-fp256 (touch-of (frame far 0))) 2147483392)
+                (= (phase-of (feed (start 1 1) (down) 5 1)) (amhal/TOUCH-DOWN))))))
+
+;; Without a usable viewport only the finger is ignored. Keys in the same report and in later ones still arrive, the
+;; power key still locks, and the finger cannot turn into a tap when a valid mode arrives before it lifts.
+(def- test-input-keys-without-viewport () -> i64 !io
+  (let* ((st (hal/vinp-init 10000000 800 1 1 1))
+         (key (lambda ((code i64)) -> str (cat (raw 1 code 1) (syn))))
+         (finger (raw 1 330 1))
+         (typed? (lambda ((r hal/VirtioInputStep) (kc i64) (sq i64)) -> bool
+                   (let ((k (amhal/amhal-decode-key (payload-of (frame r 0) (amhal/OP-KEY)))))
+                     (and (hal/virtioinputstep-ok r) (= (nframes r) 1) (amhal/decoderesult-ok k)
+                          (= (amhal/amhalkey-key-code (amhal/decoderesult-val k)) kc)
+                          (= (amhal/amhalkey-event-seq (amhal/decoderesult-val k)) sq)
+                          (not (hal/virtioinputstate-btn-down (after r)))))))
+         (locks? (lambda ((s hal/VirtioInputState)) -> bool
+                   (let ((r (feed s (power) 9 3)))
+                     (and (hal/virtioinputstep-ok r) (= (nframes r) 1)
+                          (= (amhal/amhallocknow-svc-mask (lock-of (frame r 0))) 7)))))
+         (a (feed st (cat finger (key 30)) 5 1))
+         (b (feed (after a) (key 48) 6 2))
+         (dragged (feed (after b) (move 9) 7 3))
+         (lifted (feed (after dragged) (up) 8 3))
+         (mixed-ok (and (typed? a 97 1) (typed? b 98 2) (hal/virtioinputstate-held-cancelled (after b))
+                        (quiet? dragged) (quiet? lifted) (not (hal/virtioinputstate-held-cancelled (after lifted)))
+                        (typed? (feed (after lifted) (key 30) 9 3) 97 3)
+                        (locks? (after a)) (locks? (after b)) (locks? (after lifted))))
+         ;; A report with nothing but the finger still fails, and the finger does not block the keys behind it.
+         (alone (feed st (down) 5 1))
+         (batch (feed st (cat (down) (key 30)) 5 1))
+         (alone-ok (and (step-refused? alone 3) (hal/virtioinputstate-held-cancelled (after alone))
+                        (typed? (feed (after alone) (key 30) 6 1) 97 1) (quiet? (feed (after alone) (up) 6 1))
+                        (locks? (after alone)) (= (nframes batch) 1) (= (hal/virtioinputstep-err-code batch) 3)
+                        (step-refused? (feed (after lifted) (down) 9 3) 3)))
+         ;; The finger is still down when the first valid mode arrives.
+         (mode? (lambda ((s hal/VirtioInputState)) -> bool
+                  (let* ((m (hal/vinp-set-mode-epoch s 360 800 2 8 3))
+                         (drag (feed (after m) (move 9) 9 3))
+                         (lift (feed (after drag) (up) 10 3)))
+                    (and (quiet? m) (hal/virtioinputstate-held-cancelled (after m)) (quiet? drag) (quiet? lift)
+                         (typed? (feed (after m) (key 30) 9 3) 97 3)
+                         (= (phase-of (feed (after lift) (down) 11 3)) (amhal/TOUCH-DOWN)))))))
+    (total (list (check "input keys arrive without a usable viewport while a finger is down" mixed-ok)
+                 (check "input reports a lone touch without a usable viewport and then lets keys through" alone-ok)
+                 (check "input ignores a finger from an unusable viewport until it lifts in a valid mode"
+                        (and (mode? (after alone)) (mode? (after a)) (mode? (after b))))))))
+
+;; When lost input finds a finger down and no number left for its cancel, normal input stays shut for good. The lock
+;; still works, and a fresh vinp-init is the way back.
+(def- test-input-lost-spent () -> i64 !io
+  (let* ((shut? (lambda ((r hal/VirtioInputStep) (sq i64)) -> bool
+                  (let ((s (after r)))
+                    (and (step-refused? r 3) (hal/virtioinputstate-resync-required s)
+                         (hal/virtioinputstate-btn-down s)
+                         (step-refused? (feed s (up) 7 sq) 4) (step-refused? (feed s (cat (down) (up)) 7 sq) 4)
+                         ;; The cancel is still owed, so neither a resync nor a mode change can clear the contact.
+                         (step-refused? (hal/vinp-resync s 0 0 nil nil 7 sq) 3)
+                         (step-refused? (hal/vinp-set-mode-epoch s 720 1600 2 7 sq) 3)))))
+         (locks? (lambda ((r hal/VirtioInputStep) (sq i64)) -> bool
+                   (and (hal/virtioinputstep-ok r) (= (nframes r) 1)
+                        (= (amhal/amhallocknow-svc-mask (lock-of (frame r 0))) 7)
+                        (= (amhal/amhallocknow-event-seq (lock-of (frame r 0))) sq)
+                        (hal/virtioinputstate-resync-required (after r))
+                        (step-refused? (feed (after r) (up) 9 sq) 4))))
+         ;; Event numbers: the finger took the last normal one.
+         (a (feed (after (feed (inp) (down) 5 (SEQMAX))) (dropped) 6 (U56MAX)))
+         (la (feed (after a) (power) 8 (U56MAX)))
+         (seq-ok (and (shut? a (U56MAX)) (shut? a (SEQMAX)) (locks? la (U56MAX))
+                      (step-refused? (hal/vinp-resync (after la) 0 0 nil nil 9 (U56MAX)) 3)))
+         ;; Frame numbers: the finger took the last one.
+         (hb (after (feed (inp-at (inp) 1 (U32MAX)) (down) 5 1)))
+         (b (feed hb (dropped) 6 2))
+         (lb (feed (after b) (power) 8 2))
+         (synced (hal/vinp-resync (after lb) 0 0 nil t 9 3))
+         (lift (feed (after synced) (up) 10 3))
+         (frame-ok (and (= (hal/virtioinputstate-next-frame-seq hb) (+ (U32MAX) 1)) (shut? b 2) (locks? lb 2)
+                        (= (frame-number (frame lb 0)) (U32MAX))
+                        ;; Even a resync after the lock brings no touch back.
+                        (quiet? synced) (quiet? lift) (step-refused? (feed (after lift) (down) 11 3) 3)))
+         (new (hal/vinp-init 360 800 1 2 1))
+         (press (feed new (down) 5 1))
+         (fresh-ok (and (= (phase-of press) (amhal/TOUCH-DOWN)) (= (frame-number (frame press 0)) 1)
+                        (= (amhal/amhaltouch-contact-id (touch-of (frame press 0))) 1)
+                        (= (phase-of (feed (after press) (up) 6 2)) (amhal/TOUCH-UP)))))
+    (total (list (check "lost events with the event numbers spent keep input shut but for the lock"
+                        (and seq-ok fresh-ok))
+                 (check "lost events with the frame numbers spent keep input shut but for the lock"
+                        (and frame-ok fresh-ok))))))
+
+;; Frame numbers and contact ids are 32-bit. Frames stop with an error. Contact ids start again at 1, since only the
+;; live contact has to be unique.
+(def- test-input-counters () -> i64 !io
+  (let* ((st (inp))
+         (last (feed (inp-at st 1 (U32MAX)) (down) 5 1))
+         (none (feed (after last) (up) 6 2))
+         (gone (+ (U32MAX) 1))
+         (held (after (feed st (down) 5 1)))
+         (sync (lambda ((fseq i64)) -> hal/VirtioInputStep
+                 (hal/vinp-resync (inp-with held t 2 fseq) 0 0 nil nil 6 2)))
+         (pair (feed (inp-at st 1 (U32MAX)) (cat (raw 1 30 1) (cat (raw 1 48 1) (syn))) 5 1))
+         (frame-ok (and (= (phase-of last) (amhal/TOUCH-DOWN)) (= (frame-number (frame last 0)) (U32MAX))
+                        (step-refused? none 3) (hal/virtioinputstate-btn-down (after none))
+                        (step-refused? pair 3) (= (hal/virtioinputstate-last-event-seq (after pair)) 0)
+                        ;; A cancel that cannot be sent is an error on every path that owes one.
+                        (step-refused? (feed (inp-at held 2 gone) (dropped) 6 2) 3)
+                        (step-refused? (hal/vinp-set-mode-epoch (inp-at held 2 gone) 360 800 2 6 2) 3)
+                        (step-refused? (sync gone) 3) (= (phase-of (sync (U32MAX))) (amhal/TOUCH-CANCEL))))
+         (top (feed (inp-at st (U32MAX) 1) (down) 5 1))
+         (lift (feed (after top) (up) 6 2))
+         (next (feed (after lift) (down) 7 3))
+         (cid (lambda ((r hal/VirtioInputStep)) -> i64 (amhal/amhaltouch-contact-id (touch-of (frame r 0)))))
+         (cid-ok (and (= (cid top) (U32MAX)) (= (cid lift) (U32MAX)) (= (phase-of lift) (amhal/TOUCH-UP))
+                      (= (phase-of next) (amhal/TOUCH-DOWN)) (= (cid next) 1)))
+         (badgen (lambda ((ep i64) (sg i64) (og i64)) -> bool
+                   (let ((b (hal/vinp-init 360 800 ep sg og)))
+                     (and (step-refused? (feed b (down) 5 1) 3)
+                          (step-refused? (feed b (cat (raw 1 30 1) (syn)) 5 1) 3)))))
+         (gen-ok (and (badgen (+ (U32MAX) 1) 1 1) (badgen 1 (+ (U32MAX) 1) 1) (badgen 1 1 (+ (U32MAX) 1))
+                      (badgen 1 1 -1) (step-refused? (feed (hal/vinp-init 360 800 1 1 (+ (U32MAX) 1)) (power) 5 1) 3)
+                      (= (phase-of (feed (hal/vinp-init 360 800 (U32MAX) (U32MAX) (U32MAX)) (down) 5 1))
+                         (amhal/TOUCH-DOWN)))))
+    (total (list (check "input stops with an error when the frame numbers run out" frame-ok)
+                 (check "input contact ids start again at 1 after the last 32-bit id" cid-ok)
+                 (check "input never reports success for a generation or epoch the wire cannot carry" gen-ok)))))
+
+;; A mode change stops at the last epoch and viewport that touches can still be encoded for. A refused one leaves the
+;; finger down in the old mode, and an accepted one cancels it until it lifts.
+(def- test-input-mode () -> i64 !io
+  (let* ((held (after (feed (inp) (down) 5 1)))
+         (try (lambda ((w i64) (h i64) (ep i64)) -> hal/VirtioInputStep (hal/vinp-set-mode-epoch held w h ep 6 2)))
+         (over (+ (U32MAX) 1))
+         (kept (after (try 360 800 over)))
+         (bad-ok (and (step-refused? (try 360 800 over) 6) (step-refused? (try 360 800 (FXMAX)) 6)
+                      (step-refused? (try 360 800 1) 6) (step-refused? (try 0 800 2) 6) (step-refused? (try 360 -1 2) 6)
+                      (step-refused? (try 8388608 800 2) 6) (step-refused? (try 360 (FXMAX) 2) 6)
+                      (= (phase-of (feed kept (move 9) 7 2)) (amhal/TOUCH-MOVE))))
+         (big (hal/vinp-set-mode-epoch (inp) 8388607 8388607 (U32MAX) 6 1))
+         (far (feed (after big) (cat (raw 3 0 32767) (cat (raw 3 1 32767) (down))) 7 2))
+         (ft (touch-of (frame far 0)))
+         (top-ok (and (quiet? big) (= (phase-of far) (amhal/TOUCH-DOWN)) (= (amhal/amhaltouch-x-fp256 ft) 2147483392)
+                      (= (amhal/amhaltouch-y-fp256 ft) 2147483392) (= (amhal/amhaltouch-mode-epoch ft) (U32MAX))))
+         (moved (after (try 720 1600 2)))
+         (dragged (feed (after (feed moved (move 9) 7 3)) (move 10) 7 3))
+         (lifted (feed (after dragged) (up) 8 3))
+         (hold-ok (and (= (phase-of (try 720 1600 2)) (amhal/TOUCH-CANCEL)) (quiet? dragged)
+                       (quiet? lifted) (= (phase-of (feed (after lifted) (down) 9 3)) (amhal/TOUCH-DOWN)))))
+    (total (list (check "input mode changes past the epoch or viewport limit leave the contact alone" bad-ok)
+                 (check "input touches still encode at the largest viewport and epoch" top-ok)
+                 (check "input holds a finger across a mode change until it lifts" hold-ok)))))
+
+;; Malformed values never invent or finish a tap. The tablet has one contact, so multi-touch slots and tracking ids,
+;; however strange, are not contacts at all.
+(def- test-input-malformed () -> i64 !io
+  (let* ((st (inp))
+         (held (after (feed st (down) 5 1)))
+         (btn (lambda ((s hal/VirtioInputState) (code i64) (v i64)) -> hal/VirtioInputStep
+                (feed s (cat (raw 1 code v) (syn)) 6 2)))
+         (btn-ok (and (quiet? (btn st 330 -1)) (quiet? (btn st 330 3)) (quiet? (btn st 272 -2147483648))
+                      (quiet? (btn st 272 2147483647)) (quiet? (btn held 330 -1)) (quiet? (btn held 330 3))
+                      (quiet? (btn held 330 2)) (hal/virtioinputstate-btn-down (after (btn held 330 -1)))
+                      (= (phase-of (btn held 330 0)) (amhal/TOUCH-UP))
+                      (= (phase-of (btn st 272 1)) (amhal/TOUCH-DOWN))))
+         (typed (lambda ((v i64)) -> i64
+                  (let ((r (feed st (cat (raw 1 42 v) (cat (raw 1 30 1) (syn))) 6 1)))
+                    (amhal/amhalkey-key-code
+                      (amhal/decoderesult-val (amhal/amhal-decode-key (payload-of (frame r 0) (amhal/OP-KEY))))))))
+         (key-ok (and (= (typed 1) 65) (= (typed 2) 65) (= (typed 0) 97) (= (typed -1) 97) (= (typed 7) 97)
+                      (quiet? (feed st (cat (raw 1 30 -1) (cat (raw 1 30 3) (syn))) 6 1))
+                      (quiet? (feed st (cat (raw 1 116 2) (cat (raw 1 116 -1) (syn))) 6 1))
+                      (quiet? (feed st (cat (raw 1 65535 1) (cat (raw 1 0 1) (syn))) 6 1))))
+         (mt (cat (raw 3 47 -1) (cat (raw 3 57 5) (cat (raw 3 47 99) (cat (raw 3 57 -2) (cat (raw 3 53 9) (syn)))))))
+         (r0 (feed st mt 6 2))
+         (r1 (feed held (cat mt (cat (raw 3 57 -1) (syn))) 6 2))
+         (mt-ok (and (quiet? r0) (quiet? r1) (hal/virtioinputstate-btn-down (after r1))
+                     (= (hal/virtioinputstate-abs-x (after r1)) 0)
+                     (= (phase-of (feed (after r1) (up) 7 2)) (amhal/TOUCH-UP))))
+         (orphan-ok (and (quiet? (feed st (up) 6 1)) (quiet? (feed st (syn) 6 1)) (quiet? (feed st (move 9) 6 1))
+                         (quiet? (feed st "" 6 1)) (quiet? (feed st (cat (raw 2 0 5) (raw 9 9 9)) 6 1))
+                         (quiet? (feed st (cat (raw 1 330 1) (up)) 6 1)))))
+    (total (list (check "input button values outside 0..2 never start or end a contact" btn-ok)
+                 (check "input key values outside 0..2 type nothing and leave shift alone" key-ok)
+                 (check "input multi-touch slots and tracking ids below -1 are not contacts" mt-ok)
+                 (check "input orphan events and empty batches send nothing" orphan-ok)))))
+
+;; n presses of the letter a.
+(def- key-run ((n i64) (acc str)) -> str
+  (if (<= n 0) acc (key-run (- n 1) (cat acc (raw 1 30 1)))))
+
+;; Batches are whole events only, queue at most 64 keys, and stay shut after a drop until a resync and a real lift.
+(def- test-input-batches () -> i64 !io
+  (let* ((st (inp))
+         (bytes? (lambda ((s str)) -> bool (step-refused? (feed st s 6 1) 2)))
+         (keys (lambda ((n i64)) -> i64 (nframes (feed st (cat (key-run n "") (syn)) 6 1))))
+         (r64 (feed st (cat (key-run 70 "") (syn)) 6 1))
+         (size-ok (and (bytes? (sub (power) 0 7)) (bytes? (cat (power) "x")) (bytes? (cat (down) "1234"))
+                       (= (keys 63) 63) (= (keys 64) 64) (= (keys 65) 64)
+                       (= (frame-number (frame r64 63)) 64) (= (hal/virtioinputstate-last-event-seq (after r64)) 64)
+                       (= (hal/virtioinputstate-next-frame-seq (after r64)) 65)))
+         (held (after (feed st (down) 6 1)))
+         (mid (feed held (cat (dropped) (cat (up) (down))) 7 2))
+         (shut (after mid))
+         (synced (hal/vinp-resync shut 5 5 nil t 8 3))
+         (still (feed (after (feed (after synced) (move 9) 9 3)) (move 10) 9 3))
+         (lifted (feed (after still) (up) 10 3))
+         (drop-ok (and (not (hal/virtioinputstep-ok mid)) (= (hal/virtioinputstep-err-code mid) 4) (= (nframes mid) 1)
+                       (= (amhal/amhaltouch-phase (touch-of (frame mid 0))) (amhal/TOUCH-CANCEL))
+                       (hal/virtioinputstate-resync-required shut) (step-refused? (feed shut (down) 8 3) 4)
+                       (= (nframes (feed shut (power) 8 3)) 1)
+                       (quiet? synced) (quiet? still) (quiet? lifted)
+                       (= (phase-of (feed (after lifted) (down) 11 3)) (amhal/TOUCH-DOWN)))))
+    (total (list (check "input batches hold whole events and at most 64 keys" size-ok)
+                 (check "input stays shut after a drop until a resync and a real lift" drop-ok)))))
+
+;; ---------------------------------------------------------------------------
+;; VirtIO-Sound
+;; ---------------------------------------------------------------------------
+
+;; App that owns the test streams.
+(def- app () -> str "app.notes")
+
+;; An unlocked phone on which the app holds an approved microphone grant, reached through the real consent flow.
+(def- mic-granted () -> auth/AuthorityState
+  (let* ((a0 (auth/auth-init "1234"))
+         (s0 (auth/authoritystate-scanout a0))
+         (a1 (auth/auth-on-lock-frame-presented a0 (cs/scanoutauthority-fence-gen s0)
+                                                (cs/scanoutauthority-scanout-gen s0) 50 1))
+         (a2 (auth/authresult-state (auth/auth-verify-pin (auth/auth-advance-trusted-ms a1 100) "1234" 100)))
+         (s2 (auth/authoritystate-scanout a2))
+         (a3 (auth/auth-on-neutral-frame-presented a2 (cs/scanoutauthority-handoff-token s2)
+                                                   (cs/scanoutauthority-scanout-gen s2) 150 2))
+         (a4 (auth/auth-record-user-gesture (auth/auth-focus-change a3 (app) 200 3) 250))
+         (a5 (auth/authresult-state (auth/auth-request-consent a4 (app) (auth/CAP-MIC) (auth/LIFE-WHILE-IN-USE)
+                                                               "mic" 300 4 24 210 312 340)))
+         (pr (auth/authoritystate-active-prompt a5))
+         (dig (if (null pr) "" (auth/promptrequest-content-digest pr)))
+         (a6 (auth/auth-advance-trusted-ms (auth/auth-on-presented a5 1 dig 400 5 360 800) 1000))
+         (a7 (auth/authresult-state (auth/auth-touch-down a6 1 (auth/BTN-ALLOW) 1000 6)))
+         (a8 (auth/authresult-state (auth/auth-touch-up a7 1 (auth/BTN-ALLOW) 1050 7)))
+         (pd (auth/authoritystate-pending-decision a8))
+         (qid (if (null pd) 0 (auth/pendingdecision-query-id pd)))
+         (beat (lambda ((a auth/AuthorityState) (src i64)) -> auth/AuthorityState
+                 (auth/authresult-state (auth/auth-on-source-heartbeat a src qid 1050 7 1050)))))
+    (beat (beat (beat (beat a8 (amhal/SRC-DISPLAY)) (amhal/SRC-FOCUS)) (amhal/SRC-MODE)) (amhal/SRC-A11Y))))
+
+;; Four-byte OK reply on the control queue.
+(def- snd-ok () -> str (hal/vsnd-encode-ctrl-status (hal/VIRTIO-SND-S-OK)))
+
+;; Build a stream in any state. The next frame number is a parameter because no test can count to 2^32.
+(def- snd-in ((state i64) (buffer i64) (fseq i64)) -> hal/VirtioSndState
+  (hal/make-VirtioSndState 2 (app) state 10 (= state (hal/VSND-STATE-REVOKING-RELEASE)) 0
+                           (if (= state (hal/VSND-STATE-REVOKING-RELEASE)) 5 0)
+                           (= state (hal/VSND-STATE-REVOKING-RELEASE)) nil 1 1 buffer buffer 2 5 7 0 fseq))
+
+;; A running stream with a 64-byte buffer.
+(def- snd-running () -> hal/VirtioSndState (snd-in (hal/VSND-STATE-RUNNING) 64 1))
+
+;; Sound packets keep their exact values at the field limits and come back empty past them.
+(def- test-sound-packets () -> i64 !io
+  (let* ((over (+ (U32MAX) 1))
+         (params (lambda ((sid i64) (bb i64) (ch i64) (fmt i64) (rate i64)) -> str
+                   (hal/vsnd-cmd-set-params sid bb 16 0 ch fmt rate)))
+         (top (params (U32MAX) (U32MAX) 255 255 255))
+         (status? (lambda ((s str)) -> bool (amhal/decoderesult-ok (hal/vsnd-decode-ctrl-status s))))
+         (pcm? (lambda ((s str)) -> bool (amhal/decoderesult-ok (hal/vsnd-decode-pcm-status s))))
+         (exact-ok (and (= (len top) 24) (= (amhal/le-read-u32 top 4) (U32MAX)) (= (amhal/le-read-u32 top 8) (U32MAX))
+                        (= (byte top 20) 255) (= (byte top 22) 255) (= (byte top 23) 0)
+                        (= (amhal/le-read-u32 (hal/vsnd-cmd-stop (U32MAX)) 4) (U32MAX))
+                        (equal (hal/vsnd-encode-pcm-xfer 0 "") (hal/vsnd-encode-ctrl-status 0))))
+         (refuse-ok (all-empty? (list (params -1 64 2 5 7) (params over 64 2 5 7) (params 2 -1 2 5 7)
+                                      (params 2 over 2 5 7) (params 2 64 256 5 7) (params 2 64 -1 5 7)
+                                      (params 2 64 2 261 7) (params 2 64 2 5 263) (params 2 64 2 5 -1)
+                                      (hal/vsnd-cmd-prepare over) (hal/vsnd-cmd-start -1) (hal/vsnd-cmd-stop (+ over 2))
+                                      (hal/vsnd-cmd-release (FXMAX)) (hal/vsnd-encode-pcm-hdr over 2)
+                                      (hal/vsnd-encode-ctrl-status -1) (hal/vsnd-encode-pcm-xfer (+ over 2) "pcm"))))
+         (reply-ok (and (status? (snd-ok)) (not (status? "")) (not (status? "123")) (not (status? "12345"))
+                        (not (status? "12345678")) (pcm? "12345678") (not (pcm? "1234567")) (not (pcm? "123456789"))
+                        (not (pcm? "1234")) (not (pcm? "")))))
+    (total (list (check "sound packets keep their exact values at the field limits" exact-ok)
+                 (check "sound packets come back empty instead of naming another stream or rate" refuse-ok)
+                 (check "sound replies decode only at their exact lengths" reply-ok)))))
+
+;; Stream parameters: each geometry field on both sides of its limit, and only formats where zero bytes are silence.
+(def- test-sound-params () -> i64 !io
+  (let* ((a (mic-granted))
+         (over (+ (U32MAX) 1))
+         (set-on (lambda ((st hal/VirtioSndState) (bb i64) (pb i64) (ft i64) (ch i64) (fmt i64) (rate i64)) -> i64
+                   (let ((r (hal/vsnd-set-params st a bb pb ft ch fmt rate)))
+                     (cond
+                       ((hal/virtiosndctrlresult-ok r)
+                        (if (and (= (len (hal/virtiosndctrlresult-packet r)) 24)
+                                 (= (byte (hal/virtiosndctrlresult-packet r) 22) rate)
+                                 (= (amhal/le-read-u32 (hal/virtiosndctrlresult-packet r) 8) bb)
+                                 (= (hal/virtiosndstate-rate (hal/virtiosndctrlresult-state r)) rate))
+                          0
+                          99))
+                       ((equal (hal/virtiosndctrlresult-packet r) "") (hal/virtiosndctrlresult-err-code r))
+                       (t 98)))))
+         (st (hal/vsnd-init 2 (app) 10 1 1))
+         (geo (lambda ((bb i64) (pb i64)) -> i64 (set-on st bb pb 0 2 5 7)))
+         (geo-ok (and (= (geo 1 1) 0) (= (geo 4096 1024) 0) (= (geo (U32MAX) (U32MAX)) 0)
+                      (= (geo 0 0) 3) (= (geo 64 0) 3) (= (geo -64 -64) 3) (= (geo 64 128) 3) (= (geo 64 48) 3)
+                      (= (geo over over) 3) (= (geo (FXMAX) 1) 3) (= (geo over 1024) 3)))
+         (fld (lambda ((ft i64) (ch i64) (fmt i64) (rate i64)) -> i64 (set-on st 4096 1024 ft ch fmt rate)))
+         (fld-ok (and (= (fld (U32MAX) 1 5 7) 0) (= (fld over 1 5 7) 3) (= (fld -1 1 5 7) 3)
+                      (= (fld 0 8 5 7) 0) (= (fld 0 9 5 7) 3) (= (fld 0 0 5 7) 3) (= (fld 0 258 5 7) 3)
+                      (= (fld 0 2 17 7) 0) (= (fld 0 2 4 7) 3) (= (fld 0 2 19 7) 3) (= (fld 0 2 261 7) 3)
+                      (= (fld 0 2 -1 7) 3)))
+         (rate-ok (and (= (fld 0 2 5 0) 0) (= (fld 0 2 5 13) 0) (= (fld 0 2 5 14) 3) (= (fld 0 2 5 -1) 3)
+                       (= (fld 0 2 5 255) 3) (= (fld 0 2 5 263) 3) (= (fld 0 2 5 (FXMAX)) 3)))
+         (ident (lambda ((sid i64) (sg i64) (og i64)) -> i64
+                  (set-on (hal/vsnd-init sid (app) 10 sg og) 4096 1024 0 2 5 7)))
+         (id-ok (and (= (ident (U32MAX) (U32MAX) (U32MAX)) 0) (= (ident 0 0 0) 0) (= (ident -1 1 1) 3)
+                     (= (ident (+ over 2) 1 1) 3) (= (ident 2 over 1) 3) (= (ident 2 1 over) 3) (= (ident 2 1 -1) 3))))
+    (total (list (check "sound buffers and periods divide evenly inside the 32-bit range" geo-ok)
+                 (check "sound features, channels and formats stop at their limits" fld-ok)
+                 (check "sound rates are the fourteen VirtIO rates and never wrap onto one" rate-ok)
+                 (check "sound streams that could not acknowledge a revocation never start" id-ok)))))
+
+;; Every refused write sends silence of the same length, so a denied app cannot leak a single sample.
+(def- test-sound-silence () -> i64 !io
+  (let* ((a (mic-granted))
+         (pcm "SAMPLE-DATA-0123")
+         (run (snd-running))
+         (muted? (lambda ((st hal/VirtioSndState) (ast auth/AuthorityState) (epoch i64)) -> bool
+                   (let* ((r (hal/vsnd-submit-tx st ast pcm epoch))
+                          (p (hal/virtiosndtxresult-packet r)))
+                     (and (hal/virtiosndtxresult-ok r) (hal/virtiosndtxresult-silenced r) (= (len p) 20)
+                          (= (amhal/le-read-u32 p 0) 2) (zeros? p 4 20)
+                          (= (hal/virtiosndstate-muted-packets (hal/virtiosndtxresult-state r)) 1)))))
+         (live (hal/vsnd-submit-tx run a pcm 10))
+         (none (hal/vsnd-submit-tx run a "" 9))
+         (lost (hal/vsnd-submit-tx (hal/vsnd-init -1 (app) 10 1 1) a pcm 10))
+         (tx-ok (and (hal/vsnd-audio-authorized? a (app)) (not (hal/vsnd-audio-authorized? a "app.other"))
+                     (not (hal/virtiosndtxresult-silenced live))
+                     (equal (sub (hal/virtiosndtxresult-packet live) 4 20) pcm)
+                     (muted? run a 9) (muted? run a 11) (muted? run a (FXMAX))
+                     (muted? run (auth/auth-init "1234") 10) (muted? run (auth/auth-lock-immediate a nil 1500) 10)
+                     (muted? run (auth/auth-revoke-all-grants a) 10)
+                     (muted? (snd-in (hal/VSND-STATE-IDLE) 64 1) a 10)
+                     (muted? (snd-in (hal/VSND-STATE-PREPARED) 64 1) a 10)
+                     (muted? (snd-in (hal/VSND-STATE-STOPPING) 64 1) a 10)
+                     (muted? (snd-in (hal/VSND-STATE-REVOKING-RELEASE) 64 1) a 10)
+                     (= (len (hal/virtiosndtxresult-packet none)) 4)
+                     ;; A stream with no wire id has no packet to send, and says so.
+                     (not (hal/virtiosndtxresult-ok lost)) (equal (hal/virtiosndtxresult-packet lost) "")
+                     ;; Nothing was sent, so nothing counts as muted.
+                     (= (hal/virtiosndstate-muted-packets (hal/virtiosndtxresult-state lost)) 0))))
+    (check "sound sends silence for every epoch, lock, grant and state that is not live" tx-ok)))
+
+;; The drain that goes ahead of a revocation is all zeros and never longer than the stream's own buffer or 1 MiB, so no
+;; request can exhaust memory before the device is told to stop. A negative size drains nothing and still stops.
+(def- test-sound-drain () -> i64 !io
+  (let* ((drain (lambda ((n i64)) -> hal/VirtioSndRevokeReqResult (hal/vsnd-revoke-request (snd-running) 5 n 100 1)))
+         (n-of (lambda ((n i64)) -> i64
+                 (let ((p (hal/virtiosndrevokereqresult-drain-tx-packet (drain n))))
+                   (if (zeros? p 4 (len p)) (- (len p) 4) -1))))
+         (neg (drain -1))
+         (huge (hal/vsnd-revoke-request (snd-in (hal/VSND-STATE-RUNNING) (U32MAX) 1) 5 2097152 100 1)))
+    (check "sound revocation drains at most one buffer of silence, whatever size is asked"
+           (and (= (n-of 0) 0) (= (n-of 63) 63) (= (n-of 64) 64) (= (n-of 65) 64) (= (n-of 65536) 64)
+                (= (n-of (FXMAX)) 64)
+                (= (len (hal/virtiosndrevokereqresult-stop-ctrl-packet (drain (FXMAX)))) 8)
+                (hal/virtiosndrevokereqresult-ok neg) (= (n-of -1) 0)
+                (equal (hal/virtiosndrevokereqresult-stop-ctrl-packet neg) (hal/vsnd-cmd-stop 2))
+                (= (len (hal/virtiosndrevokereqresult-drain-tx-packet huge)) 1048580)
+                (equal (hal/virtiosndrevokereqresult-stop-ctrl-packet huge) (hal/vsnd-cmd-stop 2))))))
+
+;; A revocation reaches REVOKED only together with an acknowledgement that decodes.
+(def- test-sound-revocation () -> i64 !io
+  (let* ((over (+ (U56MAX) 1))
+         (idle (snd-in (hal/VSND-STATE-IDLE) 0 1))
+         (ask (lambda ((st hal/VirtioSndState) (b i64) (tms i64) (sq i64)) -> hal/VirtioSndRevokeReqResult
+                (hal/vsnd-revoke-request st b 16 tms sq)))
+         (no? (lambda ((st hal/VirtioSndState) (b i64) (tms i64) (sq i64)) -> bool
+                (let* ((r (ask st b tms sq))
+                       (st1 (hal/virtiosndrevokereqresult-state r)))
+                  (and (not (hal/virtiosndrevokereqresult-ok r)) (= (hal/virtiosndrevokereqresult-err-code r) 1)
+                       (= (hal/virtiosndstate-state st1) (hal/virtiosndstate-state st))
+                       ;; A barrier that is not positive is no revocation. Any other is remembered until confirmed.
+                       (= (hal/virtiosndstate-pending-barrier-gen st1) (if (> b 0) b 0))
+                       (if (> b 0) (hal/virtiosndstate-revoked st1) (not (hal/virtiosndstate-revoked st1)))
+                       (= (hal/virtiosndstate-barrier-gen st1) 0)
+                       (all-empty? (list (hal/virtiosndrevokereqresult-drain-tx-packet r)
+                                         (hal/virtiosndrevokereqresult-stop-ctrl-packet r)
+                                         (hal/virtiosndrevokereqresult-revoke-ack-frame r)))))))
+         (run (snd-running))
+         (bad-ok (and (no? idle 0 1 1) (no? idle -1 1 1) (no? idle over 1 1) (no? idle (FXMAX) 1 1)
+                      (no? idle 1 over 1) (no? idle 1 -1 1) (no? idle 1 1 over) (no? idle 1 1 -1)
+                      ;; A live stream refuses only a barrier it has already seen. test-sound-revoke-live has the rest.
+                      (no? run 0 1 1) (no? run -1 1 1)))
+         (top (ask idle (U56MAX) (U56MAX) (U56MAX)))
+         (tk (ack-of (hal/virtiosndrevokereqresult-revoke-ack-frame top)))
+         (top-ok (and (hal/virtiosndrevokereqresult-ok top)
+                      (= (hal/virtiosndstate-state (hal/virtiosndrevokereqresult-state top)) (hal/VSND-STATE-REVOKED))
+                      (= (amhal/amhalrevokeack-service-id tk) (auth/SVC-AUDIO))
+                      (= (amhal/amhalrevokeack-barrier-gen tk) (U56MAX)) (= (amhal/amhalrevokeack-time-ms tk) (U56MAX))
+                      (= (amhal/amhalrevokeack-event-seq tk) (U56MAX))
+                      (prefixes-refused? (hal/virtiosndrevokereqresult-revoke-ack-frame top) 0)))
+         (wait (snd-in (hal/VSND-STATE-REVOKING-RELEASE) 64 1))
+         (done (lambda ((st hal/VirtioSndState) (tms i64) (sq i64)) -> hal/VirtioSndRevokeCompleteResult
+                 (hal/vsnd-on-release-resp st (snd-ok) tms sq)))
+         (held? (lambda ((r hal/VirtioSndRevokeCompleteResult) (code i64)) -> bool
+                  (and (not (hal/virtiosndrevokecompleteresult-ok r))
+                       (= (hal/virtiosndrevokecompleteresult-err-code r) code)
+                       (equal (hal/virtiosndrevokecompleteresult-revoke-ack-frame r) "")
+                       (= (hal/virtiosndstate-state (hal/virtiosndrevokecompleteresult-state r))
+                          (hal/VSND-STATE-REVOKING-RELEASE))
+                       (hal/virtiosndstate-revoked (hal/virtiosndrevokecompleteresult-state r)))))
+         (late (done wait over 1))
+         (retry (done (hal/virtiosndrevokecompleteresult-state late) 200 9))
+         (retry-ok (and (held? late 1) (held? (done wait 1 over) 1) (held? (done wait -1 1) 1)
+                        (hal/virtiosndrevokecompleteresult-ok retry)
+                        (= (amhal/amhalrevokeack-barrier-gen
+                             (ack-of (hal/virtiosndrevokecompleteresult-revoke-ack-frame retry))) 5)
+                        (= (hal/virtiosndstate-state (hal/virtiosndrevokecompleteresult-state retry))
+                           (hal/VSND-STATE-REVOKED))))
+         (last (done (snd-in (hal/VSND-STATE-REVOKING-RELEASE) 64 (U32MAX)) 200 9))
+         (spent (ask (snd-in (hal/VSND-STATE-IDLE) 0 (+ (U32MAX) 1)) 5 1 1))
+         (gen (ask (hal/vsnd-init 2 (app) 10 1 (+ (U32MAX) 1)) 5 1 1))
+         (count-ok (and (= (frame-number (hal/virtiosndrevokecompleteresult-revoke-ack-frame last)) (U32MAX))
+                        (held? (done (snd-in (hal/VSND-STATE-REVOKING-RELEASE) 64 (+ (U32MAX) 1)) 200 9) 7)
+                        (= (hal/virtiosndrevokereqresult-err-code spent) 7)
+                        (= (hal/virtiosndstate-state (hal/virtiosndrevokereqresult-state spent)) (hal/VSND-STATE-IDLE))
+                        (not (hal/virtiosndrevokereqresult-ok gen)) (= (hal/virtiosndrevokereqresult-err-code gen) 7))))
+    (total (list (check "sound refuses barriers, times and sequences past the 56-bit limit" bad-ok)
+                 (check "sound acknowledges a revocation at the 56-bit limit" top-ok)
+                 (check "sound stays muted after an unusable release time and accepts a retry" retry-ok)
+                 (check "sound never claims a revocation whose acknowledgement did not encode" count-ok)))))
+
+;; Four-byte I/O error reply on the control queue.
+(def- snd-err () -> str (hal/vsnd-encode-ctrl-status (hal/VIRTIO-SND-S-IO-ERR)))
+
+;; Ask for stereo s16 at 48 kHz.
+(def- snd-params ((st hal/VirtioSndState) (a auth/AuthorityState)) -> hal/VirtioSndCtrlResult
+  (hal/vsnd-set-params st a 4096 1024 0 2 5 7))
+
+;; True when a control request was refused with code and sent nothing.
+(def- snd-refused? ((r hal/VirtioSndCtrlResult) (code i64)) -> bool
+  (and (not (hal/virtiosndctrlresult-ok r)) (= (hal/virtiosndctrlresult-err-code r) code)
+       (equal (hal/virtiosndctrlresult-packet r) "")))
+
+;; True when a live grant cannot get a sample through st.
+(def- snd-silent? ((st hal/VirtioSndState) (a auth/AuthorityState)) -> bool
+  (let ((r (hal/vsnd-submit-tx st a "SAMPLE" 10)))
+    (and (hal/virtiosndtxresult-silenced r) (zeros? (hal/virtiosndtxresult-packet r) 4 10))))
+
+;; A revocation that cannot be acknowledged is still remembered, and a stream that could not acknowledge the next one is
+;; never let back in.
+(def- test-sound-spent-counter () -> i64 !io
+  (let* ((a (mic-granted))
+         (gone (+ (U32MAX) 1))
+         (over (+ (U56MAX) 1))
+         (ask (lambda ((st hal/VirtioSndState) (tms i64)) -> hal/VirtioSndRevokeReqResult
+                (hal/vsnd-revoke-request st 5 16 tms 1)))
+         (kept? (lambda ((state i64) (fseq i64) (tms i64) (code i64)) -> bool
+                  (let* ((r (ask (snd-in state 64 fseq) tms))
+                         (st (hal/virtiosndrevokereqresult-state r)))
+                    (and (not (hal/virtiosndrevokereqresult-ok r)) (= (hal/virtiosndrevokereqresult-err-code r) code)
+                         (equal (hal/virtiosndrevokereqresult-revoke-ack-frame r) "")
+                         (= (hal/virtiosndstate-state st) state) (hal/virtiosndstate-revoked st)
+                         (snd-refused? (snd-params st a) 1) (snd-refused? (hal/vsnd-prepare st a) 1)
+                         (snd-refused? (hal/vsnd-start st a) 1) (snd-refused? (hal/vsnd-reauthorize st a 11) 2)
+                         (snd-silent? st a)))))
+         (late (ask (snd-in (hal/VSND-STATE-PARAMS) 64 1) over))
+         (retry (ask (hal/virtiosndrevokereqresult-state late) 100))
+         (kept-ok (and (kept? (hal/VSND-STATE-IDLE) gone 1 7) (kept? (hal/VSND-STATE-PARAMS) gone 1 7)
+                       (kept? (hal/VSND-STATE-IDLE) 1 over 1) (kept? (hal/VSND-STATE-PARAMS) 1 -1 1)
+                       ;; A bad clock is not final. The same barrier with a good time finishes the revocation.
+                       (hal/virtiosndrevokereqresult-ok retry)
+                       (= (amhal/amhalrevokeack-barrier-gen
+                            (ack-of (hal/virtiosndrevokereqresult-revoke-ack-frame retry))) 5)
+                       (hal/virtiosndctrlresult-ok
+                         (hal/vsnd-reauthorize (hal/virtiosndrevokereqresult-state retry) a 11))))
+         (revoked-at (lambda ((fseq i64)) -> hal/VirtioSndState
+                       (hal/virtiosndrevokecompleteresult-state
+                         (hal/vsnd-on-release-resp (snd-in (hal/VSND-STATE-REVOKING-RELEASE) 64 fseq) (snd-ok) 200 9))))
+         (spent (revoked-at (U32MAX)))
+         (back (hal/vsnd-reauthorize (revoked-at (- (U32MAX) 1)) a 11))
+         (last (hal/vsnd-revoke-request (hal/virtiosndctrlresult-state back) 6 16 300 10))
+         (back-ok (and (= (hal/virtiosndstate-state spent) (hal/VSND-STATE-REVOKED))
+                       (snd-refused? (hal/vsnd-reauthorize spent a 11) 7)
+                       (snd-refused? (snd-params (snd-in (hal/VSND-STATE-IDLE) 0 gone) a) 7)
+                       ;; One number left is enough for one more session and its acknowledgement.
+                       (hal/virtiosndctrlresult-ok back)
+                       (hal/virtiosndctrlresult-ok (snd-params (hal/virtiosndctrlresult-state back) a))
+                       (= (frame-number (hal/virtiosndrevokereqresult-revoke-ack-frame last)) (U32MAX))
+                       ;; The way back is a fresh stream.
+                       (hal/virtiosndctrlresult-ok (snd-params (hal/vsnd-init 2 (app) 11 1 2) a)))))
+    (total (list (check "sound remembers a revocation that it cannot acknowledge" kept-ok)
+                 (check "sound never returns a stream that has no number for its next acknowledgement" back-ok)))))
+
+;; True when a grant for epoch 11 gets a real sample through st, starting from a new authorization.
+(def- snd-plays-again? ((st hal/VirtioSndState) (a auth/AuthorityState)) -> bool
+  (let* ((r0 (hal/vsnd-reauthorize st a 11))
+         (r1 (snd-params (hal/virtiosndctrlresult-state r0) a))
+         (r2 (hal/vsnd-prepare (hal/virtiosndctrlresult-state r1) a))
+         (r3 (hal/vsnd-start (hal/virtiosndctrlresult-state r2) a))
+         (tx (hal/vsnd-submit-tx (hal/virtiosndctrlresult-state r3) a "SAMPLE" 11)))
+    (and (hal/virtiosndctrlresult-ok r0) (hal/virtiosndctrlresult-ok r3) (not (hal/virtiosndtxresult-silenced tx))
+         (equal (sub (hal/virtiosndtxresult-packet tx) 4 10) "SAMPLE"))))
+
+;; True when a revocation failed with code, sent nothing, and left the stream revoked with barrier pend still owed.
+(def- snd-owes? ((r hal/VirtioSndRevokeReqResult) (code i64) (pend i64)) -> bool
+  (let ((st (hal/virtiosndrevokereqresult-state r)))
+    (and (not (hal/virtiosndrevokereqresult-ok r)) (= (hal/virtiosndrevokereqresult-err-code r) code)
+         (all-empty? (list (hal/virtiosndrevokereqresult-drain-tx-packet r)
+                           (hal/virtiosndrevokereqresult-stop-ctrl-packet r)
+                           (hal/virtiosndrevokereqresult-release-ctrl-packet r)
+                           (hal/virtiosndrevokereqresult-revoke-ack-frame r)))
+         (hal/virtiosndstate-revoked st) (= (hal/virtiosndstate-pending-barrier-gen st) pend))))
+
+;; A barrier that could not be acknowledged is owed until it or a newer one is. No older barrier can stand in for it,
+;; and the stream is not authorized again before that.
+(def- test-sound-owed-barrier () -> i64 !io
+  (let* ((a (mic-granted))
+         (over (+ (U56MAX) 1))
+         (ask (lambda ((st hal/VirtioSndState) (b i64) (tms i64) (sq i64)) -> hal/VirtioSndRevokeReqResult
+                (hal/vsnd-revoke-request st b 16 tms sq)))
+         (next (lambda ((r hal/VirtioSndRevokeReqResult)) -> hal/VirtioSndState (hal/virtiosndrevokereqresult-state r)))
+         (acks? (lambda ((r hal/VirtioSndRevokeReqResult) (b i64)) -> bool
+                  (and (hal/virtiosndrevokereqresult-ok r)
+                       (= (amhal/amhalrevokeack-barrier-gen
+                            (ack-of (hal/virtiosndrevokereqresult-revoke-ack-frame r))) b)
+                       (= (hal/virtiosndstate-state (next r)) (hal/VSND-STATE-REVOKED))
+                       (= (hal/virtiosndstate-barrier-gen (next r)) b)
+                       (= (hal/virtiosndstate-pending-barrier-gen (next r)) b))))
+         (idle (snd-in (hal/VSND-STATE-IDLE) 0 1))
+         (params (snd-in (hal/VSND-STATE-PARAMS) 64 1))
+         (first (ask idle 5 100 1))
+         (revoked (next first))
+         (closed? (lambda ((st hal/VirtioSndState)) -> bool
+                    (and (not (hal/virtiosndctrlresult-ok (hal/vsnd-reauthorize st a 11))) (not (snd-plays-again? st a))
+                         (snd-refused? (snd-params st a) 1) (snd-silent? st a))))
+         ;; Barrier 7 fails for a bad value. Then 5 and 6 are refused, and 7 fails again or is confirmed.
+         (owed? (lambda ((st hal/VirtioSndState) (tms i64) (sq i64)) -> bool
+                  (let* ((r (ask st 7 tms sq))
+                         (s (next r))
+                         (again (ask s 7 tms sq))
+                         (done (ask (next again) 7 100 1)))
+                    (and (snd-owes? r 1 7) (closed? s) (= (hal/virtiosndstate-state s) (hal/virtiosndstate-state st))
+                         (snd-owes? (ask s 6 100 1) 1 7) (snd-owes? (ask s 5 100 1) 1 7)
+                         (closed? (next (ask s 6 100 1)))
+                         (snd-owes? again 1 7) (closed? (next again))
+                         (acks? done 7) (snd-plays-again? (next done) a)
+                         ;; Once confirmed, the same barrier is not acknowledged twice.
+                         (not (hal/virtiosndrevokereqresult-ok (ask (next done) 7 100 1)))
+                         (acks? (ask s 8 100 1) 8)))))
+         (revoked-ok (and (acks? first 5) (snd-plays-again? revoked a)
+                          (owed? revoked over 1) (owed? revoked -1 1) (owed? revoked 100 over) (owed? revoked 100 -1)
+                          (snd-refused? (hal/vsnd-reauthorize (next (ask revoked 7 over 1)) a 11) 1)))
+         (quiet-ok (and (owed? idle over 1) (owed? idle 100 -1) (owed? params over 1) (owed? params 100 -1)))
+         ;; A barrier past the wire can never be confirmed, and neither can anything below it.
+         (never? (lambda ((st hal/VirtioSndState)) -> bool
+                   (let ((s (next (ask st over 100 1))))
+                     (and (snd-owes? (ask st over 100 1) 1 over) (closed? s)
+                          (snd-owes? (ask s 6 100 1) 1 over) (snd-owes? (ask s 7 100 1) 1 over)
+                          (snd-owes? (ask s (U56MAX) 100 1) 1 over) (snd-owes? (ask s over 100 1) 1 over)
+                          (snd-owes? (ask s (+ over 1) 100 1) 1 (+ over 1)) (closed? (next (ask s over 100 1)))))))
+         ;; A spent frame counter owes its barrier in the same way.
+         (spent (ask (snd-in (hal/VSND-STATE-REVOKED) 0 (+ (U32MAX) 1)) 7 100 1))
+         (never-ok (and (never? idle) (never? params) (never? revoked) (never? (next (ask revoked 7 over 1)))
+                        (snd-owes? spent 7 7) (closed? (next spent)) (snd-owes? (ask (next spent) 6 100 1) 1 7)
+                        (snd-owes? (ask (next spent) 7 100 1) 7 7)))
+         ;; A live stream: barrier 6 is pending when one past the wire replaces it.
+         (six (ask (snd-running) 6 100 1))
+         (big (ask (next six) over 100 1))
+         (stopped (hal/virtiosndctrlresult-state (hal/vsnd-on-stop-resp (next big) (snd-ok))))
+         (rel (hal/vsnd-on-release-resp stopped (snd-ok) 200 9))
+         (end (hal/virtiosndrevokecompleteresult-state rel))
+         (live-ok (and (hal/virtiosndrevokereqresult-ok six)
+                       (equal (hal/virtiosndrevokereqresult-stop-ctrl-packet six) (hal/vsnd-cmd-stop 2))
+                       (= (hal/virtiosndstate-pending-barrier-gen (next six)) 6)
+                       (hal/virtiosndrevokereqresult-ok big)
+                       (= (hal/virtiosndstate-pending-barrier-gen (next big)) over)
+                       (= (hal/virtiosndstate-state (next big)) (hal/VSND-STATE-REVOKING-STOP)) (closed? (next big))
+                       (snd-owes? (ask (next big) 6 100 1) 1 over) (snd-owes? (ask (next big) over 100 1) 1 over)
+                       (not (hal/virtiosndrevokecompleteresult-ok rel))
+                       (= (hal/virtiosndrevokecompleteresult-err-code rel) 7)
+                       (equal (hal/virtiosndrevokecompleteresult-revoke-ack-frame rel) "")
+                       (= (hal/virtiosndstate-barrier-gen end) 0) (closed? end)
+                       (snd-owes? (ask end 6 200 9) 1 over) (snd-owes? (ask end over 200 9) 1 over)
+                       ;; The device has released the stream, so a fresh one may start.
+                       (hal/virtiosndctrlresult-ok (snd-params (hal/vsnd-init 2 (app) 11 1 2) a)))))
+    (total (list (check "sound owes a revoked stream's failed barrier before it is authorized again" revoked-ok)
+                 (check "sound owes a failed barrier on an idle or configured stream and takes its retry" quiet-ok)
+                 (check "sound never confirms a smaller barrier after one that cannot be confirmed" never-ok)
+                 (check "sound keeps a live stream stopped when its pending barrier grows past the wire" live-ok)))))
+
+;; A revocation silences and stops a live stream whatever else the request says. Its acknowledgement still needs values
+;; that fit the wire.
+(def- test-sound-revoke-live () -> i64 !io
+  (let* ((a (mic-granted))
+         (over (+ (U56MAX) 1))
+         (cut? (lambda ((b i64) (drain i64) (tms i64) (sq i64)) -> bool
+                 (let* ((r (hal/vsnd-revoke-request (snd-running) b drain tms sq))
+                        (st (hal/virtiosndrevokereqresult-state r))
+                        (dp (hal/virtiosndrevokereqresult-drain-tx-packet r)))
+                   (and (hal/virtiosndrevokereqresult-ok r) (hal/virtiosndstate-revoked st) (snd-silent? st a)
+                        (= (hal/virtiosndstate-state st) (hal/VSND-STATE-REVOKING-STOP))
+                        (equal (hal/virtiosndrevokereqresult-stop-ctrl-packet r) (hal/vsnd-cmd-stop 2))
+                        (>= (len dp) 4) (zeros? dp 4 (len dp))
+                        (equal (hal/virtiosndrevokereqresult-revoke-ack-frame r) "")))))
+         (cut-ok (and (cut? 5 16 1 1) (cut? 5 16 over 1) (cut? 5 16 -1 1) (cut? 5 16 (FXMAX) 1) (cut? 5 16 1 over)
+                      (cut? 5 16 1 -1) (cut? 5 -1 over over) (cut? over 16 1 1)))
+         (next (lambda ((state i64)) -> i64
+                 (let ((st (hal/virtiosndrevokereqresult-state
+                             (hal/vsnd-revoke-request (snd-in state 64 1) 5 16 over over))))
+                   (if (and (hal/virtiosndstate-revoked st) (snd-silent? st a)) (hal/virtiosndstate-state st) -1))))
+         (state-ok (and (= (next (hal/VSND-STATE-STOPPING)) (hal/VSND-STATE-REVOKING-STOP))
+                        (= (next (hal/VSND-STATE-PREPARED)) (hal/VSND-STATE-REVOKING-RELEASE))
+                        (= (next (hal/VSND-STATE-STOPPED)) (hal/VSND-STATE-REVOKING-RELEASE))
+                        (= (next (hal/VSND-STATE-RELEASING)) (hal/VSND-STATE-REVOKING-RELEASE))))
+         (finish (lambda ((b i64) (tms i64)) -> hal/VirtioSndRevokeCompleteResult
+                   (let* ((r (hal/vsnd-revoke-request (snd-running) b 16 over 1))
+                          (s (hal/vsnd-on-stop-resp (hal/virtiosndrevokereqresult-state r) (snd-ok))))
+                     (hal/vsnd-on-release-resp (hal/virtiosndctrlresult-state s) (snd-ok) tms 9))))
+         (acked (finish 5 200))
+         (never (finish over 200))
+         (ack-ok (and (hal/virtiosndrevokecompleteresult-ok acked)
+                      (= (amhal/amhalrevokeack-barrier-gen
+                           (ack-of (hal/virtiosndrevokecompleteresult-revoke-ack-frame acked))) 5)
+                      (= (hal/virtiosndrevokecompleteresult-err-code (finish 5 over)) 1)
+                      ;; A barrier past the wire can never be confirmed, so the stream stays muted for good.
+                      (= (hal/virtiosndrevokecompleteresult-err-code never) 7)
+                      (equal (hal/virtiosndrevokecompleteresult-revoke-ack-frame never) "")
+                      (hal/virtiosndstate-revoked (hal/virtiosndrevokecompleteresult-state never)))))
+    (total (list (check "sound mutes and stops a running stream even when the request has an impossible time" cut-ok)
+                 (check "sound revokes every other live state with an impossible time too" state-ok)
+                 (check "sound acknowledges such a revocation only with values that fit" ack-ok)))))
+
+;; A normal release sends no frame, so its time does not matter. A failed release still keeps the stream waiting.
+(def- test-sound-release () -> i64 !io
+  (let* ((a (mic-granted))
+         (over (+ (U56MAX) 1))
+         (st (snd-in (hal/VSND-STATE-RELEASING) 64 1))
+         (idle? (lambda ((tms i64) (sq i64)) -> bool
+                  (let* ((r (hal/vsnd-on-release-resp st (snd-ok) tms sq))
+                         (st1 (hal/virtiosndrevokecompleteresult-state r)))
+                    (and (hal/virtiosndrevokecompleteresult-ok r)
+                         (equal (hal/virtiosndrevokecompleteresult-revoke-ack-frame r) "")
+                         (= (hal/virtiosndstate-state st1) (hal/VSND-STATE-IDLE))
+                         (= (hal/virtiosndstate-next-frame-seq st1) 1)
+                         (hal/virtiosndctrlresult-ok (snd-params st1 a))))))
+         (bad (hal/vsnd-on-release-resp st (snd-err) over over)))
+    (check "sound finishes a normal release whatever the clock says"
+           (and (idle? 100 1) (idle? over 1) (idle? -1 1) (idle? 100 over) (idle? 100 -1) (idle? (FXMAX) (FXMAX))
+                (not (hal/virtiosndrevokecompleteresult-ok bad)) (= (hal/virtiosndrevokecompleteresult-err-code bad) 6)
+                (= (hal/virtiosndstate-state (hal/virtiosndrevokecompleteresult-state bad))
+                   (hal/VSND-STATE-RELEASING))))))
+
+;; ---------------------------------------------------------------------------
+;; Heartbeat bridge
+;; ---------------------------------------------------------------------------
+
+;; Copy a bridge with another next frame number.
+(def- hb-at ((hb hal/A64HeartbeatBridge) (n i64)) -> hal/A64HeartbeatBridge
+  (hal/make-A64HeartbeatBridge (hal/a64heartbeatbridge-marks hb) (hal/a64heartbeatbridge-amhal-wm hb)
+                               (hal/a64heartbeatbridge-session-gen hb) (hal/a64heartbeatbridge-obj-gen hb) n))
+
+;; A source counts as complete only when its heartbeat actually encodes, and a bad reading cannot wedge it.
+(def- test-heartbeat () -> i64 !io
+  (let* ((hb0 (hal/hb-init 1 1))
+         (over (+ (U56MAX) 1))
+         (top (hal/hb-probe (hal/on-clock-tick hb0 (U56MAX) (U56MAX)) 9 2 (U56MAX) (U56MAX)))
+         (hv (amhal/decoderesult-val
+               (amhal/amhal-decode-heartbeat
+                 (payload-of (hal/a64heartbeatreply-wire-frame top) (amhal/OP-SOURCE-HEARTBEAT)))))
+         (top-ok (and (hal/a64heartbeatreply-complete top) (= (amhal/amhalheartbeat-time-ms hv) (U56MAX))
+                      (= (amhal/amhalheartbeat-event-seq hv) (U56MAX)) (= (amhal/amhalheartbeat-source-id hv) 2)))
+         (code (lambda ((hb hal/A64HeartbeatBridge)) -> i64
+                 (let ((r (hal/hb-probe hb 9 2 5 5)))
+                   (if (or (hal/a64heartbeatreply-ok r) (hal/a64heartbeatreply-complete r)
+                           (not (equal (hal/a64heartbeatreply-wire-frame r) "")))
+                     0
+                     (hal/a64heartbeatreply-err-code r)))))
+         (bad (hal/on-clock-tick (hal/on-clock-tick (hal/on-clock-tick hb0 over 5) 5 over) (FXMAX) (FXMAX)))
+         (bad-ok (and (= (code bad) 4) (not (hal/a64sourcemark-producer-confirmed (hal/hb-source-mark bad 2)))
+                      (hal/a64heartbeatreply-ok (hal/hb-probe (hal/on-clock-tick bad 5 5) 9 2 5 5))
+                      (= (hal/a64sourcemark-source-id (hal/hb-source-mark bad 5)) -1)
+                      (= (hal/a64heartbeatreply-err-code (hal/hb-probe bad 9 (FXMAX) 5 5)) 1)))
+         (two (hal/on-clock-tick (hal/on-display-vblank hb0 5 5) 5 5))
+         (m (hal/hb-probe-amhal-mask (hb-at two (U32MAX)) 9 5 5 5))
+         (spent-ok (and (= (code (hb-at two (+ (U32MAX) 1))) 5)
+                        (= (code (hal/on-clock-tick (hal/hb-init (+ (U32MAX) 1) 1) 5 5)) 5)
+                        (= (code (hal/on-clock-tick (hal/hb-init 1 -1) 5 5)) 5)
+                        ;; One number left covers one source. The other stays missing.
+                        (not (hal/a64maskproberesult-ok m)) (= (len (hal/a64maskproberesult-frames m)) 1)
+                        (= (frame-number (at (hal/a64maskproberesult-frames m) 0)) (U32MAX))
+                        (= (hal/a64maskproberesult-missing-mask m) 4)
+                        (hal/a64maskproberesult-ok (hal/hb-probe-amhal-mask two 9 5 5 5)))))
+    (total (list (check "heartbeats encode with time and sequence at the 56-bit limit" top-ok)
+                 (check "heartbeat readings past the limit are ignored and do not wedge the source" bad-ok)
+                 (check "heartbeats that cannot encode leave their source missing" spent-ok)))))
+
+;; Run every section and exit 0 only when all of them pass.
+(def xa-cli-main () -> i64 !io
+  (let ((bad (total (list (test-u64-bounds) (test-gpu-replies) (test-gpu-geometry) (test-gpu-blits)
+                          (test-gpu-commands) (test-gpu-backing) (test-gpu-identity) (test-gpu-mode-epoch)
+                          (test-gpu-presented-ceilings) (test-gpu-frame-counter) (test-gpu-queue)
+                          (test-input-codec) (test-input-ceilings) (test-input-power) (test-input-reserved-number)
+                          (test-input-lost) (test-input-first-viewport)
+                          (test-input-keys-without-viewport) (test-input-lost-spent) (test-input-counters)
+                          (test-input-mode) (test-input-malformed) (test-input-batches)
+                          (test-sound-packets) (test-sound-params) (test-sound-silence) (test-sound-drain)
+                          (test-sound-revocation) (test-sound-spent-counter) (test-sound-owed-barrier)
+                          (test-sound-revoke-live)
+                          (test-sound-release) (test-heartbeat)))))
+    (if (= bad 0) (progn (print "[PASS] test_hal_a64_drivers") 0) 1)))
