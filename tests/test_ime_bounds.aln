@@ -1,0 +1,1190 @@
+#!/usr/bin/env alien-run
+;;; tests/test_ime_bounds.aln -- Isolation, input-range and determinism tests for core.ime (17 checks).
+;;; tests/test_ime_gestures.aln covers normal typing, fences, rendering hashes and Wasm parity. This file covers:
+;;;   - what is left of a private session after lock, dismiss and app switch, for every key on every layer
+;;;   - the shared lock rule of core.authority as the source of the keyboard lock flag
+;;;   - stamps, coordinates, contacts, phases, fences, viewports and layers at and past their limits
+;;;   - the exact text of every key, and label lookup with multi-byte, invalid, NUL and empty strings
+;;;   - agreement with upstream os.ime on a long mixed trace, and fixed state hashes
+;;;   - lifecycle calls with bad stamps, in core.ime and through the Wasm bridge (needs node and make build-web)
+;;;   - what JavaScript does to a stamp before the bridge sees it, and the guard that a JavaScript host needs
+;;; core.ime sends single key actions. It has no text buffer, cursor, composition, dead keys, suggestions, clipboard
+;;; or history, so there is nothing of that kind to test here beyond showing that no key acts like a dead key.
+
+(import sh :as shcmd)
+(import str :as s)
+(import os.consent_state :as cs)
+(import os.ime :as oime)
+(import core.amhal :as amhal)
+(import core.authority :as auth)
+(import core.gestures :as g)
+(import core.ime :as ime)
+(import core.raster :as r)
+
+;; ---------------------------------------------------------------------------
+;; Helpers
+;; ---------------------------------------------------------------------------
+
+;; Print one test result line and return 0 on pass or 1 on failure.
+(def- check ((name str) (ok bool)) -> i64 !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") name))
+    (if ok 0 1)))
+
+;; "1" for true and "0" for false.
+(def- bit ((b bool)) -> str (if b "1" "0"))
+
+;; Build a string from raw byte values, so that this file stays ASCII.
+(def- bytes-loop ((bs (list i64)) (sb !strbuf)) -> str
+  (if (null bs)
+    (strbuf-to-str sb)
+    (let (((s1 !strbuf) (strbuf-push-byte! sb (car bs))))
+      (bytes-loop (cdr bs) s1))))
+
+;; Build a string from raw byte values.
+(def- bytes ((bs (list i64))) -> str (bytes-loop bs (strbuf-new 8)))
+
+;; Every field of an ImeState as text, with nothing redacted.
+(def- state-text ((st ime/ImeState)) -> str
+  (cat (bit (ime/imestate-visible st)) (bit (ime/imestate-locked st)) (bit (ime/imestate-consent-active st))
+       (bit (ime/imestate-private-field st))
+       " layer=" (str (ime/imestate-layer st)) " cid=" (str (ime/imestate-active-contact st))
+       " key=" (str (ime/imestate-pressed-idx st)) " vp=" (str (ime/imestate-vp-w st)) "x"
+       (str (ime/imestate-vp-h st)) " mep=" (str (ime/imestate-mode-epoch st))
+       " sid=" (str (ime/imestate-session-id st)) " last=" (str (ime/imestate-last-time-ms st)) ","
+       (str (ime/imestate-last-event-seq st)) " fence=" (str (ime/imestate-fence-time-ms st)) ","
+       (str (ime/imestate-fence-seq st))))
+
+;; Every field of an ImeAction as text.
+(def- act-text ((a ime/ImeAction)) -> str
+  (cat (str (ime/imeaction-kind a)) ":" (str (ime/imeaction-char-code a)) ":" (ime/imeaction-text a) ":"
+       (str (ime/imeaction-layer a)) ":" (str (ime/imeaction-session-id a)) ":"
+       (bit (ime/imeaction-private-field a))))
+
+;; Action kind of a step.
+(def- kind-of ((s ime/ImeStep)) -> i64 (ime/imeaction-kind (ime/imestep-action s)))
+
+;; Step the keyboard on one frame of contact 1 in the current mode epoch.
+(def- frame ((st ime/ImeState) (x i64) (y i64) (phase i64) (seq i64) (tms i64)) -> ime/ImeStep
+  (ime/ime-step-touch st (amhal/make-AmhalTouch seq 1 x y phase tms (ime/imestate-mode-epoch st))))
+
+;; Center of key idx on the active layer, or (-1 -1).
+(def- center ((st ime/ImeState) (idx i64)) -> (list i64)
+  (ime/ime-key-center-fp256 (ime/imestate-vp-w st) (ime/imestate-vp-h st) (ime/imestate-layer st) idx))
+
+;; Step the keyboard on one frame of contact 1 at the center of key idx.
+(def- key-frame ((st ime/ImeState) (idx i64) (phase i64) (seq i64) (tms i64)) -> ime/ImeStep
+  (let ((c (center st idx)))
+    (frame st (at c 0) (at c 1) phase seq tms)))
+
+;; Press key idx and keep it down.
+(def- press ((st ime/ImeState) (idx i64) (seq i64) (tms i64)) -> ime/ImeState
+  (ime/imestep-state (key-frame st idx (amhal/TOUCH-DOWN) seq tms)))
+
+;; Press and release key idx, using seq and seq + 1 at tms and tms + 5.
+(def- tap ((st ime/ImeState) (idx i64) (seq i64) (tms i64)) -> ime/ImeStep
+  (key-frame (press st idx seq tms) idx (amhal/TOUCH-UP) (fx+ seq 1) (fx+ tms 5)))
+
+;; A 360x800 keyboard in mode epoch 1 with text session 7 opened at time 10, seq 1.
+(def- opened ((private? bool)) -> ime/ImeState
+  (ime/ime-open-at (ime/ime-init 360 800 1) 7 private? 10 1))
+
+;; Index of the key left of the bottom letter row: SHF, CAP or "=", depending on the layer.
+(def- K-MOD () -> i64 19)
+
+;; Index of the key that switches between letters and digits.
+(def- K-NUM () -> i64 28)
+
+;; Index of the SPACE key.
+(def- K-SPACE () -> i64 29)
+
+;; Index of the HIDE key, the last one.
+(def- K-HIDE () -> i64 31)
+
+;; ---------------------------------------------------------------------------
+;; Private sessions and lock
+;; ---------------------------------------------------------------------------
+
+;; Type key a and then key b in private session 7, and leave key a of the resulting layer pressed.
+(def- type-secret ((a i64) (b i64)) -> ime/ImeState
+  (let* ((s1 (ime/imestep-state (tap (opened t) a 10 100)))
+         (s2 (ime/imestep-state (tap s1 b 12 120))))
+    (press s2 a 14 140)))
+
+;; Every way to end a private session, each followed by opening public session 9, as unredacted text.
+(def- after-secret ((st ime/ImeState)) -> str
+  (let* ((lk (ime/ime-set-locked-at st t 200 20))
+         (un (ime/ime-set-locked-at lk nil 300 30))
+         (gone (ime/ime-set-mode-at (ime/ime-dismiss st) 1 360 800 200 20)))
+    (cat (state-text lk) "|" (state-text un) "|" (state-text (ime/ime-open-at un 9 nil 310 31)) "|"
+         (state-text gone) "|" (state-text (ime/ime-open-at gone 9 nil 310 31)) "|"
+         (state-text (ime/ime-open-at st 9 nil 200 20)) "|"
+         (state-text (ime/ime-set-locked st t)) "|" (state-text (ime/ime-dismiss st)))))
+
+;; True when typing key a and then each key b in [b..31) leaves exactly the states in want. Key 31 is HIDE, which ends
+;; the session itself and is checked on its own.
+(def- no-trace-loop ((a i64) (b i64) (want str)) -> bool
+  (cond
+    ((fx>= b (K-HIDE)) t)
+    ((not (equal (after-secret (type-secret a b)) want)) nil)
+    (t (no-trace-loop a (fx+ b 1) want))))
+
+;; Hash of st drawn on a fresh 360x800 surface.
+(def- picture ((st ime/ImeState)) -> i64
+  (let* (((b0 !u8-vec) (r/surface-alloc 360 800 (r/rgba 1 2 3 255)))
+         ((b1 !u8-vec) (ime/ime-render! b0 360 800 st)))
+    (amhal/rgba-fnv1a-56 b1)))
+
+;; True when a private session with key a typed and key b held draws like no keyboard after a lock, an unlock or a
+;; dismiss, and like a keyboard that never had a private session once session 9 opens in any of these ways.
+(def- picture-clean? ((a i64) (b i64)) -> bool
+  (let* ((st (press (ime/imestep-state (tap (opened t) a 10 100)) b 12 120))
+         (blank (amhal/rgba-fnv1a-56 (r/surface-alloc 360 800 (r/rgba 1 2 3 255))))
+         (fresh (picture (ime/ime-open-at (ime/ime-init 360 800 1) 9 nil 310 31)))
+         (lk (ime/ime-set-locked-at st t 200 20))
+         (un (ime/ime-set-locked-at lk nil 300 30))
+         (gone (ime/ime-dismiss st)))
+    (and (fx= (picture lk) blank) (fx= (picture un) blank) (fx= (picture gone) blank)
+         (fx= (picture (ime/ime-open-at un 9 nil 310 31)) fresh)
+         (fx= (picture (ime/ime-open-at gone 9 nil 310 31)) fresh)
+         (fx= (picture (ime/ime-open-at st 9 nil 310 31)) fresh)
+         ;; The secret was in the picture before, so these comparisons can fail.
+         (not (fx= fresh blank)) (not (fx= (picture st) fresh)) (not (fx= (picture st) blank)))))
+
+;; Verify that nothing typed in a private session can be told from the state after it ends: 3 x 31 secrets, from
+;; the lower, SHIFT and 123 layers, all leave the same lock, dismiss, app switch and next-session states. For one
+;; held key on each layer the pictures are compared too.
+(def- test-private-leaves-no-trace () -> bool
+  (let* ((ref (type-secret 0 0))
+         (want (after-secret ref))
+         (hide (ime/imestep-state (tap (opened t) (K-HIDE) 10 100)))
+         (lk (ime/ime-set-locked-at ref t 200 20)))
+    (and (no-trace-loop 0 0 want) (no-trace-loop (K-MOD) 0 want) (no-trace-loop (K-NUM) 0 want)
+         (picture-clean? 0 5) (picture-clean? (K-MOD) 12) (picture-clean? (K-NUM) 30)
+         ;; The secret was really there before the session ended.
+         (fx= (ime/imestate-pressed-idx ref) 0) (ime/imestate-private-field ref)
+         (not (equal (state-text ref) (state-text (type-secret 1 0))))
+         ;; What is left: no session, no private flag, no press, first layer.
+         (equal (state-text lk) "0100 layer=0 cid=-1 key=-1 vp=360x800 mep=1 sid=0 last=140,14 fence=200,20")
+         (equal (state-text hide) "0000 layer=0 cid=-1 key=-1 vp=360x800 mep=1 sid=0 last=105,11 fence=105,11"))))
+
+;; True when hashes during the private session are the same for keys b in [b..31), both while key b is held and
+;; after it is released.
+(def- hash-blind-loop ((st ime/ImeState) (b i64) (held i64) (released i64)) -> bool
+  (cond
+    ((fx>= b (K-HIDE)) t)
+    ((not (fx= (ime/ime-state-hash (press st b 20 200)) held)) nil)
+    ((not (fx= (ime/ime-state-hash (ime/imestep-state (tap st b 20 200))) released)) nil)
+    (t (hash-blind-loop st (fx+ b 1) held released))))
+
+;; Verify that the state hash of a private session does not tell which key or layer is in use, while the hash of a
+;; public session does.
+(def- test-private-hash-blind () -> bool
+  (let* ((s0 (ime/imestep-state (tap (opened t) 0 10 100)))
+         (s1 (ime/imestep-state (tap (opened t) (K-MOD) 10 100)))
+         (s2 (ime/imestep-state (tap (opened t) (K-NUM) 10 100)))
+         (held (ime/ime-state-hash (press s0 0 20 200)))
+         (released (ime/ime-state-hash (ime/imestep-state (tap s0 0 20 200))))
+         (pub (opened nil)))
+    (and (fx= (ime/imestate-layer s1) 1) (fx= (ime/imestate-layer s2) 2)
+         (hash-blind-loop s0 0 held released) (hash-blind-loop s1 0 held released) (hash-blind-loop s2 0 held released)
+         (not (fx= held released))
+         (not (fx= (ime/ime-state-hash (press pub 0 20 200)) (ime/ime-state-hash (press pub 1 20 200))))
+         (not (fx= (ime/ime-state-hash (ime/imestep-state (tap pub 0 20 200)))
+                   (ime/ime-state-hash (ime/imestep-state (tap pub (K-MOD) 20 200))))))))
+
+;; True when the keyboard refuses key idx in [idx..32) in every phase, emits nothing but want, and keeps every field.
+(def- silent-loop ((st ime/ImeState) (idx i64) (phase i64) (want str)) -> bool
+  (cond
+    ((fx>= idx 32) t)
+    ((fx> phase (amhal/TOUCH-CANCEL)) (silent-loop st (fx+ idx 1) (amhal/TOUCH-DOWN) want))
+    (t
+     (let ((s (key-frame st idx phase 1000 5000)))
+       (if (and (equal (act-text (ime/imestep-action s)) want)
+                (equal (state-text (ime/imestep-state s)) (state-text st)))
+         (silent-loop st idx (fx+ phase 1) want)
+         nil)))))
+
+;; True when st draws nothing, reports no height, hits nothing and answers every key with want, and when a layer
+;; change has no effect while it is locked or under a prompt.
+(def- silent? ((st ime/ImeState) (want str)) -> bool
+  (let* ((c (center st 0))
+         (blank (amhal/rgba-fnv1a-56 (r/surface-alloc 360 800 (r/rgba 1 2 3 255))))
+         ((b0 !u8-vec) (r/surface-alloc 360 800 (r/rgba 1 2 3 255)))
+         ((b1 !u8-vec) (ime/ime-render! b0 360 800 st)))
+    (and (fx= (amhal/rgba-fnv1a-56 b1) blank)
+         (not (ime/ime-effective-visible? st)) (fx= (ime/ime-height st) 0)
+         (fx= (ime/ime-hit-test-fp256 st (at c 0) (at c 1)) -1)
+         (not (ime/ime-panel-hit-fp256? st (at c 0) (at c 1)))
+         (or (not (ime/ime-suppressed? st))
+             (equal (state-text (ime/ime-set-layer st (ime/IME-LAYER-NUM))) (state-text st)))
+         (silent-loop st 0 (amhal/TOUCH-DOWN) want))))
+
+;; Verify that a locked keyboard has no session, opens none and answers nothing, and that a prompt hides a session
+;; without ending it. A key held when either starts never completes.
+(def- test-suppressed-is-silent () -> bool
+  (let* ((held (press (opened t) 0 10 100))
+         (lk (ime/ime-set-locked-at held t 200 20))
+         (lk-open (ime/ime-open-at lk 9 t 210 21))
+         (cons (ime/ime-set-consent-at held t 200 20))
+         (both (ime/ime-set-consent-at lk t 210 21))
+         (back (ime/ime-set-consent-at cons nil 300 30))
+         (un (ime/ime-set-locked-at lk nil 300 30))
+         (half (ime/ime-set-locked-at both nil 300 30)))
+    (and (silent? lk "6:0::0:0:0") (silent? lk-open "6:0::0:0:0") (silent? cons "6:0::0:7:1")
+         (silent? both "6:0::0:0:0") (silent? half "6:0::0:0:0")
+         (silent? (ime/ime-open-at (ime/ime-init-locked 360 800 1) 7 nil 10 1) "6:0::0:0:0")
+         ;; After the prompt the same private session goes on; after the lock nothing does.
+         (equal (state-text back) "1001 layer=0 cid=-1 key=-1 vp=360x800 mep=1 sid=7 last=100,10 fence=300,30")
+         (fx= (kind-of (key-frame back 0 (amhal/TOUCH-UP) 31 310)) (ime/IME-ACT-NONE))
+         (equal (act-text (ime/imestep-action (tap back 0 31 310))) "1:113:q:0:7:1")
+         (silent? un "0:0::0:0:0")
+         ;; The per-step guard flags have the same effect.
+         (fx= (kind-of (ime/ime-step-touch-guarded held (amhal/make-AmhalTouch 11 1 0 0 3 110 1) t nil)) 6)
+         (fx= (kind-of (ime/ime-step-touch-guarded held (amhal/make-AmhalTouch 11 1 0 0 3 110 1) nil t)) 6)
+         (fx= (ime/imestate-session-id
+                (ime/imestep-state
+                  (ime/ime-step-touch-guarded held (amhal/make-AmhalTouch 11 1 0 0 3 110 1) t nil))) 0))))
+
+;; AuthorityState whose PIN was accepted, while the display still waits for its neutral frame.
+(def- pin-accepted-auth () -> auth/AuthorityState
+  (let* ((a0 (auth/auth-init "1234"))
+         (sa (auth/authoritystate-scanout a0))
+         (a1 (auth/auth-on-lock-frame-presented
+               a0 (cs/scanoutauthority-fence-gen sa) (cs/scanoutauthority-scanout-gen sa) 100 1)))
+    (auth/authresult-state (auth/auth-verify-pin (auth/auth-advance-trusted-ms a1 1000) "1234" 1000))))
+
+;; Fully unlocked AuthorityState with app.notes in front.
+(def- unlocked-auth () -> auth/AuthorityState
+  (let* ((a (pin-accepted-auth))
+         (sa (auth/authoritystate-scanout a)))
+    (auth/auth-focus-change
+      (auth/auth-on-neutral-frame-presented
+        a (cs/scanoutauthority-handoff-token sa) (cs/scanoutauthority-scanout-gen sa) 1000 2)
+      "app.notes" 1001 3)))
+
+;; For each authority state: its raw lock flag, ":", then what the keyboard does when its lock flag comes from
+;; lock-fenced?: the kind for a release of a key held before, the kind for a tap in a new session, and its height.
+(def- lock-rule-facts ((as (list auth/AuthorityState))) -> str
+  (if (null as)
+    ""
+    (let* ((held (press (opened t) 0 10 100))
+           (st (ime/ime-set-locked-at held (auth/lock-fenced? (car as)) 200 20))
+           (open9 (ime/ime-open-at st 9 nil 400 40)))
+      (cat (bit (auth/authoritystate-locked (car as))) ":"
+           (str (kind-of (key-frame st 0 (amhal/TOUCH-UP) 30 300))) (str (kind-of (tap open9 0 50 500))) ","
+           (str (ime/ime-height open9)) " " (lock-rule-facts (cdr as))))))
+
+;; Verify the lock flag contract: a host that passes lock-fenced? keeps the keyboard closed in every locked state,
+;; including after an accepted PIN, when the raw flag is already clear but the display is not ready.
+(def- test-shared-lock-rule () -> bool
+  (let ((a-open (unlocked-auth)))
+    (equal (lock-rule-facts
+             (list (auth/auth-init "1234") (auth/auth-lock-immediate a-open nil 2000) (auth/auth-restart a-open 2000)
+                   (auth/authresult-state (auth/auth-verify-pin a-open "9999" 2000))
+                   (auth/auth-lock-immediate a-open (list (auth/SVC-STORE)) 2000)
+                   (pin-accepted-auth) a-open))
+           "1:66,0 1:66,0 1:66,0 1:66,0 1:66,0 0:66,0 0:01,220 ")))
+
+;; ---------------------------------------------------------------------------
+;; Limits of touch frames and fences
+;; ---------------------------------------------------------------------------
+
+;; True when each value in vs, as time and as sequence, cancels a held key and moves no watermark, and typing goes
+;; on afterwards, also after a lock and a new session.
+(def- bad-stamps-ok? ((vs (list i64))) -> bool
+  (if (null vs)
+    t
+    (let* ((v (car vs))
+           (held (press (opened nil) 0 10 100))
+           (want "1000 layer=0 cid=-1 key=-1 vp=360x800 mep=1 sid=7 last=100,10 fence=10,1")
+           (bad-t (key-frame held 0 (amhal/TOUCH-UP) 11 v))
+           (bad-s (key-frame held 0 (amhal/TOUCH-UP) v 110))
+           (bad-2 (key-frame held 0 (amhal/TOUCH-CANCEL) v v))
+           (idle (ime/imestep-state (key-frame (opened nil) 0 (amhal/TOUCH-DOWN) v v)))
+           (lk (ime/ime-set-locked-at (ime/imestep-state bad-2) t 200 20))
+           (next (ime/ime-open-at (ime/ime-set-locked-at lk nil 300 30) 9 nil 310 31)))
+      (and (equal (state-text (ime/imestep-state bad-t)) want) (fx= (kind-of bad-t) (ime/IME-ACT-NONE))
+           (equal (state-text (ime/imestep-state bad-s)) want) (fx= (kind-of bad-s) (ime/IME-ACT-NONE))
+           (equal (state-text (ime/imestep-state bad-2)) want) (fx= (kind-of bad-2) (ime/IME-ACT-NONE))
+           (equal (state-text idle) (state-text (opened nil)))
+           (equal (act-text (ime/imestep-action (tap (ime/imestep-state bad-t) 1 12 120))) "1:119:w:0:7:0")
+           (equal (act-text (ime/imestep-action (tap (ime/imestep-state bad-s) 1 12 120))) "1:119:w:0:7:0")
+           (equal (act-text (ime/imestep-action (tap next 1 40 400))) "1:119:w:0:9:0")
+           (bad-stamps-ok? (cdr vs))))))
+
+;; Session 7 on a keyboard that has seen no touch and no fence, so that stamp 0 is still allowed.
+(def- unfenced () -> ime/ImeState
+  (ime/ime-open-field (ime/ime-init 360 800 1) 7 nil))
+
+;; True when a press with each value in vs, as time, as sequence or as both beside a valid 0, changes nothing on an
+;; unfenced keyboard. A bad stamp that became 0 would press the key here.
+(def- bad-first-ok? ((vs (list i64))) -> bool
+  (if (null vs)
+    t
+    (let* ((v (car vs))
+           (st (unfenced))
+           (want "1000 layer=0 cid=-1 key=-1 vp=360x800 mep=1 sid=7 last=-1,-1 fence=-1,-1"))
+      (and (equal (state-text st) want)
+           (equal (state-text (press st 0 0 v)) want)
+           (equal (state-text (press st 0 v 0)) want)
+           (equal (state-text (press st 0 v v)) want)
+           (equal (act-text (ime/imestep-action (tap (press st 0 v v) 1 0 0))) "1:119:w:0:7:0")
+           (bad-first-ok? (cdr vs))))))
+
+;; Verify that time 0 and sequence 0, together and one at a time, are valid first stamps, and that a fence at 0,0
+;; refuses them.
+(def- zero-stamps-ok? () -> bool
+  (let ((st (unfenced)))
+    (and (equal (state-text (press st 0 0 0))
+                "1000 layer=0 cid=1 key=0 vp=360x800 mep=1 sid=7 last=0,0 fence=-1,-1")
+         (equal (act-text (ime/imestep-action (tap st 0 0 0))) "1:113:q:0:7:0")
+         (equal (act-text (ime/imestep-action (tap st 0 0 50))) "1:113:q:0:7:0")
+         (equal (act-text (ime/imestep-action (tap st 0 50 0))) "1:113:q:0:7:0")
+         (fx= (ime/imestate-pressed-idx (press (ime/ime-open-at st 7 nil 0 0) 0 0 0)) -1)
+         (fx= (ime/imestate-pressed-idx (press (ime/ime-open-at st 7 nil 0 0) 0 1 0)) -1)
+         (fx= (ime/imestate-pressed-idx (press (ime/ime-open-at st 7 nil 0 0) 0 1 1)) 0))))
+
+;; Values that AMHAL-1 cannot carry as a time or a sequence.
+(def- bad-stamps () -> (list i64)
+  (let ((top (amhal/U56-MAX)))
+    (list -1 (amhal/FX-MIN) (fx+ top 1) (fx+ top 2) (amhal/FX-MAX))))
+
+;; Verify that stamps outside the AMHAL-1 range are refused without a lasting effect, and that the first and the last
+;; value in the range work.
+(def- test-stamp-range () -> bool
+  (let* ((top (amhal/U56-MAX))
+         (held (press (opened nil) 0 (fx- top 1) (fx- top 1)))
+         (up (key-frame held 0 (amhal/TOUCH-UP) top top)))
+    (and (bad-stamps-ok? (bad-stamps)) (bad-first-ok? (bad-stamps)) (zero-stamps-ok?)
+         (equal (act-text (ime/imestep-action up)) "1:113:q:0:7:0")
+         (fx= (ime/imestate-last-time-ms (ime/imestep-state up)) top)
+         (fx= (ime/imestate-last-event-seq (ime/imestep-state up)) top)
+         (fx= (kind-of (key-frame (ime/imestep-state up) 0 (amhal/TOUCH-DOWN) (fx+ top 1) (fx+ top 1))) 0))))
+
+;; True when a frame at (x, y) hits no key and neither presses nor types one.
+(def- misses? ((x i64) (y i64)) -> bool
+  (let* ((st (opened nil))
+         (held (press st 0 10 100))
+         (down (ime/imestep-state (frame st x y (amhal/TOUCH-DOWN) 10 100)))
+         (up (frame held x y (amhal/TOUCH-UP) 11 110)))
+    (and (fx= (ime/ime-hit-test-fp256 st x y) -1)
+         (fx= (ime/imestate-pressed-idx down) -1) (fx= (ime/imestate-active-contact down) -1)
+         (fx= (kind-of up) (ime/IME-ACT-NONE)) (fx= (ime/imestate-pressed-idx (ime/imestep-state up)) -1))))
+
+;; True when every pair of coordinates from xs and all misses the keyboard.
+(def- all-miss? ((xs (list i64)) (ys (list i64)) (all (list i64))) -> bool
+  (cond
+    ((null xs) t)
+    ((null ys) (all-miss? (cdr xs) all all))
+    ((not (and (misses? (car xs) (car ys)) (not (ime/ime-panel-hit-fp256? (opened nil) (car xs) (car ys))))) nil)
+    (t (all-miss? xs (cdr ys) all))))
+
+;; Verify that extreme coordinates never reach a key, and that the panel includes its first and excludes its last edge.
+(def- test-extreme-coordinates () -> bool
+  (let ((ends (list (amhal/FX-MIN) (amhal/I32-MIN) -1 92160 204800 (amhal/I32-MAX) (amhal/FX-MAX)))
+        (st (opened nil))
+        (c (center (opened nil) 0)))
+    (and (all-miss? ends ends ends)
+         (misses? (at c 0) (amhal/FX-MAX)) (misses? (at c 0) (amhal/FX-MIN))
+         (misses? (amhal/FX-MAX) (at c 1)) (misses? (amhal/FX-MIN) (at c 1))
+         (ime/ime-panel-hit-fp256? st 0 148480) (ime/ime-panel-hit-fp256? st 92159 204799)
+         (not (ime/ime-panel-hit-fp256? st 0 148479)) (not (ime/ime-panel-hit-fp256? st 92160 204799))
+         (not (ime/ime-panel-hit-fp256? st 92159 204800))
+         (not (ime/ime-panel-hit-fp256? st -1 148480)) (not (ime/ime-panel-hit-fp256? st -1 204799))
+         (misses? -1 (at c 1)))))
+
+;; True when frames with each contact, phase or epoch in vs drop a held key and move no watermark.
+(def- bad-ids-ok? ((vs (list i64)) (which i64)) -> bool
+  (if (null vs)
+    t
+    (let* ((v (car vs))
+           (st (opened nil))
+           (c (center st 0))
+           (s (ime/ime-step-touch
+                (press st 0 10 100)
+                (amhal/make-AmhalTouch 11 (if (fx= which 0) v 1) (at c 0) (at c 1)
+                                       (if (fx= which 1) v (amhal/TOUCH-UP)) 110 (if (fx= which 2) v 1)))))
+      (and (fx= (kind-of s) (ime/IME-ACT-NONE))
+           (equal (state-text (ime/imestep-state s))
+                  "1000 layer=0 cid=-1 key=-1 vp=360x800 mep=1 sid=7 last=100,10 fence=10,1")
+           (bad-ids-ok? (cdr vs) which)))))
+
+;; Kind of a tap on key 0 when both the keyboard and the frames are in mode epoch mep.
+(def- epoch-tap ((mep i64)) -> i64
+  (kind-of (tap (ime/ime-set-mode-at (opened nil) mep 360 800 20 2) 0 10 100)))
+
+;; Verify that contact ids and phases outside their range and epochs other than the current one are refused like any
+;; other bad frame. An epoch that AMHAL-1 cannot carry is refused even when the keyboard is in that same epoch, until
+;; the next valid mode change.
+(def- test-extreme-ids () -> bool
+  (and (bad-ids-ok? (list -1 (amhal/FX-MIN) (fx+ (amhal/U32-MAX) 1) (amhal/FX-MAX)) 0)
+       (bad-ids-ok? (list 0 -1 5 (amhal/FX-MIN) (fx+ (amhal/U32-MAX) 1) (amhal/FX-MAX)) 1)
+       (bad-ids-ok? (list 0 2 -1 (amhal/FX-MIN) (fx+ (amhal/U32-MAX) 1) (amhal/FX-MAX)) 2)
+       (fx= (epoch-tap 0) 1) (fx= (epoch-tap (amhal/U32-MAX)) 1)
+       (fx= (epoch-tap -1) 0) (fx= (epoch-tap (fx+ (amhal/U32-MAX) 1)) 0)
+       (fx= (epoch-tap (amhal/FX-MIN)) 0) (fx= (epoch-tap (amhal/FX-MAX)) 0)
+       (fx= (kind-of (tap (ime/ime-set-mode-at (ime/ime-set-mode-at (opened nil) (fx+ (amhal/U32-MAX) 1) 360 800 20 2)
+                                               5 360 800 30 3)
+                          0 10 100)) 1)
+       (fx= (ime/IME-MAX-CONTACT-ID) (amhal/U32-MAX))))
+
+;; Verify fences with extreme or old stamps: they never move a fence back, a lock always ends the session, and a
+;; release with an old stamp brings neither the session nor an earlier key back. The last valid stamp is a real fence,
+;; so nothing can follow it; a larger one is not, so typing goes on after a valid unlock. A prompt outlasts a bad lift.
+(def- test-extreme-fences () -> bool
+  (let* ((held (press (ime/ime-open-at (ime/ime-init 360 800 1) 7 t 50 5) 0 10 100))
+         (lk-min (ime/ime-set-locked-at held t (amhal/FX-MIN) (amhal/FX-MIN)))
+         (lk-max (ime/ime-set-locked-at held t (amhal/FX-MAX) (amhal/FX-MAX)))
+         (max-open (ime/ime-open-at (ime/ime-set-locked-at lk-max nil 300 30) 9 nil 310 31))
+         (lk-top (ime/ime-set-locked-at held t (amhal/U56-MAX) (amhal/U56-MAX)))
+         (top-open (ime/ime-open-at (ime/ime-set-locked-at lk-top nil 300 30) 9 nil 310 31))
+         (lk (ime/ime-set-locked-at held t 1000 100))
+         (old (ime/ime-set-locked-at lk nil 5 1))
+         (old-open (ime/ime-open-at old 9 nil 6 2))
+         (cons (ime/ime-set-consent-at (ime/ime-set-consent-at held t 1000 100) nil (amhal/FX-MIN) -1))
+         (mode (ime/ime-set-mode-at held 1 360 800 -1 (amhal/FX-MIN))))
+    (and (equal (state-text lk-min) "0100 layer=0 cid=-1 key=-1 vp=360x800 mep=1 sid=0 last=100,10 fence=100,10")
+         (fx= (ime/imestate-session-id lk-max) 0) (ime/imestate-locked lk-max)
+         (equal (state-text lk-max) (state-text lk-min))
+         (fx= (kind-of (tap max-open 0 (fx- (amhal/U56-MAX) 1) (fx- (amhal/U56-MAX) 5))) (ime/IME-ACT-COMMIT))
+         (fx= (ime/imestate-fence-time-ms top-open) (amhal/U56-MAX))
+         (fx= (kind-of (tap top-open 0 (fx- (amhal/U56-MAX) 1) (fx- (amhal/U56-MAX) 5))) (ime/IME-ACT-NONE))
+         (fx= (ime/imestate-session-id old) 0) (not (ime/imestate-visible old))
+         (fx= (ime/imestate-fence-time-ms old-open) 1000) (fx= (ime/imestate-fence-seq old-open) 100)
+         (fx= (kind-of (tap old-open 0 99 1001)) (ime/IME-ACT-NONE))
+         (fx= (kind-of (tap old-open 0 101 1000)) (ime/IME-ACT-NONE))
+         (fx= (kind-of (tap old-open 0 101 1001)) (ime/IME-ACT-COMMIT))
+         (equal (state-text cons) "1011 layer=0 cid=-1 key=-1 vp=360x800 mep=1 sid=7 last=100,10 fence=1000,100")
+         (equal (state-text mode) "1001 layer=0 cid=-1 key=-1 vp=360x800 mep=1 sid=7 last=100,10 fence=100,10"))))
+
+;; True when tapping key 1 on st at time 400, seq 40 types "w" in session sid with private flag priv.
+(def- types-w? ((st ime/ImeState) (sid str) (priv str)) -> bool
+  (equal (act-text (ime/imestep-action (tap st 1 40 400))) (cat "1:119:w:0:" sid ":" priv)))
+
+;; True when all four lifecycle calls handle the bad stamp (tms, seq) as they should. Here fence is the fence that a
+;; lock or prompt must leave: the valid part of the stamp, or the last touch where a part is bad.
+(def- bad-fence-ok? ((tms i64) (seq i64) (fence str)) -> bool
+  (let* ((held (press (opened t) 0 10 100))
+         (rest " layer=0 cid=-1 key=-1 vp=360x800 mep=1 sid=")
+         (idle (cat "1001" rest "7 last=100,10 fence=100,10"))
+         (lk (ime/ime-set-locked-at held t tms seq))
+         (cons (ime/ime-set-consent-at held t tms seq))
+         (lk2 (ime/ime-set-locked-at held t 200 20))
+         (cons2 (ime/ime-set-consent-at held t 200 20))
+         (un (ime/ime-set-locked-at lk nil 300 30))
+         (back (ime/ime-set-consent-at cons nil 300 30))
+         (gone (ime/ime-open-at held 9 nil tms seq))
+         (mode (ime/ime-set-mode-at held 2 240 480 tms seq))
+         (mode2 (ime/ime-set-mode-at mode 2 240 480 300 30))
+         (first (ime/ime-set-locked-at (unfenced) t tms seq)))
+    (and ;; A lock and a prompt start, drop the held key and keep the fence in range.
+         (equal (state-text lk) (cat "0100" rest "0 last=100,10 fence=" fence))
+         (equal (state-text cons) (cat "1011" rest "7 last=100,10 fence=" fence))
+         (silent? lk "6:0::0:0:0") (silent? cons "6:0::0:7:1")
+         ;; Neither can be lifted with the bad stamp, and one that is already on stays on.
+         (equal (state-text (ime/ime-set-locked-at lk nil tms seq)) (state-text lk))
+         (equal (state-text (ime/ime-set-locked-at lk2 nil tms seq)) (state-text lk2))
+         (equal (state-text (ime/ime-set-consent-at cons nil tms seq)) (state-text cons))
+         (equal (state-text (ime/ime-set-consent-at cons2 nil tms seq)) (state-text cons2))
+         (ime/imestate-locked (ime/ime-set-locked-at lk2 t tms seq))
+         (ime/imestate-consent-active (ime/ime-set-consent-at cons2 t tms seq))
+         ;; After a valid lift typing goes on, but a touch from before the lift stays refused.
+         (types-w? (ime/ime-open-at un 9 nil 310 31) "9" "0") (types-w? back "7" "1")
+         (fx= (kind-of (tap (ime/ime-open-at un 9 nil 310 31) 0 25 250)) 0) (fx= (kind-of (tap back 0 25 250)) 0)
+         ;; Lifting what is not on only drops the held key and fences out what came before it.
+         (equal (state-text (ime/ime-set-locked-at held nil tms seq)) idle)
+         (equal (state-text (ime/ime-set-consent-at held nil tms seq)) idle)
+         ;; No session opens and the old one ends. The next valid open works.
+         (equal (state-text gone) (cat "0000" rest "0 last=100,10 fence=" fence)) (silent? gone "0:0::0:0:0")
+         (types-w? (ime/ime-open-at gone 9 nil 310 31) "9" "0")
+         ;; The old mode stays, also for a hide, and typing goes on in it. The next valid mode change works.
+         (equal (state-text mode) idle) (types-w? mode "7" "1")
+         (equal (state-text (ime/ime-set-mode-at held 2 0 0 tms seq)) idle)
+         (fx= (ime/imestate-mode-epoch mode2) 2) (fx= (ime/imestate-vp-w mode2) 240) (types-w? mode2 "7" "1")
+         ;; With no fence yet, a bad part leaves -1 and not 0.
+         (ime/imestate-locked first)
+         (fx= (ime/imestate-fence-time-ms first) (if (fx= tms 200) 200 -1))
+         (fx= (ime/imestate-fence-seq first) (if (fx= seq 20) 20 -1)))))
+
+;; True when each value in vs is handled as a time, as a sequence and as both.
+(def- bad-fences-ok? ((vs (list i64))) -> bool
+  (cond
+    ((null vs) t)
+    ((not (bad-fence-ok? (car vs) 20 "100,20")) nil)
+    ((not (bad-fence-ok? 200 (car vs) "200,10")) nil)
+    ((not (bad-fence-ok? (car vs) (car vs) "100,10")) nil)
+    (t (bad-fences-ok? (cdr vs)))))
+
+;; True when a stamp of the last valid value and a bad one, in either order, is handled part by part. The valid part
+;; becomes a fence in a lock, a prompt and an open, and nothing can be typed after it. A refused lift or mode change
+;; uses neither part, so typing goes on. Here fence is the fence that a lock, prompt or open must leave.
+(def- top-and-bad-ok? ((tms i64) (seq i64) (fence str)) -> bool
+  (let* ((held (press (opened t) 0 10 100))
+         (rest " layer=0 cid=-1 key=-1 vp=360x800 mep=1 sid=")
+         (idle (cat "1001" rest "7 last=100,10 fence=100,10"))
+         (lk (ime/ime-set-locked-at held t tms seq))
+         (cons (ime/ime-set-consent-at held t tms seq))
+         (gone (ime/ime-open-at held 9 nil tms seq))
+         (open9 (ime/ime-open-at (ime/ime-set-locked-at lk nil 300 30) 9 nil 310 31))
+         (mode (ime/ime-set-mode-at held 2 240 480 tms seq))
+         (late (fx- (amhal/U56-MAX) 9)))
+    (and (equal (state-text lk) (cat "0100" rest "0 last=100,10 fence=" fence))
+         (equal (state-text cons) (cat "1011" rest "7 last=100,10 fence=" fence))
+         (equal (state-text gone) (cat "0000" rest "0 last=100,10 fence=" fence))
+         (fx= (ime/imestate-session-id open9) 9)
+         (fx= (kind-of (tap open9 0 late late)) (ime/IME-ACT-NONE))
+         (fx= (kind-of (tap (ime/ime-set-consent-at cons nil 300 30) 0 late late)) (ime/IME-ACT-NONE))
+         (fx= (kind-of (tap (ime/ime-open-at gone 9 nil 310 31) 0 late late)) (ime/IME-ACT-NONE))
+         (equal (state-text (ime/ime-set-locked-at held nil tms seq)) idle)
+         (equal (state-text (ime/ime-set-consent-at held nil tms seq)) idle)
+         (equal (state-text mode) idle) (types-w? mode "7" "1")
+         ;; The refused change fenced out the millisecond of the last touch, and only that one.
+         (fx= (kind-of (tap mode 0 11 100)) (ime/IME-ACT-NONE)) (fx= (kind-of (tap mode 0 11 101)) (ime/IME-ACT-COMMIT)))))
+
+;; Verify stamps that pair the last valid value with a bad one.
+(def- test-top-and-bad () -> bool
+  (let* ((top (amhal/U56-MAX))
+         (time-top (cat (str top) ",10"))
+         (seq-top (cat "100," (str top))))
+    (and (top-and-bad-ok? top -1 time-top) (top-and-bad-ok? top (fx+ top 1) time-top)
+         (top-and-bad-ok? -1 top seq-top) (top-and-bad-ok? (fx+ top 1) top seq-top))))
+
+;; ---------------------------------------------------------------------------
+;; Text and labels
+;; ---------------------------------------------------------------------------
+
+;; True when the step after tapping key idx has the text, code and session that belong to its kind. Text is always
+;; one printable ASCII byte, so no key can split or produce a multi-byte character.
+(def- key-output-ok? ((st ime/ImeState) (idx i64)) -> bool
+  (let* ((k (at (ime/ime-layout-keys 360 800 (ime/imestate-layer st)) idx))
+         (a (ime/imestep-action (tap st idx 20 200)))
+         (kind (ime/imeaction-kind a))
+         (text (ime/imeaction-text a))
+         (code (ime/imeaction-char-code a)))
+    (and (fx= (ime/imeaction-session-id a) (ime/imestate-session-id st))
+         (equal (bit (ime/imeaction-private-field a)) (bit (ime/imestate-private-field st)))
+         (fx= (ime/imekey-idx k) idx)
+         (cond
+           ((fx= kind (ime/IME-ACT-COMMIT))
+            (and (fx= (len text) 1) (fx= (byte text 0) code) (fx>= code 32) (fx<= code 126)
+                 (fx= (ime/imekey-code k) code)
+                 (or (equal (ime/imekey-label k) text) (and (fx= code 32) (equal (ime/imekey-label k) "SPACE")))))
+           ((fx= kind (ime/IME-ACT-BACKSPACE)) (and (fx= idx 27) (fx= code 8) (equal text "")))
+           ((fx= kind (ime/IME-ACT-ENTER)) (and (fx= idx 30) (fx= code 10) (equal text (bytes (list 10)))))
+           ((fx= kind (ime/IME-ACT-LAYER)) (and (fx= code 0) (equal text "")))
+           ((fx= kind (ime/IME-ACT-DISMISS)) (and (fx= idx (K-HIDE)) (fx= code 0) (equal text "")))
+           (t nil)))))
+
+;; Text committed by keys [idx..32) of the active layer in order, or "BAD" when one key's output is wrong.
+(def- layer-text ((st ime/ImeState) (idx i64) (acc str)) -> str
+  (cond
+    ((fx>= idx 32) acc)
+    ((not (key-output-ok? st idx)) "BAD")
+    (t (layer-text st (fx+ idx 1) (cat acc (ime/imeaction-text (ime/imestep-action (tap st idx 20 200))))))))
+
+;; Verify the whole output of the keyboard: every key of every layer, in a public and in a private session. An
+;; apostrophe or a repeated key gives its own character at once and never changes the next one.
+(def- test-key-text () -> bool
+  (let* ((pub (opened nil))
+         (prv (opened t))
+         (nl (bytes (list 10)))
+         (lower (cat "qwertyuiopasdfghjklzxcvbnm " nl))
+         (upper (cat "QWERTYUIOPASDFGHJKLZXCVBNM " nl))
+         (num (cat "1234567890-/:;()$&@=.,?!'" (bytes (list 34)) "_ " nl))
+         (n0 (ime/ime-set-layer pub (ime/IME-LAYER-NUM)))
+         (q1 (tap n0 (ime/ime-find-key-idx 360 800 2 "'") 20 200))
+         (q2 (tap (ime/imestep-state q1) (ime/ime-find-key-idx 360 800 2 "'") 22 220))
+         (abc (tap (ime/imestep-state q2) (K-NUM) 24 240))
+         (e (tap (ime/imestep-state abc) (ime/ime-find-key-idx 360 800 0 "e") 26 260)))
+    (and (equal (layer-text pub 0 "") lower) (equal (layer-text prv 0 "") lower)
+         (equal (layer-text (ime/ime-set-layer pub 1) 0 "") upper)
+         (equal (layer-text (ime/ime-set-layer prv 1) 0 "") upper)
+         (equal (layer-text n0 0 "") num) (equal (layer-text (ime/ime-set-layer prv 2) 0 "") num)
+         (equal (cat (ime/imeaction-text (ime/imestep-action q1)) (ime/imeaction-text (ime/imestep-action q2))
+                     (ime/imeaction-text (ime/imestep-action abc)) (ime/imeaction-text (ime/imestep-action e)))
+                "''e"))))
+
+;; True when no layer has a key labelled with any string in xs.
+(def- no-label? ((xs (list str))) -> bool
+  (cond
+    ((null xs) t)
+    ((or (fx>= (ime/ime-find-key-idx 360 800 0 (car xs)) 0) (fx>= (ime/ime-find-key-idx 360 800 1 (car xs)) 0)
+         (fx>= (ime/ime-find-key-idx 360 800 2 (car xs)) 0)) nil)
+    (t (no-label? (cdr xs)))))
+
+;; Verify label lookup with an empty string, NUL and control bytes, 2, 3 and 4 byte characters, cut or invalid
+;; UTF-8 and near misses. Records keep such strings byte for byte.
+(def- test-odd-labels () -> bool
+  (let* ((e2 (bytes (list 195 169)))
+         (e3 (bytes (list 226 130 172)))
+         (e4 (bytes (list 240 159 152 128)))
+         (q0 (bytes (list 113 0)))
+         (mix (cat e4 (bytes (list 0 255 192)) e2 e3))
+         (a (ime/make-imeaction 1 233 mix 0 7 t))
+         (k (ime/make-imekey 1 2 3 4 5 6 0 233 mix)))
+    (and (no-label? (list "" (bytes (list 0)) (bytes (list 9)) (bytes (list 27)) (bytes (list 127)) e2 e3 e4))
+         (no-label? (list (bytes (list 195)) (bytes (list 169)) (bytes (list 226 130)) (bytes (list 240 159 152))
+                          (bytes (list 255)) (bytes (list 192 128)) (bytes (list 237 160 128))))
+         (no-label? (list q0 (bytes (list 0 113)) (cat "q" e2) "qq" " q" "SPACE " "space" "del"))
+         (fx= (ime/ime-find-key-idx 360 800 0 "q") 0) (fx= (ime/ime-find-key-idx 360 800 0 "Q") -1)
+         (fx= (ime/ime-find-key-idx 0 0 0 "q") -1) (fx= (ime/ime-find-key-idx 9 800 0 "q") -1)
+         (equal (ime/imeaction-text a) mix) (fx= (len (ime/imeaction-text a)) 12) (equal (ime/imekey-label k) mix))))
+
+;; ---------------------------------------------------------------------------
+;; Viewports, layers and drawing
+;; ---------------------------------------------------------------------------
+
+;; True when keys [i..32) are at least 1x1, stay inside the panel, do not touch key i + 1 in the same row or the row
+;; below, and contain their own center.
+(def- keys-ok? ((st ime/ImeState) (keys (vec ime/ImeKey)) (i i64) (w i64) (top i64) (h i64)) -> bool
+  (if (fx>= i 32)
+    t
+    (let* ((k (at keys i))
+           (x1 (fx+ (ime/imekey-x k) (ime/imekey-w k)))
+           (y1 (fx+ (ime/imekey-y k) (ime/imekey-h k)))
+           (c (center st i))
+           (next-ok (if (fx= i 31)
+                      t
+                      (let ((n (at keys (fx+ i 1))))
+                        (if (fx= (ime/imekey-row n) (ime/imekey-row k))
+                          (and (fx>= (ime/imekey-x n) x1) (fx= (ime/imekey-y n) (ime/imekey-y k)))
+                          (and (fx= (ime/imekey-row n) (fx+ (ime/imekey-row k) 1)) (fx>= (ime/imekey-y n) y1)))))))
+      (if (and next-ok (fx>= (ime/imekey-w k) 1) (fx>= (ime/imekey-h k) 1) (fx>= (ime/imekey-x k) 0) (fx<= x1 w)
+               (fx>= (ime/imekey-y k) top) (fx<= y1 h)
+               (fx= (ime/ime-hit-test-fp256 st (at c 0) (at c 1)) i))
+        (keys-ok? st keys (fx+ i 1) w top h)
+        nil))))
+
+;; True when viewport w x h has a sound layout on layer, or no keyboard at all when it is smaller than 10x8.
+(def- viewport-ok? ((w i64) (h i64) (layer i64)) -> bool
+  (let* ((st (ime/ime-set-layer (ime/ime-set-viewport (opened nil) w h) layer))
+         (keys (ime/ime-layout-keys w h layer)))
+    (if (or (fx< w 10) (fx< h 8))
+      (and (fx= (len keys) 0) (fx= (ime/ime-height st) 0) (not (ime/ime-effective-visible? st)))
+      (and (fx= (len keys) 32) (fx= (ime/ime-height st) (fx- h (ime/ime-panel-top h)))
+           (keys-ok? st keys 0 w (ime/ime-panel-top h) h)))))
+
+;; True when all viewports from (w, h) up to (w1, h1) in the given step are sound. Layers take turns.
+(def- sweep ((w i64) (h i64) (h0 i64) (w1 i64) (h1 i64) (step i64)) -> bool
+  (cond
+    ((fx> w w1) t)
+    ((fx> h h1) (sweep (fx+ w step) h0 h0 w1 h1 step))
+    ((not (viewport-ok? w h (fxand (fx+ w h) 1))) nil)
+    ((not (viewport-ok? w h 2)) nil)
+    (t (sweep w (fx+ h step) h0 w1 h1 step))))
+
+;; Verify the layout of every viewport from 0x0 to 48x48 and a grid up to 4096x4096, clamping outside that range,
+;; and layer and key numbers past their limits.
+(def- test-viewports-and-layers () -> bool
+  (let* ((big (ime/ime-init (amhal/FX-MAX) 4097 1))
+         (neg (ime/ime-init (amhal/FX-MIN) -1 1))
+         (hid (ime/ime-set-viewport (opened t) (amhal/FX-MIN) (amhal/FX-MAX)))
+         (st (opened nil))
+         (none (list -1 -1)))
+    (and (sweep 0 0 0 48 48 1) (sweep 61 53 53 4096 4096 269) (viewport-ok? 4096 4096 0)
+         (fx= (ime/imestate-vp-w big) 4096) (fx= (ime/imestate-vp-h big) 4096)
+         (fx= (ime/imestate-vp-w neg) 360) (fx= (ime/imestate-vp-h neg) 800)
+         (fx= (ime/imestate-vp-w hid) 0) (fx= (ime/imestate-vp-h hid) 4096) (silent? hid "0:0::0:7:1")
+         (fx= (ime/ime-panel-height (amhal/FX-MAX)) 720) (fx= (ime/ime-panel-height (amhal/FX-MIN)) 220)
+         (fx= (ime/ime-panel-top (amhal/FX-MAX)) 3376) (fx= (ime/ime-panel-top 0) 580)
+         (fx= (ime/imestate-layer (ime/ime-set-layer st (amhal/FX-MAX))) 2)
+         (fx= (ime/imestate-layer (ime/ime-set-layer st (amhal/FX-MIN))) 0)
+         (fx= (len (ime/ime-layout-keys 360 800 (amhal/FX-MAX))) 32)
+         (fx= (ime/ime-find-key-idx 360 800 (amhal/FX-MIN) "q") 0)
+         (equal (ime/ime-key-center-fp256 360 800 0 -1) none) (equal (ime/ime-key-center-fp256 360 800 0 32) none)
+         (equal (ime/ime-key-center-fp256 360 800 0 (amhal/FX-MAX)) none)
+         (equal (ime/ime-key-center-fp256 360 800 0 (amhal/FX-MIN)) none)
+         (equal (ime/ime-key-center-fp256 (amhal/FX-MIN) 800 0 0) none)
+         ;; Changing the layer or the mode drops the held key and keeps the session.
+         (equal (state-text (ime/ime-set-layer (press st 0 10 100) 2))
+                "1000 layer=2 cid=-1 key=-1 vp=360x800 mep=1 sid=7 last=100,10 fence=10,1")
+         (equal (state-text (ime/ime-set-mode-at (press (opened t) 0 10 100) 2 48 96 200 20))
+                "1001 layer=0 cid=-1 key=-1 vp=48x96 mep=2 sid=7 last=100,10 fence=200,20"))))
+
+;; True when bytes [i..n) of buf still have the fill value 9.
+(def- untouched? ((buf u8-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref buf i) 9)) nil)
+    (t (untouched? buf (fx+ i 1) n))))
+
+;; True when pixels [i..n) of buf are all opaque. The fill value gives alpha 9, so a pixel that was not drawn fails.
+(def- opaque? ((buf u8-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref buf (fx+ (fxshl i 2) 3)) 255)) nil)
+    (t (opaque? buf (fx+ i 1) n))))
+
+;; Red, green and blue of pixel (x, y) in a surface of width w as one number.
+(def- rgb-at ((buf u8-vec) (w i64) (x i64) (y i64)) -> i64
+  (let ((o (fxshl (fx+ (fx* y w) x) 2)))
+    (fx+ (fx+ (fxshl (u8-vec-ref buf o) 16) (fxshl (u8-vec-ref buf (fx+ o 1)) 8)) (u8-vec-ref buf (fx+ o 2)))))
+
+;; True when keys [i..n) all show in buf: the pixel at the center of each is not the panel color 24,30,42.
+(def- keys-shown? ((buf u8-vec) (w i64) (keys (vec ime/ImeKey)) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((k (at keys i)))
+      (if (fx= (rgb-at buf w (fx+ (ime/imekey-x k) (fxshr (ime/imekey-w k) 1))
+                       (fx+ (ime/imekey-y k) (fxshr (ime/imekey-h k) 1)))
+               1580586)
+        nil
+        (keys-shown? buf w keys (fx+ i 1) n)))))
+
+;; Draw st as a w x h surface into a buffer of blen bytes with value 9, and report what was drawn: "all" when every
+;; byte was kept, "app" when exactly the part above the panel was kept, every pixel of the panel was painted and all
+;; 32 keys show, "bad" for anything else.
+(def- drawn ((st ime/ImeState) (w i64) (h i64) (blen i64)) -> str
+  (let* (((b1 !u8-vec) (ime/ime-render! (u8-vec-make blen 9) w h st))
+         (sf (r/make-Surface w h b1))
+         (px (r/surface-pixels sf))
+         (above (fxshl (fx* w (ime/ime-panel-top h)) 2)))
+    (cond
+      ((not (fx= (u8-vec-len px) blen)) "bad")
+      ((untouched? px 0 blen) "all")
+      ((and (fx= blen (fxshl (fx* w h) 2)) (untouched? px 0 above) (opaque? px (fxshr above 2) (fx* w h))
+            (keys-shown? px w (ime/ime-layout-keys w h (ime/imestate-layer st)) 0 32)) "app")
+      (t "bad"))))
+
+;; Verify that drawing stays below the app area, works on the smallest keyboard and with impossible key and layer
+;; numbers, and leaves short, empty and wrong-size buffers and suppressed private sessions alone.
+(def- test-drawing-bounds () -> bool
+  (let* ((st (ime/ime-set-viewport (opened t) 96 120))
+         (tiny (ime/ime-set-viewport (opened nil) 10 8))
+         (odd (ime/make-imestate t nil nil (amhal/FX-MAX) (amhal/FX-MAX) (amhal/FX-MAX) 96 120 1 7 nil 0 0 0 0))
+         (odd2 (ime/make-imestate t nil nil (amhal/FX-MIN) (amhal/FX-MIN) (amhal/FX-MIN) 96 120 1 7 nil 0 0 0 0)))
+    (and (equal (drawn st 96 120 46080) "app") (equal (drawn tiny 10 8 320) "app")
+         (equal (drawn odd 96 120 46080) "app") (equal (drawn odd2 96 120 46080) "app")
+         (equal (drawn st 96 120 46079) "all") (equal (drawn st 96 120 0) "all")
+         (equal (drawn st 96 119 46080) "all") (equal (drawn st 95 120 46080) "all")
+         (equal (drawn (ime/ime-set-locked-at st t 200 20) 96 120 46080) "all")
+         (equal (drawn (ime/ime-set-consent-at st t 200 20) 96 120 46080) "all")
+         (equal (drawn (ime/ime-dismiss st) 96 120 46080) "all"))))
+
+;; ---------------------------------------------------------------------------
+;; Agreement with upstream, records and hashes
+;; ---------------------------------------------------------------------------
+
+;; Next value of a fixed pseudo-random sequence (32-bit xorshift), whose low and high bits are equally mixed.
+(def- next-rand ((x i64)) -> i64
+  (let* ((a (fxand (fxxor x (fxshl x 13)) 4294967295))
+         (b (fxxor a (fxshr a 17))))
+    (fxand (fxxor b (fxshl b 5)) 4294967295)))
+
+;; Field of width n taken from random value x at bit position b.
+(def- pick ((x i64) (b i64) (n i64)) -> i64 (mod (fxshr x b) n))
+
+;; True when a step kept the rules that hold for every step: no press without a contact, no text without a visible
+;; session, actions bound to the session before the step, and watermarks and fences that never go back.
+(def- step-rules? ((a ime/ImeState) (s ime/ImeStep)) -> bool
+  (let* ((b (ime/imestep-state s))
+         (act (ime/imestep-action s))
+         (kind (ime/imeaction-kind act)))
+    (and (fx= (ime/imeaction-session-id act) (ime/imestate-session-id a))
+         (equal (bit (ime/imeaction-private-field act)) (bit (ime/imestate-private-field a)))
+         (equal (bit (fx>= (ime/imestate-pressed-idx b) 0)) (bit (fx>= (ime/imestate-active-contact b) 0)))
+         (equal (bit (fx= kind 6)) (bit (ime/ime-suppressed? a)))
+         (or (fx= kind 0) (fx= kind 6) (and (ime/ime-effective-visible? a) (fx> (ime/imestate-session-id a) 0)))
+         (fx>= (ime/imestate-last-time-ms b) (ime/imestate-last-time-ms a))
+         (fx>= (ime/imestate-last-event-seq b) (ime/imestate-last-event-seq a))
+         (fx>= (ime/imestate-fence-time-ms b) (ime/imestate-fence-time-ms a))
+         (fx>= (ime/imestate-fence-seq b) (ime/imestate-fence-seq a)))))
+
+;; What core.ime must do on a frame: the same as upstream, except that SPACE does not release SHIFT.
+(def- upstream-step ((st ime/ImeState) (seq i64) (cid i64) (x i64) (y i64) (phase i64) (tms i64) (mep i64)) -> str
+  (let* ((s (oime/ime-step-touch st (oime/make-ImeTouch seq cid x y phase tms mep)))
+         (a (oime/imestep-action s))
+         (keep? (and (fx= (oime/imestate-layer st) 1) (fx= (oime/imeaction-char-code a) 32))))
+    (if keep?
+      (cat (state-text (oime/ime-set-layer (oime/imestep-state s) 1)) "/1:32: :1:"
+           (str (oime/imeaction-session-id a)) ":" (bit (oime/imeaction-private-field a)))
+      (cat (state-text (oime/imestep-state s)) "/" (act-text a)))))
+
+;; Apply one lifecycle call chosen by op in [0..16) and v in [0..3) at stamp (tms, seq). Unlocking, ending a prompt
+;; and opening a session are more likely than their opposites, so that most of the trace can type.
+(def- lifecycle ((st ime/ImeState) (op i64) (v i64) (tms i64) (seq i64)) -> ime/ImeState
+  (cond
+    ((fx= op 0) (ime/ime-set-locked-at st t tms seq))
+    ((fx< op 4) (ime/ime-open-at (ime/ime-set-locked-at st nil tms seq) (fx+ v 1) (fx= v 1) tms seq))
+    ((fx= op 4) (ime/ime-set-consent-at st t tms seq))
+    ((fx< op 8) (ime/ime-set-consent-at st nil tms seq))
+    ((fx= op 8) (ime/ime-set-mode-at st (fx+ 1 v) 360 (if (fx= v 2) 0 800) tms seq))
+    ((fx= op 9) (ime/ime-set-mode-at st 1 360 800 tms seq))
+    ((fx= op 10) (ime/ime-set-layer st v))
+    ((fx= op 11) (ime/ime-dismiss st))
+    (t (ime/ime-open-at st (fx+ v 1) (fx= v 1) tms seq))))
+
+;; Run n random steps. Return the digest of all states, actions and hashes, or -1 when core.ime and upstream differ
+;; or a rule is broken, then how often a key typed text and how often SPACE kept SHIFT.
+(def- trace ((st ime/ImeState) (n i64) (x i64) (seq i64) (tms i64) (acc i64) (commits i64) (kept i64)) -> (list i64)
+  (if (fx<= n 0)
+    (list acc commits kept)
+    (let* ((x1 (next-rand x))
+           (x2 (next-rand x1))
+           (seq1 (if (fx= (pick x1 5 12) 0) seq (fx+ seq (fx+ 1 (pick x1 6 3)))))
+           (tms1 (fx+ tms (pick x1 9 12))))
+      (if (fx= (pick x1 13 10) 0)
+        (let ((st1 (lifecycle st (pick x2 7 16) (pick x2 13 3) tms1 seq1)))
+          (trace st1 (fx- n 1) x2 seq1 tms1 (amhal/str-fnv1a-56 (cat (str acc) (state-text st1))) commits kept))
+        (let* ((sel (pick x2 5 6))
+               (idx (cond ((fx= sel 0) (K-SPACE)) ((fx= sel 1) (K-MOD)) (t (pick x2 8 32))))
+               (hold (ime/imestate-pressed-idx st))
+               (c (center st (if (and (fx>= hold 0) (fx> (pick x2 14 5) 0)) hold idx)))
+               (cid (if (fx= (pick x1 17 16) 0) 2 1))
+               (phase (cond ((fx= (pick x1 21 24) 0) 4) ((fx= (pick x2 17 6) 0) 2) ((fx>= hold 0) 3) (t 1)))
+               (mep (if (fx= (pick x2 20 40) 0) 9 (ime/imestate-mode-epoch st)))
+               (s (ime/ime-step-touch st (amhal/make-AmhalTouch seq1 cid (at c 0) (at c 1) phase tms1 mep)))
+               (got (cat (state-text (ime/imestep-state s)) "/" (act-text (ime/imestep-action s))))
+               (commit? (fx= (kind-of s) 1))
+               (kept? (and commit? (fx= (ime/imestate-layer st) 1) (fx= (ime/imestate-layer (ime/imestep-state s)) 1))))
+          (if (and (equal got (upstream-step st seq1 cid (at c 0) (at c 1) phase tms1 mep)) (step-rules? st s))
+            (trace (ime/imestep-state s) (fx- n 1) x2 seq1 tms1
+                   (amhal/str-fnv1a-56 (cat (str acc) got (str (ime/ime-state-hash (ime/imestep-state s)))))
+                   (if commit? (fx+ commits 1) commits) (if kept? (fx+ kept 1) kept))
+            (list -1 commits kept)))))))
+
+;; Verify 20000 mixed steps against upstream. The digest is fixed, so any change of behaviour or hashing shows.
+(def- test-upstream-agreement () -> i64 !io
+  (let ((a (trace (opened nil) 20000 2026 10 100 0 0 0)))
+    (print (cat "[INFO] trace digest=" (str (at a 0)) " commits=" (str (at a 1)) " kept-shift=" (str (at a 2))))
+    (check "14. In 20000 mixed steps every touch matches upstream except SHIFT after SPACE; the digest is fixed"
+           (equal a (list 62774416294104785 1088 53)))))
+
+;; State with a different value in every field, from which the hash tests start.
+(def- sample ((private? bool) (layer i64) (key i64)) -> ime/ImeState
+  (ime/make-imestate t nil nil layer 5 key 360 800 3 42 private? 100 10 50 4))
+
+;; Verify that records keep every field in place, that the hash reads exactly the documented text, and that it stays in
+;; its 56-bit range with extreme fields. In a private session only the key and the layer are hidden.
+(def- test-records-and-hash () -> bool
+  (let* ((pub (sample nil 1 19))
+         (lo (amhal/FX-MIN))
+         (hi (amhal/FX-MAX))
+         (h-lo (ime/ime-state-hash (ime/make-imestate nil t t lo lo lo lo lo lo lo nil lo lo lo lo)))
+         (h-hi (ime/ime-state-hash (ime/make-imestate nil t t hi hi hi hi hi hi hi nil hi hi hi hi)))
+         (k (ime/make-imekey 1 2 3 4 5 6 7 8 "nine"))
+         (a (ime/make-imeaction 1 2 "three" 4 5 t))
+         (s (ime/make-imestep pub a)))
+    (and (equal (state-text (ime/make-imestate nil t t 1 2 3 4 5 6 7 t 8 9 10 11))
+                "0111 layer=1 cid=2 key=3 vp=4x5 mep=6 sid=7 last=8,9 fence=10,11")
+         (equal (act-text a) "1:2:three:4:5:1")
+         (equal (list (ime/imekey-idx k) (ime/imekey-row k) (ime/imekey-x k) (ime/imekey-y k) (ime/imekey-w k)
+                      (ime/imekey-h k) (ime/imekey-kind k) (ime/imekey-code k)) (list 1 2 3 4 5 6 7 8))
+         (equal (ime/imekey-label k) "nine")
+         (equal (state-text (ime/imestep-state s)) (state-text pub))
+         (equal (act-text (ime/imestep-action s)) (act-text a))
+         (ime/imestate-p pub) (not (ime/imestate-p a)) (ime/imeaction-p a) (ime/imekey-p k) (ime/imestep-p s)
+         (fx= (ime/ime-state-hash pub)
+              (amhal/str-fnv1a-56 "M1A-IME-V1|1|0|0|1|5|19|360x800|3|42|N|100|10|50|4"))
+         (fx= (ime/ime-state-hash (sample t 1 19))
+              (amhal/str-fnv1a-56 "M1A-IME-V1|1|0|0|0|5|-2|360x800|3|42|P|100|10|50|4"))
+         (fx= (ime/ime-state-hash (sample t 2 -1))
+              (amhal/str-fnv1a-56 "M1A-IME-V1|1|0|0|0|5|-1|360x800|3|42|P|100|10|50|4"))
+         (fx= (ime/ime-state-hash (ime/ime-init-locked 360 800 1))
+              (amhal/str-fnv1a-56 "M1A-IME-V1|0|1|0|0|-1|-1|360x800|1|0|N|-1|-1|-1|-1"))
+         (fx>= h-lo 0) (fx<= h-lo (amhal/U56-MAX)) (fx>= h-hi 0) (fx<= h-hi (amhal/U56-MAX)) (not (fx= h-lo h-hi)))))
+
+;; ---------------------------------------------------------------------------
+;; Wasm bridge
+;; ---------------------------------------------------------------------------
+
+;; Hash of the idle gesture state that a refused open must leave after a last accepted touch at (lt, ls), given the flags
+;; for a prompt, a lock and lost input. Here (ft, fseq) are the fences from before the open. Only 200 and 20 are valid
+;; parts of the stamp (tms, seq) and replace them.
+(def- gest-left ((cons? bool) (lock? bool) (lost? bool) (lt i64) (ls i64) (ft i64) (fseq i64) (tms i64) (seq i64)) -> str
+  (str (g/gesture-state-hash
+         (g/make-GestureState (g/GPHASE-IDLE) 1 cons? lock? lost? (vec) 0 0 0 0 (g/FP256-ONE) lt ls
+                              (if (fx= tms 200) 200 ft) (if (fx= seq 20) 20 fseq)))))
+
+;; Hash of the keyboard after an open for session 9 with stamp (tms, seq) in state st.
+(def- gone ((st ime/ImeState) (tms i64) (seq i64)) -> str
+  (str (ime/ime-state-hash (ime/ime-open-at st 9 nil tms seq))))
+
+;; Hashes that the bridge must report for the bad stamp (tms, seq): the keyboard after a lock and after a prompt, then
+;; keyboard and gestures after a refused open in session 7, under a lock, under a prompt and before any session, then
+;; gestures after a refused open that follows lost input.
+(def- stamp-hashes ((tms i64) (seq i64)) -> str
+  (let ((held (press (opened t) 0 10 100))
+        (init (ime/ime-init 360 800 1)))
+    (cat (str (ime/ime-state-hash (ime/ime-set-locked-at held t tms seq))) ","
+         (str (ime/ime-state-hash (ime/ime-set-consent-at held t tms seq))) ","
+         (gone held tms seq) "," (gest-left nil nil nil 100 10 100 10 tms seq) ","
+         (gone (ime/ime-set-locked-at held t 120 12) tms seq) "," (gest-left nil t nil 100 10 120 12 tms seq) ","
+         (gone (ime/ime-set-consent-at held t 120 12) tms seq) "," (gest-left t nil nil 100 10 120 12 tms seq) ","
+         (gone init tms seq) "," (gest-left nil nil nil -1 -1 -1 -1 tms seq) ","
+         (gest-left nil nil t 110 11 110 11 tms seq))))
+
+;; Hashes that the bridge must report for a stamp whose time is too large, whose sequence is, and with both too large.
+(def- bridge-hashes () -> str
+  (let ((big (fx+ (amhal/U56-MAX) 1)))
+    (cat (stamp-hashes big 20) "," (stamp-hashes 200 big) "," (stamp-hashes big big))))
+
+;; Start of both Node programs: load the bridge, and define rule checks, taps and a start state. That state is private
+;; session 7 with key 0 held.
+(def- bridge-prelude () -> str
+  (cat
+    "const fs = require('fs');\n"
+    "const mod = new WebAssembly.Module(fs.readFileSync('build/web/ime_gestures.wasm'));\n"
+    "const w = new WebAssembly.Instance(mod, {}).exports;\n"
+    "let at = '';\n"
+    "const must = (ok, rule) => { if (!ok) { console.error(`rule ${rule} at ${at}`); process.exit(3); } };\n"
+    "const key = (i, seq, t) => {\n"
+    "  const x = w.ime_key_cx(i), y = w.ime_key_cy(i);\n"
+    "  w.ime_touch(seq, 1n, x, y, 1, t, 1n);\n"
+    "  return w.ime_touch(seq + 1n, 1n, x, y, 3, t + 5n, 1n);\n"
+    "};\n"
+    "const gest = (seq, t) => {\n"
+    "  w.gest_touch(seq, 1n, 46080n, 102400n, 1, t, 1n);\n"
+    "  return w.gest_touch(seq + 1n, 1n, 46080n, 102400n, 3, t + 20n, 1n);\n"
+    "};\n"
+    "const start = () => {\n"
+    "  must(w.ig_init(360, 800, 1n) === 0, 1);\n"
+    "  w.ig_ime_open(7n, 1, 10n, 1n);\n"
+    "  w.ime_touch(10n, 1n, w.ime_key_cx(0), w.ime_key_cy(0), 1, 100n, 1n);\n"
+    "};\n"
+    "const all = () => `${w.ime_hash()},${w.gest_hash()},${w.fb_len()}`;\n"
+    "const release = (seq, t) => w.ime_touch(seq, 1n, w.ime_key_cx(0), w.ime_key_cy(0), 3, t, 1n);\n"
+    "// Types 'w' in session sid and taps, so neither recognizer is stuck\n"
+    "const alive = (sid, rule) => {\n"
+    "  w.ime_touch(39n, 1n, 0n, 0n, 4, 390n, 1n);\n"
+    "  must(key(1, 40n, 400n) === 1 && w.ime_last_code() === 119 && w.ime_last_sid() === sid, rule);\n"
+    "  must(gest(40n, 400n) === 1, rule + 1);\n"
+    "};\n"
+    "const refused = (call, rule) => { const h = all(); must(Number(call()) === -1 && all() === h, rule); };\n"))
+
+;; Node program that sends bad stamps through all five lifecycle exports, as time, as sequence and as both. It prints
+;; the hashes of bridge-hashes, or fails with the number of the broken rule and the stamp.
+(def- bridge-script () -> str
+  (cat
+    (bridge-prelude)
+    "const guard = (set, t, s, sid) => {\n"
+    "  start(); must(set(1, t, s) >= 0, 10);\n"
+    "  const h = w.ime_hash();\n"
+    "  must(key(1, 25n, 250n) === 6 && gest(25n, 250n) === 8, 11);\n"
+    "  refused(() => set(0, t, s), 12);\n"
+    "  must(key(1, 27n, 270n) === 6 && gest(27n, 270n) === 8, 13);\n"
+    "  must(set(0, 300n, 30n) >= 0, 14);\n"
+    "  if (sid === 9n) w.ig_ime_open(9n, 0, 310n, 31n);\n"
+    "  must(key(1, 25n, 250n) === 0, 15);\n"
+    "  alive(sid, 16);\n"
+    "  start(); must(set(1, 200n, 20n) >= 0, 18); refused(() => set(0, t, s), 19);\n"
+    "  must(set(1, t, s) >= 0 && key(1, 40n, 400n) === 6, 20);\n"
+    "  return h;\n"
+    "};\n"
+    "// The open for session 9 fails. The old session must be gone at once, before any other call\n"
+    "const fail = (t, s) => {\n"
+    "  must(w.ig_ime_open(9n, 0, t, s) === -1n, 40);\n"
+    "  must(w.ime_last_sid() === 0n && w.ime_last_priv() === 0, 49);\n"
+    "};\n"
+    "const half = (t, s) => t === 200n || s === 20n;\n"
+    "// Sequence and time of a tap that only the valid part of the stamp can refuse\n"
+    "const inside = (t, s) => (t === 200n ? [40n, 150n] : s === 20n ? [15n, 350n] : [15n, 150n]);\n"
+    "// A key and a finger are held in private session 7\n"
+    "const held = () => {\n"
+    "  start(); must(w.ime_last_sid() === 7n && w.ime_last_priv() === 1, 41);\n"
+    "  must(w.gest_touch(10n, 1n, 46080n, 102400n, 1, 100n, 1n) === 0, 41);\n"
+    "};\n"
+    "const none = () => 0;\n"
+    "// What comes before the refused open, what lifts it again, and whether it suppresses touches\n"
+    "const states = [\n"
+    "  [held, none, false],\n"
+    "  [() => { held(); w.ig_set_locked(1, 120n, 12n); }, () => w.ig_set_locked(0, 130n, 13n), true],\n"
+    "  [() => {\n"
+    "    held(); w.ig_set_consent(1, 120n, 12n);\n"
+    "    must(release(20n, 250n) === 6 && w.ime_last_sid() === 7n && w.ime_last_priv() === 1, 42);\n"
+    "  }, () => w.ig_set_consent(0, 130n, 13n), true],\n"
+    "  [() => w.ig_init(360, 800, 1n), none, false],\n"
+    "];\n"
+    "const badOpen = (t, s) => {\n"
+    "  const out = [];\n"
+    "  // The UP of the held key and finger is queued, or comes after every fence\n"
+    "  for (const [us, ut] of [[11n, 110n], [30n, 300n]]) {\n"
+    "    held(); fail(t, s);\n"
+    "    must(release(us, ut) === 0 && w.ime_last_sid() === 0n && w.ime_last_priv() === 0, 43);\n"
+    "    must(w.gest_touch(us, 1n, 46080n, 102400n, 3, ut, 1n) === (us === 11n && half(t, s) ? 8 : 0), 44);\n"
+    "    must(key(1, 31n, 310n) === 0 && w.ime_last_sid() === 0n, 45);\n"
+    "    must(w.ig_ime_open(9n, 0, 330n, 33n) !== -1n, 46);\n"
+    "    alive(9n, 47);\n"
+    "  }\n"
+    "  const [seq, tm] = inside(t, s);\n"
+    "  for (const [before, lift, quiet] of states) {\n"
+    "    before(); fail(t, s); out.push(w.ime_hash(), w.gest_hash());\n"
+    "    if (quiet) must(key(1, 25n, 250n) === 6 && w.ime_last_sid() === 0n && gest(25n, 250n) === 8, 55);\n"
+    "    must(lift() !== -1, 56);\n"
+    "    must(key(1, 40n, 400n) === 0 && w.ime_last_sid() === 0n, 57);\n"
+    "    must(gest(seq, tm) === (half(t, s) ? 8 : 1), 58);\n"
+    "    must(w.ig_ime_open(9n, 0, 140n, 14n) !== -1n && key(1, seq, tm) === (half(t, s) ? 0 : 1), 59);\n"
+    "    must(w.ig_ime_open(9n, 0, 330n, 33n) !== -1n, 90);\n"
+    "    alive(9n, 91);\n"
+    "  }\n"
+    "  return out;\n"
+    "};\n"
+    "// A second DOWN of finger 1 shows that input was lost. The refused open must not end that state\n"
+    "const lostInput = (t, s) => {\n"
+    "  const lose = () => {\n"
+    "    start(); must(w.gest_touch(10n, 1n, 46080n, 102400n, 1, 100n, 1n) === 0, 93);\n"
+    "    must(w.gest_touch(11n, 1n, 46080n, 102400n, 1, 110n, 1n) === 8, 93); fail(t, s);\n"
+    "  };\n"
+    "  lose(); const h = w.gest_hash();\n"
+    "  must(w.gest_touch(12n, 2n, 46080n, 102400n, 1, 120n, 1n) === 8, 94);\n"
+    "  must(w.gest_touch(13n, 2n, 46080n, 102400n, 3, 130n, 1n) === 8, 94);\n"
+    "  // A resync ends it, but the valid part of the refused stamp is still a fence\n"
+    "  must(w.gest_resync(140n) === 8 && gest(...inside(t, s)) === (half(t, s) ? 8 : 1) && gest(40n, 400n) === 1, 95);\n"
+    "  lose(); must(gest(40n, 400n) === 8, 96);\n"
+    "  lose(); must(w.ig_ime_open(9n, 0, 300n, 30n) !== -1n && gest(25n, 250n) === 8, 97);\n"
+    "  alive(9n, 98);\n"
+    "  return h;\n"
+    "};\n"
+    "const rest = (t, s) => {\n"
+    "  start(); refused(() => w.ig_set_mode(2n, 240, 480, t, s), 31);\n"
+    "  refused(() => w.ig_set_mode(2n, 0, 0, t, s), 32);\n"
+    "  refused(() => w.ig_resize(240, 480, 2n, t, s), 33);\n"
+    "  refused(() => w.ig_set_locked(0, t, s), 34);\n"
+    "  refused(() => w.ig_set_consent(0, t, s), 35);\n"
+    "  alive(7n, 36);\n"
+    "};\n"
+    "const places = (v) => [[v, 20n], [200n, v], [v, v]];\n"
+    "const out = [];\n"
+    "const record = (t, s) => out.push([guard(w.ig_set_locked, t, s, 9n), guard(w.ig_set_consent, t, s, 7n),\n"
+    "  ...badOpen(t, s), lostInput(t, s)].join(','));\n"
+    "for (const v of [2n ** 56n, 2n ** 56n + 1n, 2n ** 60n - 1n, 2n ** 60n, 2n ** 61n, 2n ** 62n + 5n, 2n ** 63n - 1n])\n"
+    "  for (const [t, s] of places(v)) {\n"
+    "    at = `${t},${s}`;\n"
+    "    record(t, s);\n"
+    "    rest(t, s);\n"
+    "  }\n"
+    "for (const v of [-1n, -(2n ** 56n), -(2n ** 60n), -(2n ** 63n)])\n"
+    "  for (const [t, s] of [...places(v), [v, 2n ** 56n], [2n ** 62n, v]]) {\n"
+    "    at = `${t},${s}`;\n"
+    "    record(t, s);\n"
+    "    rest(t, s);\n"
+    "  }\n"
+    "at = 'last valid stamp'; start();\n"
+    "must(w.ig_set_locked(1, 2n ** 56n - 1n, 20n) >= 0 && w.ig_set_locked(0, 2n ** 56n - 1n, 30n) >= 0, 50);\n"
+    "must(w.ig_ime_open(9n, 0, 0n, 0n) !== -1n && key(1, 40n, 400n) === 0, 51);\n"
+    "for (const v of [-1n, 2n ** 56n]) {\n"
+    "  at = `last valid time,${v}`; start();\n"
+    "  must(w.ig_set_locked(1, 2n ** 56n - 1n, v) >= 0 && w.ig_set_locked(0, 300n, 30n) >= 0, 53);\n"
+    "  must(w.ig_ime_open(9n, 0, 310n, 31n) !== -1n && key(1, 40n, 400n) === 0, 54);\n"
+    "}\n"
+    "at = 'hashes'; must(new Set(out).size === 3, 52);\n"
+    "console.log(out.slice(0, 3).join(','));\n"))
+
+;; Node program for the step from JavaScript to the bridge. Rules 60 to 67 fix what the raw exports do: they check all
+;; 64 bits that arrive, but JavaScript wraps a wider BigInt first, converts a numeric string or a boolean, and throws on
+;; a Number. Rules 70 to 82 check the stamp guard that a JavaScript host needs, with stamps that are too wide, negative
+;; or not a BigInt. The guard covers stamps only. A production host must also check the other i64 arguments, such as the
+;; session id and the epoch, and pass flags as exactly 0 or 1.
+(def- host-script () -> str
+  (cat
+    (bridge-prelude)
+    "const TOP = 2n ** 56n - 1n;\n"
+    "const part = (v) => (typeof v === 'bigint' && v >= 0n && v <= TOP ? v : -1n);\n"
+    "// Stamp guard only: sid and ep go through unchecked, and a production host must check them too\n"
+    "const host = {\n"
+    "  lock: (on, t, s) => w.ig_set_locked(on ? 1 : 0, part(t), part(s)),\n"
+    "  consent: (on, t, s) => w.ig_set_consent(on ? 1 : 0, part(t), part(s)),\n"
+    "  open: (sid, priv, t, s) => w.ig_ime_open(sid, priv ? 1 : 0, part(t), part(s)),\n"
+    "  mode: (ep, vw, vh, t, s) => w.ig_set_mode(ep, vw, vh, part(t), part(s)),\n"
+    "  resize: (vw, vh, ep, t, s) => w.ig_resize(vw, vh, ep, part(t), part(s)),\n"
+    "};\n"
+    "const throws = (call) => { try { call(); return false; } catch (e) { return e instanceof TypeError; } };\n"
+    "const W = 2n ** 64n;\n"
+    "for (const set of [w.ig_set_locked, w.ig_set_consent]) {\n"
+    "  at = `raw ${set === w.ig_set_locked ? 'lock' : 'prompt'}`;\n"
+    "  start(); must(set(1, 150n, 15n) === 8, 60);\n"
+    "  for (const v of [TOP + 1n, 2n ** 63n - 1n, 2n ** 63n, -(2n ** 63n), W - 1n, -1n])\n"
+    "    for (const [t, s] of [[v, 20n], [200n, v], [v, v]]) refused(() => set(0, t, s), 61);\n"
+    "  must(key(1, 25n, 250n) === 6, 62);\n"
+    "  must(set(0, W + 200n, 20n) !== -1 && key(1, 40n, 400n) !== 6, 63);\n"
+    "  start(); let h = all();\n"
+    "  must(throws(() => set(1, 200, 20n)) && throws(() => set(1, 200n, 20)) && all() === h, 64);\n"
+    "  must(release(11n, 110n) === 1 && w.ime_last_sid() === 7n, 65);\n"
+    "  start(); must(set(1, TOP, TOP) === 8 && set(0, TOP, TOP) !== -1, 66);\n"
+    "  start(); set(1, 200n, 1n); h = all(); start(); must(set(1, '200', true) === 8 && all() === h, 67);\n"
+    "}\n"
+    "const bad = [W + 200n, W, -W + 200n, 2n * W + 20n, TOP + 1n, -1n, 200, 0, -1, 1.5, NaN, Infinity, '200', '', true,\n"
+    "  null, undefined, [200n], {}, Object(200n), Symbol('s')];\n"
+    "for (const v of bad)\n"
+    "  for (const [t, s] of [[v, 20n], [200n, v], [v, v]]) {\n"
+    "    at = `host ${typeof v} ${typeof v === 'object' ? 'object' : String(v)}`;\n"
+    "    for (const [set, sid] of [[host.lock, 9n], [host.consent, 7n]]) {\n"
+    "      start(); must(set(true, t, s) === 8 && release(11n, 110n) === 6 && gest(25n, 250n) === 8, 70);\n"
+    "      refused(() => set(false, t, s), 71);\n"
+    "      must(key(1, 27n, 270n) === 6 && gest(27n, 270n) === 8, 72);\n"
+    "      must(set(false, 300n, 30n) !== -1, 73);\n"
+    "      if (sid === 9n) must(host.open(9n, false, 310n, 31n) !== -1n, 74);\n"
+    "      alive(sid, 75);\n"
+    "    }\n"
+    "    start(); must(host.open(9n, false, t, s) === -1n, 77);\n"
+    "    must(release(30n, 300n) === 0 && w.ime_last_sid() === 0n, 78);\n"
+    "    start(); refused(() => host.mode(2n, 240, 480, t, s), 79);\n"
+    "    refused(() => host.resize(240, 480, 2n, t, s), 80);\n"
+    "  }\n"
+    "at = 'host limits';\n"
+    "must(part(0n) === 0n && part(TOP) === TOP, 81);\n"
+    "start(); must(host.lock(true, TOP, TOP) === 8 && host.lock(false, TOP, TOP) !== -1, 82);\n"
+    "console.log('ok');\n"))
+
+;; Run a Node program and return true when it succeeds and prints want. Otherwise print what happened.
+(def- node-prints? ((name str) (script str) (want str)) -> bool (!io !exec)
+  (let* ((res (shcmd/exec-cmd (list "node" "-e" script) nil))
+         (got (s/trim (at res 1)))
+         (ok (and (fx= (at res 0) 0) (equal got want))))
+    (if (not ok)
+      (print (cat "[INFO] " name " rc=" (str (at res 0)) " want=" want " got=" got " stderr=" (s/trim (at res 2))))
+      nil)
+    ok))
+
+;; Verify that the Wasm bridge follows the same rules. A lock or prompt with a bad stamp, even one over 61 bits,
+;; starts in both recognizers and gives the native hashes. Every other call with a bad stamp returns -1. An open also
+;; ends the old session, as in core.ime, also under a lock or prompt, but keeps the lost-input state of the gestures.
+;; The rest change nothing. Typing and taps work after the next valid call.
+(def- test-wasm-bridge-stamps () -> i64 (!io !exec)
+  (check "16. The Wasm bridge locks or prompts with any bad stamp, and an open with one only ends the old session"
+         (node-prints? "bridge" (bridge-script) (bridge-hashes))))
+
+;; Verify the raw i64 limits of the bridge and the stamp guard that a JavaScript host needs in front of it.
+(def- test-js-host-guard () -> i64 (!io !exec)
+  (check "17. A JavaScript stamp guard keeps wrapped BigInt and non-BigInt stamps from lifting a lock or losing one"
+         (node-prints? "host" (host-script) "ok")))
+
+;; Run every check and return 0 only when all of them pass.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let* ((c01 (check "01. Nothing typed in a private session is left in state or picture after lock, dismiss or app switch"
+                     (test-private-leaves-no-trace)))
+         (c02 (check "02. The hash of a private session hides key and layer; the hash of a public one does not"
+                     (test-private-hash-blind)))
+         (c03 (check "03. A locked or prompted keyboard draws nothing, types nothing and drops the held key"
+                     (test-suppressed-is-silent)))
+         (c04 (check "04. With the shared lock rule the keyboard stays closed until the display is ready"
+                     (test-shared-lock-rule)))
+         (c05 (check "05. Touch stamps outside 56 bits are refused and typing goes on; 0 and the last valid value work"
+                     (test-stamp-range)))
+         (c06 (check "06. Extreme coordinates reach no key; panel edges are exact"
+                     (test-extreme-coordinates)))
+         (c07 (check "07. Out-of-range contacts and phases, and other or over-32-bit epochs, only drop the held key"
+                     (test-extreme-ids)))
+         (c08 (check "08. Extreme or old fences never move back and never bring a session or key back"
+                     (test-extreme-fences)))
+         (c09 (check "09. Every key of every layer gives its exact text, one ASCII byte per commit, with no dead keys"
+                     (test-key-text)))
+         (c10 (check "10. Empty, control, multi-byte and invalid UTF-8 labels match no key and are stored unchanged"
+                     (test-odd-labels)))
+         (c11 (check "11. Viewports to 48x48 and a grid to 4096x4096 are sound; layers are limited, bad key numbers refused"
+                     (test-viewports-and-layers)))
+         (c12 (check "12. Drawing fills the panel and all keys, and leaves short, wrong-size and suppressed surfaces alone"
+                     (test-drawing-bounds)))
+         (c13 (check "13. Records keep every field; the hash reads the documented text and stays in range"
+                     (test-records-and-hash)))
+         (c14 (test-upstream-agreement))
+         (c15 (check "15. A bad lifecycle stamp locks or prompts but lifts and opens nothing; only its valid part is a fence"
+                     (and (bad-fences-ok? (bad-stamps)) (test-top-and-bad))))
+         (c16 (test-wasm-bridge-stamps))
+         (c17 (test-js-host-guard))
+         (bad (fx+ (fx+ (fx+ (fx+ c01 c02) (fx+ c03 c04)) (fx+ (fx+ c05 c06) (fx+ c07 c08)))
+                   (fx+ (fx+ (fx+ c09 c10) (fx+ c11 c12)) (fx+ (fx+ c13 c14) (fx+ c15 (fx+ c16 c17)))))))
+    (if (fx= bad 0)
+      (progn (print "[PASS] test_ime_bounds (17/17 checks passed)") 0)
+      (progn (print (cat "[FAIL] test_ime_bounds (" (str bad) " checks failed)")) 1))))

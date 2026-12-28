@@ -3,6 +3,20 @@
 ;;; canonical state hashing, and 32-bit RGBA software rendering) and core.gestures
 ;;; (multi-touch recognition, stale-velocity expiry, tick-rate-invariant momentum,
 ;;; contact-overflow latch/resync, monotonic time/seq guards, and canonical state hashing).
+;;;
+;;; Stamp contract. Each lifecycle export (ig_resize, ig_set_mode, ig_ime_open, ig_set_consent, ig_set_locked) takes
+;;; its time and sequence as raw Wasm i64 values. It checks every value from -2^63 to 2^63 - 1 and accepts only
+;;; 0..U56-MAX, where U56-MAX is 2^56 - 1. It cannot see what JavaScript does before the call:
+;;;   - a BigInt is reduced modulo 2^64, so 2n ** 64n + 200n arrives as a valid 200;
+;;;   - a numeric string or a boolean is converted without an error, so "200" arrives as a valid 200 and true as 1;
+;;;   - a Number, null or undefined throws a TypeError, so a lock with one never runs.
+;;; There is no production JavaScript host for this module yet. One that calls these exports MUST check each stamp part
+;;; first, and pass -1n for a part that is not a BigInt (typeof v === 'bigint') or is outside 0n..U56-MAX. Then a lock
+;;; or prompt still starts, and a lift, open, mode change or resize is refused. Check 17 of tests/test_ime_bounds.aln
+;;; has such a stamp guard.
+;;; The other i64 arguments have no such check here: a session id, epoch or touch field that needs more than 61 bits
+;;; traps, and the call then changes nothing, so the old session stays open after such an open. A host must check those
+;;; too, and flags must be exactly 0 or 1.
 
 (import core.amhal :as amhal)
 (import core.raster :as r)
@@ -52,9 +66,20 @@
   (and (fx> w 0) (fx<= w (IG-MAX-W))
        (fx> h 0) (fx<= h (IG-MAX-H))))
 
-;; True when trusted lifecycle stamp (ft, fseq) carries non-negative monotonic values.
-(def- stamp-ok? ((ft i64) (fseq i64)) -> bool
-  (and (fx>= ft 0) (fx>= fseq 0)))
+;; Return one part of a lifecycle stamp, or -1 when it is not an unsigned 56-bit AMHAL-1 value. Lifecycle exports
+;; take stamps as `int`, because an `i64` argument traps on a wider value and a lock call would then be lost. This sees
+;; only the 64 bits that arrive, so a JavaScript host must check its values before the call (see the top of this file).
+(def- wire-part ((v int)) -> i64
+  (if (and (fixnump v) (fx>= v 0) (fx<= v (amhal/U56-MAX))) v -1))
+
+;; True when both parts of trusted lifecycle stamp (ft, fseq) are unsigned 56-bit values.
+(def- stamp-ok? ((ft int) (fseq int)) -> bool
+  (and (fx>= (wire-part ft) 0) (fx>= (wire-part fseq) 0)))
+
+;; True when a lock or prompt call goes on. Turning one on always goes on, and a bad part of its stamp adds no fence.
+;; The keyboard still fences with a valid part beside a bad one. core.gestures uses neither part of such a stamp.
+(def- guard-ok? ((on? bool) (ft int) (fseq int)) -> bool
+  (or on? (stamp-ok? ft fseq)))
 
 ;; Allocate or reuse a linear-memory RGBA buffer of exact size w * h * 4 bytes, freeing old on swap.
 ;; Returns the new pointer (<= 0 on failure, leaving old buffer untouched).
@@ -88,49 +113,85 @@
           0)))))
 
 ;; Resize framebuffer to w * h * 4 bytes and advance BOTH IME and Gesture mode epochs at (ft, fseq).
-;; Rejects dimensions outside [1..1080]x[1..2400] or negative stamps with -1 without changing state.
-(def- wig-resize ((w i64) (h i64) (mode-epoch i64) (ft i64) (fseq i64)) -> i64 !ffi
+;; Rejects dimensions outside [1..1080]x[1..2400] or stamps outside 56 bits with -1 without changing state.
+(def- wig-resize ((w i64) (h i64) (mode-epoch i64) (ft int) (fseq int)) -> i64 !ffi
   (let ((st (ffi-state-get)))
     (if (or (not (wasmigstate-p st)) (not (dims-ok? w h)) (not (stamp-ok? ft fseq)))
       -1
       (let* ((need (fxshl (fx* w h) 2))
+             (tf (wire-part ft))
+             (sf (wire-part fseq))
              (ptr (swap-fb (wasmigstate-ptr st) (wasmigstate-blen st) need)))
         (if (fx<= ptr 0)
           -1
-          (let* ((im1 (ime/ime-set-mode-at (wasmigstate-ime st) mode-epoch w h ft fseq))
-                 (gstep (g/gesture-on-mode-change-at (wasmigstate-gest st) mode-epoch ft fseq)))
+          (let* ((im1 (ime/ime-set-mode-at (wasmigstate-ime st) mode-epoch w h tf sf))
+                 (gstep (g/gesture-on-mode-change-at (wasmigstate-gest st) mode-epoch tf sf)))
             (ffi-state-set
               (make-WasmIgState im1 (init-act)
                                 (g/gesturestep-state gstep) (g/gesturestep-event gstep)
                                 w h ptr need 0))
             0))))))
 
+;; Highest of the old fence, the last accepted stamp and a new part, so a fence never moves back.
+(def- next-fence ((old i64) (last i64) (part i64)) -> i64
+  (let ((m (if (fx> last old) last old)))
+    (if (fx> part m) part m)))
+
+;; Cancel the gestures in g0 for an open with a bad stamp, where a bad part is -1. core.gestures drops both parts of a
+;; bad stamp and keeps the lost-input latch, which only a trusted stamp may clear. An open is stricter: it also fences
+;; out everything up to the last touch and up to the valid part, as core.ime does, so no input up to there can tap.
+(def- refuse-gest ((g0 g/GestureState) (tf i64) (sf i64)) -> g/GestureStep
+  (let* ((gstep (g/gesture-cancel-all g0 tf))
+         (g1 (g/gesturestep-state gstep)))
+    (g/make-GestureStep
+      (g/make-GestureState (g/gesturestate-phase g1) (g/gesturestate-mode-epoch g1)
+                           (g/gesturestate-consent-active g1) (g/gesturestate-locked g1)
+                           (g/gesturestate-ambiguous-stream g1) (g/gesturestate-contacts g1)
+                           (g/gesturestate-vy-fp256-ms g1) (g/gesturestate-momentum-fp256 g1)
+                           (g/gesturestate-momentum-rem-ms g1) (g/gesturestate-pinch-start-span g1)
+                           (g/gesturestate-pinch-scale-fp256 g1) (g/gesturestate-last-time-ms g1)
+                           (g/gesturestate-last-event-seq g1)
+                           (next-fence (g/gesturestate-fence-time-ms g1) (g/gesturestate-last-time-ms g1) tf)
+                           (next-fence (g/gesturestate-fence-seq g1) (g/gesturestate-last-event-seq g1) sf))
+      (g/gesturestep-event gstep))))
+
 ;; Open a focused IME session (private when priv != 0) at a trusted (ft, fseq) lifecycle fence.
 ;; Advances BOTH IME and Gesture fences atomically (canceling active gestures) so pre-open
-;; input cannot replay into Gestures; rejects negative lifecycle stamps with -1 without modifying state.
-(def- wig-ime-open ((sid i64) (priv i64) (ft i64) (fseq i64)) -> i64 !ffi
+;; input cannot replay into Gestures. A stamp outside 56 bits gives -1 and opens nothing, but still ends the old
+;; session, so keys queued for one field cannot reach another. It also cancels active gesture contacts, keeps the
+;; lost-input latch if it is set, and uses only a valid part of the stamp as a fence. With both parts bad there is no
+;; such fence, so a complete tap that arrives later still fires unless the latch is set.
+(def- wig-ime-open ((sid i64) (priv i64) (ft int) (fseq int)) -> i64 !ffi
   (let ((st (ffi-state-get)))
-    (if (or (not (wasmigstate-p st)) (not (stamp-ok? ft fseq)))
+    (if (not (wasmigstate-p st))
       -1
-      (let* ((im1 (ime/ime-open-at (wasmigstate-ime st) sid (not (fx= priv 0)) ft fseq))
+      (let* ((tf (wire-part ft))
+             (sf (wire-part fseq))
+             (im1 (ime/ime-open-at (wasmigstate-ime st) sid (not (fx= priv 0)) tf sf))
              (g0 (wasmigstate-gest st))
-             (gstep (g/gesture-on-mode-change-at g0 (g/gesturestate-mode-epoch g0) ft fseq)))
+             (ok? (stamp-ok? ft fseq))
+             (gstep (if ok?
+                      (g/gesture-on-mode-change-at g0 (g/gesturestate-mode-epoch g0) tf sf)
+                      (refuse-gest g0 tf sf))))
         (ffi-state-set
           (make-WasmIgState im1 (init-act)
                             (g/gesturestep-state gstep) (g/gesturestep-event gstep)
                             (wasmigstate-w st) (wasmigstate-h st) (wasmigstate-ptr st)
                             (wasmigstate-blen st) (wasmigstate-fb-hash st)))
-        (ime/ime-state-hash im1)))))
+        (if ok? (ime/ime-state-hash im1) -1)))))
 
 ;; Update consent-modal suppression on BOTH IME and Gestures at a trusted (ft, fseq) fence.
-;; Rejects negative lifecycle stamps with -1 without modifying existing state.
-(def- wig-set-consent ((active i64) (ft i64) (fseq i64)) -> i64 !ffi
+;; A prompt also starts with a bad stamp. Ending one with a bad stamp gives -1 and no change. A JavaScript host must
+;; pass -1n for a bad part, or a Number would throw before the prompt starts and a wrapped BigInt could end it.
+(def- wig-set-consent ((active i64) (ft int) (fseq int)) -> i64 !ffi
   (let ((st (ffi-state-get)))
-    (if (or (not (wasmigstate-p st)) (not (stamp-ok? ft fseq)))
+    (if (or (not (wasmigstate-p st)) (not (guard-ok? (not (fx= active 0)) ft fseq)))
       -1
       (let* ((on? (not (fx= active 0)))
-             (im1 (ime/ime-set-consent-at (wasmigstate-ime st) on? ft fseq))
-             (gstep (g/gesture-set-consent-at (wasmigstate-gest st) on? ft fseq))
+             (tf (wire-part ft))
+             (sf (wire-part fseq))
+             (im1 (ime/ime-set-consent-at (wasmigstate-ime st) on? tf sf))
+             (gstep (g/gesture-set-consent-at (wasmigstate-gest st) on? tf sf))
              (gev (g/gesturestep-event gstep)))
         (ffi-state-set
           (make-WasmIgState im1 (init-act) (g/gesturestep-state gstep) gev
@@ -139,14 +200,17 @@
         (g/gestureevent-kind gev)))))
 
 ;; Update lock-screen suppression on BOTH IME and Gestures at a trusted (ft, fseq) fence.
-;; Rejects negative lifecycle stamps with -1 without modifying existing state.
-(def- wig-set-locked ((locked i64) (ft i64) (fseq i64)) -> i64 !ffi
+;; A lock also applies with a bad stamp. Unlocking with a bad stamp gives -1 and no change. A JavaScript host must
+;; pass -1n for a bad part, or a Number would throw before the lock applies and a wrapped BigInt could end it.
+(def- wig-set-locked ((locked i64) (ft int) (fseq int)) -> i64 !ffi
   (let ((st (ffi-state-get)))
-    (if (or (not (wasmigstate-p st)) (not (stamp-ok? ft fseq)))
+    (if (or (not (wasmigstate-p st)) (not (guard-ok? (not (fx= locked 0)) ft fseq)))
       -1
       (let* ((on? (not (fx= locked 0)))
-             (im1 (ime/ime-set-locked-at (wasmigstate-ime st) on? ft fseq))
-             (gstep (g/gesture-set-locked-at (wasmigstate-gest st) on? ft fseq))
+             (tf (wire-part ft))
+             (sf (wire-part fseq))
+             (im1 (ime/ime-set-locked-at (wasmigstate-ime st) on? tf sf))
+             (gstep (g/gesture-set-locked-at (wasmigstate-gest st) on? tf sf))
              (gev (g/gesturestep-event gstep)))
         (ffi-state-set
           (make-WasmIgState im1 (init-act) (g/gesturestep-state gstep) gev
@@ -155,14 +219,16 @@
         (g/gestureevent-kind gev)))))
 
 ;; Advance BOTH IME and Gesture mode epochs at (ft, fseq), supporting 0x0 IME hide or valid resize.
-;; Rejects invalid dimensions or negative lifecycle stamps with -1 without changing state.
-(def- wig-set-mode ((epoch i64) (w i64) (h i64) (ft i64) (fseq i64)) -> i64 !ffi
-  (let ((st (ffi-state-get)))
+;; Rejects invalid dimensions or stamps outside 56 bits with -1 without changing state.
+(def- wig-set-mode ((epoch i64) (w i64) (h i64) (ft int) (fseq int)) -> i64 !ffi
+  (let ((st (ffi-state-get))
+        (tf (wire-part ft))
+        (sf (wire-part fseq)))
     (cond
       ((or (not (wasmigstate-p st)) (not (stamp-ok? ft fseq))) -1)
       ((and (fx= w 0) (fx= h 0))
-       (let* ((im1 (ime/ime-set-mode-at (wasmigstate-ime st) epoch 0 0 ft fseq))
-              (gstep (g/gesture-on-mode-change-at (wasmigstate-gest st) epoch ft fseq)))
+       (let* ((im1 (ime/ime-set-mode-at (wasmigstate-ime st) epoch 0 0 tf sf))
+              (gstep (g/gesture-on-mode-change-at (wasmigstate-gest st) epoch tf sf)))
          (ffi-state-set
            (make-WasmIgState im1 (init-act)
                              (g/gesturestep-state gstep) (g/gesturestep-event gstep)
@@ -174,8 +240,8 @@
               (ptr (swap-fb (wasmigstate-ptr st) (wasmigstate-blen st) need)))
          (if (fx<= ptr 0)
            -1
-           (let* ((im1 (ime/ime-set-mode-at (wasmigstate-ime st) epoch w h ft fseq))
-                  (gstep (g/gesture-on-mode-change-at (wasmigstate-gest st) epoch ft fseq)))
+           (let* ((im1 (ime/ime-set-mode-at (wasmigstate-ime st) epoch w h tf sf))
+                  (gstep (g/gesture-on-mode-change-at (wasmigstate-gest st) epoch tf sf)))
              (ffi-state-set
                (make-WasmIgState im1 (init-act)
                                  (g/gesturestep-state gstep) (g/gesturestep-event gstep)
@@ -269,7 +335,8 @@
   (let ((st (ffi-state-get)))
     (if (wasmigstate-p st) (wasmigstate-blen st) 0)))
 
-;; Return the 56-bit FNV-1a hash of the last rendered IME RGBA buffer.
+;; Return the 56-bit FNV-1a hash of the last rendered IME RGBA buffer. For parity tests with synthetic input only: in
+;; a private session it can reveal the held key and the layer, so a production host must not log or send it.
 (def- wig-fb-hash () -> i64 !ffi
   (let ((st (ffi-state-get)))
     (if (wasmigstate-p st) (wasmigstate-fb-hash st) 0)))
@@ -341,6 +408,7 @@
   (let ((st (ffi-state-get)))
     (if (wasmigstate-p st) (g/gesture-state-hash (wasmigstate-gest st)) 0)))
 
+;; The i64 ft and fseq below are raw Wasm values. JavaScript hosts must check them first (see the top of this file).
 (export-c "ig_init" wig-init ((w i32) (h i32) (mode_epoch i64)) -> i32)
 (export-c "ig_resize" wig-resize ((w i32) (h i32) (mode_epoch i64) (ft i64) (fseq i64)) -> i32)
 (export-c "ig_set_mode" wig-set-mode ((epoch i64) (w i32) (h i32) (ft i64) (fseq i64)) -> i64)
