@@ -1,0 +1,343 @@
+;;; Mobile shell replay file, version 1. Pure binary strings, no host I/O.
+;;; Nothing records a live session into this format. Files are built from an
+;;; event list and replayed offline to compare state and pixels across targets.
+;;; A replay is not evidence that a real user did anything.
+;;;
+;;; Integers are little-endian. A u56 takes eight bytes and its top byte is zero.
+;;; Header, 40 bytes, offset then field (value required in this version):
+;;;    0 "MORP"               4 u16 version (1)       6 u16 flags (0)
+;;;    8 u16 boot profile (1) 10 u16 asset set (1)   12 u16 font set (1)
+;;;   14 u16 scale (256)      16 u16 width (360)     18 u16 height (800)
+;;;   20 u32 clock base, seconds in the day          24 u32 event count
+;;;   28 u32 initial state length (0)                32 u32 assets length (0)
+;;;   36 u32 fonts length (0)
+;;; Scale is in 1/256 units. The three sections follow the header in that order,
+;;; then the records. Zero means the built-in one named by the id above.
+;;;
+;;; Record: a 32-byte envelope, then a payload. The tag fixes the payload layout.
+;;; In this version every payload is zero to three u32 fields.
+;;;    0 u32 delivery index    4 u16 tag              6 u16 payload length
+;;;    8 u56 source time ms   16 u56 source sequence 24 u56 host receipt time ms
+;;; Tags and payloads:
+;;;     3 UI clock tick: none                 7 lock: service mask (0 to 7)
+;;;     8 revocation ack: service, barrier    9 mode: epoch, width, height
+;;;    13 quarantine: service, barrier       14 service restart: service
+;;;    15 teardown: service, barrier        256 host clock tick: none
+;;; Tags below 256 use the core.shell event kinds. Tags from 256 up are host
+;;; inputs that have no shell event kind. Barrier means the barrier generation.
+;;; Both ticks move the clock display, but only a host tick moves trusted time.
+;;; Its receipt time is the tick and its source time is zero. Tags 3, 7 and 9
+;;; have no receipt time and store zero.
+;;; A mode record holds the real viewport size after the event. The shell reads
+;;; zero as "keep the current size", so a writer must resolve that first.
+;;;
+;;; Order: the index counts up from zero in delivery order. Tags 3, 7, 9 and 256
+;;; need a higher sequence than every earlier record. The replies 8, 13, 14 and
+;;; 15 keep their source time and sequence, which may be older than a record
+;;; before them. Receipt times never go backwards; equal ones are fine.
+;;;
+;;; Compatibility:
+;;; - Readers check the version right after the magic and refuse unknown ones.
+;;; - Old files keep their meaning. A tag, payload size, flag, section or id is
+;;;   never redefined. Changing bytes that exist needs a new version, and the
+;;;   version 1 reader stays.
+;;; - New tags, flags, sections and ids can be added within version 1. A reader
+;;;   that does not know one refuses the whole file and never skips a record.
+;;; - Boot profile 1 is shell-init: locked, 360x800, default app data. Asset set
+;;;   1 is the core.raster icons and font set 1 is os.ui_font. If one of these
+;;;   changes, the new one needs a new id, and a build that no longer has the old
+;;;   one must refuse the old id. tests/test_replay.aln pins all three.
+;;; - A file holds inputs, not results, so a deliberate change to what the shell
+;;;   does or draws can change what an old file produces.
+;;; - A caller should not read a file larger than (replay-max-bytes), 180264
+;;;   bytes here: 4096 events of at most 44 bytes, plus the header.
+;;;
+;;; Shell inputs this version cannot hold. The encoder refuses them:
+;;; - touch (1), key (2), prompt presented (4), source heartbeat (5),
+;;;   accessibility activate (6), focus change (10), authority restart (11) and
+;;;   consent request (12);
+;;; - lock and neutral frame presented, which have no shell event kind.
+;;; It also has no field for another PIN, salt or start size, for a clock base
+;;; set after the start, or for switching the shell's own replay log on.
+;;; The live entry points also take a sequence of zero, an old sequence on tags 3,
+;;; 7, 9 and 256, a mode epoch below 2, a barrier of zero and unknown services.
+;;; Those are refused too.
+;;; From a locked start, every touch or key could be PIN input.
+
+(module core.replay
+  (export ReplayEvent make-replayevent replayevent-event replayevent-receipt-ms replay-host-tick
+          ReplayFixture make-replayfixture replayfixture-clock-base-sec replayfixture-events
+          ReplayOutput replayoutput-state replayoutput-state-hash replayoutput-frame-hash
+          replay-max-bytes replay-encode replay-decode replay-run)
+  (import result :as res)
+  (import str :as s)
+  (import core.amhal :as am)
+  (import core.raster :as r)
+  (import core.shell :as sh)
+
+  ;; Pair an event with its host receipt time. The time is zero for tags that have none.
+  (struct ReplayEvent
+    (event sh/ShellEvent)
+    (receipt-ms i64))
+
+  ;; Configure the locked boot clock and list events in delivery order.
+  (struct ReplayFixture
+    (clock-base-sec i64)
+    (events (list ReplayEvent)))
+
+  ;; Return the final shell state and its canonical state and pre-host pixel digests.
+  (struct ReplayOutput
+    (state sh/ShellState)
+    (state-hash i64)
+    (frame-hash str))
+
+  ;; Highest sequence and receipt time so far, for the order rules.
+  (struct Order
+    (seq i64)
+    (receipt-ms i64))
+
+  ;; Fixed header size, up to the first section.
+  (def- header-size () -> i64 40)
+
+  ;; Fixed envelope size in front of every payload.
+  (def- envelope-size () -> i64 32)
+
+  ;; Largest payload of any tag, the mode change.
+  (def- max-payload () -> i64 12)
+
+  ;; Bound work and storage for both the writer and the untrusted reader.
+  (def- max-events () -> i64 4096)
+
+  ;; Largest valid file, so callers can stop reading before they allocate more.
+  (def replay-max-bytes () -> i64
+    (fx+ (header-size) (fx* (max-events) (fx+ (envelope-size) (max-payload)))))
+
+  ;; Header bytes 0 to 19: magic, version, flags, ids, scale and size, all fixed for now.
+  (def- profile-header () -> str
+    (or (s/hex-to-bytes "4d4f525001000000010001000100000168012003") ""))
+
+  ;; Build a host clock tick, which has no shell event kind of its own.
+  (def replay-host-tick ((receipt-ms i64) (event-seq i64)) -> ReplayEvent
+    (make-ReplayEvent (sh/make-shellevent 256 0 0 0 0 0 0 event-seq 1 "") receipt-ms))
+
+  ;; Payload bytes for a supported tag, or -1 for every tag this version refuses.
+  (def- payload-size ((tag i64)) -> i64
+    (cond
+      ((or (fx= tag 3) (fx= tag 256)) 0)
+      ((or (fx= tag 7) (fx= tag 14)) 4)
+      ((or (fx= tag 8) (fx= tag 13) (fx= tag 15)) 8)
+      ((fx= tag 9) 12)
+      (t -1)))
+
+  ;; True for service replies, which arrive late and keep their source sequence.
+  (def- reply? ((tag i64)) -> bool
+    (or (fx= tag 8) (fx= tag 13) (fx= tag 14) (fx= tag 15)))
+
+  ;; Require a clock base within one day for the fresh boot profile.
+  (def- clock-base-ok? ((base i64)) -> bool
+    (and (fx>= base 0) (fx< base 86400)))
+
+  ;; Match the canonical 56-bit range used by AMHAL stamps.
+  (def- stamp-ok? ((value i64)) -> bool
+    (and (fx>= value 0) (fx<= value 72057594037927935)))
+
+  ;; Bound unsigned payload fields to their wire width.
+  (def- u32? ((value i64)) -> bool
+    (and (fx>= value 0) (fx<= value 4294967295)))
+
+  ;; Check one event on its own, before it is written or stepped. Anything the file
+  ;; cannot hold is an error, so no input payload or stray field is dropped silently.
+  (def- event-error ((entry ReplayEvent)) -> str
+    (let* ((ev (replayevent-event entry))
+           (k (sh/shellevent-kind ev))
+           (size (payload-size k))
+           (a (sh/shellevent-a ev))
+           (b (sh/shellevent-b ev))
+           (c (sh/shellevent-c ev))
+           (receipt (replayevent-receipt-ms entry))
+           (time (sh/shellevent-time-ms ev))
+           (seq (sh/shellevent-event-seq ev))
+           (service? (and (fx>= a 1) (fx<= a 3))))
+      (cond
+        ((fx< size 0) "unsupported or sensitive event")
+        ((not (and (stamp-ok? time) (stamp-ok? seq) (fx> seq 0)
+                   (stamp-ok? receipt) (u32? a) (u32? b) (u32? c)
+                   (or (fx> size 0) (fx= a 0))
+                   (or (fx> size 4) (fx= b 0))
+                   (or (fx> size 8) (fx= c 0))
+                   (fx= (sh/shellevent-d ev) 0) (fx= (sh/shellevent-e ev) 0)
+                   (equal (sh/shellevent-text ev) "")
+                   (fx= (sh/shellevent-mode-epoch ev) (if (fx= k 9) a 1))))
+         "non-canonical event fields")
+        ((cond
+           ((fx= k 3) (fx= receipt 0))
+           ((fx= k 7) (and (fx<= a 7) (fx= receipt 0)))
+           ((fx= k 9) (and (fx> a 1) (fx> b 0) (fx<= b (sh/MAX-VIEWPORT-W))
+                          (fx> c 0) (fx<= c (sh/MAX-VIEWPORT-H)) (fx= receipt 0)))
+           ((fx= k 14) service?)
+           ((fx= k 256) (fx= time 0))
+           (t (and service? (fx> b 0))))
+         "")
+        (t "non-canonical event arguments"))))
+
+  ;; Check an event on its own, then against the records before it.
+  (def- entry-error ((before Order) (entry ReplayEvent)) -> str
+    (let* ((err (event-error entry))
+           (ev (replayevent-event entry))
+           (k (sh/shellevent-kind ev))
+           (host? (or (reply? k) (fx= k 256))))
+      (cond
+        ((not (equal err "")) err)
+        ((and (not (reply? k)) (fx<= (sh/shellevent-event-seq ev) (order-seq before)))
+         "event sequence is not new")
+        ((and host? (fx< (replayevent-receipt-ms entry) (order-receipt-ms before)))
+         "receipt time goes backwards")
+        (t ""))))
+
+  ;; Raise the order marks past one accepted event. A late reply cannot lower them.
+  (def- order-after ((before Order) (entry ReplayEvent)) -> Order
+    (let ((seq (sh/shellevent-event-seq (replayevent-event entry)))
+          (receipt (replayevent-receipt-ms entry)))
+      (make-Order (if (fx> seq (order-seq before)) seq (order-seq before))
+                  (if (fx> receipt (order-receipt-ms before)) receipt (order-receipt-ms before)))))
+
+  ;; Cap list traversal and check every event before allocating output.
+  (def- validate-events ((events (list ReplayEvent)) (count i64) (before Order)) -> (res/Result i64 str)
+    (cond
+      ((null events) (res/Ok count))
+      ((fx>= count (max-events)) (res/Err "too many replay events"))
+      (t (let ((err (entry-error before (car events))))
+           (if (equal err "")
+             (validate-events (cdr events) (fx+ count 1) (order-after before (car events)))
+             (res/Err err))))))
+
+  ;; Write a validated list in exactly its supplied delivery order.
+  (def- write-events ((events (list ReplayEvent)) (i i64) (sb !strbuf)) -> str
+    (if (null events)
+      (strbuf-to-str sb)
+      (let* ((entry (car events))
+             (ev (replayevent-event entry))
+             (k (sh/shellevent-kind ev))
+             (size (payload-size k))
+             ((s1 !strbuf) (am/le-push-u32! sb i))
+             ((s2 !strbuf) (am/le-push-u16! s1 k))
+             ((s3 !strbuf) (am/le-push-u16! s2 size))
+             ((s4 !strbuf) (am/le-push-u56! s3 (sh/shellevent-time-ms ev)))
+             ((s5 !strbuf) (am/le-push-u56! s4 (sh/shellevent-event-seq ev)))
+             ((s6 !strbuf) (am/le-push-u56! s5 (replayevent-receipt-ms entry)))
+             ((s7 !strbuf) (if (fx> size 0) (am/le-push-u32! s6 (sh/shellevent-a ev)) s6))
+             ((s8 !strbuf) (if (fx> size 4) (am/le-push-u32! s7 (sh/shellevent-b ev)) s7))
+             ((s9 !strbuf) (if (fx> size 8) (am/le-push-u32! s8 (sh/shellevent-c ev)) s8)))
+        (write-events (cdr events) (fx+ i 1) s9))))
+
+  ;; Encode a complete fixture or return an error without emitting any bytes.
+  (def replay-encode ((fixture ReplayFixture)) -> (res/Result str str)
+    (let ((base (replayfixture-clock-base-sec fixture))
+          (events (replayfixture-events fixture)))
+      (if (not (clock-base-ok? base))
+        (res/Err "invalid boot clock base")
+        (match (validate-events events 0 (make-Order 0 0))
+          ((res/Err err) (res/Err err))
+          ((res/Ok count)
+           (let* (((s0 !strbuf)
+                   (strbuf-new (fx+ (header-size) (fx* count (fx+ (envelope-size) (max-payload))))))
+                  ((s1 !strbuf) (strbuf-push-str! s0 (profile-header)))
+                  ((s2 !strbuf) (am/le-push-u32! s1 base))
+                  ((s3 !strbuf) (am/le-push-u32! s2 count))
+                  ((s4 !strbuf) (am/le-push-u32! s3 0))
+                  ((s5 !strbuf) (am/le-push-u32! s4 0))
+                  ((s6 !strbuf) (am/le-push-u32! s5 0)))
+             (res/Ok (write-events events 0 s6))))))))
+
+  ;; Parse one record. The caller has checked that its tag, size and extent are valid.
+  (def- read-event ((bytes str) (off i64)) -> ReplayEvent
+    (let* ((k (am/le-read-u16 bytes (fx+ off 4)))
+           (size (payload-size k))
+           (a (if (fx> size 0) (am/le-read-u32 bytes (fx+ off 32)) 0))
+           (b (if (fx> size 4) (am/le-read-u32 bytes (fx+ off 36)) 0))
+           (c (if (fx> size 8) (am/le-read-u32 bytes (fx+ off 40)) 0)))
+      (make-ReplayEvent
+        (sh/make-shellevent k a b c 0 0
+                           (am/le-read-u56 bytes (fx+ off 8))
+                           (am/le-read-u56 bytes (fx+ off 16))
+                           (if (fx= k 9) a 1) "")
+        (am/le-read-u56 bytes (fx+ off 24)))))
+
+  ;; Walk the records and check each one before the fixture is exposed. The last record
+  ;; must end exactly at the end of the file.
+  (def- read-events ((bytes str) (count i64) (base i64) (i i64) (off i64)
+                     (before Order) (rev (list ReplayEvent))) -> (res/Result ReplayFixture str)
+    (cond
+      ((fx= i count)
+       (if (fx= off (len bytes))
+         (res/Ok (make-ReplayFixture base (reverse rev)))
+         (res/Err "trailing replay bytes")))
+      ((fx> (fx+ off (envelope-size)) (len bytes)) (res/Err "truncated replay events"))
+      ((not (fx= (am/le-read-u32 bytes off) i)) (res/Err "out-of-order replay record"))
+      (t (let* ((size (payload-size (am/le-read-u16 bytes (fx+ off 4))))
+                (next (fx+ (fx+ off (envelope-size)) size)))
+           (cond
+             ((fx< size 0) (res/Err "unsupported or sensitive event"))
+             ((not (fx= (am/le-read-u16 bytes (fx+ off 6)) size)) (res/Err "wrong payload size"))
+             ((fx> next (len bytes)) (res/Err "truncated replay events"))
+             (t (let* ((entry (read-event bytes off))
+                       (err (entry-error before entry)))
+                  (if (equal err "")
+                    (read-events bytes count base (fx+ i 1) next (order-after before entry) (cons entry rev))
+                    (res/Err err)))))))))
+
+  ;; Decode a complete file or return only an error. Header limits are checked before records.
+  (def replay-decode ((bytes str)) -> (res/Result ReplayFixture str)
+    (let ((size (len bytes)))
+      (cond
+        ((fx< size (header-size)) (res/Err "truncated replay header"))
+        ((fx> size (replay-max-bytes)) (res/Err "replay size exceeds limit"))
+        ((not (equal (sub bytes 0 4) "MORP")) (res/Err "invalid replay magic"))
+        ((not (fx= (am/le-read-u16 bytes 4) 1)) (res/Err "unsupported replay version"))
+        ((not (equal (sub bytes 0 20) (profile-header))) (res/Err "unsupported replay flags or profile"))
+        ((not (and (fx= (am/le-read-u32 bytes 28) 0)
+                   (fx= (am/le-read-u32 bytes 32) 0)
+                   (fx= (am/le-read-u32 bytes 36) 0)))
+         (res/Err "unsupported replay section"))
+        (t (let ((base (am/le-read-u32 bytes 20))
+                 (count (am/le-read-u32 bytes 24)))
+             (cond
+               ((fx> count (max-events)) (res/Err "too many replay events"))
+               ((not (clock-base-ok? base)) (res/Err "invalid boot clock base"))
+               (t (read-events bytes count base 0 (header-size) (make-Order 0 0) nil))))))))
+
+  ;; Apply an offline event through the same shell entry point a live host uses for it.
+  (def- step ((st sh/ShellState) (entry ReplayEvent)) -> sh/ShellState
+    (let* ((ev (replayevent-event entry))
+           (k (sh/shellevent-kind ev))
+           (a (sh/shellevent-a ev))
+           (b (sh/shellevent-b ev))
+           (time (sh/shellevent-time-ms ev))
+           (seq (sh/shellevent-event-seq ev))
+           (receipt (replayevent-receipt-ms entry)))
+      (sh/stepresult-state
+        (cond
+          ((fx= k 8) (sh/shell-step-revoke-ack st a b time seq receipt))
+          ((fx= k 13) (sh/shell-step-quarantine-timeout st a b time seq receipt))
+          ((fx= k 14) (sh/shell-step-service-restarted st a time seq receipt))
+          ((fx= k 15) (sh/shell-step-service-teardown st a b time seq receipt))
+          ((fx= k 256) (sh/shell-step-host-tick st receipt seq))
+          (t (sh/shell-step st ev))))))
+
+  ;; Fold validated events in delivery order without dispatching any emitted commands.
+  (def- apply-events ((st sh/ShellState) (events (list ReplayEvent))) -> sh/ShellState
+    (if (null events)
+      st
+      (apply-events (step st (car events)) (cdr events))))
+
+  ;; Decode the whole file, start from boot profile 1, apply the events and hash the
+  ;; state and the compositor's RGBA output. The shell stays locked in this version.
+  (def replay-run ((bytes str)) -> (res/Result ReplayOutput str)
+    (match (replay-decode bytes)
+      ((res/Err err) (res/Err err))
+      ((res/Ok fixture)
+       (let* ((boot (sh/shell-set-clock-base-sec (sh/shell-init) (replayfixture-clock-base-sec fixture)))
+              (st (apply-events boot (replayfixture-events fixture)))
+              (frame (sh/shell-render st (sh/shellstate-viewport-w st) (sh/shellstate-viewport-h st))))
+         (res/Ok (make-ReplayOutput st (sh/shell-state-hash st)
+                                  (am/rgba-sha256-hex (r/surface-pixels frame)))))))))

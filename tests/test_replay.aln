@@ -1,0 +1,657 @@
+#!/usr/bin/env alien-run
+;;; Replay file checks. The native runner also compiles this same file for Wasm32,
+;;; with export-c forms appended, and requires the same results there. Wasm32 needs
+;;; the Alien toolchain (ALIEN_HOME, default ../alien) and Node.js. If either is
+;;; missing the run fails; it never skips.
+;;; replay-check takes indices 0 to (check-count) - 1 and returns 1 for a pass.
+;;; replay-stat returns the byte-change totals, state hashes and frame digests that
+;;; must match exactly between the two targets.
+
+(import result :as res)
+(import sh :as shcmd)
+(import str :as s)
+(import core.amhal :as am)
+(import core.authority :as auth)
+(import core.raster :as r)
+(import core.replay :as rp)
+(import core.shell :as sh)
+(import os.ui_font :as font)
+
+;; Golden v1 bytes: lock, two replies delivered in reverse source order, and resize.
+(def- golden () -> str
+  (or (s/hex-to-bytes
+        (cat "4d4f5250010000000100010001000001" "68012003348f00000400000000000000" "0000000000000000"
+             "0000000007000400" "140000000000000004000000000000000000000000000000" "02000000"
+             "010000000d000800" "200000000000000009000000000000003200000000000000" "0200000001000000"
+             "020000000f000800" "1b0000000000000006000000000000003700000000000000" "0200000001000000"
+             "0300000009000c00" "3c000000000000000a000000000000000000000000000000" "02000000f000000040010000"))
+      ""))
+
+;; Construct the matching input using only the public shell event API.
+(def- golden-input () -> rp/ReplayFixture
+  (rp/make-replayfixture 36660
+    (list (rp/make-replayevent (sh/ev-lock-now 2 20 4) 0)
+          (rp/make-replayevent (sh/ev-quarantine-service 2 1 32 9) 50)
+          (rp/make-replayevent (sh/make-shellevent 15 2 1 0 0 0 27 6 1 "") 55)
+          (rp/make-replayevent (sh/ev-mode-change 2 240 320 60 10) 0))))
+
+;; Require byte-for-byte canonical re-encoding for any successfully parsed input.
+(def- canonical? ((bytes str) (fixture rp/ReplayFixture)) -> bool
+  (match (rp/replay-encode fixture)
+    ((res/Ok encoded) (equal bytes encoded))
+    ((res/Err _) nil)))
+
+;; Substitute one raw byte without interpreting the fixture as UTF-8.
+(def- substitute ((bytes str) (pos i64) (value i64)) -> str
+  (let* (((sb !strbuf) (strbuf-new 1))
+         ((one !strbuf) (strbuf-push-byte! sb value)))
+    (cat (sub bytes 0 pos) (strbuf-to-str one) (sub bytes (fx+ pos 1) (len bytes)))))
+
+;; Try all 255 alternatives at one byte position. Accepted bytes must be canonical.
+(def- count-at-byte ((bytes str) (i i64) (delta i64) (rejected i64)) -> i64
+  (if (fx> delta 255)
+    rejected
+    (let ((mutant (substitute bytes i (fxxor (byte bytes i) delta))))
+      (match (rp/replay-decode mutant)
+        ((res/Err _) (count-at-byte bytes i (fx+ delta 1) (fx+ rejected 1)))
+        ((res/Ok fixture)
+         (if (canonical? mutant fixture)
+           (count-at-byte bytes i (fx+ delta 1) rejected)
+           -1))))))
+
+;; Count rejections across the whole fixture, or return -1 on a canonicality failure.
+(def- mutation-count ((bytes str) (i i64) (rejected i64)) -> i64
+  (if (fx= i (len bytes))
+    rejected
+    (let ((total (count-at-byte bytes i 1 rejected)))
+      (if (fx< total 0) -1 (mutation-count bytes (fx+ i 1) total)))))
+
+;; Ensure every byte-boundary truncation returns an error.
+(def- truncations-rejected? ((bytes str) (i i64)) -> bool
+  (or (fx= i (len bytes))
+      (and (res/err-p (rp/replay-decode (sub bytes 0 i)))
+           (truncations-rejected? bytes (fx+ i 1)))))
+
+;; Check targeted malformed layouts as well as every truncated prefix.
+(def- malformed? ((bytes str)) -> bool
+  (and (truncations-rejected? bytes 0)
+       (res/err-p (rp/replay-decode (cat bytes "0")))
+       (res/err-p (rp/replay-decode (s/repeat "0" (fx+ (rp/replay-max-bytes) 1))))
+       (res/err-p (rp/replay-decode (substitute bytes 4 2)))
+       (res/err-p (rp/replay-decode (substitute bytes 25 255)))
+       (res/err-p (rp/replay-decode (substitute bytes 27 255)))
+       (res/err-p (rp/replay-decode (substitute bytes 55 1)))
+       (res/err-p (rp/replay-decode (substitute bytes 64 1)))
+       (res/err-p (rp/replay-decode (substitute bytes 46 8)))
+       (res/err-p (rp/replay-decode
+                    (cat (sub bytes 0 76) (sub bytes 116 156) (sub bytes 76 116) (sub bytes 156 200))))
+       (res/err-p (rp/replay-run (substitute bytes 156 2)))))
+
+;; Reject raw PIN-capable input, derived accessibility input, neutral handoff and extra text.
+(def- refuses? ((ev sh/ShellEvent)) -> bool
+  (res/err-p
+    (rp/replay-encode
+      (rp/make-replayfixture 0
+        (list (rp/make-replayevent (sh/ev-clock-tick 10 1) 0)
+              (rp/make-replayevent ev 0))))))
+
+;; Use the normal shell reducer and trusted reply handlers as the replay oracle.
+(def- direct-state () -> sh/ShellState
+  (let* ((boot (sh/shell-set-clock-base-sec (sh/shell-init) 36660))
+         (s0 (sh/stepresult-state (sh/shell-step boot (sh/ev-lock-now 2 20 4))))
+         (s1 (sh/stepresult-state (sh/shell-step-quarantine-timeout s0 2 1 32 9 50)))
+         (s2 (sh/stepresult-state (sh/shell-step-service-teardown s1 2 1 27 6 55))))
+    (sh/stepresult-state (sh/shell-step s2 (sh/ev-mode-change 2 240 320 60 10)))))
+
+;; Verify state, exact compositor hash and reply effects, and that the shell replay log stays off.
+(def- agrees-with-shell? ((out rp/ReplayOutput)) -> bool
+  (let* ((expected (direct-state))
+         (actual (rp/replayoutput-state out))
+         (a (sh/shellstate-auth actual))
+         (frame (sh/shell-render expected 240 320)))
+    (and (fx= (rp/replayoutput-state-hash out) (sh/shell-state-hash expected))
+         (equal (rp/replayoutput-frame-hash out) (am/rgba-sha256-hex (r/surface-pixels frame)))
+         (fx= (sh/shellstate-viewport-w actual) 240)
+         (fx= (sh/shellstate-viewport-h actual) 320)
+         (fx= (auth/authoritystate-latest-trusted-ms a) 55)
+         (not (auth/authoritystate-revocation-pending a))
+         (equal (auth/authoritystate-quarantined-services a) (list 2))
+         (not (sh/shellstate-replay-recording actual)))))
+
+;; Confirm the raster primitive replaces only the pixel-backed rectangle. This does not go
+;; through a replay: the mask is in the Notes view, which a locked start never reaches.
+(def- mask-ok? () -> bool
+  (let* ((bg (r/rgba 10 20 30 40))
+         (ops (reverse (r/dl-mask-canvas-rect (r/dl-clear nil bg) 1 0 1 1)))
+         (pixels (r/dl-exec-u8! (u8-vec-make 12 0) 3 1 ops)))
+    (and (fx= (u8-vec-ref pixels 0) 10)
+         (fx= (u8-vec-ref pixels 4) 32)
+         (fx= (u8-vec-ref pixels 5) 32)
+         (fx= (u8-vec-ref pixels 6) 32)
+         (fx= (u8-vec-ref pixels 7) 255)
+         (fx= (u8-vec-ref pixels 8) 10))))
+
+;; Check zero-length logs and a valid clock tick using the same boot profile.
+(def- empty-and-tick? () -> bool
+  (let* ((empty (rp/make-replayfixture 34860 nil))
+         (tick (rp/make-replayfixture 34860 (list (rp/make-replayevent (sh/ev-clock-tick 61000 3) 0)))))
+    (match (rp/replay-encode empty)
+      ((res/Err _) nil)
+      ((res/Ok boot-bytes)
+       (match (rp/replay-decode boot-bytes)
+         ((res/Err _) nil)
+         ((res/Ok fixture)
+          (and (fx= (len boot-bytes) 40)
+               (null (rp/replayfixture-events fixture))
+               (match (rp/replay-encode tick)
+                 ((res/Err _) nil)
+                 ((res/Ok tick-bytes)
+                  (match (rp/replay-run tick-bytes)
+                    ((res/Err _) nil)
+                    ((res/Ok out)
+                     (fx= (sh/shellstate-last-seq (rp/replayoutput-state out)) 3))))))))))))
+
+;; Golden bytes with every supported tag once: host tick, lock, UI tick, quarantine, teardown,
+;; revocation ack, service restart and mode change.
+(def- all-tags () -> str
+  (or (s/hex-to-bytes
+        (cat "4d4f5250010000000100010001000001" "68012003348f00000800000000000000" "0000000000000000"
+             "0000000000010000" "000000000000000001000000000000000a00000000000000"
+             "0100000007000400" "140000000000000004000000000000000000000000000000" "03000000"
+             "0200000003000000" "48ee00000000000005000000000000000000000000000000"
+             "030000000d000800" "200000000000000009000000000000003200000000000000" "0200000001000000"
+             "040000000f000800" "1b0000000000000006000000000000003700000000000000" "0200000001000000"
+             "0500000008000800" "280000000000000008000000000000003700000000000000" "0100000001000000"
+             "060000000e000400" "38000000000000000a000000000000003c00000000000000" "02000000"
+             "0700000009000c00" "3c000000000000000b000000000000000000000000000000" "02000000f000000040010000"))
+      ""))
+
+;; The same eight events, built from the public constructors.
+(def- all-tags-events () -> (list rp/ReplayEvent)
+  (list (rp/replay-host-tick 10 1)
+        (rp/make-replayevent (sh/ev-lock-now 3 20 4) 0)
+        (rp/make-replayevent (sh/ev-clock-tick 61000 5) 0)
+        (rp/make-replayevent (sh/ev-quarantine-service 2 1 32 9) 50)
+        (rp/make-replayevent (sh/make-shellevent 15 2 1 0 0 0 27 6 1 "") 55)
+        (rp/make-replayevent (sh/ev-revoke-ack 1 1 40 8) 55)
+        (rp/make-replayevent (sh/ev-service-restarted 2 56 10) 60)
+        (rp/make-replayevent (sh/ev-mode-change 2 240 320 60 11) 0)))
+
+;; Send event i of that list to the live shell, without using any replay code.
+(def- live-step ((st sh/ShellState) (i i64)) -> sh/ShellState
+  (sh/stepresult-state
+    (cond
+      ((fx= i 0) (sh/shell-step-host-tick st 10 1))
+      ((fx= i 1) (sh/shell-step st (sh/ev-lock-now 3 20 4)))
+      ((fx= i 2) (sh/shell-step st (sh/ev-clock-tick 61000 5)))
+      ((fx= i 3) (sh/shell-step-quarantine-timeout st 2 1 32 9 50))
+      ((fx= i 4) (sh/shell-step-service-teardown st 2 1 27 6 55))
+      ((fx= i 5) (sh/shell-step-revoke-ack st 1 1 40 8 55))
+      ((fx= i 6) (sh/shell-step-service-restarted st 2 56 10 60))
+      (t (sh/shell-step st (sh/ev-mode-change 2 240 320 60 11))))))
+
+;; Keep the first n events of a list.
+(def- take ((events (list rp/ReplayEvent)) (n i64)) -> (list rp/ReplayEvent)
+  (if (or (null events) (fx= n 0)) nil (cons (car events) (take (cdr events) (fx- n 1)))))
+
+;; Encode events from clock base 36660, or return "" when the encoder refuses them.
+(def- encoded ((events (list rp/ReplayEvent))) -> str
+  (match (rp/replay-encode (rp/make-replayfixture 36660 events))
+    ((res/Ok bytes) bytes)
+    ((res/Err _) "")))
+
+;; True when the encoder refuses events for exactly this reason.
+(def- encode-refused? ((events (list rp/ReplayEvent)) (why str)) -> bool
+  (match (rp/replay-encode (rp/make-replayfixture 36660 events))
+    ((res/Ok _) nil)
+    ((res/Err err) (equal err why))))
+
+;; True when both the decoder and the replayer refuse bytes for exactly this reason.
+(def- refused? ((bytes str) (why str)) -> bool
+  (and (match (rp/replay-decode bytes) ((res/Ok _) nil) ((res/Err err) (equal err why)))
+       (match (rp/replay-run bytes) ((res/Ok _) nil) ((res/Err err) (equal err why)))))
+
+;; State hash after replaying bytes, or -1 when they are refused.
+(def- run-hash ((bytes str)) -> i64
+  (match (rp/replay-run bytes)
+    ((res/Ok out) (rp/replayoutput-state-hash out))
+    ((res/Err _) -1)))
+
+;; Replay each prefix of the eight events. Every event must change the live state, and the
+;; replay must reach that same state, so no tag can be dropped or sent to the wrong handler.
+(def- prefixes-match-live? ((live sh/ShellState) (i i64)) -> bool
+  (or (fx= i 8)
+      (let* ((next (live-step live i))
+             (want (sh/shell-state-hash next)))
+        (and (not (fx= want (sh/shell-state-hash live)))
+             (fx= (run-hash (encoded (take (all-tags-events) (fx+ i 1)))) want)
+             (prefixes-match-live? next (fx+ i 1))))))
+
+;; An ack for a quarantined service must leave the revocation barrier up, as it does live. A
+;; replay that treated it as a teardown would clear the barrier.
+(def- late-ack-ignored? () -> bool
+  (let* ((boot (sh/shell-set-clock-base-sec (sh/shell-init) 36660))
+         (s0 (sh/stepresult-state (sh/shell-step boot (sh/ev-lock-now 2 20 1))))
+         (s1 (sh/stepresult-state (sh/shell-step-quarantine-timeout s0 2 1 30 2 30)))
+         (live (sh/stepresult-state (sh/shell-step-revoke-ack s1 2 1 40 3 40))))
+    (and (auth/authoritystate-revocation-pending (sh/shellstate-auth live))
+         (fx= (run-hash (encoded (list (rp/make-replayevent (sh/ev-lock-now 2 20 1) 0)
+                                       (rp/make-replayevent (sh/ev-quarantine-service 2 1 30 2) 30)
+                                       (rp/make-replayevent (sh/ev-revoke-ack 2 1 40 3) 40))))
+              (sh/shell-state-hash live)))))
+
+;; Check the bytes, truncations and live results of the file that has every tag.
+(def- every-tag-ok? () -> bool
+  (let ((bytes (all-tags)))
+    (and (equal (encoded (all-tags-events)) bytes)
+         (truncations-rejected? bytes 0)
+         (late-ack-ignored?)
+         (prefixes-match-live? (sh/shell-set-clock-base-sec (sh/shell-init) 36660) 0))))
+
+;; One quarantine reply with a chosen sequence and receipt time.
+(def- reply ((seq i64) (receipt i64)) -> rp/ReplayEvent
+  (rp/make-replayevent (sh/ev-quarantine-service 2 1 5 seq) receipt))
+
+;; One UI clock tick with a chosen sequence.
+(def- ui-tick ((seq i64)) -> rp/ReplayEvent
+  (rp/make-replayevent (sh/ev-clock-tick 10 seq) 0))
+
+;; Receipt times may repeat but not go back, whatever record is in between. The decoder is
+;; checked on bytes the encoder would not write: offset 136 is the receipt of the third record.
+(def- receipts-ordered? () -> bool
+  (let ((why "receipt time goes backwards")
+        (same (encoded (list (ui-tick 1) (reply 2 100) (reply 3 100))))
+        (low (encoded (list (ui-tick 1) (reply 2 50) (reply 3 50)))))
+    (and (not (equal same ""))
+         (encode-refused? (list (ui-tick 1) (reply 2 100) (reply 3 50)) why)
+         (encode-refused? (list (ui-tick 1) (reply 2 50) (reply 3 0)) why)
+         (encode-refused? (list (reply 2 100) (ui-tick 3) (reply 4 99)) why)
+         (encode-refused? (list (reply 2 100) (rp/replay-host-tick 99 3)) why)
+         (encode-refused? (list (rp/replay-host-tick 100 2) (reply 3 99)) why)
+         (refused? (substitute same 136 50) why)
+         (refused? (substitute low 136 0) why))))
+
+;; After sequence 9, a direct event is accepted only with a higher one. In the encoded pair the
+;; second record starts at offset 72, so its sequence is at offset 88.
+(def- direct-ordered? ((make (fn (i64) rp/ReplayEvent))) -> bool
+  (let ((why "event sequence is not new")
+        (good (encoded (list (ui-tick 9) (make 10)))))
+    (and (not (equal good ""))
+         (encode-refused? (list (ui-tick 9) (make 5)) why)
+         (encode-refused? (list (ui-tick 9) (make 9)) why)
+         (encode-refused? (list (reply 9 50) (reply 6 50) (make 8)) why)
+         (refused? (substitute good 88 5) why)
+         (refused? (substitute good 88 9) why))))
+
+;; Apply the sequence rule to every direct tag. Replies may still arrive in late source order.
+(def- sequences-ordered? () -> bool
+  (and (direct-ordered? ui-tick)
+       (direct-ordered? (lambda ((seq i64)) -> rp/ReplayEvent (rp/replay-host-tick 50 seq)))
+       (direct-ordered? (lambda ((seq i64)) -> rp/ReplayEvent
+                          (rp/make-replayevent (sh/ev-lock-now 0 10 seq) 0)))
+       (direct-ordered? (lambda ((seq i64)) -> rp/ReplayEvent
+                          (rp/make-replayevent (sh/ev-mode-change 2 240 320 10 seq) 0)))
+       (not (equal (encoded (list (reply 9 50) (reply 6 50) (ui-tick 10))) ""))))
+
+;; Trusted time after replaying one event from a locked start, or -1 when it is refused.
+(def- trusted-after ((entry rp/ReplayEvent)) -> i64
+  (match (rp/replay-run (encoded (list entry)))
+    ((res/Err _) -1)
+    ((res/Ok out)
+     (auth/authoritystate-latest-trusted-ms (sh/shellstate-auth (rp/replayoutput-state out))))))
+
+;; A host tick must move trusted time as it does live. A UI tick must not. A host tick has no
+;; source time, so one that claims it is refused.
+(def- host-tick-ok? () -> bool
+  (let* ((boot (sh/shell-set-clock-base-sec (sh/shell-init) 36660))
+         (live (sh/stepresult-state (sh/shell-step-host-tick boot 61000 3))))
+    (and (fx= (auth/authoritystate-latest-trusted-ms (sh/shellstate-auth live)) 61000)
+         (fx= (trusted-after (rp/replay-host-tick 61000 3)) 61000)
+         (fx= (run-hash (encoded (list (rp/replay-host-tick 61000 3)))) (sh/shell-state-hash live))
+         (fx= (trusted-after (rp/make-replayevent (sh/ev-clock-tick 61000 3) 0)) 0)
+         (encode-refused? (list (rp/make-replayevent (sh/make-shellevent 256 0 0 0 0 0 7 3 1 "") 9))
+                          "non-canonical event arguments"))))
+
+;; Write size bytes of u32 payload fields: first, then ones.
+(def- payload ((size i64) (first i64) (sb !strbuf)) -> str
+  (if (fx<= size 0)
+    (strbuf-to-str sb)
+    (payload (fx- size 4) 1 (am/le-push-u32! sb first))))
+
+;; Build a one-record file with any tag and payload size, sequence 1 and all times zero.
+(def- one-record ((tag i64) (size i64)) -> str
+  (let* (((s0 !strbuf) (strbuf-new 72))
+         ((s1 !strbuf) (strbuf-push-str! s0 (sub (golden) 0 24)))
+         ((s2 !strbuf) (am/le-push-u32! s1 1))
+         ((s3 !strbuf) (strbuf-push-str! s2 (sub (golden) 28 40)))
+         ((s4 !strbuf) (am/le-push-u32! s3 0))
+         ((s5 !strbuf) (am/le-push-u16! s4 tag))
+         ((s6 !strbuf) (am/le-push-u16! s5 size))
+         ((s7 !strbuf) (am/le-push-u56! s6 0))
+         ((s8 !strbuf) (am/le-push-u56! s7 1))
+         ((s9 !strbuf) (am/le-push-u56! s8 0)))
+    (cat (strbuf-to-str s9) (payload size (if (fx= size 12) 2 1) (strbuf-new 16)))))
+
+;; List every 16-bit tag that is accepted with this payload size, lowest first.
+(def- tags-with-size ((size i64) (tag i64) (found (list i64))) -> (list i64)
+  (if (fx< tag 0)
+    found
+    (tags-with-size size (fx- tag 1)
+                    (if (res/ok-p (rp/replay-decode (one-record tag size))) (cons tag found) found))))
+
+;; True when setting each byte from i to end - 1 to value v is refused for this reason.
+(def- bytes-refused? ((bytes str) (i i64) (end i64) (v i64) (why str)) -> bool
+  (or (fx= i end)
+      (and (refused? (substitute bytes i v) why) (bytes-refused? bytes (fx+ i 1) end v why))))
+
+;; Every tag works with its own payload size only, and every other tag is refused. So are
+;; flags, unknown ids and any section length.
+(def- unsupported-refused? () -> bool
+  (and (equal (tags-with-size 0 65535 nil) (list 3 256))
+       (equal (tags-with-size 4 65535 nil) (list 7 14))
+       (equal (tags-with-size 8 65535 nil) (list 8 13 15))
+       (equal (tags-with-size 12 65535 nil) (list 9))
+       (null (tags-with-size 16 65535 nil))
+       (refused? (one-record 1 4) "unsupported or sensitive event")
+       (refused? (one-record 7 8) "wrong payload size")
+       (bytes-refused? (golden) 6 20 9 "unsupported replay flags or profile")
+       (bytes-refused? (golden) 28 40 1 "unsupported replay section")))
+
+;; True when the encoder refuses this one event as holding something the file cannot.
+(def- stray? ((ev sh/ShellEvent) (receipt i64)) -> bool
+  (encode-refused? (list (rp/make-replayevent ev receipt)) "non-canonical event fields"))
+
+;; The encoder must refuse, not drop, any field its tag has no room for, and any value that
+;; does not fit. Each line changes one field of an event that is otherwise accepted.
+(def- stray-fields-refused? () -> bool
+  (and (stray? (sh/make-shellevent 3 1 0 0 0 0 10 1 1 "") 0)
+       (stray? (sh/make-shellevent 7 1 1 0 0 0 10 1 1 "") 0)
+       (stray? (sh/make-shellevent 8 1 1 1 0 0 10 1 1 "") 0)
+       (stray? (sh/make-shellevent 8 1 1 0 1 0 10 1 1 "") 0)
+       (stray? (sh/make-shellevent 8 1 1 0 0 1 10 1 1 "") 0)
+       (stray? (sh/make-shellevent 8 1 1 0 0 0 10 1 2 "") 0)
+       (stray? (sh/make-shellevent 9 2 240 320 0 0 10 1 3 "") 0)
+       (stray? (sh/make-shellevent 8 1 1 0 0 0 10 1 1 "x") 0)
+       (stray? (sh/make-shellevent 8 1 4294967296 0 0 0 10 1 1 "") 0)
+       (stray? (sh/make-shellevent 8 1 -1 0 0 0 10 1 1 "") 0)
+       (stray? (sh/make-shellevent 8 1 1 0 0 0 72057594037927936 1 1 "") 0)
+       (stray? (sh/make-shellevent 8 1 1 0 0 0 10 72057594037927936 1 "") 0)
+       (stray? (sh/make-shellevent 8 1 1 0 0 0 10 0 1 "") 0)
+       (stray? (sh/make-shellevent 8 1 1 0 0 0 10 1 1 "") 72057594037927936)
+       (stray? (sh/make-shellevent 8 1 1 0 0 0 10 1 1 "") -1)
+       (res/ok-p (rp/replay-encode (rp/make-replayfixture 86399 nil)))
+       (res/err-p (rp/replay-encode (rp/make-replayfixture 86400 nil)))
+       (res/err-p (rp/replay-encode (rp/make-replayfixture -1 nil)))))
+
+;; Check the reason for the refusals that a later check would also catch. The version must be
+;; read before the rest of the header, so a newer file is reported as newer and not as damaged.
+(def- reasons-ok? ((bytes str)) -> bool
+  (and (refused? (substitute bytes 0 0) "invalid replay magic")
+       (refused? (substitute (substitute bytes 4 2) 8 2) "unsupported replay version")
+       (refused? (sub bytes 0 39) "truncated replay header")
+       (refused? (sub bytes 0 40) "truncated replay events")
+       (refused? (sub bytes 0 187) "truncated replay events")
+       (refused? (sub bytes 0 199) "truncated replay events")
+       (refused? (cat bytes "0") "trailing replay bytes")
+       (refused? (substitute bytes 76 2) "out-of-order replay record")))
+
+;; Build n events with sequences 1 to n: smallest records (UI ticks) or largest (mode changes).
+(def- many ((n i64) (large? bool) (acc (list rp/ReplayEvent))) -> (list rp/ReplayEvent)
+  (if (fx= n 0)
+    acc
+    (many (fx- n 1) large?
+          (cons (if large?
+                  (rp/make-replayevent (sh/ev-mode-change (fx+ n 1) 1 1 10 n) 0)
+                  (ui-tick n))
+                acc))))
+
+;; Hold the encoder and decoder to 4096 events, and the largest valid file to replay-max-bytes.
+;; The oversized count is checked on a complete 4097-record file that is under the byte limit.
+(def- limits-ok? () -> bool
+  (let* ((full (encoded (many 4096 nil nil)))
+         (largest (encoded (many 4096 t nil)))
+         (count (substitute (substitute full 24 1) 25 16))
+         (extra (sub (one-record 3 0) 40 72))
+         (extra-seq (substitute (substitute extra 16 1) 17 16))
+         (over (cat count (substitute (substitute extra-seq 0 0) 1 16))))
+    (and (fx= (len full) 131112)
+         (res/ok-p (rp/replay-decode full))
+         (encode-refused? (many 4097 nil nil) "too many replay events")
+         (refused? over "too many replay events")
+         (fx= (rp/replay-max-bytes) 180264)
+         (fx= (len largest) (rp/replay-max-bytes))
+         (res/ok-p (rp/replay-decode largest))
+         (refused? (cat largest "0") "replay size exceeds limit"))))
+
+;; Live resize where 0 keeps the current size, against a replay that holds the real size.
+(def- resize-matches? ((w i64) (h i64) (real-w i64) (real-h i64)) -> bool
+  (let* ((boot (sh/shell-set-clock-base-sec (sh/shell-init) 36660))
+         (live (sh/stepresult-state (sh/shell-step boot (sh/ev-mode-change 2 w h 60 1))))
+         (why "non-canonical event arguments"))
+    (and (encode-refused? (list (rp/make-replayevent (sh/ev-mode-change 2 w h 60 1) 0)) why)
+         (fx= (sh/shellstate-viewport-w live) real-w)
+         (fx= (sh/shellstate-viewport-h live) real-h)
+         (fx= (run-hash (encoded (list (rp/make-replayevent (sh/ev-mode-change 2 real-w real-h 60 1) 0))))
+              (sh/shell-state-hash live)))))
+
+;; Zero and oversized dimensions are refused by both sides, and the real size gives the live
+;; result. Offsets 192 and 196 are the width and height in the golden mode record.
+(def- resize-ok? () -> bool
+  (let ((why "non-canonical event arguments"))
+    (and (resize-matches? 0 320 360 320)
+         (resize-matches? 240 0 240 800)
+         (resize-matches? 5000 5000 1080 2400)
+         (refused? (substitute (golden) 192 0) why)
+         (refused? (substitute (substitute (golden) 196 0) 197 0) why)
+         (refused? (substitute (golden) 193 5) why)
+         (refused? (substitute (golden) 197 10) why))))
+
+;; Pin boot profile 1. If this fails, the default start changed and old files would silently
+;; mean something else: give the new start a new profile id instead of updating the values.
+(def- start-pinned? () -> bool
+  (match (rp/replay-run (encoded nil))
+    ((res/Err _) nil)
+    ((res/Ok out)
+     (let ((st (rp/replayoutput-state out)))
+       (and (auth/authoritystate-locked (sh/shellstate-auth st))
+            (fx= (sh/shellstate-view st) (sh/VIEW-LOCK))
+            (fx= (sh/shellstate-viewport-w st) 360)
+            (fx= (sh/shellstate-viewport-h st) 800)
+            (fx= (sh/shellstate-mode-epoch st) 1)
+            (fx= (sh/shellstate-last-seq st) 0)
+            (fx= (rp/replayoutput-state-hash out) 28045575659780433)
+            (equal (rp/replayoutput-frame-hash out)
+                   "542678a91649b6af2a146728d7274f9cb52c856857b0faaed1a6acc0c3245ac7"))))))
+
+;; Collect every glyph row of the built-in font as bytes.
+(def- font-rows ((i i64) (sb !strbuf)) -> str
+  (if (fx= i 4096)
+    (strbuf-to-str sb)
+    (font-rows (fx+ i 1) (strbuf-push-byte! sb (font/os-ui-font-row (fxshr i 4) (fxand i 15))))))
+
+;; Draw icons 1 to 6 at the two sizes the shell uses.
+(def- icon-ops ((id i64) (ops (list r/DrawOp))) -> (list r/DrawOp)
+  (if (fx> id 6)
+    ops
+    (let ((x (fx* (fx- id 1) 60))
+          (fg (r/rgba 250 200 20 255))
+          (bg (r/rgba 10 20 30 255)))
+      (icon-ops (fx+ id 1) (r/dl-draw-icon (r/dl-draw-icon ops x 0 48 id fg bg) x 60 56 id fg bg)))))
+
+;; Pin font set 1 and asset set 1. If one changes, it needs a new id, not a new value here.
+(def- font-and-icons-pinned? () -> bool
+  (let ((ops (reverse (icon-ops 1 (r/dl-clear nil (r/rgba 10 20 30 255))))))
+    (and (equal (am/sha256-hex (font-rows 0 (strbuf-new 4096)))
+                "437ea2b4ca3e85b952752f5d5f0a9e519453ccd31e4f6e78aee59ab0dd3c1d31")
+         (equal (am/rgba-sha256-hex (r/dl-exec-u8! (u8-vec-make 172800 0) 360 120 ops))
+                "82dd64c6e529b8e0aa57927174215445c71e7158da128e40479f591fd9bdc4fd"))))
+
+;; Name every check, in replay-check order.
+(def- check-names () -> (list str)
+  (list "encoder matches golden bytes" "canonical file round-trip"
+        "replay matches shell in delivery order" "malformed files refused"
+        "every byte mutated" "sensitive events refused"
+        "pixel-buffer mask primitive" "empty and clock-only fixtures"
+        "every tag matches the live shell" "every byte mutated with all tags"
+        "receipt times never go backwards" "direct events need a new sequence"
+        "host tick moves trusted time" "unknown tags, sizes, flags and sections refused"
+        "event and byte limits" "resize events hold the real size"
+        "start state pinned" "built-in font and icons pinned"
+        "stray and out-of-range fields refused" "refusals give the right reason"))
+
+;; Number of checks, for the Wasm32 driver.
+(def- check-count () -> i64 (len (check-names)))
+
+;; Test dispatch shared by native and the import-free Wasm32 build.
+(def- replay-check ((i i64)) -> i64
+  (let* ((bytes (golden))
+         (ok (cond
+               ((= i 0) (canonical? bytes (golden-input)))
+               ((= i 1) (match (rp/replay-decode bytes)
+                          ((res/Ok fixture) (canonical? bytes fixture))
+                          ((res/Err _) nil)))
+               ((= i 2) (match (rp/replay-run bytes)
+                          ((res/Ok out) (agrees-with-shell? out))
+                          ((res/Err _) nil)))
+               ((= i 3) (malformed? bytes))
+               ((= i 4) (fx= (mutation-count bytes 0 0) 36168))
+               ((= i 5) (and (refuses? (sh/ev-key 49 11 2 1))
+                             (refuses? (sh/ev-touch 1 12800 76800 1 11 2 1))
+                             (refuses? (sh/ev-a11y-activate 1 1 1 "" 11 2))
+                             (refuses? (sh/make-shellevent 4 2 1 1 0 0 11 2 1 ""))
+                             (refuses? (sh/ev-source-heartbeat 1 1 11 2))
+                             (refuses? (sh/ev-focus-change "app.notes" 11 2))
+                             (refuses? (sh/ev-auth-restart 11 2))
+                             (refuses? (sh/ev-consent-request 1 1 "why" 11 2))
+                             (refuses? (sh/make-shellevent 3 0 0 0 0 0 11 2 1 "private"))))
+               ((= i 6) (mask-ok?))
+               ((= i 7) (empty-and-tick?))
+               ((= i 8) (every-tag-ok?))
+               ((= i 9) (fx= (mutation-count (all-tags) 0 0) 65424))
+               ((= i 10) (receipts-ordered?))
+               ((= i 11) (sequences-ordered?))
+               ((= i 12) (host-tick-ok?))
+               ((= i 13) (unsupported-refused?))
+               ((= i 14) (limits-ok?))
+               ((= i 15) (resize-ok?))
+               ((= i 16) (start-pinned?))
+               ((= i 17) (font-and-icons-pinned?))
+               ((= i 18) (stray-fields-refused?))
+               ((= i 19) (reasons-ok? bytes))
+               (t nil))))
+    (if ok 1 0)))
+
+;; Pack a contiguous digest substring for an exact comparison across targets.
+(def- hex-word ((hex str) (i i64) (end i64) (word i64)) -> i64
+  (if (fx= i end)
+    word
+    (let* ((c (byte hex i))
+           (digit (if (fx<= c 57) (fx- c 48) (fx- c 87))))
+      (hex-word hex (fx+ i 1) end (fx+ (fxshl word 4) digit)))))
+
+;; For one file: 0 byte changes tried, 1 rejected, 2 state hash, 3 to 10 RGBA digest words.
+(def- file-stat ((bytes str) (i i64)) -> i64
+  (cond
+    ((fx= i 0) (fx* 255 (len bytes)))
+    ((fx= i 1) (mutation-count bytes 0 0))
+    ((fx= i 2) (run-hash bytes))
+    (t (match (rp/replay-run bytes)
+         ((res/Err _) -1)
+         ((res/Ok out)
+          (let ((pos (fx* (fx- i 3) 8)))
+            (hex-word (rp/replayoutput-frame-hash out) pos (fx+ pos 8) 0)))))))
+
+;; Number of exported statistics: eleven per file.
+(def- stat-count () -> i64 22)
+
+;; Statistics 0 to 10 are for the golden file and 11 to 21 for the file with every tag.
+(def- replay-stat ((i i64)) -> i64
+  (cond
+    ((or (fx< i 0) (fx>= i (stat-count))) -1)
+    ((fx< i 11) (file-stat (golden) i))
+    (t (file-stat (all-tags) (fx- i 11)))))
+
+;; Join all statistics into the line that the Wasm32 driver must print too.
+(def- stat-line ((i i64) (acc str)) -> str
+  (if (fx= i (stat-count))
+    acc
+    (stat-line (fx+ i 1) (cat acc (if (fx= i 0) "" ",") (str (replay-stat i))))))
+
+;; Print one check per line and accumulate failures for the native runner.
+(def- print-checks ((names (list str)) (i i64) (failures i64)) -> i64 !io
+  (if (null names)
+    failures
+    (let* ((ok (= (replay-check i) 1))
+           (_ (print (cat (if ok "[PASS] " "[FAIL] ") (car names)))))
+      (print-checks (cdr names) (+ i 1) (fx+ failures (if ok 0 1))))))
+
+;; Exports appended to this file for the Wasm32 build. alien-run refuses them in a script.
+(def- wasm-exports () -> str
+  (cat "\n(export-c \"check_count\" check-count () -> i64)\n"
+       "(export-c \"stat_count\" stat-count () -> i64)\n"
+       "(export-c \"replay_check\" replay-check ((i i64)) -> i64)\n"
+       "(export-c \"replay_stat\" replay-stat ((i i64)) -> i64)\n"))
+
+;; Node.js driver: require zero imports, run every check, then print count, failures and statistics.
+(def- node-driver () -> str
+  (cat "const m = new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));\n"
+       "if (WebAssembly.Module.imports(m).length !== 0) { console.error('imports'); process.exit(2); }\n"
+       "const w = new WebAssembly.Instance(m, {}).exports, bad = [], stats = [];\n"
+       "for (let i = 0n; i < w.check_count(); i++) if (w.replay_check(i) !== 1n) bad.push(i);\n"
+       "for (let i = 0n; i < w.stat_count(); i++) stats.push(w.replay_stat(i));\n"
+       "console.log(`${w.check_count()} checks, failed [${bad}], ${stats}`);\n"))
+
+;; Resolve ALIEN_HOME from the environment, with the same default as the Makefile.
+(def- alien-home () -> str !exec
+  (let ((env (shcmd/getenv "ALIEN_HOME")))
+    (if (or (null env) (equal env "")) "../alien" env)))
+
+;; Build this file for Wasm32 and run all checks there. The output must equal the native line.
+(def- wasm-failures ((native str)) -> i64 (!io !exec !fs-rw)
+  (let* ((ah (alien-home))
+         (made (shcmd/exec-cmd (list "mktemp" "-d") nil))
+         (dir (if (= (at made 0) 0) (s/trim (at made 1)) (error "mktemp failed")))
+         (src (cat dir "/replay_wasm.aln"))
+         (wasm (cat dir "/replay_wasm.wasm"))
+         (_ (write-file src (cat (read-file "tests/test_replay.aln") (wasm-exports))))
+         (comp (shcmd/exec-cmd
+                 (list (cat ah "/build/alien") "--target" "wasm32-unknown-unknown" "--lib" "-O2"
+                       "--wasm-no-eh" "--wasm-no-tail-call" "--wasm-strip" "--wasm-min-pages" "64"
+                       "--lib-dir" (cat ah "/lib") "--lib-dir" "." "--file" src "--out-obj" wasm)
+                 nil))
+         (built? (= (at comp 0) 0))
+         (run (if built?
+                (shcmd/exec-cmd (list "node" "-e" (node-driver) wasm) nil)
+                (list 1 "" "not built")))
+         (_ (shcmd/exec-cmd (list "rm" "-rf" dir) nil))
+         (want (cat (str (check-count)) " checks, failed [], " native))
+         (ok (and built? (= (at run 0) 0) (equal (s/trim (at run 1)) want))))
+    (if ok
+      (print (cat "[PASS] Wasm32 build has no imports, passes all " (str (check-count))
+                  " checks and matches native"))
+      (progn
+        (print "[FAIL] Wasm32 build or parity")
+        (print (cat "  compile rc=" (str (at comp 0)) " " (s/trim (at comp 2))))
+        (print (cat "  node rc=" (str (at run 0)) " " (s/trim (at run 2))))
+        (print (cat "  native " want))
+        (print (cat "  wasm32 " (s/trim (at run 1))))))
+    (if ok 0 1)))
+
+;; Print how many single-byte changes of one file were refused, and its parity signature.
+(def- print-file ((name str) (bytes str)) -> i64 !io
+  (let ((rejected (file-stat bytes 1)))
+    (print (cat name ": mutations total=" (str (file-stat bytes 0)) " rejected=" (str rejected)
+                " canonical=" (str (fx- (file-stat bytes 0) rejected))))
+    (match (rp/replay-run bytes)
+      ((res/Err _) nil)
+      ((res/Ok out)
+       (print (cat name ": parity " (str (rp/replayoutput-state-hash out)) " "
+                   (rp/replayoutput-frame-hash out)))))
+    0))
+
+;; Run the checks on native, then the same checks on Wasm32, and report the totals.
+(def xa-cli-main () -> i64 (!io !exec !fs-rw)
+  (let ((failures (print-checks (check-names) 0 0)))
+    (print-file "golden" (golden))
+    (print-file "all tags" (all-tags))
+    (fx+ failures (wasm-failures (stat-line 0 "")))))
