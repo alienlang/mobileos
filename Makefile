@@ -191,6 +191,7 @@ test-suite: check-toolchain build-web
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_net_policy_lock.aln; \
 	ALIEN_HOME="$$ah" "$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_power_safety.aln; \
 	ALIEN_HOME="$$ah" "$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_comms.aln; \
+	ALIEN_HOME="$$ah" "$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_comms_recipient.aln; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_browser.aln; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_browser_bom.aln; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_hal_linux.aln; \

@@ -54,6 +54,11 @@ Most general modules in `core/` are adapters. Each one imports an upstream libra
 - **`core/authority.aln`** uses `os.consent_state` and `os.ui_access`. Local: see Section 4.2.
 - **`core/calendar_math.aln`** uses `os.calendar`. Local: alarm, tick and serialization behaviour that differs upstream,
   and some small operations kept for speed.
+- **`core/comms_store.aln`** uses `os.comms_store` for the contact, message, thread and preview record types, limits,
+  capability bits, error codes, text and handle checks, contact reads and search, and setting the lock and prompt flags.
+  Local: message encryption, MACs, nonces, keys and key rotation, and every operation that runs them; contact changes;
+  the lock and prompt checks and the authority sync; previews, canons and hashes; the reply that checks its recipient;
+  and a store type of its own, so `os.comms_store` functions do not accept a MobileOS store.
 - **`core/gestures.aln`** uses `os.gestures`. Local: the mobile edge policy, cancelling touches while the phone is
   locked or a prompt is open, and the state hash.
 - **`core/ime.aln`** uses `os.ime`. Local: AMHAL-1 touch input, the state hash, keyboard drawing, and the
@@ -79,11 +84,11 @@ Most general modules in `core/` are adapters. Each one imports an upstream libra
 - **`apps/browser.aln`** uses `browser.sec_url`, `browser.verify_sec`, `browser.web_v18_bidi`, `browser.web_v18_rrect`,
   `html5`, `doc.markdown`, `doc.markdown_lines` and `doc.markdown_text`. It does not use the upstream painter.
 
-Three `core/` modules import no `os.*` library:
+These `core/` modules import no `os.*` library:
 
-- `core/amhal.aln` is mobile-specific.
-- `core/comms_store.aln` and `core/keychain.aln` do not import the pinned `os.comms_store` and `os.keychain` yet.
-  `core/keychain.aln` takes its cryptography from upstream `crypto` and `crypto_safe`.
+- `core/amhal.aln` is mobile-specific. `core/app_surface.aln` and `core/replay.aln` build on it and `core/raster.aln`.
+- `core/keychain.aln` does not import the pinned `os.keychain` yet. It takes its cryptography from upstream `crypto` and
+  `crypto_safe`.
 
 General modules that are still local are tracked for upstream migration. They are not precedent for adding new general
 OS libraries here.
