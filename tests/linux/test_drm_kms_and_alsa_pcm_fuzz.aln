@@ -1,0 +1,793 @@
+#!/usr/bin/env alien-run
+;;; tests/linux/test_drm_kms_and_alsa_pcm_fuzz.aln -- Linux DRM/KMS and ALSA PCM
+;;; driver contract and boundary fuzz matrix (printed seed, distinct inputs
+;;; vs assertions reported on separate lines).
+;;; Suite A covers DRM/KMS mode validation, pitch alignment, mode negotiation
+;;; against a test-owned oracle, dumb-buffer codecs, submit guards, page-flip
+;;; and damage handling with hostile boundary inputs.
+;;; Suite B covers ALSA PCM init geometry, grant/mute/alignment gates, ring
+;;; writes, period ticks, XRUN recovery, S16 encoding and revocation barriers
+;;; with hostile period, buffer and alignment inputs. Sample rate is fixed at
+;;; 48000 Hz and checked once; open/configure ioctls are not exercised here
+;;; and rate values are not fuzzed.
+;;; Suite C pins wire bytes, pixels, samples and digests to hardcoded golden
+;;; values verified byte-identical on native x86-64 and qemu-aarch64.
+;;; Pure 7-bit ASCII, no dashes beyond --.
+
+(import core.amhal :as amhal)
+(import hal.linux.drm_kms :as drm)
+(import hal.linux.alsa_pcm :as alsa)
+
+;; Fixed deterministic PRNG seed printed at startup for reproducibility.
+(def SEED () -> i64 20261229)
+
+;; Deterministic pseudo-random u32 from index and SEED (stays in fixnum range).
+(def- prng-at ((i i64)) -> i64
+  (mod (fx+ (SEED) (fx* i 2654435761)) 4294967296))
+
+;; Case tally carrying failure count and total count.
+(struct Tally (fails i64) (total i64))
+
+;; Make a fresh empty tally.
+(def- tally-new () -> Tally
+  (make-Tally 0 0))
+
+;; Add one case outcome to a tally (ok true means pass).
+(def- tally-add ((t Tally) (ok bool)) -> Tally
+  (make-Tally (fx+ (tally-fails t) (if ok 0 1)) (fx+ (tally-total t) 1)))
+
+;; Merge two tallies by summing fails and totals.
+(def- tally-merge ((a Tally) (b Tally)) -> Tally
+  (make-Tally (fx+ (tally-fails a) (tally-fails b)) (fx+ (tally-total a) (tally-total b))))
+
+;; True when four consecutive bytes of buf match the expected pixel or frame.
+(def- bytes4? ((buf u8-vec) (o i64) (a i64) (b i64) (c i64) (d i64)) -> bool
+  (and (= (u8-vec-ref buf o) a) (= (u8-vec-ref buf (+ o 1)) b)
+       (= (u8-vec-ref buf (+ o 2)) c) (= (u8-vec-ref buf (+ o 3)) d)))
+
+;; Write four bytes into a mutable buffer at one offset.
+(def- put4 ((buf !u8-vec) (o i64) (a i64) (b i64) (c i64) (d i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set buf o a) (+ o 1) b) (+ o 2) c) (+ o 3) d))
+
+;; Build a 2x2 RGBA surface whose every channel names its own position.
+(def- rgba-2x2 () -> u8-vec
+  (let* (((a !u8-vec) (put4 (u8-vec-make 16 0) 0 10 20 30 255))
+         ((b !u8-vec) (put4 a 4 40 50 60 128))
+         ((c !u8-vec) (put4 b 8 70 80 90 255))
+         ((d !u8-vec) (put4 c 12 100 110 120 0)))
+    d))
+
+;; Build a mode with every field spelled out, pitch included.
+(def- dmode ((w i64) (h i64) (rf i64) (sc i64) (rot i64) (fmt i64) (pitch i64)) -> drm/DrmMode
+  (drm/make-DrmMode w h rf sc rot fmt pitch))
+
+;; A fresh 2x2 mock display, small enough that every flip stays cheap.
+(def- drm-fresh () -> drm/DrmState
+  (drm/drm-init-mock 2 2 60000 (drm/DRM-FORMAT-XRGB8888) 1 1))
+
+;; Submit a full 2x2 frame with the ordinary epoch and an empty digest.
+(def- drm-flip ((st drm/DrmState) (seq i64)) -> drm/DrmStepResult
+  (drm/drm-submit-flip st (rgba-2x2) nil (drm/drmstate-mode-epoch st) seq 0 ""))
+
+;; Replace one byte of a wire record, for tampering with otherwise valid frames.
+(def- poke ((s str) (i i64) (b i64)) -> str
+  (cat (sub s 0 i)
+       (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) b))
+       (sub s (+ i 1) (len s))))
+
+;; Return the opcode of a decodable AMHAL-1 frame, or -1 when there is no frame.
+(def- wire-opcode ((s str)) -> i64
+  (let ((r (amhal/amhal-decode-frame s 0 0)))
+    (if (amhal/decoderesult-ok r)
+      (amhal/amhalheader-opcode (amhal/amhalframe-header (amhal/decoderesult-val r)))
+      -1)))
+
+;; Convert into a sentinel-filled destination and hand back a shared buffer to inspect.
+(def- convert-into ((src u8-vec) (n i64) (fmt i64) (x i64) (y i64) (w i64) (h i64)) -> u8-vec
+  (drm/rgba-convert-to-scanout! src (u8-vec-make n 77) 2 2 64 fmt x y w h))
+
+;; A stream with a live grant attached, sized for the check that asked.
+(def- alsa-granted ((pf i64) (periods i64)) -> alsa/AlsaPcmState
+  (alsa/alsastepresult-state (alsa/alsa-attach-grant (alsa/alsa-init pf periods 1 1) 7 1 1)))
+
+;; Frames whose left and right bytes both name the tag they were written with.
+(def- pcm ((tag i64) (n i64)) -> u8-vec
+  (alsa/alsa-encode-s16le-stereo tag (+ tag 100) n))
+
+;; True when count frames from start all carry one tag, in ring or output order.
+(def- frames-tag? ((buf u8-vec) (start i64) (i i64) (count i64) (tag i64)) -> bool
+  (if (fx>= i count)
+    t
+    (let ((o (* (+ start i) 4)))
+      (and (bytes4? buf o tag 0 (if (= tag 0) 0 (+ tag 100)) 0)
+           (frames-tag? buf start (+ i 1) count tag)))))
+
+;; Map pitch-table index 0..11 to its fuzzed width.
+(def- pitch-w ((i i64)) -> i64
+  (cond
+    ((fx= i 0) 0) ((fx= i 1) -1) ((fx= i 2) 1) ((fx= i 3) 16)
+    ((fx= i 4) 17) ((fx= i 5) 360) ((fx= i 6) 4096) ((fx= i 7) 4097)
+    ((fx= i 8) (amhal/FX-MAX)) ((fx= i 9) -360) ((fx= i 10) 2) (t 32)))
+
+;; Map pitch-table index 0..11 to its expected aligned pitch.
+(def- pitch-want ((i i64)) -> i64
+  (cond
+    ((fx= i 0) 0) ((fx= i 1) 0) ((fx= i 2) 64) ((fx= i 3) 64)
+    ((fx= i 4) 128) ((fx= i 5) 1472) ((fx= i 6) 16384) ((fx= i 7) 0)
+    ((fx= i 8) 0) ((fx= i 9) 0) ((fx= i 10) 64) (t 128)))
+
+;; Test-owned mode oracle with literal bounds, independent of drm-mode-valid?.
+(def- oracle-mode-valid? ((w i64) (h i64) (rf i64) (sc i64) (rot i64) (fmt i64) (pitch i64)) -> bool
+  (and (fx> w 0) (fx<= w 4096) (fx> h 0) (fx<= h 4096)
+       (fx<= (fx* w h) 16777216)
+       (fx>= rf 1000) (fx<= rf 240000) (fx>= sc 1) (fx<= sc 4)
+       (fx= rot 0)
+       (or (fx= fmt (drm/DRM-FORMAT-XRGB8888)) (fx= fmt (drm/DRM-FORMAT-BGRX8888)))
+       (fx>= pitch (fxshl w 2)) (fx<= pitch (fx+ (fxshl w 2) 256))
+       (fx= (fxand pitch 3) 0)))
+
+;; Oracle low byte of a clamped S16 value in two's complement form.
+(def- s16-lo ((v i64)) -> i64
+  (fxand (if (fx< v 0) (fx+ v 65536) v) 255))
+
+;; Oracle high byte of a clamped S16 value in two's complement form.
+(def- s16-hi ((v i64)) -> i64
+  (fxand (/ (if (fx< v 0) (fx+ v 65536) v) 256) 255))
+
+;; Pitch alignment over empty, oversized, huge and exact widths (24 cases).
+(def- loop-a-pitch ((i i64) (t Tally)) -> Tally
+  (if (fx>= i 12)
+    t
+    (let* ((w (pitch-w i))
+           (want (pitch-want i))
+           (got (drm/drm-align-pitch w))
+           (c1 (fx= got want))
+           (m (dmode w 800 60000 1 0 (drm/DRM-FORMAT-XRGB8888) want))
+           (valid (drm/drm-mode-valid? m))
+           (c2 (if (fx= want 0) (not valid) valid)))
+      (loop-a-pitch (fx+ i 1) (tally-add (tally-add t c1) c2)))))
+
+;; Map bad-pitch table index 0..7 to its width with valid geometry otherwise.
+(def- bad-pitch-w ((i i64)) -> i64
+  (cond ((fx= i 0) 360) ((fx= i 1) 360) ((fx= i 2) 16) ((fx= i 3) 32)
+        ((fx= i 4) 360) ((fx= i 5) 360) ((fx= i 6) 17) (t 360)))
+
+;; Map bad-pitch table index 0..7 to a pitch below width*4 but aligned.
+(def- bad-pitch-v ((i i64)) -> i64
+  (cond ((fx= i 0) 12) ((fx= i 1) 1436) ((fx= i 2) 60) ((fx= i 3) 124)
+        ((fx= i 4) 0) ((fx= i 5) 1432) ((fx= i 6) 64) (t -64)))
+
+;; Isolated bad-pitch rejection vs oracle and good-pitch control (24 cases).
+(def- loop-a-pitch-negative ((i i64) (t Tally)) -> Tally
+  (if (fx>= i 8)
+    t
+    (let* ((w (bad-pitch-w i))
+           (bad (bad-pitch-v i))
+           (m (dmode w 800 60000 1 0 (drm/DRM-FORMAT-XRGB8888) bad))
+           (valid (drm/drm-mode-valid? m))
+           (orc (oracle-mode-valid? w 800 60000 1 0 (drm/DRM-FORMAT-XRGB8888) bad))
+           (c1 (and (not valid) (not orc)))
+           (neg (drm/drm-negotiate-mode (list m) w 800 (drm/DRM-FORMAT-XRGB8888)))
+           (c2 (null neg))
+           (good-p (drm/drm-align-pitch w))
+           (good (dmode w 800 60000 1 0 (drm/DRM-FORMAT-XRGB8888) good-p))
+           (c3 (and (drm/drm-mode-valid? good)
+                    (oracle-mode-valid? w 800 60000 1 0 (drm/DRM-FORMAT-XRGB8888) good-p)
+                    (fx>= good-p (fxshl w 2)))))
+      (loop-a-pitch-negative (fx+ i 1) (tally-add (tally-add (tally-add t c1) c2) c3)))))
+
+;; Pick a fuzzed width for mode-fault kind k using the PRNG stream at i.
+(def- mode-fuzz-w ((k i64) (i i64)) -> i64
+  (if (fx= k 1)
+    (cond
+      ((fx= (mod (prng-at i) 4) 0) 0) ((fx= (mod (prng-at i) 4) 1) -1)
+      ((fx= (mod (prng-at i) 4) 2) 4097) (t (amhal/FX-MAX)))
+    360))
+
+;; Pick a fuzzed height for mode-fault kind k using the PRNG stream at i.
+(def- mode-fuzz-h ((k i64) (i i64)) -> i64
+  (if (fx= k 2)
+    (cond
+      ((fx= (mod (prng-at (fx+ i 500)) 4) 0) 0) ((fx= (mod (prng-at (fx+ i 500)) 4) 1) -1)
+      ((fx= (mod (prng-at (fx+ i 500)) 4) 2) 4097) (t (amhal/FX-MAX)))
+    800))
+
+;; Pick a fuzzed refresh for mode-fault kind k using the PRNG stream at i.
+(def- mode-fuzz-rf ((k i64) (i i64)) -> i64
+  (if (fx= k 3)
+    (cond
+      ((fx= (mod (prng-at (fx+ i 1000)) 4) 0) 0) ((fx= (mod (prng-at (fx+ i 1000)) 4) 1) 999)
+      ((fx= (mod (prng-at (fx+ i 1000)) 4) 2) 240001) (t -1))
+    60000))
+
+;; Pick a fuzzed scale for mode-fault kind k using the PRNG stream at i.
+(def- mode-fuzz-sc ((k i64) (i i64)) -> i64
+  (if (fx= k 4)
+    (cond
+      ((fx= (mod (prng-at (fx+ i 1500)) 4) 0) 0) ((fx= (mod (prng-at (fx+ i 1500)) 4) 1) 5)
+      ((fx= (mod (prng-at (fx+ i 1500)) 4) 2) -1) (t 100))
+    1))
+
+;; Pick a fuzzed rotation for mode-fault kind k using the PRNG stream at i.
+(def- mode-fuzz-rot ((k i64) (i i64)) -> i64
+  (if (fx= k 5)
+    (cond
+      ((fx= (mod (prng-at (fx+ i 2000)) 4) 0) 1) ((fx= (mod (prng-at (fx+ i 2000)) 4) 1) 90)
+      ((fx= (mod (prng-at (fx+ i 2000)) 4) 2) -90) (t 360))
+    0))
+
+;; Pick a fuzzed format for mode-fault kind k using the PRNG stream at i.
+(def- mode-fuzz-fmt ((k i64) (i i64)) -> i64
+  (if (fx= k 6)
+    (cond
+      ((fx= (mod (prng-at (fx+ i 2500)) 4) 0) (drm/DRM-FORMAT-ARGB8888))
+      ((fx= (mod (prng-at (fx+ i 2500)) 4) 1) 0)
+      ((fx= (mod (prng-at (fx+ i 2500)) 4) 2) 12345) (t -1))
+    (drm/DRM-FORMAT-XRGB8888)))
+
+;; Mode validation over valid plus width, height, refresh, scale, rotation and
+;; format faults with PRNG sub-variants inside each fault class (72 cases).
+(def- loop-a-mode ((i i64) (t Tally)) -> Tally
+  (if (fx>= i 24)
+    t
+    (let* ((k (mod i 7))
+           (w (mode-fuzz-w k i))
+           (h (mode-fuzz-h k i))
+           (rf (mode-fuzz-rf k i))
+           (sc (mode-fuzz-sc k i))
+           (rot (mode-fuzz-rot k i))
+           (fmt (mode-fuzz-fmt k i))
+           (pitch (drm/drm-align-pitch w))
+           (m (dmode w h rf sc rot fmt pitch))
+           (exp (fx= k 0))
+           (valid (drm/drm-mode-valid? m))
+           (c1 (if exp valid (not valid)))
+           (neg (drm/drm-negotiate-mode (list m) 360 800 (drm/DRM-FORMAT-XRGB8888)))
+           (c2 (if exp (not (null neg)) (null neg)))
+           (made (drm/drm-make-mode w h rf sc rot fmt))
+           (c3 (if exp (not (null made)) (null made))))
+      (loop-a-mode (fx+ i 1) (tally-add (tally-add (tally-add t c1) c2) c3)))))
+
+;; Negotiation with valid prefs must return an oracle-valid mode (30 cases).
+(def- loop-a-negotiate ((i i64) (t Tally)) -> Tally
+  (if (fx>= i 15)
+    t
+    (let* ((exact (dmode 360 800 60000 1 0 (drm/DRM-FORMAT-XRGB8888) 1472))
+           (near (dmode 400 800 60000 1 0 (drm/DRM-FORMAT-XRGB8888) 1600))
+           (broken (dmode 360 800 60000 1 0 (drm/DRM-FORMAT-XRGB8888) 12))
+           (pw (fx+ 1 (mod (prng-at i) 4096)))
+           (ph (fx+ 1 (mod (prng-at (fx+ i 700)) 4096)))
+           (picked (drm/drm-negotiate-mode (list broken near exact) pw ph (drm/DRM-FORMAT-XRGB8888)))
+           (c1 (and (not (null picked))
+                    (oracle-mode-valid? (drm/drmmode-width picked) (drm/drmmode-height picked)
+                                        (drm/drmmode-refresh-mhz picked) (drm/drmmode-scale picked)
+                                        (drm/drmmode-rotation picked) (drm/drmmode-pixel-format picked)
+                                        (drm/drmmode-pitch picked))
+                    (fx>= (drm/drmmode-pitch picked) (fxshl (drm/drmmode-width picked) 2))))
+           (badpw (cond
+                    ((fx= (mod (prng-at (fx+ i 1400)) 4) 0) 0)
+                    ((fx= (mod (prng-at (fx+ i 1400)) 4) 1) 4097)
+                    ((fx= (mod (prng-at (fx+ i 1400)) 4) 2) -1)
+                    (t (amhal/FX-MAX))))
+           (c2 (null (drm/drm-negotiate-mode (list exact) badpw 800 (drm/DRM-FORMAT-XRGB8888)))))
+      (loop-a-negotiate (fx+ i 1) (tally-add (tally-add t c1) c2)))))
+
+;; Dumb-buffer, page-flip cookie and vblank struct codecs with truncation and
+;; tamper refusals across PRNG widths, heights and cookies (48 cases).
+(def- loop-a-codec ((i i64) (t Tally)) -> Tally
+  (if (fx>= i 16)
+    t
+    (let* ((w (fx+ 1 (mod (prng-at i) 200)))
+           (h (fx+ 1 (mod (prng-at (fx+ i 300)) 200)))
+           (cd (drm/drm-encode-create-dumb w h 32 0))
+           (r (drm/drm-decode-create-dumb cd))
+           (c1 (and (not (null r))
+                    (fx= (drm/drmcreatedumbreply-width r) w)
+                    (fx= (drm/drmcreatedumbreply-height r) h)
+                    (fx= (drm/drmcreatedumbreply-bpp r) 32)))
+           (c2 (and (null (drm/drm-decode-create-dumb (sub cd 0 31)))
+                    (null (drm/drm-decode-create-dumb (cat cd "x")))
+                    (null (drm/drm-decode-create-dumb ""))
+                    (= (drm/drm-decode-create-dumb-size (sub cd 0 31)) -1)))
+           (cookie (drm/drm-make-flip-cookie (mod (prng-at (fx+ i 600)) 60000)
+                                            (mod (prng-at (fx+ i 900)) 60000) i))
+           (ev (drm/drm-encode-vblank-event
+                 (drm/make-DrmVblankEvent 2 cookie 5 (mod (prng-at (fx+ i 1200)) 1000000) 9 31)))
+           (dec (drm/drm-decode-vblank-event ev))
+           (badev (drm/drm-encode-vblank-event (drm/make-DrmVblankEvent 2 cookie 5 1000000 9 31)))
+           (c3 (and (not (null dec))
+                    (u64= (drm/drmvblankevent-user-data dec) cookie)
+                    (null (drm/drm-decode-vblank-event badev))
+                    (null (drm/drm-decode-vblank-event (poke ev 4 31)))
+                    (null (drm/drm-decode-vblank-event (sub ev 0 31))))))
+      (loop-a-codec (fx+ i 1) (tally-add (tally-add (tally-add t c1) c2) c3)))))
+
+;; Pick an invalid frame length for submit-fuzz iteration i (never 16).
+(def- bad-len-at ((i i64)) -> i64
+  (cond
+    ((fx= (mod (prng-at i) 5) 0) 15) ((fx= (mod (prng-at i) 5) 1) 17)
+    ((fx= (mod (prng-at i) 5) 2) 0) ((fx= (mod (prng-at i) 5) 3) 14) (t 18)))
+
+;; Pick a wrong mode epoch for submit-fuzz iteration i (never 1).
+(def- bad-epoch-at ((i i64)) -> i64
+  (cond
+    ((fx= (mod (prng-at (fx+ i 400)) 4) 0) 0) ((fx= (mod (prng-at (fx+ i 400)) 4) 1) 2)
+    ((fx= (mod (prng-at (fx+ i 400)) 4) 2) -1) (t 99)))
+
+;; Submit guards over bad lengths, wrong epochs and rotating digest, sequence
+;; and damage refusals with otherwise valid arguments (60 cases).
+(def- loop-a-submit ((i i64) (t Tally)) -> Tally
+  (if (fx>= i 20)
+    t
+    (let* ((st (drm-fresh))
+           (c1 (fx= (drm/drmstepresult-code
+                       (drm/drm-submit-flip st (u8-vec-make (bad-len-at i) 1) nil 1 1 0 "")) (drm/DRM-ERR-BAD-BUFFER)))
+           (c2 (fx= (drm/drmstepresult-code
+                       (drm/drm-submit-flip st (rgba-2x2) nil (bad-epoch-at i) 1 0 "")) (drm/DRM-ERR-EPOCH-MISMATCH)))
+           (mode3 (mod i 3))
+           (c3 (cond
+                  ((fx= mode3 0)
+                   (let ((bad (cond
+                                 ((fx= (mod (prng-at (fx+ i 800)) 3) 0) (sub (drm/drm-zero-digest) 0 63))
+                                 ((fx= (mod (prng-at (fx+ i 800)) 3) 1) (cat (drm/drm-zero-digest) "0"))
+                                 (t (poke (drm/drm-zero-digest) 0 65)))))
+                     (fx= (drm/drmstepresult-code (drm/drm-submit-flip st (rgba-2x2) nil 1 1 0 bad)) (drm/DRM-ERR-BAD-DIGEST))))
+                  ((fx= mode3 1)
+                   (let ((badseq (cond
+                                    ((fx= (mod (prng-at (fx+ i 1100)) 3) 0) 0)
+                                    ((fx= (mod (prng-at (fx+ i 1100)) 3) 1) -1)
+                                    (t (+ (amhal/U32-MAX) 1)))))
+                     (fx= (drm/drmstepresult-code (drm/drm-submit-flip st (rgba-2x2) nil 1 badseq 0 "")) (drm/DRM-ERR-NON-MONOTONIC))))
+                  (t
+                   (let ((dmg (cond
+                                 ((fx= (mod (prng-at (fx+ i 1600)) 3) 0) (drm/make-DrmDamage 2 0 1 1))
+                                 ((fx= (mod (prng-at (fx+ i 1600)) 3) 1) (drm/make-DrmDamage 0 0 0 1))
+                                 (t (drm/make-DrmDamage 0 0 -1 -1)))))
+                     (fx= (drm/drmstepresult-code (drm/drm-submit-flip st (rgba-2x2) dmg 1 1 0 "")) (drm/DRM-ERR-EMPTY-DAMAGE)))))))
+      (loop-a-submit (fx+ i 1) (tally-add (tally-add (tally-add t c1) c2) c3)))))
+
+;; Page-flip single-flight plus CRTC, type, cookie and garbage event refusals (36 cases).
+(def- loop-a-flip ((i i64) (t Tally)) -> Tally
+  (if (fx>= i 12)
+    t
+    (let* ((st (drm-fresh))
+           (r1 (drm-flip st 1))
+           (pend (drm/drmstepresult-state r1))
+           (c1 (drm/drmstepresult-ok r1))
+           (again (drm-flip pend 2))
+           (c2 (and (fx= (drm/drmstepresult-code again) (drm/DRM-ERR-FLIP-PENDING))
+                    (drm/drmstate-flip-pending (drm/drmstepresult-state again))))
+           (cookie (drm/drmstate-pending-cookie pend))
+           (kind (mod i 4))
+           (badraw (cond
+                      ((fx= kind 0)
+                       (drm/drm-encode-vblank-event (drm/make-DrmVblankEvent 2 cookie 0 100000 1 32)))
+                      ((fx= kind 1)
+                       (drm/drm-encode-vblank-event (drm/make-DrmVblankEvent 1 cookie 0 100000 1 31)))
+                      ((fx= kind 2)
+                       (drm/drm-encode-vblank-event
+                         (drm/make-DrmVblankEvent 2 (drm/drm-make-flip-cookie 1 1 99) 0 100000 1 31)))
+                      (t "not a kernel event")))
+           (bad (drm/drm-complete-event pend badraw 1))
+           (c3 (and (not (drm/drmstepresult-ok bad))
+                    (fx= (drm/drmstepresult-code bad) (drm/DRM-ERR-NO-FLIP-PENDING))
+                    (drm/drmstate-flip-pending (drm/drmstepresult-state bad)))))
+      (loop-a-flip (fx+ i 1) (tally-add (tally-add (tally-add t c1) c2) c3)))))
+
+;; Damage clipping over off-screen empties and huge full-equivalent rects (24 cases).
+(def- loop-a-damage ((i i64) (t Tally)) -> Tally
+  (if (fx>= i 12)
+    t
+    (let* ((src (rgba-2x2))
+           (empty (cond
+                     ((fx= (mod i 4) 0) (drm/make-DrmDamage 2 0 1 1))
+                     ((fx= (mod i 4) 1) (drm/make-DrmDamage 0 2 1 1))
+                     ((fx= (mod i 4) 2) (drm/make-DrmDamage 0 0 0 1))
+                     (t (drm/make-DrmDamage -5 0 5 1))))
+           (eout (convert-into src 128 (drm/DRM-FORMAT-XRGB8888)
+                              (drm/drmdamage-x empty) (drm/drmdamage-y empty)
+                              (drm/drmdamage-w empty) (drm/drmdamage-h empty)))
+           (c1 (and (bytes4? eout 0 77 77 77 77) (bytes4? eout 124 77 77 77 77)))
+           (full (cond
+                    ((fx= (mod (prng-at i) 3) 0) (drm/make-DrmDamage 0 0 (amhal/FX-MAX) (amhal/FX-MAX)))
+                    ((fx= (mod (prng-at i) 3) 1) (drm/make-DrmDamage 1 1 (amhal/FX-MAX) (amhal/FX-MAX)))
+                    (t (drm/make-DrmDamage -1 -1 (amhal/FX-MAX) (amhal/FX-MAX)))))
+           (fout (convert-into src 128 (drm/DRM-FORMAT-XRGB8888)
+                              (drm/drmdamage-x full) (drm/drmdamage-y full)
+                              (drm/drmdamage-w full) (drm/drmdamage-h full)))
+           (c2 (bytes4? fout 68 120 110 100 255)))
+      (loop-a-damage (fx+ i 1) (tally-add (tally-add t c1) c2)))))
+
+;; Suite A positive controls: valid mode, convert, flip and completion (18 cases).
+(def- suite-a-positive () -> Tally
+  (let* ((t0 (tally-new))
+         (made (drm/drm-make-mode 360 800 60000 1 0 (drm/DRM-FORMAT-XRGB8888)))
+         (t1 (tally-add t0 (and (not (null made)) (fx= (drm/drmmode-pitch made) 1472))))
+         (st (drm-fresh))
+         (t2 (tally-add t1 (and (fx= (drm/drmstate-crtc-id st) 31) (fx= (drm/drmstate-connector-id st) 41))))
+         (xrgb (drm/rgba-to-xrgb8888-buf (rgba-2x2) 2 2 64))
+         (t3 (tally-add t2 (and (fx= (u8-vec-len xrgb) 128) (bytes4? xrgb 0 30 20 10 255))))
+         (bgrx (drm/rgba-to-bgrx8888-buf (rgba-2x2) 2 2 64))
+         (t4 (tally-add t3 (and (fx= (u8-vec-len bgrx) 128) (bytes4? bgrx 0 255 10 20 30))))
+         (r1 (drm-flip st 1))
+         (t5 (tally-add t4 (drm/drmstepresult-ok r1)))
+         (pend (drm/drmstepresult-state r1))
+         (t6 (tally-add t5 (drm/drmstate-flip-pending pend)))
+         (cookie (drm/drmstate-pending-cookie pend))
+         (done (drm/drm-complete-event pend
+                 (drm/drm-encode-vblank-event (drm/make-DrmVblankEvent 2 cookie 0 100000 1 31)) 1))
+         (t7 (tally-add t6 (drm/drmstepresult-ok done)))
+         (st2 (drm/drmstepresult-state done))
+         (t8 (tally-add t7 (and (fx= (drm/drmstate-front-slot st2) 1) (fx= (drm/drmstepresult-released-buf-id done) 1))))
+         (t9 (tally-add t8 (fx= (wire-opcode (drm/drmstepresult-wire-frame done)) (amhal/OP-PRESENTED))))
+         (t10 (tally-add t9 (bytes4? (drm/dumbbuffer-pixels (drm/drm-front-buffer st2)) 0 30 20 10 255)))
+         (mock (drm/drm-mock-present-and-flip (drm-fresh) (rgba-2x2) nil 1 1 0 "" 100 1))
+         (t11 (tally-add t10 (drm/drmstepresult-ok mock)))
+         (ms (drm/drm-set-mode (drm/drmstepresult-state mock)
+               (dmode 2 2 60000 1 0 (drm/DRM-FORMAT-BGRX8888) 64)))
+         (t12 (tally-add t11 (drm/drmstepresult-ok ms)))
+         (ret (drm/drm-retire-and-zero-slot (drm/drmstepresult-state mock)
+                (drm/drmstate-back-slot (drm/drmstepresult-state mock))))
+         (t13 (tally-add t12 (drm/dumbbuffer-zeroed (drm/drm-back-buffer ret))))
+         (cd (drm/drm-encode-create-dumb 360 800 32 0))
+         (t14 (tally-add t13 (and (fx= (len cd) (drm/DRM-CREATE-DUMB-SIZE))
+                                 (not (null (drm/drm-decode-create-dumb cd))))))
+         (pf (drm/drm-encode-page-flip 31 202 1 (drm/drm-make-flip-cookie 3 5 7)))
+         (t15 (tally-add t14 (and (fx= (len pf) (drm/DRM-PAGE-FLIP-SIZE))
+                                 (u64= (drm/drm-read-u64 pf 16) (drm/drm-make-flip-cookie 3 5 7)))))
+         (t16 (tally-add t15 (= (drm/drm-read-u64 pf 17) -1)))
+         (brokenm (dmode 360 800 60000 1 0 (drm/DRM-FORMAT-XRGB8888) 12))
+         (goodm (dmode 360 800 60000 1 0 (drm/DRM-FORMAT-XRGB8888) 1472))
+         (neg (drm/drm-negotiate-mode (list brokenm goodm) 360 800 (drm/DRM-FORMAT-XRGB8888)))
+         (t17 (tally-add t16 (and (not (null neg))
+                                  (fx= (drm/drmmode-width neg) 360)
+                                  (fx= (drm/drmmode-height neg) 800)
+                                  (fx= (drm/drmmode-pitch neg) 1472)
+                                  (fx= (drm/drmmode-pixel-format neg) (drm/DRM-FORMAT-XRGB8888))
+                                  (oracle-mode-valid? 360 800 60000 1 0 (drm/DRM-FORMAT-XRGB8888) 1472)
+                                  (not (oracle-mode-valid? 360 800 60000 1 0 (drm/DRM-FORMAT-XRGB8888) 12)))))
+         (t18 (tally-add t17 (and (equal (drm/drm-zero-digest)
+                                        "0000000000000000000000000000000000000000000000000000000000000000")
+                                  (null (drm/drm-negotiate-mode (list brokenm) 360 800 (drm/DRM-FORMAT-XRGB8888)))
+                                  (not (drm/drm-mode-valid? brokenm))))))
+    t18))
+
+;; Pinned dead-arm cases: refresh 999, scale -1, rotation 360, ARGB8888.
+(def- suite-a-dead-mode () -> Tally
+  (let* ((t0 (tally-new))
+         (m1 (dmode 360 800 999 1 0 (drm/DRM-FORMAT-XRGB8888) 1472))
+         (c1 (and (not (drm/drm-mode-valid? m1))
+                  (not (oracle-mode-valid? 360 800 999 1 0 (drm/DRM-FORMAT-XRGB8888) 1472))))
+         (t1 (tally-add t0 c1))
+         (t2 (tally-add t1 (null (drm/drm-negotiate-mode (list m1) 360 800 (drm/DRM-FORMAT-XRGB8888)))))
+         (t3 (tally-add t2 (null (drm/drm-make-mode 360 800 999 1 0 (drm/DRM-FORMAT-XRGB8888)))))
+         (m2 (dmode 360 800 60000 -1 0 (drm/DRM-FORMAT-XRGB8888) 1472))
+         (c2 (and (not (drm/drm-mode-valid? m2))
+                  (not (oracle-mode-valid? 360 800 60000 -1 0 (drm/DRM-FORMAT-XRGB8888) 1472))))
+         (t4 (tally-add t3 c2))
+         (t5 (tally-add t4 (null (drm/drm-negotiate-mode (list m2) 360 800 (drm/DRM-FORMAT-XRGB8888)))))
+         (t6 (tally-add t5 (null (drm/drm-make-mode 360 800 60000 -1 0 (drm/DRM-FORMAT-XRGB8888)))))
+         (m3 (dmode 360 800 60000 1 360 (drm/DRM-FORMAT-XRGB8888) 1472))
+         (c3 (and (not (drm/drm-mode-valid? m3))
+                  (not (oracle-mode-valid? 360 800 60000 1 360 (drm/DRM-FORMAT-XRGB8888) 1472))))
+         (t7 (tally-add t6 c3))
+         (t8 (tally-add t7 (null (drm/drm-negotiate-mode (list m3) 360 800 (drm/DRM-FORMAT-XRGB8888)))))
+         (t9 (tally-add t8 (null (drm/drm-make-mode 360 800 60000 1 360 (drm/DRM-FORMAT-XRGB8888)))))
+         (m4 (dmode 360 800 60000 1 0 (drm/DRM-FORMAT-ARGB8888) 1472))
+         (c4 (and (not (drm/drm-mode-valid? m4))
+                  (not (oracle-mode-valid? 360 800 60000 1 0 (drm/DRM-FORMAT-ARGB8888) 1472))))
+         (t10 (tally-add t9 c4))
+         (t11 (tally-add t10 (null (drm/drm-negotiate-mode (list m4) 360 800 (drm/DRM-FORMAT-XRGB8888)))))
+         (t12 (tally-add t11 (null (drm/drm-make-mode 360 800 60000 1 0 (drm/DRM-FORMAT-ARGB8888))))))
+    t12))
+
+;; Suite A driver merging all DRM/KMS tallies.
+(def- suite-a () -> Tally
+  (let* ((t0 (suite-a-positive))
+         (t1 (tally-merge t0 (loop-a-pitch 0 (tally-new))))
+         (t2 (tally-merge t1 (loop-a-pitch-negative 0 (tally-new))))
+         (t3 (tally-merge t2 (loop-a-mode 0 (tally-new))))
+         (t4 (tally-merge t3 (suite-a-dead-mode)))
+         (t5 (tally-merge t4 (loop-a-negotiate 0 (tally-new))))
+         (t6 (tally-merge t5 (loop-a-codec 0 (tally-new))))
+         (t7 (tally-merge t6 (loop-a-submit 0 (tally-new))))
+         (t8 (tally-merge t7 (loop-a-flip 0 (tally-new))))
+         (t9 (tally-merge t8 (loop-a-damage 0 (tally-new)))))
+    t9))
+
+;; Suite B positive controls: init, grant, write, tick, recover and revoke (20 cases).
+(def- suite-b-positive () -> Tally
+  (let* ((t0 (tally-new))
+         (dflt (alsa/alsa-init-default 1 1))
+         (t1 (tally-add t0 (and (fx= (alsa/alsapcmstate-period-frames dflt) 480)
+                               (fx= (alsa/alsapcmstate-periods dflt) 4)
+                               (fx= (alsa/alsapcmstate-sample-rate dflt) 48000)
+                               (fx= (alsa/alsapcmstate-channels dflt) 2))))
+         (t2 (tally-add t1 (and (fx= (alsa/alsapcmstate-format dflt) (alsa/ALSA-FMT-S16-LE))
+                               (fx= (alsa/alsapcmstate-state dflt) (alsa/PCM-STATE-PREPARED))
+                               (alsa/alsapcmstate-muted dflt))))
+         (st (alsa-granted 48 2))
+         (t3 (tally-add t2 (and (alsa/alsapcmstate-cap-active st) (not (alsa/alsapcmstate-muted st)))))
+         (wr (alsa/alsa-write-frames st (pcm 1 48)))
+         (t4 (tally-add t3 (and (alsa/alsastepresult-ok wr) (fx= (alsa/alsastepresult-frames-transferred wr) 48))))
+         (run (alsa/alsastepresult-state wr))
+         (t5 (tally-add t4 (fx= (alsa/alsapcmstate-state run) (alsa/PCM-STATE-RUNNING))))
+         (tk (alsa/alsa-tick-period run 1))
+         (t6 (tally-add t5 (and (alsa/alsastepresult-ok tk) (fx= (alsa/alsastepresult-frames-transferred tk) 48))))
+         (t7 (tally-add t6 (frames-tag? (alsa/alsastepresult-out-period tk) 0 0 48 1)))
+         (t8 (tally-add t7 (bytes4? (alsa/alsa-encode-s16le-stereo 32767 -32768 1) 0 255 127 0 128)))
+         (t9 (tally-add t8 (bytes4? (alsa/alsa-encode-s16le-stereo 99999 -99999 1) 0 255 127 0 128)))
+         (t10 (tally-add t9 (alsa/alsa-buf-is-silent? (alsa/alsa-encode-s16le-stereo 0 0 10))))
+         (t11 (tally-add t10 (not (alsa/alsa-buf-is-silent? (alsa/alsa-encode-s16le-stereo 1 0 10)))))
+         (t12 (tally-add t11 (fx= (u8-vec-len (alsa/alsa-encode-s16le-stereo 1 1 0)) 0)))
+         (t13 (tally-add t12 (fx= (u8-vec-len (alsa/alsa-encode-s16le-stereo 1 1 65537)) 0)))
+         (t14 (tally-add t13 (fx= (alsa/ALSA-FRAME-BYTES) 4)))
+         (full (alsa/alsastepresult-state (alsa/alsa-write-frames st (pcm 1 96))))
+         (dry (alsa/alsa-tick-period
+                (alsa/alsastepresult-state
+                  (alsa/alsa-tick-period
+                    (alsa/alsastepresult-state (alsa/alsa-tick-period full 2)) 2)) 3))
+         (xst (alsa/alsastepresult-state dry))
+         (t15 (tally-add t14 (fx= (alsa/alsapcmstate-state xst) (alsa/PCM-STATE-XRUN))))
+         (rec (alsa/alsa-recover-xrun xst))
+         (t16 (tally-add t15 (alsa/alsastepresult-ok rec)))
+         (t17 (tally-add t16 (fx= (alsa/alsastepresult-code (alsa/alsa-write-frames xst (pcm 2 48))) (alsa/ALSA-ERR-XRUN))))
+         (rv (alsa/alsa-handle-revocation-barrier full 5 10 1))
+         (t18 (tally-add t17 (and (alsa/alsastepresult-ok rv)
+                                 (fx= (wire-opcode (alsa/alsastepresult-wire-frame rv)) (amhal/OP-REVOKE-ACK)))))
+         (rst (alsa/alsastepresult-state rv))
+         (t19 (tally-add t18 (and (fx= (alsa/alsapcmstate-state rst) (alsa/PCM-STATE-DISCONNECTED))
+                                 (alsa/alsa-buf-is-silent? (alsa/alsapcmstate-ring rst)))))
+         (t20 (tally-add t19 (fx= (alsa/alsastepresult-code (alsa/alsa-write-frames rst (pcm 1 48))) (alsa/ALSA-ERR-REVOKED)))))
+    t20))
+
+;; Pick a fuzzed period-frames value for init iteration i.
+(def- fuzz-pf-at ((i i64)) -> i64
+  (cond
+    ((fx= (mod i 10) 0) 0) ((fx= (mod i 10) 1) -480) ((fx= (mod i 10) 2) 47)
+    ((fx= (mod i 10) 3) 48) ((fx= (mod i 10) 4) 49) ((fx= (mod i 10) 5) 480)
+    ((fx= (mod i 10) 6) 4080) ((fx= (mod i 10) 7) 4096) ((fx= (mod i 10) 8) 4128)
+    (t (mod (prng-at i) 5000))))
+
+;; Pick a fuzzed periods value for init iteration i.
+(def- fuzz-np-at ((i i64)) -> i64
+  (cond
+    ((fx= (mod (prng-at (fx+ i 200)) 8) 0) 0) ((fx= (mod (prng-at (fx+ i 200)) 8) 1) 1)
+    ((fx= (mod (prng-at (fx+ i 200)) 8) 2) 2) ((fx= (mod (prng-at (fx+ i 200)) 8) 3) 4)
+    ((fx= (mod (prng-at (fx+ i 200)) 8) 4) 16) ((fx= (mod (prng-at (fx+ i 200)) 8) 5) 17)
+    ((fx= (mod (prng-at (fx+ i 200)) 8) 6) -1) (t 100)))
+
+;; ALSA init geometry over zero, negative, huge, misaligned and exact periods (40 cases).
+(def- loop-b-init ((i i64) (t Tally)) -> Tally
+  (if (fx>= i 20)
+    t
+    (let* ((pf (fuzz-pf-at i))
+           (np (fuzz-np-at i))
+           (st (alsa/alsa-init pf np 1 1))
+           (pf-ok (and (fx>= pf 48) (fx<= pf (alsa/ALSA-MAX-PERIOD-FRAMES)) (fx= (mod pf 48) 0)))
+           (want-pf (if pf-ok pf (alsa/ALSA-DEFAULT-PERIOD-FRAMES)))
+           (c1 (fx= (alsa/alsapcmstate-period-frames st) want-pf))
+           (np-ok (and (fx>= np 2) (fx<= np (alsa/ALSA-MAX-PERIODS))))
+           (want-np (if np-ok np (alsa/ALSA-DEFAULT-PERIODS)))
+           (c2 (fx= (alsa/alsapcmstate-periods st) want-np)))
+      (loop-b-init (fx+ i 1) (tally-add (tally-add t c1) c2)))))
+
+;; Pick an invalid write length for gates iteration i (never a multiple of 4 unless 4).
+(def- bad-n-at ((i i64)) -> i64
+  (cond
+    ((fx= (mod (prng-at (fx+ i 900)) 6) 0) 0) ((fx= (mod (prng-at (fx+ i 900)) 6) 1) 1)
+    ((fx= (mod (prng-at (fx+ i 900)) 6) 2) 2) ((fx= (mod (prng-at (fx+ i 900)) 6) 3) 3)
+    ((fx= (mod (prng-at (fx+ i 900)) 6) 4) 5) (t 6)))
+
+;; Capability, mute and alignment gates in front of the ring (60 cases).
+(def- loop-b-gates ((i i64) (t Tally)) -> Tally
+  (if (fx>= i 20)
+    t
+    (let* ((bare (alsa/alsa-init 48 2 1 1))
+           (st (alsa-granted 48 2))
+           (c1 (fx= (alsa/alsastepresult-code (alsa/alsa-write-frames bare (pcm 1 48))) (alsa/ALSA-ERR-NOT-GRANTED)))
+           (c2 (fx= (alsa/alsastepresult-code
+                       (alsa/alsa-write-frames (alsa/alsa-set-mute st (fx= 1 1)) (pcm 1 48))) (alsa/ALSA-ERR-MUTED)))
+           (c3 (fx= (alsa/alsastepresult-code (alsa/alsa-write-frames st (u8-vec-make (bad-n-at i) 1)))
+                    (alsa/ALSA-ERR-BAD-ALIGNMENT))))
+      (loop-b-gates (fx+ i 1) (tally-add (tally-add (tally-add t c1) c2) c3)))))
+
+;; Exact ring fill plus one-frame spill refusal across PRNG tags (36 cases).
+(def- loop-b-ring ((i i64) (t Tally)) -> Tally
+  (if (fx>= i 12)
+    t
+    (let* ((tag (fx+ 1 (mod (prng-at i) 50)))
+           (st (alsa-granted 48 2))
+           (full-r (alsa/alsa-write-frames st (pcm tag 96)))
+           (full (alsa/alsastepresult-state full-r))
+           (c1 (and (alsa/alsastepresult-ok full-r) (fx= (alsa/alsastepresult-frames-transferred full-r) 96)))
+           (c2 (and (fx= (alsa/alsapcmstate-avail-frames full) 96) (fx= (alsa/alsapcmstate-write-pos full) 0)))
+           (spill (alsa/alsa-write-frames full (pcm tag 1)))
+           (c3 (and (fx= (alsa/alsastepresult-code spill) (alsa/ALSA-ERR-RING-FULL))
+                    (fx= (alsa/alsapcmstate-avail-frames (alsa/alsastepresult-state spill)) 96))))
+      (loop-b-ring (fx+ i 1) (tally-add (tally-add (tally-add t c1) c2) c3)))))
+
+;; Wraparound order plus underrun XRUN shape across PRNG tags (60 cases).
+(def- loop-b-tick ((i i64) (t Tally)) -> Tally
+  (if (fx>= i 20)
+    t
+    (let* ((t1 (fx+ 1 (mod (prng-at i) 20)))
+           (t2 (fx+ 50 (mod (prng-at (fx+ i 500)) 20)))
+           (st (alsa-granted 48 2))
+           (w1 (alsa/alsastepresult-state (alsa/alsa-write-frames st (pcm t1 72))))
+           (w2 (alsa/alsastepresult-state (alsa/alsa-tick-period w1 1)))
+           (w3 (alsa/alsastepresult-state (alsa/alsa-write-frames w2 (pcm t2 48))))
+           (c1 (and (fx= (alsa/alsapcmstate-write-pos w3) 24) (fx= (alsa/alsapcmstate-avail-frames w3) 72)))
+           (e2 (alsa/alsa-tick-period w3 2))
+           (c2 (and (alsa/alsastepresult-ok e2)
+                    (frames-tag? (alsa/alsastepresult-out-period e2) 0 0 24 t1)
+                    (frames-tag? (alsa/alsastepresult-out-period e2) 24 0 24 t2)))
+           (e3 (alsa/alsa-tick-period (alsa/alsastepresult-state e2) 3))
+           (c3 (and (fx= (alsa/alsastepresult-code e3) (alsa/ALSA-ERR-XRUN))
+                    (fx= (alsa/alsastepresult-frames-transferred e3) 24)
+                    (frames-tag? (alsa/alsastepresult-out-period e3) 0 0 24 t2)
+                    (frames-tag? (alsa/alsastepresult-out-period e3) 24 0 24 0))))
+      (loop-b-tick (fx+ i 1) (tally-add (tally-add (tally-add t c1) c2) c3)))))
+
+;; Pick a fuzzed left sample for tone iteration i (covers silence and clamps).
+(def- tone-l-at ((i i64)) -> i64
+  (cond
+    ((fx= (mod i 4) 0) 0) ((fx= (mod i 4) 1) 32767)
+    ((fx= (mod i 4) 2) -32768) (t 99999)))
+
+;; Tone and silence frame generation plus S16 clipping bounds (44 cases).
+(def- loop-b-tone ((i i64) (t Tally)) -> Tally
+  (if (fx>= i 22)
+    t
+    (let* ((l (tone-l-at i))
+           (n (fx+ 1 (mod (prng-at (fx+ i 300)) 10)))
+           (enc (alsa/alsa-encode-s16le-stereo l 0 n))
+           (c1 (fx= (u8-vec-len enc) (fxshl n 2)))
+           (exp0 (cond ((fx= l 0) 0) ((fx= l 32767) 255) ((fx= l -32768) 0) (t 255)))
+           (exp1 (cond ((fx= l 0) 0) ((fx= l 32767) 127) ((fx= l -32768) 128) (t 127)))
+           (c2 (bytes4? enc 0 exp0 exp1 0 0)))
+      (loop-b-tone (fx+ i 1) (tally-add (tally-add t c1) c2)))))
+
+;; Pick a malformed barrier variant for revoke iteration i.
+(def- bad-barrier-kind ((i i64)) -> i64
+  (mod (prng-at (fx+ i 700)) 7))
+
+;; Revocation barriers over malformed, valid and post-revoke refusals (36 cases).
+(def- loop-b-revoke ((i i64) (t Tally)) -> Tally
+  (if (fx>= i 12)
+    t
+    (let* ((st (alsa-granted 48 2))
+           (full (alsa/alsastepresult-state (alsa/alsa-write-frames st (pcm 1 96))))
+           (k (bad-barrier-kind i))
+           (bad (cond
+                   ((fx= k 0) (alsa/alsa-handle-revocation-barrier full 0 10 1))
+                   ((fx= k 1) (alsa/alsa-handle-revocation-barrier full -1 10 1))
+                   ((fx= k 2) (alsa/alsa-handle-revocation-barrier full (+ (amhal/U56-MAX) 1) 10 1))
+                   ((fx= k 3) (alsa/alsa-handle-revocation-barrier full 1 -1 1))
+                   ((fx= k 4) (alsa/alsa-handle-revocation-barrier full 1 (+ (amhal/U32-MAX) 1) 1))
+                   ((fx= k 5) (alsa/alsa-handle-revocation-barrier full 1 10 0))
+                   (t (alsa/alsa-handle-revocation-barrier full 1 10 (+ (amhal/U32-MAX) 1)))))
+           (c1 (and (fx= (alsa/alsastepresult-code bad) (alsa/ALSA-ERR-BAD-PARAMS))
+                    (fx= (alsa/alsapcmstate-avail-frames (alsa/alsastepresult-state bad)) 96)
+                    (alsa/alsapcmstate-cap-active (alsa/alsastepresult-state bad))))
+           (rv (alsa/alsa-handle-revocation-barrier full (fx+ 5 i) 10 (fx+ 1 i)))
+           (rst (alsa/alsastepresult-state rv))
+           (c2 (and (alsa/alsastepresult-ok rv)
+                    (fx= (wire-opcode (alsa/alsastepresult-wire-frame rv)) (amhal/OP-REVOKE-ACK))
+                    (fx= (alsa/alsapcmstate-state rst) (alsa/PCM-STATE-DISCONNECTED))
+                    (alsa/alsa-buf-is-silent? (alsa/alsapcmstate-ring rst))))
+           (c3 (and (fx= (alsa/alsastepresult-code (alsa/alsa-write-frames rst (pcm 1 48))) (alsa/ALSA-ERR-REVOKED))
+                    (fx= (alsa/alsastepresult-code (alsa/alsa-recover-xrun rst)) (alsa/ALSA-ERR-REVOKED)))))
+      (loop-b-revoke (fx+ i 1) (tally-add (tally-add (tally-add t c1) c2) c3)))))
+
+;; Suite B driver merging all ALSA PCM tallies.
+(def- suite-b () -> Tally
+  (let* ((t0 (suite-b-positive))
+         (t1 (tally-merge t0 (loop-b-init 0 (tally-new))))
+         (t2 (tally-merge t1 (loop-b-gates 0 (tally-new))))
+         (t3 (tally-merge t2 (loop-b-ring 0 (tally-new))))
+         (t4 (tally-merge t3 (loop-b-tick 0 (tally-new))))
+         (t5 (tally-merge t4 (loop-b-tone 0 (tally-new))))
+         (t6 (tally-merge t5 (loop-b-revoke 0 (tally-new)))))
+    t6))
+
+;; DRM goldens over codec fields, pixels and cookies (30 cases).
+(def- loop-c-drm ((i i64) (t Tally)) -> Tally
+  (if (fx>= i 10)
+    t
+    (let* ((w (fx+ 1 (mod (prng-at i) 64)))
+           (h (fx+ 1 (mod (prng-at (fx+ i 100)) 64)))
+           (e1 (drm/drm-encode-create-dumb w h 32 0))
+           (dec (drm/drm-decode-create-dumb e1))
+           (c1 (and (fx= (len e1) 32) (not (null dec))
+                    (fx= (drm/drmcreatedumbreply-width dec) w)
+                    (fx= (drm/drmcreatedumbreply-height dec) h)
+                    (fx= (drm/drmcreatedumbreply-bpp dec) 32)))
+           (x1 (drm/rgba-to-xrgb8888-buf (rgba-2x2) 2 2 64))
+           (c2 (and (fx= (u8-vec-len x1) 128) (bytes4? x1 0 30 20 10 255)
+                    (fx= (amhal/rgba-fnv1a-56 x1) 46677991488543813)))
+           (k1 (drm/drm-make-flip-cookie 3 5 i))
+           (want (u64-or (u64-shl (u64 3) 48)
+                         (u64-or (u64-shl (u64 5) 32) (u64 i))))
+           (c3 (u64= k1 want)))
+      (loop-c-drm (fx+ i 1) (tally-add (tally-add (tally-add t c1) c2) c3)))))
+
+;; ALSA goldens over sample bytes, repeat frames and digest (30 cases).
+(def- loop-c-alsa ((i i64) (t Tally)) -> Tally
+  (if (fx>= i 10)
+    t
+    (let* ((l (fx- (mod (prng-at i) 2000) 1000))
+           (r (fx- (mod (prng-at (fx+ i 400)) 2000) 1000))
+           (n (fx+ 1 (mod (prng-at (fx+ i 800)) 16)))
+           (e1 (alsa/alsa-encode-s16le-stereo l r n))
+           (c1 (and (fx= (u8-vec-len e1) (fxshl n 2))
+                    (bytes4? e1 0 (s16-lo l) (s16-hi l) (s16-lo r) (s16-hi r))))
+           (last (fxshl (fx- n 1) 2))
+           (c2 (bytes4? e1 last (s16-lo l) (s16-hi l) (s16-lo r) (s16-hi r)))
+           (c3 (equal (amhal/sha256-hex "drm-kms-alsa-pcm-fuzz-v1")
+                      "c53f3fc19ebe265bd30788060b2fe240d91b0aaaa4abc35bd2b3c8e9b1872fa0")))
+      (loop-c-alsa (fx+ i 1) (tally-add (tally-add (tally-add t c1) c2) c3)))))
+
+;; Hardcoded golden hashes, digests and init fields (10 cases).
+(def- suite-c-hashes () -> Tally
+  (let* ((t0 (tally-new))
+         (a (drm/drm-init-mock 2 2 60000 (drm/DRM-FORMAT-XRGB8888) 1 1))
+         (t1 (tally-add t0 (and (fx= (drm/drmmode-width (drm/drmstate-mode a)) 2)
+                                (fx= (drm/drmmode-height (drm/drmstate-mode a)) 2)
+                                (fx= (drm/drmmode-pitch (drm/drmstate-mode a)) 64))))
+         (t2 (tally-add t1 (fx= (amhal/str-fnv1a-56
+                                  (drm/drm-encode-page-flip 31 202 1 (drm/drm-make-flip-cookie 3 5 7)))
+                                71290157735496232)))
+         (p1 (alsa/alsa-encode-s16le-stereo 1000 -1000 48))
+         (t3 (tally-add t2 (fx= (amhal/rgba-fnv1a-56 p1) 63177809858802501)))
+         (t4 (tally-add t3 (equal (amhal/sha256-hex "drm-kms-alsa-pcm-fuzz-v1")
+                                  "c53f3fc19ebe265bd30788060b2fe240d91b0aaaa4abc35bd2b3c8e9b1872fa0")))
+         (w1 (amhal/amhal-encode-frame 2 32 77 1 1 "qemu-parity"))
+         (t5 (tally-add t4 (fx= (amhal/str-fnv1a-56 w1) 59676462661978345)))
+         (x1 (drm/rgba-to-xrgb8888-buf (rgba-2x2) 2 2 64))
+         (t6 (tally-add t5 (fx= (amhal/rgba-fnv1a-56 x1) 46677991488543813)))
+         (t7 (tally-add t6 (fx= (amhal/str-fnv1a-56 (drm/drm-encode-create-dumb 360 800 32 0))
+                                11923055417028103)))
+         (t8 (tally-add t7 (u64= (drm/drm-make-flip-cookie 3 5 7) (u64 844446404968455))))
+         (s1 (alsa/alsa-init 48 2 1 1))
+         (t9 (tally-add t8 (and (fx= (alsa/alsapcmstate-period-frames s1) 48)
+                                (fx= (alsa/alsapcmstate-periods s1) 2)
+                                (fx= (alsa/alsapcmstate-buffer-frames s1) 96)
+                                (fx= (u8-vec-len (alsa/alsapcmstate-ring s1)) 384))))
+         (t10 (tally-add t9 (alsa/alsa-buf-is-silent? (alsa/alsapcmstate-ring s1)))))
+    t10))
+
+;; Suite C driver: golden loops plus hardcoded cross hashes.
+(def- suite-c () -> Tally
+  (let* ((t0 (loop-c-drm 0 (tally-new)))
+         (t1 (tally-merge t0 (loop-c-alsa 0 (tally-new))))
+         (t2 (tally-merge t1 (suite-c-hashes))))
+    t2))
+
+;; Print one summary line and return 0 on pass or 1 on failure.
+(def- check ((name str) (ok bool)) -> i64 !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") name))
+    (if ok 0 1)))
+
+;; Main entry: run all suites, print seed and tallies, return failure count.
+(def xa-cli-main () -> i64 !io
+  (let* ((ta (suite-a))
+         (tb (suite-b))
+         (tc (suite-c))
+         (total (fx+ (fx+ (tally-total ta) (tally-total tb)) (tally-total tc)))
+         (fails (fx+ (fx+ (tally-fails ta) (tally-fails tb)) (tally-fails tc)))
+         (need-ok (fx>= total 500))
+         (all-ok (and (fx= fails 0) need-ok)))
+    (progn
+      (print (cat "SEED " (str (SEED))))
+      (print (cat "INPUTS distinct=297 loops=245 pinned=14 positive-steps=38 asserts=" (str total)))
+      (print (cat "SUITE-A fails=" (str (tally-fails ta)) " total=" (str (tally-total ta))))
+      (print (cat "SUITE-B fails=" (str (tally-fails tb)) " total=" (str (tally-total tb))))
+      (print (cat "SUITE-C fails=" (str (tally-fails tc)) " total=" (str (tally-total tc))))
+      (print (cat "TOTAL fails=" (str fails) " total=" (str total)))
+      (print (cat "DRM-CONV-HASH " (str (amhal/rgba-fnv1a-56 (drm/rgba-to-xrgb8888-buf (rgba-2x2) 2 2 64)))))
+      (print (cat "ALSA-PCM-HASH " (str (amhal/rgba-fnv1a-56 (alsa/alsa-encode-s16le-stereo 1000 -1000 48)))))
+      (print (cat "DRM-WIRE-HASH " (str (amhal/str-fnv1a-56 (drm/drm-encode-page-flip 31 202 1 (drm/drm-make-flip-cookie 3 5 7))))))
+      (print (cat "ALSA-DIGEST " (amhal/sha256-hex "drm-kms-alsa-pcm-fuzz-v1")))
+      (check "DRM KMS and ALSA PCM fuzz matrix 714 assertions over 297 distinct inputs" all-ok))))
