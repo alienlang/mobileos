@@ -1,0 +1,2642 @@
+#!/usr/bin/env alien-run
+;;; tests/linux/test_linux_store_persist.aln -- Backend B /data snapshot persistence without privileges:
+;;;   - round-trip of VfsState plus Notes across encode, decode, and simulated reboot (with incarnation)
+;;;   - envelope anatomy: magic, version, flags, generation, length, and SHA-256 seal
+;;;   - tri-state reads: MISSING (first boot) vs ERROR (unreadable, fail closed) vs corruption
+;;;   - reboot watermark: equal generation passes, older refused, negative last-gen refused
+;;;   - commit floor: next exceeds max(disk best, last-gen), future versions refused, writer lock
+;;;   - degraded fallback flags plus peer status (never silent on corrupt or unreadable peer)
+;;;   - authority binding: cold reboot clears the record, same-authority restores it exactly
+;;;   - bound refusals: oversized payloads (pre-checked), note caps, corrupt lengths, malformed states
+;;;   - tree invariants: duplicate paths, root, parents, system read-only, apps namespaces, quota, digest
+;;;   - op trace (exact L/D/X/W/R/S/N order) plus pre/post-rename fault injection
+;;;   - hostile re-sealed payloads isolating every decoder branch (never mere digest mismatches)
+;;;   - single-byte sweep (every corruption still saves), verified-future preservation
+;;;   - stale-base two-writer refusal, explicit rollback recovery, dir-sync reconcile sequence
+;;;   - explicit repair of one unreadable slot, raising-callback safety, nil-unlock visibility
+;;;   - hardened slot reads (dirs, EACCES, broken symlinks, fd stability), PID lock recovery
+;;;   - negative-mtime and generation-exhaustion refusals, unsorted-notes selection by id
+;;;   - a reconcile that refuses a concurrent rename its own dir sync never covered
+;;;   - a real multi-process race whose probe skips only a confirmed unsupported execve
+;;;   - live temp-directory round-trip through the atomic locked runner
+;;; Nothing here touches /data: the filesystem half runs inside a temp dir with host-bound ops.
+
+(import result :as res)
+(import str :as s)
+(import sh :as sh)
+(import os.consent_state :as cs)
+(import core.amhal :as amhal)
+(import core.authority :as auth)
+(import core.vfs :as vfs)
+(import hal.linux.store_persist :as sp)
+
+;; Print one test result line and return 0 on pass or 1 on failure.
+(def- check ((name str) (ok bool)) -> i64 !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") name))
+    (if ok 0 1)))
+
+;; Live incarnation token for same-authority tests (nonzero means a live authority).
+(def- live-incarn () -> i64 42)
+
+;; ---------------------------------------------------------------------------
+;; Fixtures
+;; ---------------------------------------------------------------------------
+
+;; Three sample notes: welcome, checklist, and a deleted empty draft.
+(def- sample-notes-a () -> sp/NotesDoc
+  (sp/make-NotesDoc (vec (sp/make-NoteEntry "n1" "Welcome" "Hello store." 100 nil)
+                         (sp/make-NoteEntry "n2" "Todo" "1. write 2. sync" 200 nil)
+                         (sp/make-NoteEntry "n3" "Draft" "" 300 t))
+                    1))
+
+;; Edited notes: retitled first note, longer checklist, and a new fourth note.
+(def- sample-notes-b () -> sp/NotesDoc
+  (sp/make-NotesDoc (vec (sp/make-NoteEntry "n1" "Welcome back" "Hello store." 100 nil)
+                         (sp/make-NoteEntry "n2" "Todo" "1. write 2. sync 3. ship" 400 nil)
+                         (sp/make-NoteEntry "n4" "New" "fourth note" 500 nil))
+                    2))
+
+;; Empty notes document with no selection.
+(def- sample-notes-empty () -> sp/NotesDoc
+  (sp/make-NotesDoc (vec) -1))
+
+;; One extra probe file node with canonical recomputed fields.
+(def- probe-node () -> vfs/VfsNode
+  (vfs/make-VfsNode "/apps/files/notes/store-persist-probe.txt" "store-persist-probe.txt"
+                    (vfs/NODE-FILE) nil "probe" 5 (amhal/sha256-hex "probe") 4242))
+
+;; Compare strings a and b by unsigned byte value (-1, 0, or 1).
+(def- tstr-cmp-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> i64
+  (cond
+    ((and (fx>= i na) (fx>= i nb)) 0)
+    ((fx>= i na) -1)
+    ((fx>= i nb) 1)
+    (t
+     (let ((ca (byte a i)) (cb (byte b i)))
+       (cond
+         ((fx< ca cb) -1)
+         ((fx> ca cb) 1)
+         (t (tstr-cmp-loop a b (fx+ i 1) na nb)))))))
+
+;; Return -1 if a < b, 0 if a == b, or 1 if a > b, comparing unsigned bytes.
+(def- tstr-cmp ((a str) (b str)) -> i64
+  (tstr-cmp-loop a b 0 (len a) (len b)))
+
+;; First index whose path exceeds p, or n when p sorts last.
+(def- insert-pos ((nodes (vec vfs/VfsNode)) (p str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (fx> (tstr-cmp (vfs/vfsnode-path (at nodes i)) p) 0)) i
+    (insert-pos nodes p (fx+ i 1) n)))
+
+;; Fill dst with nodes plus extra spliced at pos.
+(def- nodes-insert-fill ((nodes (vec vfs/VfsNode)) (extra vfs/VfsNode) (pos i64) (i i64) (m i64) (v (!vec vfs/VfsNode))) -> (vec vfs/VfsNode)
+  (if (fx>= i m) v
+    (nodes-insert-fill nodes extra pos (fx+ i 1) m
+      (vec-set v i (cond ((fx< i pos) (at nodes i))
+                         ((fx= i pos) extra)
+                         (t (at nodes (fx- i 1))))))))
+
+;; Insert extra into sorted nodes keeping path order (linear scan, O(n)).
+(def- nodes-insert-sorted ((nodes (vec vfs/VfsNode)) (extra vfs/VfsNode)) -> (vec vfs/VfsNode)
+  (let ((n (len nodes)) (pos (insert-pos nodes (vfs/vfsnode-path extra) 0 (len nodes))))
+    (nodes-insert-fill nodes extra pos 0 (fx+ n 1) (vec-make (fx+ n 1) extra))))
+
+;; Sample tree plus the probe node with a recomputed matching tree digest.
+(def- sample-vfs-plus () -> vfs/VfsState
+  (let* ((v0 (vfs/vfs-init))
+         (nodes (nodes-insert-sorted (vfs/vfsstate-nodes v0) (probe-node))))
+    (vfs/make-VfsState nodes (sp/store-tree-digest nodes) (vfs/vfsstate-next-mtime-ms v0))))
+
+;; ---------------------------------------------------------------------------
+;; Equality helpers
+;; ---------------------------------------------------------------------------
+
+;; True when two nodes agree on every field.
+(def- node-equal? ((a vfs/VfsNode) (b vfs/VfsNode)) -> bool
+  (and (equal (vfs/vfsnode-path a) (vfs/vfsnode-path b))
+       (equal (vfs/vfsnode-name a) (vfs/vfsnode-name b))
+       (fx= (vfs/vfsnode-kind a) (vfs/vfsnode-kind b))
+       (equal (vfs/vfsnode-read-only a) (vfs/vfsnode-read-only b))
+       (equal (vfs/vfsnode-content a) (vfs/vfsnode-content b))
+       (fx= (vfs/vfsnode-size a) (vfs/vfsnode-size b))
+       (equal (vfs/vfsnode-digest a) (vfs/vfsnode-digest b))
+       (fx= (vfs/vfsnode-mtime-ms a) (vfs/vfsnode-mtime-ms b))))
+
+;; True when node vectors agree element-wise from i on.
+(def- nodes-equal? ((a (vec vfs/VfsNode)) (b (vec vfs/VfsNode)) (i i64)) -> bool
+  (cond
+    ((not (fx= (len a) (len b))) nil)
+    ((fx>= i (len a)) t)
+    ((not (node-equal? (at a i) (at b i))) nil)
+    (t (nodes-equal? a b (fx+ i 1)))))
+
+;; True when two authority records agree on every field.
+(def- record-equal? ((a vfs/VfsAuthRecord) (b vfs/VfsAuthRecord)) -> bool
+  (and (fx= (vfs/vfsauthrecord-barrier-gen a) (vfs/vfsauthrecord-barrier-gen b))
+       (fx= (vfs/vfsauthrecord-session-epoch a) (vfs/vfsauthrecord-session-epoch b))
+       (fx= (vfs/vfsauthrecord-focus-epoch a) (vfs/vfsauthrecord-focus-epoch b))
+       (fx= (vfs/vfsauthrecord-used-once-floor a) (vfs/vfsauthrecord-used-once-floor b))
+       (equal (vfs/vfsauthrecord-used-once-ids a) (vfs/vfsauthrecord-used-once-ids b))))
+
+;; True when two VFS states agree on every node, digest, mtime, and authority record.
+(def- vfs-equal? ((a vfs/VfsState) (b vfs/VfsState)) -> bool
+  (and (fx= (vfs/vfsstate-next-mtime-ms a) (vfs/vfsstate-next-mtime-ms b))
+       (equal (vfs/vfsstate-tree-digest a) (vfs/vfsstate-tree-digest b))
+       (nodes-equal? (vfs/vfsstate-nodes a) (vfs/vfsstate-nodes b) 0)
+       (record-equal? (vfs/vfs-auth-record a) (vfs/vfs-auth-record b))))
+
+;; True when two notes agree on every field.
+(def- note-equal? ((a sp/NoteEntry) (b sp/NoteEntry)) -> bool
+  (and (equal (sp/noteentry-id a) (sp/noteentry-id b))
+       (equal (sp/noteentry-title a) (sp/noteentry-title b))
+       (equal (sp/noteentry-body a) (sp/noteentry-body b))
+       (fx= (sp/noteentry-mtime-ms a) (sp/noteentry-mtime-ms b))
+       (equal (sp/noteentry-deleted a) (sp/noteentry-deleted b))))
+
+;; True when note vectors agree element-wise from i on.
+(def- notes-vec-equal? ((a (vec sp/NoteEntry)) (b (vec sp/NoteEntry)) (i i64)) -> bool
+  (cond
+    ((not (fx= (len a) (len b))) nil)
+    ((fx>= i (len a)) t)
+    ((not (note-equal? (at a i) (at b i))) nil)
+    (t (notes-vec-equal? a b (fx+ i 1)))))
+
+;; True when two notes documents agree on selection and every note.
+(def- notes-equal? ((a sp/NotesDoc) (b sp/NotesDoc)) -> bool
+  (and (fx= (sp/notesdoc-selected a) (sp/notesdoc-selected b))
+       (notes-vec-equal? (sp/notesdoc-notes a) (sp/notesdoc-notes b) 0)))
+
+;; ---------------------------------------------------------------------------
+;; Byte-level corruption and patch helpers
+;; ---------------------------------------------------------------------------
+
+;; Copy s into sb, flipping the byte at idx, in O(n) time and O(1) stack.
+(def- flip-loop ((sb !strbuf) (s str) (i i64) (n i64) (idx i64)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((b (if (fx= i idx) (fxxor (byte s i) 1) (byte s i))))
+      (flip-loop (strbuf-push-byte! sb b) s (fx+ i 1) n idx))))
+
+;; Return s with the byte at idx flipped, or s unchanged when idx is out of bounds.
+(def- flip-byte ((s str) (idx i64)) -> str
+  (let ((n (len s)))
+    (if (or (fx< idx 0) (fx>= idx n)) s
+      (flip-loop (strbuf-new n) s 0 n idx))))
+
+;; Encode v as 2 little-endian bytes.
+(def- u16-bytes ((v i64)) -> str
+  (let* (((s0 !strbuf) (strbuf-new 2))
+         ((s1 !strbuf) (amhal/le-push-u16! s0 v)))
+    (strbuf-to-str s1)))
+
+;; Encode v as 4 little-endian bytes.
+(def- u32-bytes ((v i64)) -> str
+  (let* (((s0 !strbuf) (strbuf-new 4))
+         ((s1 !strbuf) (amhal/le-push-u32! s0 v)))
+    (strbuf-to-str s1)))
+
+;; Replace 4 bytes at off with the little-endian encoding of v.
+(def- patch-u32 ((s str) (off i64) (v i64)) -> str
+  (cat (sub s 0 off) (u32-bytes v) (sub s (fx+ off 4) (len s))))
+
+;; Push n zero bytes into sb.
+(def- zero-loop ((sb !strbuf) (i i64) (n i64)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (zero-loop (strbuf-push-byte! sb 0) (fx+ i 1) n)))
+
+;; Return n zero bytes.
+(def- zero-bytes ((n i64)) -> str
+  (zero-loop (strbuf-new n) 0 n))
+
+;; Re-seal blob with a recomputed envelope digest (same header prefix and payload).
+(def- reseal ((blob str)) -> str
+  (let ((n (len blob)))
+    (if (fx< n (sp/STORE-HEADER-BYTES)) blob
+      (let ((hdr (sub blob 0 24)) (payload (sub blob 56 n)))
+        (cat hdr (sha256 (cat hdr payload)) payload)))))
+
+;; Patch blob at off with newbytes (same length) and re-seal the envelope digest.
+(def- patch-reseal ((blob str) (off i64) (newbytes str)) -> str
+  (reseal (cat (sub blob 0 off) newbytes (sub blob (fx+ off (len newbytes)) (len blob)))))
+
+;; Double s n times, yielding a (len s)*(2^n) byte string for bound tests.
+(def- doubling ((s str) (n i64)) -> str
+  (if (fx<= n 0) s (doubling (cat s s) (fx- n 1))))
+
+;; Build a vector of n notes with distinct ids and the shared body.
+(def- many-notes-fill ((n i64) (body str) (i i64) (v (!vec sp/NoteEntry))) -> (vec sp/NoteEntry)
+  (if (fx>= i n) v
+    (many-notes-fill n body (fx+ i 1)
+      (vec-set v i (sp/make-NoteEntry (cat "big-" (str i)) "t" body i nil)))))
+
+;; Build a notes document of n notes sharing one body, selecting the first.
+(def- many-notes ((n i64) (body str)) -> sp/NotesDoc
+  (if (fx<= n 0) (sample-notes-empty)
+    (sp/make-NotesDoc (many-notes-fill n body 0 (vec-make n (sp/make-NoteEntry "big-0" "t" body 0 nil))) 0)))
+
+;; Find first index of needle in hay at or after from, or -1 when absent.
+(def- find-sub-loop ((hay str) (needle str) (i i64) (hn i64) (nn i64)) -> i64
+  (cond
+    ((fx> i (fx- hn nn)) -1)
+    ((equal (sub hay i (fx+ i nn)) needle) i)
+    (t (find-sub-loop hay needle (fx+ i 1) hn nn))))
+
+;; Find needle in hay, or -1 when absent.
+(def- find-sub ((hay str) (needle str)) -> i64
+  (find-sub-loop hay needle 0 (len hay) (len needle)))
+
+;; ---------------------------------------------------------------------------
+;; Host file operations bound to the standard file and syscall primitives
+;; ---------------------------------------------------------------------------
+
+;; Write all bytes of data at offset off of fd, retrying short writes; 0 or negative errno.
+(def- pwrite-all ((fd i64) (data str) (off i64) (pos i64) (rem i64)) -> i64 !fs
+  (if (fx<= rem 0) 0
+    (let ((w (fd-pwrite fd (if (fx= pos 0) data (sub data pos (fx+ pos rem))) (fx+ off pos))))
+      (if (fx<= w 0) (if (fx< w 0) w -5) (pwrite-all fd data off (fx+ pos w) (fx- rem w))))))
+
+;; Host tri-state read: OK with full bytes, MISSING on confirmed ENOENT, ERROR otherwise.
+;; Opens O_RDONLY|O_NOFOLLOW|O_NONBLOCK|REGONLY (448: never follows symlinks, never blocks
+;; on FIFOs, the kernel rejects non-regular files), so directories and broken symlinks fail
+;; closed as ERROR. Every step is xa-try guarded with an unconditional close: never raises,
+;; never leaks an fd.
+(def- host-read-tri ((path str)) -> sp/StoreRead (!fs !fs-ro !try)
+  (let ((tro (xa-try (lambda () (fd-open path 448 0)))))
+    (if (not (eq (at tro 0) 'ok))
+      (sp/store-err "store: open raised")
+      (let (((fd i64) (at tro 1)))
+        (if (fx< fd 0)
+          (cond
+            ((fx= fd -2) (sp/store-missing))
+            ((fx= fd -21) (sp/store-err "store: slot is a directory"))
+            ((let ((dr (xa-try (lambda () (sh/dir-p path)))))
+               (and (eq (at dr 0) 'ok) (at dr 1)))
+             (sp/store-err "store: slot is a directory"))
+            (t (sp/store-err (cat "store: open failed (" (str fd) ")"))))
+          (let ((tsz (xa-try (lambda () (fd-size fd)))))
+            (if (not (eq (at tsz 0) 'ok))
+              (let ((_c (xa-try (lambda () (fd-close fd))))) (sp/store-err "store: size failed"))
+              (let (((sz i64) (at tsz 1)))
+                (cond
+                  ((fx< sz 0) (let ((_c (xa-try (lambda () (fd-close fd))))) (sp/store-err "store: size failed")))
+                  ((fx> sz (sp/STORE-MAX-BYTES)) (let ((_c (xa-try (lambda () (fd-close fd))))) (sp/store-err "store: oversize slot")))
+                  (t
+                   (let* ((trd (xa-try (lambda () (fd-pread fd sz 0))))
+                          (_c (xa-try (lambda () (fd-close fd)))))
+                     (if (not (eq (at trd 0) 'ok)) (sp/store-err "store: read raised")
+                       (let (((data str) (at trd 1)))
+                         (if (not (fx= (len data) sz)) (sp/store-err "store: short read")
+                           (sp/store-ok data)))))))))))))))
+
+;; Host temp-write op: truncate, write all, fdatasync, checked close (never raises).
+;; Opens RDWR|CREAT|TRUNC|NOFOLLOW (86: never follows a symlinked temp).
+(def- host-write-temp ((tmp str) (body str)) -> bool (!fs !try)
+  (let ((tro (xa-try (lambda () (fd-open tmp 86 420)))))
+    (if (not (eq (at tro 0) 'ok)) nil
+      (let (((fd i64) (at tro 1)))
+        (if (fx< fd 0) nil
+      (let ((w (pwrite-all fd body 0 0 (len body))))
+        (if (fx< w 0)
+          (let ((_c (fd-close fd)) (_u (xa-try (lambda () (sys-unlink tmp))))) nil)
+          (let ((s (fd-fdatasync fd)) (c (fd-close fd)))
+            (if (or (not (fx= s 0)) (not (fx= c 0)))
+              (let ((_u (xa-try (lambda () (sys-unlink tmp))))) nil)
+              t)))))))))
+
+;; Host rename op: atomic rename reporting OS failure as nil (never raises).
+(def- host-rename ((tmp str) (dst str)) -> bool (!fs !try)
+  (let ((r (xa-try (lambda () -> bool (sys-rename tmp dst)))))
+    (and (eq (at r 0) 'ok) (not (null (at r 1))))))
+
+;; Host dir-sync op: fsync the parent directory so the rename survives a power cut.
+;; Never raises: an fsync failure or raise reports false.
+(def- host-sync-dir ((dir str)) -> bool (!fs !try)
+  (let ((tr (xa-try (lambda () (fd-fsync-dir dir)))))
+    (if (not (eq (at tr 0) 'ok)) nil
+      (let (((rc i64) (at tr 1))) (fx>= rc 0)))))
+
+;; Host unlink op: best-effort removal that never raises.
+(def- host-unlink ((path str)) -> i64 (!fs !try)
+  (let ((_ (xa-try (lambda () (sys-unlink path))))) 0))
+
+;; Parse a decimal PID (1..10 ASCII digits, under 2^60 so fixnum math never overflows).
+(def- parse-pid-loop ((s str) (i i64) (n i64) (acc i64)) -> (? i64)
+  (if (fx>= i n) acc
+    (let ((d (fx- (byte s i) 48)))
+      (if (or (fx< d 0) (fx> d 9)) nil
+        (parse-pid-loop s (fx+ i 1) n (fx+ (fx* acc 10) d))))))
+
+;; Parse a decimal PID to i64, or nil when malformed, empty, over-long, or zero.
+(def- parse-pid ((s str)) -> (? i64)
+  (let ((n (len s)))
+    (if (or (fx= n 0) (fx> n 10)) nil
+      (let ((v (parse-pid-loop s 0 n 0)))
+        (if (or (null v) (fx<= v 0)) nil v)))))
+
+;; Own PID as a decimal string via /proc/self, or "" when /proc is unavailable.
+(def- own-pid-str () -> str (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> (? str) (sys-readlink "/proc/self")))))
+    (if (eq (at tr 0) 'ok)
+      (let ((v (at tr 1)))
+        (if (stringp v) (str v) ""))
+      "")))
+
+;; True when pidstr names a live process (via /proc/<pid>); anything uncertain, unparseable,
+;; or missing /proc reads as live (fail closed: a busy lock is safe, a stolen live one is not).
+(def- lock-pid-alive? ((pidstr str)) -> bool (!fs-ro !try)
+  (let ((pid (parse-pid pidstr)))
+    (if (null pid) t
+      (let ((tr (xa-try (lambda () (fd-fstatat -100 (cat "/proc/" pidstr) 0)))))
+        (if (not (eq (at tr 0) 'ok)) t
+          (not (equal (at tr 1) -2)))))))
+
+;; Read the lock-file owner PID, or nil when the lock file is unreadable.
+(def- read-lock-pid ((lp str)) -> (? str) (!fs !fs-ro !try)
+  (let ((r (host-read-tri lp)))
+    (if (fx= (sp/storeread-kind r) (sp/STORE-READ-OK)) (sp/storeread-bytes r) nil)))
+
+;; Attempt the PID lock, reclaiming at most one stale holder (depth bounds the recursion).
+;; Exclusive O_EXCL create wins outright; on EEXIST a provably-dead owner is unlinked once.
+;; Unparseable owners and live owners report busy. Never raises. Test-only edge: between
+;; O_EXCL create and the PID write the file is empty, so a concurrent reader sees "" and
+;; lock-pid-alive reads it as live (busy) and never steals an empty lock file; the creator
+;; rewrites the owner PID before releasing. Production must use flock/F_OFD_SETLK instead.
+(def- host-lock-try ((lp str) (depth i64)) -> bool (!fs !fs-ro !try)
+  (let ((tro (xa-try (lambda () (fd-open lp 77 384)))))
+    (if (not (eq (at tro 0) 'ok)) nil
+      (let (((fd i64) (at tro 1)))
+        (cond
+          ((fx>= fd 0)
+           (let ((pidstr (let ((p (own-pid-str))) (if (fx= (len p) 0) "0" p))))
+             (if (and (fx= (fd-pwrite fd pidstr 0) (len pidstr))
+                      (fx= (fd-fdatasync fd) 0)
+                      (fx= (fd-close fd) 0)) t
+               (let ((_c (xa-try (lambda () (fd-close fd))))
+                     (_u (xa-try (lambda () (sys-unlink lp)))))
+                 nil))))
+          ((and (fx= fd -17) (fx> depth 0))
+           (let ((owner (read-lock-pid lp)))
+             (if (or (null owner) (lock-pid-alive? owner)) nil
+               (let ((_u (xa-try (lambda () (sys-unlink lp)))))
+                 (host-lock-try lp (fx- depth 1))))))
+          (t nil))))))
+
+;; Host writer lock: exclusive PID-file create with stale-PID recovery (test-only; production
+;; MUST use kernel-owned crash-released flock/F_OFD_SETLK, never a PID file).
+(def- host-lock ((dir str)) -> bool (!fs !fs-ro !try)
+  (host-lock-try (cat dir "/store.lock") 2))
+
+;; Host writer unlock: unlink the lock file, true when unlinked, nil on any error (never raises).
+(def- host-unlock ((dir str)) -> bool (!fs !try)
+  (let ((r (xa-try (lambda () -> bool (sys-unlink (cat dir "/store.lock"))))))
+    (if (eq (at r 0) 'ok) (at r 1) nil)))
+
+;; Always-busy lock for exclusion tests (never acquires).
+(def- busy-lock ((dir str)) -> bool
+  (and (fx>= (len dir) 0) nil))
+
+;; No-op unlock for exclusion tests.
+(def- noop-unlock ((dir str)) -> bool
+  (fx>= (len dir) 0))
+
+;; Always-grant lock for tests that need no exclusion.
+(def- open-lock ((dir str)) -> bool
+  (fx>= (len dir) 0))
+
+;; Read the trace log bytes in dir, or "" when absent or unreadable.
+(def- trace-bytes ((dir str)) -> str (!fs !fs-ro !try)
+  (let ((r (host-read-tri (cat dir "/trace.log"))))
+    (if (fx= (sp/storeread-kind r) (sp/STORE-READ-OK)) (sp/storeread-bytes r) "")))
+
+;; Append tag to the trace log in dir (best effort, ignores failures).
+(def- trace-append ((dir str) (tag str)) -> bool (!fs !fs-ro !try)
+  (let ((cur (trace-bytes dir)))
+    (host-write-temp (cat dir "/trace.log") (cat cur tag))))
+
+;; One-byte string holding byte value v.
+(def- str-of-byte ((v i64)) -> str
+  (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) v)))
+
+;; Replace the byte at off with v.
+(def- patch-byte ((s str) (off i64) (v i64)) -> str
+  (cat (sub s 0 off) (str-of-byte v) (sub s (fx+ off 1) (len s))))
+
+;; Encode v as 8 little-endian bytes.
+(def- u56-bytes ((v i64)) -> str
+  (let* (((s0 !strbuf) (strbuf-new 8))
+         ((s1 !strbuf) (amhal/le-push-u56! s0 v)))
+    (strbuf-to-str s1)))
+
+;; Hand-built root dir node with recomputed digest (mtime 1000) for hostile-tree fixtures.
+(def- hand-root () -> vfs/VfsNode
+  (vfs/make-VfsNode "/" "/" (vfs/NODE-DIR) nil "" 0 (amhal/sha256-hex "dir:1:/") 1000))
+
+;; Hand-built file node with recomputed content digest for hostile-tree fixtures.
+(def- hand-file ((path str) (name str) (content str) (mtime i64)) -> vfs/VfsNode
+  (vfs/make-VfsNode path name (vfs/NODE-FILE) nil content (len content) (amhal/sha256-hex content) mtime))
+
+;; chmod path to mode through /bin/chmod; true when it reports success.
+(def- host-chmod ((path str) (mode str)) -> bool !exec
+  (fx= (car (sys-exec (list "chmod" mode "--" path) "")) 0))
+
+;; Count of open fds via /proc/self/fd, or nil when /proc is unavailable.
+(def- fd-count () -> (? i64) (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> (list str) (sys-readdir "/proc/self/fd")))))
+    (if (eq (at tr 0) 'ok) (len (at tr 1)) nil)))
+
+;; Traced slot read: tag D, then run the host read.
+(def- tw-read ((p str)) -> sp/StoreRead (!fs !fs-ro !try)
+  (let ((_t (trace-append (sh/dirname p) "D"))) (host-read-tri p)))
+
+;; Traced temp write: tag W, then run the host write.
+(def- tw-write ((tmp str) (body str)) -> bool (!fs !fs-ro !try)
+  (let ((_t (trace-append (sh/dirname tmp) "W"))) (host-write-temp tmp body)))
+
+;; Traced failing write: tag W, write nothing, report failure.
+(def- tw-write-fail ((tmp str) (body str)) -> bool (!fs !fs-ro !try)
+  (let ((_t (trace-append (sh/dirname tmp) "W"))) (and (fx>= (len tmp) 0) (fx>= (len body) 0) nil)))
+
+;; Traced partial write: tag W, leave a partial temp behind, report failure.
+(def- tw-write-partial ((tmp str) (body str)) -> bool (!fs !fs-ro !try)
+  (let ((_t (trace-append (sh/dirname tmp) "W")))
+    (and (host-write-temp tmp "partial-temp-bytes") nil)))
+
+;; Traced raising write: tag W, then raise (proves the safety release runs).
+(def- tw-write-boom ((tmp str) (body str)) -> bool (!fs !fs-ro !try)
+  (let ((_t (trace-append (sh/dirname tmp) "W"))) (error "boom-write")))
+
+;; Traced raising read: tag D, then raise.
+(def- tw-read-boom ((p str)) -> sp/StoreRead (!fs !fs-ro !try)
+  (let ((_t (trace-append (sh/dirname p) "D"))) (error "boom-read")))
+
+;; Traced raising rename: tag R, then raise.
+(def- tw-rename-boom ((a str) (b str)) -> bool (!fs !fs-ro !try)
+  (let ((_t (trace-append (sh/dirname a) "R"))) (error "boom-rename")))
+
+;; Traced raising sync: tag S, then raise.
+(def- tw-sync-boom ((dir str)) -> bool (!fs !fs-ro !try)
+  (let ((_t (trace-append dir "S"))) (error "boom-sync")))
+
+;; Traced raising unlink: tag X, then raise.
+(def- tw-unlink-boom ((p str)) -> i64 (!fs !fs-ro !try)
+  (let ((_t (trace-append (sh/dirname p) "X"))) (error "boom-unlink")))
+
+;; Traced raising lock: tag L, then raise before acquiring.
+(def- tw-lock-boom ((dir str)) -> bool (!fs !fs-ro !try)
+  (let ((_t (trace-append dir "L"))) (error "boom-lock")))
+
+;; Traced raising unlock: tag N, then raise after tracing once.
+(def- tw-unlock-boom ((dir str)) -> bool (!fs !fs-ro !try)
+  (let ((_t (trace-append dir "N"))) (error "boom-unlock")))
+
+;; Traced rename: tag R, then run the host rename.
+(def- tw-rename ((src str) (dst str)) -> bool (!fs !fs-ro !try)
+  (let ((_t (trace-append (sh/dirname src) "R"))) (host-rename src dst)))
+
+;; Traced failing rename: tag R, rename nothing, report failure.
+(def- tw-rename-fail ((src str) (dst str)) -> bool (!fs !fs-ro !try)
+  (let ((_t (trace-append (sh/dirname src) "R"))) (and (fx>= (len src) 0) (fx>= (len dst) 0) nil)))
+
+;; Traced dir sync: tag S, then run the host sync.
+(def- tw-sync ((dir str)) -> bool (!fs !fs-ro !try)
+  (let ((_t (trace-append dir "S"))) (host-sync-dir dir)))
+
+;; Traced failing dir sync: tag S, sync nothing, report failure.
+(def- tw-sync-fail ((dir str)) -> bool (!fs !fs-ro !try)
+  (let ((_t (trace-append dir "S"))) (and (fx>= (len dir) 0) nil)))
+
+;; Traced unlink: tag X, then run the host unlink.
+(def- tw-unlink ((path str)) -> i64 (!fs !fs-ro !try)
+  (let ((_t (trace-append (sh/dirname path) "X"))) (host-unlink path)))
+
+;; Traced writer lock: tag L, then run the host lock.
+(def- tw-lock ((dir str)) -> bool (!fs !fs-ro !try)
+  (let ((_t (trace-append dir "L"))) (host-lock dir)))
+
+;; Traced busy lock: tag L, never acquire.
+(def- tw-busy ((dir str)) -> bool (!fs !fs-ro !try)
+  (let ((_t (trace-append dir "L"))) (and (fx>= (len dir) 0) nil)))
+
+;; Traced writer unlock: tag N, then run the host unlock.
+(def- tw-unlock ((dir str)) -> bool (!fs !fs-ro !try)
+  (let ((_t (trace-append dir "N"))) (host-unlock dir)))
+
+;; Nil-returning unlock with an explicit durable call counter: each call appends one N to a
+;; dedicated counter file before returning nil, so the file length is the exact call count.
+(def- nil-unlock-counted ((dir str)) -> bool (!fs !fs-ro !try)
+  (let* ((p (cat dir "/nil-unlock.count"))
+         (r (host-read-tri p))
+         (cur (if (fx= (sp/storeread-kind r) (sp/STORE-READ-OK)) (sp/storeread-bytes r) ""))
+         (_w (host-write-temp p (cat cur "N"))))
+    nil))
+
+;; Exact nil-unlock call count in dir, or -1 when the counter file was never written.
+(def- nil-unlock-calls ((dir str)) -> i64 (!fs !fs-ro !try)
+  (let ((r (host-read-tri (cat dir "/nil-unlock.count"))))
+    (if (fx= (sp/storeread-kind r) (sp/STORE-READ-OK)) (len (sp/storeread-bytes r)) -1)))
+
+;; ---------------------------------------------------------------------------
+;; Authority helpers for cold vs same-authority tests
+;; ---------------------------------------------------------------------------
+
+;; Latch a current lock frame; the caller supplies independent display ordering evidence.
+(def- latch-lock ((a auth/AuthorityState) (ms i64) (seq i64)) -> auth/AuthorityState
+  (let ((sa (auth/authoritystate-scanout a)))
+    (auth/auth-on-lock-frame-presented a (cs/scanoutauthority-fence-gen sa)
+                                      (cs/scanoutauthority-scanout-gen sa) ms seq)))
+
+;; Latch a current neutral frame; the caller supplies independent display ordering evidence.
+(def- latch-neutral ((a auth/AuthorityState) (ms i64) (seq i64)) -> auth/AuthorityState
+  (let ((sa (auth/authoritystate-scanout a)))
+    (auth/auth-on-neutral-frame-presented a (cs/scanoutauthority-handoff-token sa)
+                                         (cs/scanoutauthority-scanout-gen sa) ms seq)))
+
+;; Complete a normal unlock and select a foreground app using ordered host evidence.
+(def- unlock-to-notes ((a auth/AuthorityState) (pin str) (ms i64) (sq i64)) -> auth/AuthorityState
+  (let* ((lk (latch-lock (auth/auth-advance-trusted-ms a ms) ms sq))
+         (pin-ok (auth/auth-verify-pin lk pin ms))
+         (open (latch-neutral (auth/authresult-state pin-ok) (fx+ ms 1) (fx+ sq 1))))
+    (auth/auth-focus-change open "app.notes" (fx+ ms 2) (fx+ sq 2))))
+
+;; Mint a private app cap for app.notes rooted at /apps/notes.
+(def- notes-cap ((auth-st auth/AuthorityState)) -> vfs/VfsCap
+  (vfs/vfs-mint-app-cap "t-cap" "app.notes" "/apps/notes" t 1048576 100 auth-st))
+
+;; ---------------------------------------------------------------------------
+;; Suite 1: round-trip and envelope anatomy (with incarnation)
+;; ---------------------------------------------------------------------------
+
+;; Verify exact round-trip, canonical bytes, incarnation, edge states, header fields.
+(def- test-round-trip () -> i64 !io
+  (let* ((v0 (vfs/vfs-init))
+         (na (sample-notes-a))
+         (r7 (sp/store-encode v0 na 7 1)))
+    (if (not (res/ok-p r7)) (check "round-trip encodes generation 7" nil)
+      (let ((b7 (res/ok-val r7))
+            (r7b (sp/store-encode v0 na 7 1))
+            (d7 (sp/store-decode (res/ok-val r7))))
+        (let* ((canon-ok (and (res/ok-p r7b) (equal b7 (res/ok-val r7b))))
+               (snap (if (res/ok-p d7) (res/ok-val d7) nil))
+               (rt-ok (and (res/ok-p d7)
+                           (fx= (sp/storesnapshot-generation snap) 7)
+                           (fx= (sp/storesnapshot-auth-incarnation snap) 1)
+                           (vfs-equal? (sp/storesnapshot-vfs snap) v0)
+                           (notes-equal? (sp/storesnapshot-notes snap) na)))
+               (n (len b7))
+               (anat-ok (and (equal (sub b7 0 8) (sp/STORE-MAGIC))
+                             (fx= (amhal/le-read-u16 b7 8) 1)
+                             (fx= (amhal/le-read-u16 b7 10) 0)
+                             (fx= (amhal/le-read-u56 b7 12) 7)
+                             (fx= (amhal/le-read-u32 b7 20) (fx- n (sp/STORE-HEADER-BYTES)))
+                             (fx= (amhal/le-read-u32 b7 0) (sp/STORE-MAGIC-LO))
+                             (fx= (amhal/le-read-u32 b7 4) (sp/STORE-MAGIC-HI))
+                             (equal (sub b7 24 56) (sha256 (cat (sub b7 0 24) (sub b7 56 n))))))
+               (re (sp/store-encode (vfs/vfs-empty) (sample-notes-empty) 1 0))
+               (edge-ok (and (res/ok-p re)
+                             (let ((rd (sp/store-decode (res/ok-val re))))
+                               (and (res/ok-p rd)
+                                    (fx= (sp/storesnapshot-generation (res/ok-val rd)) 1)
+                                    (vfs-equal? (sp/storesnapshot-vfs (res/ok-val rd)) (vfs/vfs-empty))
+                                    (notes-equal? (sp/storesnapshot-notes (res/ok-val rd)) (sample-notes-empty)))))))
+          (+ (+ (check "round-trip restores VfsState plus Notes exactly" rt-ok)
+                (check "encoding is canonical (same state seals identical bytes)" canon-ok))
+             (+ (check "envelope anatomy: magic, version, flags, gen, length, seal" anat-ok)
+                (check "edge states round-trip (empty VFS, empty notes)" edge-ok))))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 2: reboot watermark (H1) plus full commit lifecycle
+;; ---------------------------------------------------------------------------
+
+;; Verify equal generation passes, older refused, negative refused, degraded flags set.
+(def- test-watermark () -> i64 !io
+  (let* ((v0 (vfs/vfs-init))
+         (b7 (res/ok-val (sp/store-encode v0 (sample-notes-a) 7 1)))
+         (b8 (res/ok-val (sp/store-encode (sample-vfs-plus) (sample-notes-b) 8 1))))
+    (let ((p1 (sp/store-pick-slots (sp/store-ok b7) (sp/store-missing) 0))
+          (p2 (sp/store-pick-slots (sp/store-ok b8) (sp/store-ok b7) 7))
+          (p3 (sp/store-pick-slots (sp/store-ok b8) (sp/store-ok b7) 8))
+          (p4 (sp/store-pick-slots (sp/store-ok b8) (sp/store-ok b7) 9))
+          (p5 (sp/store-pick-slots (sp/store-missing) (sp/store-missing) 0))
+          (p6 (sp/store-pick-slots (sp/store-ok "junk") (sp/store-ok "junk") 0))
+          (p7 (sp/store-pick-slots (sp/store-ok b7) (sp/store-ok b7) 4))
+          (pneg (sp/store-pick-slots (sp/store-ok b7) (sp/store-missing) -2)))
+      (+ (+ (check "gen 7 beside a missing peer loads degraded as peer lost"
+                  (and (res/ok-p p1)
+                       (fx= (sp/storepick-slot (res/ok-val p1)) (sp/STORE-SLOT-A))
+                       (fx= (sp/storesnapshot-generation (sp/storepick-snapshot (res/ok-val p1))) 7)
+                       (sp/storepick-degraded (res/ok-val p1))
+                       (equal (sp/storepick-peer-status (res/ok-val p1)) "missing (peer lost)")
+                       (vfs-equal? (sp/storesnapshot-vfs (sp/storepick-snapshot (res/ok-val p1))) v0)))
+             (check "reboot with last-gen equal passes (gen 8, last 7)"
+                    (and (res/ok-p p2)
+                         (fx= (sp/storepick-slot (res/ok-val p2)) (sp/STORE-SLOT-A))
+                         (fx= (sp/storesnapshot-generation (sp/storepick-snapshot (res/ok-val p2))) 8)
+                         (notes-equal? (sp/storesnapshot-notes (sp/storepick-snapshot (res/ok-val p2))) (sample-notes-b)))))
+         (+ (+ (check "equal generation passes (last 8, best 8)" (res/ok-p p3))
+                (check "older generation refuses rollback (last 9)" (and (not (res/ok-p p4)) (s/contains (res/err-err p4) "rollback"))))
+            (+ (+ (check "two missing slots report first boot" (and (not (res/ok-p p5)) (s/contains (res/err-err p5) "first boot")))
+                   (check "two corrupt slots report per-slot reasons" (and (not (res/ok-p p6)) (s/contains (res/err-err p6) "A:") (s/contains (res/err-err p6) "B:"))))
+               (+ (check "tied generations prefer slot A"
+                         (and (res/ok-p p7) (fx= (sp/storepick-slot (res/ok-val p7)) (sp/STORE-SLOT-A))))
+                  (check "negative last-gen is refused" (and (not (res/ok-p pneg)) (s/contains (res/err-err pneg) "last-gen"))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 3: tri-state reads plus future-version refusal (C1)
+;; ---------------------------------------------------------------------------
+
+;; Verify ERROR fails closed on plan, load distinguishes first boot vs unreadable vs corruption.
+(def- test-tristate () -> i64 !io
+  (let* ((v0 (vfs/vfs-init))
+         (b7 (res/ok-val (sp/store-encode v0 (sample-notes-a) 7 1)))
+         (plan-err (sp/store-plan-commit (sp/store-err "EACCES") (sp/store-missing) 0 v0 (sample-notes-a) 1))
+         (load-first (sp/store-pick-slots (sp/store-missing) (sp/store-missing) 0))
+         (load-err (sp/store-pick-slots (sp/store-err "EIO") (sp/store-missing) 0))
+         (load-corrupt (sp/store-pick-slots (sp/store-ok "junk") (sp/store-ok "junk") 0))
+         (fut (patch-reseal b7 8 (u16-bytes 2)))
+         (plan-fut (sp/store-plan-commit (sp/store-ok fut) (sp/store-missing) 0 v0 (sample-notes-a) 1)))
+    (+ (+ (check "commit plan fails closed on unreadable slot" (and (not (res/ok-p plan-err)) (s/contains (res/err-err plan-err) "unreadable")))
+           (check "load reports first boot distinctly" (and (not (res/ok-p load-first)) (s/contains (res/err-err load-first) "first boot"))))
+       (+ (check "load reports unreadable distinctly" (and (not (res/ok-p load-err)) (s/contains (res/err-err load-err) "unreadable")))
+          (+ (check "load reports corruption distinctly" (and (not (res/ok-p load-corrupt)) (s/contains (res/err-err load-corrupt) "no verified")))
+             (check "commit refuses a future-version slot" (and (not (res/ok-p plan-fut)) (s/contains (res/err-err plan-fut) "future version"))))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 4: commit last-gen floor (H2)
+;; ---------------------------------------------------------------------------
+
+;; Verify next exceeds max(disk best, last-gen), skips a possibly-acknowledged gen after
+;; damage (+2), and refuses a stale base. It never reuses a generation that still verifies
+;; on disk or one the caller passes as last-gen; a generation that is neither can reappear.
+(def- test-floor () -> i64 !io
+  (let* ((v0 (vfs/vfs-init))
+         (v1 (sample-vfs-plus))
+         (b7 (res/ok-val (sp/store-encode v0 (sample-notes-a) 7 1)))
+         (p1 (sp/store-plan-commit (sp/store-ok b7) (sp/store-ok b7) (sp/STORE-GEN-ANY) v0 (sample-notes-a) 1))
+         (p2 (sp/store-plan-commit (sp/store-ok b7) (sp/store-missing) 7 v1 (sample-notes-b) 1))
+         (p3 (sp/store-plan-commit (sp/store-missing) (sp/store-missing) 5 v0 (sample-notes-a) 1))
+         (pstale (sp/store-plan-commit (sp/store-ok b7) (sp/store-missing) 5 v0 (sample-notes-a) 1))
+         (pneg (sp/store-plan-commit (sp/store-missing) (sp/store-missing) -2 v0 (sample-notes-a) 1)))
+    (+ (+ (check "plan above healthy disk best uses gen 8"
+                 (and (res/ok-p p1) (fx= (sp/storeplan-generation (res/ok-val p1)) 8)))
+           (check "plan beside a lost peer at gen 7 skips to 9 (never reuses 8)"
+                  (and (res/ok-p p2) (fx= (sp/storeplan-generation (res/ok-val p2)) 9))))
+       (+ (+ (check "plan above last-gen with empty disk uses 6"
+                    (and (res/ok-p p3) (fx= (sp/storeplan-generation (res/ok-val p3)) 6)))
+              (check "stale base refused (disk 7 above remembered 5)"
+                     (and (not (res/ok-p pstale)) (s/contains (res/err-err pstale) "stale base"))))
+          (check "negative last-gen refused in plan" (and (not (res/ok-p pneg)) (s/contains (res/err-err pneg) "last-gen")))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 5: degraded fallback flags (H4)
+;; ---------------------------------------------------------------------------
+
+;; Verify fallback sets degraded plus peer status, healthy pair stays clean.
+(def- test-degraded () -> i64 !io
+  (let* ((v0 (vfs/vfs-init))
+         (b1 (res/ok-val (sp/store-encode v0 (sample-notes-a) 1 1)))
+         (b7 (res/ok-val (sp/store-encode v0 (sample-notes-a) 7 1)))
+         (b8 (res/ok-val (sp/store-encode (sample-vfs-plus) (sample-notes-b) 8 1)))
+         (trunc-a (sub b8 0 (fx- (len b8) 10)))
+         (both-ok (sp/store-pick-slots (sp/store-ok b8) (sp/store-ok b7) 0))
+         (fb (sp/store-pick-slots (sp/store-ok trunc-a) (sp/store-ok b7) 0))
+         (fm (sp/store-pick-slots (sp/store-ok b7) (sp/store-missing) 0))
+         (f1 (sp/store-pick-slots (sp/store-ok b1) (sp/store-missing) 0))
+         (fe (sp/store-pick-slots (sp/store-ok b7) (sp/store-err "EACCES") 0)))
+    (+ (+ (check "healthy pair is not degraded (peer older)"
+                 (and (res/ok-p both-ok)
+                      (not (sp/storepick-degraded (res/ok-val both-ok)))
+                      (equal (sp/storepick-peer-status (res/ok-val both-ok)) "older")))
+           (check "corrupt peer falls back degraded with corrupt status"
+                  (and (res/ok-p fb)
+                       (sp/storepick-degraded (res/ok-val fb))
+                       (s/contains (sp/storepick-peer-status (res/ok-val fb)) "corrupt"))))
+       (+ (check "missing peer at gen 7 is degraded peer lost"
+                 (and (res/ok-p fm)
+                      (sp/storepick-degraded (res/ok-val fm))
+                      (equal (sp/storepick-peer-status (res/ok-val fm)) "missing (peer lost)")))
+          (+ (check "unreadable peer falls back degraded with unreadable status"
+                    (and (res/ok-p fe)
+                         (sp/storepick-degraded (res/ok-val fe))
+                         (s/contains (sp/storepick-peer-status (res/ok-val fe)) "unreadable")))
+             (check "missing peer at gen 1 is degraded peer lost after bootstrap"
+                    (and (res/ok-p f1)
+                         (sp/storepick-degraded (res/ok-val f1))
+                         (equal (sp/storepick-peer-status (res/ok-val f1)) "missing (peer lost)"))))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 6: unique note ids plus once-id range (H5)
+;; ---------------------------------------------------------------------------
+
+;; Verify duplicate ids refused both ways and out-of-range once ids refused before sealing.
+(def- dup-notes-doc () -> sp/NotesDoc
+  (sp/make-NotesDoc (vec (sp/make-NoteEntry "dup" "t1" "b1" 1 nil)
+                         (sp/make-NoteEntry "dup" "t2" "b2" 2 nil))
+                    0))
+
+;; Verify duplicate ids, out-of-order now means duplicate, and huge once ids refused.
+(def- test-unique () -> i64 !io
+  (let* ((v0 (vfs/vfs-init))
+         (rdup (sp/store-encode v0 (dup-notes-doc) 9 1))
+         (b7 (res/ok-val (sp/store-encode v0 (sample-notes-a) 7 1)))
+         (n2pos (find-sub b7 "n2"))
+         (bdup (if (fx< n2pos 0) b7 (patch-reseal b7 n2pos "n1")))
+         (ddup (sp/store-decode bdup))
+         (big-rec (vfs/vfs-restore-auth-record v0 (vfs/make-VfsAuthRecord 0 0 0 (list 72057594037927936) 0)))
+         (rbig (sp/store-encode big-rec (sample-notes-a) 9 1))
+         (neg-rec (vfs/vfs-restore-auth-record v0 (vfs/make-VfsAuthRecord 0 0 0 (list 72057594037927935) 0)))
+         (rneg (sp/store-encode neg-rec (sample-notes-a) 9 1)))
+    (+ (+ (check "duplicate note ids refused at encode" (and (not (res/ok-p rdup)) (s/contains (res/err-err rdup) "duplicate note id")))
+           (check "duplicate note ids refused at decode" (and (not (res/ok-p ddup)) (s/contains (res/err-err ddup) "duplicate note id"))))
+       (+ (check "2^56 once id refused at encode" (and (not (res/ok-p rbig)) (s/contains (res/err-err rbig) "once id")))
+          (check "U56-MAX once id accepted at encode" (res/ok-p rneg))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 7: VFS tree invariants (M1)
+;; ---------------------------------------------------------------------------
+
+;; Verify duplicate paths, root, parent, system, apps, quota, digest, mtime headroom.
+(def- test-tree () -> i64 !io
+  (let* ((v0 (vfs/vfs-init))
+         (nodes0 (vfs/vfsstate-nodes v0))
+         (nd0 (at nodes0 0))
+         (dup-vec (vec-set nodes0 1 nd0))
+         (dup-st (vfs/make-VfsState dup-vec (sp/store-tree-digest dup-vec) (vfs/vfsstate-next-mtime-ms v0)))
+         (rdup (sp/store-encode dup-st (sample-notes-a) 9 1))
+         (nonroot (at nodes0 1))
+         (lonely (vec nonroot))
+         (lonely-st (vfs/make-VfsState lonely (sp/store-tree-digest lonely) (vfs/vfsstate-next-mtime-ms v0)))
+         (rlonely (sp/store-encode lonely-st (sample-notes-a) 9 1))
+         (sys-path "/system/evil.txt")
+         (sys-idx (insert-pos nodes0 sys-path 0 (len nodes0)))
+         (sys-w (vfs/make-VfsNode sys-path "evil.txt" (vfs/NODE-FILE) nil "x" 1 (amhal/sha256-hex "x") 1))
+         (sys-vec (nodes-insert-sorted nodes0 sys-w))
+         (sys-st (vfs/make-VfsState sys-vec (sp/store-tree-digest sys-vec) (vfs/vfsstate-next-mtime-ms v0)))
+         (rsys (sp/store-encode sys-st (sample-notes-a) 9 1)))
+    (let ((badapp (vfs/make-VfsNode "/apps/BAD.txt" "BAD.txt" (vfs/NODE-FILE) nil "x" 1 (amhal/sha256-hex "x") 1))
+          (stale-digest-st (vfs/make-VfsState (nodes-insert-sorted nodes0 (probe-node)) (vfs/vfsstate-tree-digest v0) (vfs/vfsstate-next-mtime-ms v0)))
+          (maxed-st (vfs/make-VfsState nodes0 (vfs/vfsstate-tree-digest v0) (amhal/U56-MAX))))
+      (let ((app-vec (nodes-insert-sorted nodes0 badapp))
+            (rstale (sp/store-encode stale-digest-st (sample-notes-a) 9 1))
+            (rmax (sp/store-encode maxed-st (sample-notes-a) 9 1)))
+        (let ((app-st (vfs/make-VfsState app-vec (sp/store-tree-digest app-vec) (vfs/vfsstate-next-mtime-ms v0))))
+          (let ((rapp (sp/store-encode app-st (sample-notes-a) 9 1))
+                (rplus (sp/store-encode (sample-vfs-plus) (sample-notes-a) 9 1)))
+            (+ (+ (check "duplicate node paths refused" (and (not (res/ok-p rdup)) (s/contains (res/err-err rdup) "duplicate node")))
+                   (check "missing root refused" (and (not (res/ok-p rlonely)) (s/contains (res/err-err rlonely) "missing root"))))
+               (+ (+ (check "writable system node refused" (and (not (res/ok-p rsys)) (s/contains (res/err-err rsys) "system")))
+                      (check "bad app namespace refused" (and (not (res/ok-p rapp)) (s/contains (res/err-err rapp) "app namespace"))))
+                  (+ (check "stale tree digest refused" (and (not (res/ok-p rstale)) (s/contains (res/err-err rstale) "tree digest")))
+                     (+ (check "maxed mtime refused (no headroom)" (and (not (res/ok-p rmax)) (s/contains (res/err-err rmax) "mtime")))
+                        (check "probe fixture carries a matching digest" (res/ok-p rplus))))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 8: crash fault injection with re-sealed headers (corruption wording)
+;; ---------------------------------------------------------------------------
+
+;; Verify corrupt slots fall back and every header field is refused with its own reason.
+(def- test-fault-injection () -> i64 !io
+  (let* ((v0 (vfs/vfs-init))
+         (b7 (res/ok-val (sp/store-encode v0 (sample-notes-a) 7 1)))
+         (b8 (res/ok-val (sp/store-encode (sample-vfs-plus) (sample-notes-b) 8 1)))
+         (trunc-a (sub b8 0 (fx- (len b8) 10)))
+         (flip-a (flip-byte b8 100)))
+    (let ((f1 (sp/store-pick-slots (sp/store-ok trunc-a) (sp/store-ok b7) 0))
+          (f2 (sp/store-pick-slots (sp/store-ok flip-a) (sp/store-ok b7) 0))
+          (d-magic (sp/store-decode (flip-byte b7 0)))
+          (d-digest (sp/store-decode (flip-byte b7 30)))
+          (d-ver (sp/store-decode (patch-reseal b7 8 (u16-bytes 2))))
+          (d-flags (sp/store-decode (patch-reseal b7 10 (u16-bytes 1))))
+          (d-gen (sp/store-decode (patch-reseal b7 12 (zero-bytes 8))))
+          (d-trail (sp/store-decode (cat b7 "X")))
+          (d-empty (sp/store-decode ""))
+          (d-short (sp/store-decode (sub b7 0 55))))
+      (+ (+ (check "truncated slot A falls back degraded to slot B"
+                  (and (res/ok-p f1)
+                       (fx= (sp/storepick-slot (res/ok-val f1)) (sp/STORE-SLOT-B))
+                       (sp/storepick-degraded (res/ok-val f1))
+                       (fx= (sp/storesnapshot-generation (sp/storepick-snapshot (res/ok-val f1))) 7)))
+             (check "bit-flipped slot A falls back degraded to slot B"
+                    (and (res/ok-p f2)
+                         (fx= (sp/storepick-slot (res/ok-val f2)) (sp/STORE-SLOT-B))
+                         (sp/storepick-degraded (res/ok-val f2))
+                         (fx= (sp/storesnapshot-generation (sp/storepick-snapshot (res/ok-val f2))) 7))))
+         (+ (+ (check "flipped magic is refused" (and (not (res/ok-p d-magic)) (s/contains (res/err-err d-magic) "magic")))
+                (+ (check "flipped seal is refused" (and (not (res/ok-p d-digest)) (s/contains (res/err-err d-digest) "digest")))
+                   (check "re-sealed version 2 isolates version" (and (not (res/ok-p d-ver)) (s/contains (res/err-err d-ver) "version")))))
+            (+ (+ (check "re-sealed nonzero flags isolates flags" (and (not (res/ok-p d-flags)) (s/contains (res/err-err d-flags) "flags")))
+                   (+ (check "re-sealed generation 0 isolates generation" (and (not (res/ok-p d-gen)) (s/contains (res/err-err d-gen) "generation")))
+                      (check "corrupt huge length is refused" (and (not (res/ok-p d-trail)) (s/contains (res/err-err d-trail) "length")))))
+               (+ (check "empty blob is refused" (and (not (res/ok-p d-empty)) (s/contains (res/err-err d-empty) "truncated")))
+                  (check "55-byte blob is refused" (and (not (res/ok-p d-short)) (s/contains (res/err-err d-short) "truncated"))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 9: bounds, hostile payloads, pre-checks, path guards (M3)
+;; ---------------------------------------------------------------------------
+
+;; Verify oversized states fail fast, corrupt lengths fail, and path guards hold.
+(def- test-bounds () -> i64 !io
+  (let* ((v0 (vfs/vfs-init))
+         (b7 (res/ok-val (sp/store-encode v0 (sample-notes-a) 7 1)))
+         (big-body (doubling "ab" 14))
+         (huge-body (cat (doubling "ab" 15) "x"))
+         (r-body (sp/store-encode v0 (sp/make-NotesDoc (vec (sp/make-NoteEntry "huge" "t" huge-body 1 nil)) 0) 9 1))
+         (r-count (sp/store-encode v0 (many-notes 1025 "x") 9 1))
+         (r-cap (sp/store-encode v0 (many-notes 600 big-body) 9 1))
+         (r-plen (sp/store-decode (patch-u32 b7 20 (sp/STORE-MAX-BYTES))))
+         (bad-tree (vfs/make-VfsState (vfs/vfsstate-nodes v0) "not-a-digest" (vfs/vfsstate-next-mtime-ms v0)))
+         (r-tree (sp/store-encode bad-tree (sample-notes-a) 9 1))
+         (nd0 (at (vfs/vfsstate-nodes v0) 0)))
+    (let ((bad-nd (vfs/make-VfsNode (vfs/vfsnode-path nd0)
+                                   (vfs/vfsnode-name nd0)
+                                   (vfs/vfsnode-kind nd0)
+                                   (vfs/vfsnode-read-only nd0)
+                                   (vfs/vfsnode-content nd0)
+                                   (vfs/vfsnode-size nd0)
+                                   "0000000000000000000000000000000000000000000000000000000000000000"
+                                   (vfs/vfsnode-mtime-ms nd0)))
+          (bad-rec (vfs/vfs-restore-auth-record v0 (vfs/make-VfsAuthRecord 0 0 0 (list 5 4) 0))))
+      (let ((bad-vec (vec-set (vfs/vfsstate-nodes v0) 0 bad-nd)))
+        (let ((r-node (sp/store-encode (vfs/make-VfsState bad-vec (vfs/vfsstate-tree-digest v0) (vfs/vfsstate-next-mtime-ms v0)) (sample-notes-a) 9 1))
+              (r-rec (sp/store-encode bad-rec (sample-notes-a) 9 1))
+              (p-empty (sp/store-slot-path "" (sp/STORE-SLOT-A)))
+              (p-root (sp/store-slot-path "/" (sp/STORE-SLOT-A)))
+              (t-empty (sp/store-tmp-path "" (sp/STORE-SLOT-A))))
+          (+ (+ (check "65537-byte note body is refused" (and (not (res/ok-p r-body)) (s/contains (res/err-err r-body) "body")))
+                 (check "1025 notes are refused" (and (not (res/ok-p r-count)) (s/contains (res/err-err r-count) "too many"))))
+             (+ (+ (check "19 MiB payload pre-check refuses fast" (and (not (res/ok-p r-cap)) (s/contains (res/err-err r-cap) "16 MiB")))
+                    (check "corrupt huge length is refused" (and (not (res/ok-p r-plen)) (s/contains (res/err-err r-plen) "length"))))
+                (+ (+ (check "bad tree digest refused at encode" (and (not (res/ok-p r-tree)) (s/contains (res/err-err r-tree) "tree digest")))
+                       (check "corrupt node digest refused at encode" (and (not (res/ok-p r-node)) (s/contains (res/err-err r-node) "digest"))))
+                   (+ (check "restore sorts once ids and encodes Ok" (and (res/ok-p r-rec) (equal (vfs/vfsauthrecord-used-once-ids (vfs/vfs-auth-record (sp/storesnapshot-vfs (res/ok-val (sp/store-decode (res/ok-val r-rec)))))) (list 4 5))))
+                      (+ (check "empty dir guards to empty path" (equal p-empty ""))
+                         (+ (check "root dir joins to single slash path" (equal p-root "/store-a.snap"))
+                            (check "empty tmp dir guards to empty path" (equal t-empty "")))))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 10: hostile re-sealed payloads for every decoder branch
+;; ---------------------------------------------------------------------------
+
+;; Verify a re-sealed payload flip past the envelope seal reaches the tree check.
+(def- test-hostile-tree () -> i64 !io
+  (let* ((v0 (vfs/vfs-init))
+         (b7 (res/ok-val (sp/store-encode v0 (sample-notes-a) 7 1)))
+         (tpos (find-sub b7 (vfs/vfsstate-tree-digest v0)))
+         (b-tree (if (fx< tpos 0) b7 (patch-reseal b7 tpos "0000000000000000000000000000000000000000000000000000000000000000")))
+         (d-tree (sp/store-decode b-tree))
+         (b-pay (patch-reseal b7 100 "ZZ"))
+         (d-pay (sp/store-decode b-pay))
+         (b-sel (patch-reseal b7 (fx- (len b7) 6) "ZZZZZZ"))
+         (d-sel (sp/store-decode b-sel)))
+    (+ (check "re-sealed tree digest flip isolates tree check"
+              (and (not (res/ok-p d-tree)) (s/contains (res/err-err d-tree) "tree digest")))
+       (+ (check "re-sealed payload flip is corruption, not a pass"
+                 (not (res/ok-p d-pay)))
+          (check "re-sealed selection flip never passes" (not (res/ok-p d-sel)))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 11: writer lock exclusion plus slot alternation (C2)
+;; ---------------------------------------------------------------------------
+
+;; Verify a busy lock fails visibly without touching the store, then alternation A B A.
+(def- test-lock-inner ((d str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((v0 (vfs/vfs-init))
+         (v1 (sample-vfs-plus))
+         (na (sample-notes-a))
+         (nb (sample-notes-b))
+         (busy (sp/store-commit-with (lambda ((p str)) (host-read-tri p))
+                                    (lambda ((tmp str) (body str)) (host-write-temp tmp body))
+                                    (lambda ((src str) (dst str)) (host-rename src dst))
+                                    (lambda ((q str)) (host-sync-dir q))
+                                    (lambda ((p str)) (host-unlink p))
+                                    (lambda ((q str)) (busy-lock q))
+                                    (lambda ((q str)) (noop-unlock q))
+                                    d 0 v0 na (live-incarn)))
+         (r1 (sp/store-commit-with (lambda ((p str)) (host-read-tri p))
+                                  (lambda ((tmp str) (body str)) (host-write-temp tmp body))
+                                  (lambda ((src str) (dst str)) (host-rename src dst))
+                                  (lambda ((q str)) (host-sync-dir q))
+                                  (lambda ((p str)) (host-unlink p))
+                                  (lambda ((q str)) (host-lock q))
+                                  (lambda ((q str)) (host-unlock q))
+                                  d 0 v0 na (live-incarn))))
+    (if (not (res/ok-p r1)) (check "first locked commit seals gen 1" nil)
+      (let ((l1 (sp/store-load-with (lambda ((p str)) (host-read-tri p)) d 0)))
+        (if (not (res/ok-p l1)) (check "load after first commit" nil)
+          (let ((r2 (sp/store-commit-with (lambda ((p str)) (host-read-tri p))
+                                         (lambda ((tmp str) (body str)) (host-write-temp tmp body))
+                                         (lambda ((src str) (dst str)) (host-rename src dst))
+                                         (lambda ((q str)) (host-sync-dir q))
+                                         (lambda ((p str)) (host-unlink p))
+                                         (lambda ((q str)) (host-lock q))
+                                         (lambda ((q str)) (host-unlock q))
+                                         d 1 v1 nb (live-incarn))))
+            (if (not (res/ok-p r2)) (check "second locked commit seals gen 2" nil)
+              (let ((r3 (sp/store-commit-with (lambda ((p str)) (host-read-tri p))
+                                             (lambda ((tmp str) (body str)) (host-write-temp tmp body))
+                                             (lambda ((src str) (dst str)) (host-rename src dst))
+                                             (lambda ((q str)) (host-sync-dir q))
+                                             (lambda ((p str)) (host-unlink p))
+                                             (lambda ((q str)) (host-lock q))
+                                             (lambda ((q str)) (host-unlock q))
+                                             d 2 v0 na (live-incarn))))
+                (if (not (res/ok-p r3)) (check "third locked commit seals gen 3" nil)
+                  (let ((s1 (res/ok-val r1)) (s2 (res/ok-val r2)) (s3 (res/ok-val r3)))
+                    (+ (+ (check "busy lock fails visibly"
+                                 (and (not (res/ok-p busy)) (s/contains (res/err-err busy) "writer busy")))
+                           (check "no acknowledged data lost to busy writer"
+                                  (and (fx= (sp/storesnapshot-generation (sp/storepick-snapshot (res/ok-val l1))) 1)
+                                       (notes-equal? (sp/storesnapshot-notes (sp/storepick-snapshot (res/ok-val l1))) na))))
+                       (+ (check "commits alternate A B A"
+                                  (and (fx= (sp/storecommit-slot s1) (sp/STORE-SLOT-A))
+                                       (fx= (sp/storecommit-slot s2) (sp/STORE-SLOT-B))
+                                       (fx= (sp/storecommit-slot s3) (sp/STORE-SLOT-A))))
+                          (check "generations rise 1 2 3"
+                                 (and (fx= (sp/storecommit-generation s1) 1)
+                                      (fx= (sp/storecommit-generation s2) 2)
+                                      (fx= (sp/storecommit-generation s3) 3)))))))))))))))
+
+;; Run the lock suite inside a fresh temp dir.
+(def- test-lock () -> i64 (!io !exec !fs !fs-ro !try)
+  (sh/with-temp-dir "store-lock-" (lambda ((d str)) (test-lock-inner d))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 12: authority binding, cold reboot plus same-authority restart (H3)
+;; ---------------------------------------------------------------------------
+
+;; Verify cold restore clears a NON-EMPTY stale record while files and notes survive.
+(def- test-cold () -> i64 !io
+  (let* ((live (unlock-to-notes (auth/auth-init "1234") "1234" 10 1))
+         (v0 (vfs/vfs-init))
+         (stale (vfs/vfs-restore-auth-record v0 (vfs/make-VfsAuthRecord 3 5 7 (list 11 13) 9)))
+         (na (sample-notes-a))
+         (b7 (res/ok-val (sp/store-encode stale na 7 (live-incarn))))
+         (snap (res/ok-val (sp/store-decode b7)))
+         (fresh-auth (unlock-to-notes (auth/auth-init "1234") "1234" 10 1))
+         (fresh-v (vfs/vfs-init))
+         (cold (sp/store-restore-cold snap fresh-v))
+         (cap (notes-cap fresh-auth))
+         (wr (vfs/vfs-write (sp/storesnapshot-vfs cold) fresh-auth cap "/apps/notes/private.txt" "cold-ok")))
+    (+ (check "cold restore preserves files and notes"
+              (and (nodes-equal? (vfs/vfsstate-nodes (sp/storesnapshot-vfs cold)) (vfs/vfsstate-nodes v0) 0)
+                   (notes-equal? (sp/storesnapshot-notes cold) na)
+                   (fx= (sp/storesnapshot-auth-incarnation cold) (sp/STORE-AUTH-COLD))))
+       (+ (check "cold restore clears a non-empty stale record"
+                 (let ((rec (vfs/vfs-auth-record (sp/storesnapshot-vfs cold))))
+                   (and (fx= (vfs/vfsauthrecord-barrier-gen rec) 0)
+                        (fx= (vfs/vfsauthrecord-session-epoch rec) 0)
+                        (fx= (vfs/vfsauthrecord-focus-epoch rec) 0)
+                        (fx= (vfs/vfsauthrecord-used-once-floor rec) 0)
+                        (fx= (len (vfs/vfsauthrecord-used-once-ids rec)) 0))))
+          (check "live write after cold restore is OK, never AUTH DENIED"
+                 (and (vfs/vfsresult-ok wr)
+                      (equal (vfs/vfsresult-err-msg wr) "OK")))))))
+
+;; Verify same-authority restore keeps the exact record and rejects other incarnations.
+(def- test-same-authority () -> i64 !io
+  (let* ((v0 (vfs/vfs-init))
+         (used (vfs/make-VfsAuthRecord 3 5 7 (list 11 13) 9))
+         (st (vfs/vfs-restore-auth-record v0 used))
+         (b7 (res/ok-val (sp/store-encode st (sample-notes-a) 7 (live-incarn))))
+         (snap (res/ok-val (sp/store-decode b7)))
+         (same (sp/store-restore-same-authority snap (live-incarn)))
+         (wrong (sp/store-restore-same-authority snap 99))
+         (zero (sp/store-restore-same-authority snap 0))
+         (b0 (res/ok-val (sp/store-encode st (sample-notes-a) 7 0)))
+         (snap0 (res/ok-val (sp/store-decode b0)))
+         (coldside (sp/store-restore-same-authority snap0 (live-incarn))))
+    (+ (+ (check "same incarnation restores the exact record"
+                 (and (res/ok-p same)
+                      (record-equal? (vfs/vfs-auth-record (sp/storesnapshot-vfs (res/ok-val same))) used)))
+           (check "used-once ids stay present after same-authority restore"
+                  (and (res/ok-p same)
+                       (equal (vfs/vfsauthrecord-used-once-ids (vfs/vfs-auth-record (sp/storesnapshot-vfs (res/ok-val same)))) (list 11 13)))))
+       (+ (check "wrong incarnation is refused" (and (not (res/ok-p wrong)) (s/contains (res/err-err wrong) "incarnation")))
+          (+ (check "zero expected incarnation is refused"
+                    (and (not (res/ok-p zero)) (s/contains (res/err-err zero) "nonzero live authority")))
+             (check "zero snapshot incarnation is refused"
+                    (and (not (res/ok-p coldside)) (s/contains (res/err-err coldside) "nonzero live authority"))))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 13: live filesystem lifecycle with reboot watermark and healing
+;; ---------------------------------------------------------------------------
+
+;; Commit, reboot-load, commit, reboot-load, corrupt, fallback, heal through host ops.
+;; Ops pass as direct top-level values (never let-bound closures) for the effect system.
+(def- test-live-fs-inner ((d str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((v0 (vfs/vfs-init))
+         (v1 (sample-vfs-plus))
+         (na (sample-notes-a))
+         (nb (sample-notes-b))
+         (r1 (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 0 v0 na (live-incarn))))
+    (if (not (res/ok-p r1))
+      (check "live commit 1 seals slot A gen 1" nil)
+      (let ((l1 (sp/store-load-with host-read-tri d 1)))
+        (if (not (res/ok-p l1))
+          (check "live reboot load with last-gen 1 passes" nil)
+          (let ((r2 (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 1 v1 nb (live-incarn))))
+            (if (not (res/ok-p r2))
+              (check "live commit 2 seals slot B gen 2" nil)
+              (let ((l2 (sp/store-load-with host-read-tri d 2)))
+                (if (not (res/ok-p l2))
+                  (check "live reboot load with last-gen 2 passes" nil)
+                  (let ((tmp-b (sp/store-tmp-path d (sp/STORE-SLOT-B)))
+                        (dst-b (sp/store-slot-path d (sp/STORE-SLOT-B))))
+                    (let* ((wok (host-write-temp tmp-b "garbage-bytes"))
+                           (rok (host-rename tmp-b dst-b))
+                           (sok (host-sync-dir d)))
+                      (let ((l3 (sp/store-load-with host-read-tri d 0))
+                            (l4 (sp/store-load-with host-read-tri d 2)))
+                        (let* ((r3 (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 1 v1 nb (live-incarn)))
+                               (l5 (if (res/ok-p r3) (sp/store-load-with host-read-tri d 0) l3))
+                               (l6 (if (res/ok-p r3)
+                                     (let ((_u (host-unlink (sp/store-slot-path d (sp/STORE-SLOT-A)))))
+                                       (sp/store-load-with host-read-tri d 0))
+                                     l5)))
+                          (let ((s1 (res/ok-val r1))
+                                (s2 (res/ok-val r2))
+                                (g1 (res/ok-val l1))
+                                (g2 (res/ok-val l2)))
+                            (+ (+ (check "live commit 1 seals slot A gen 1"
+                                         (and (fx= (sp/storecommit-slot s1) (sp/STORE-SLOT-A))
+                                              (fx= (sp/storecommit-generation s1) 1)))
+                                    (check "live reboot load restores gen 1 with last-gen 1"
+                                         (and (fx= (sp/storepick-slot g1) (sp/STORE-SLOT-A))
+                                              (fx= (sp/storesnapshot-generation (sp/storepick-snapshot g1)) 1)
+                                              (not (sp/storepick-degraded g1))
+                                              (equal (sp/storepick-peer-status g1) "ok")
+                                              (vfs-equal? (sp/storesnapshot-vfs (sp/storepick-snapshot g1)) v0)
+                                              (notes-equal? (sp/storesnapshot-notes (sp/storepick-snapshot g1)) na))))
+                               (+ (+ (check "live commit 2 seals slot B gen 2"
+                                            (and (fx= (sp/storecommit-slot s2) (sp/STORE-SLOT-B))
+                                                 (fx= (sp/storecommit-generation s2) 2)))
+                                       (check "live reboot load restores gen 2 with last-gen 2"
+                                            (and (fx= (sp/storepick-slot g2) (sp/STORE-SLOT-B))
+                                                 (fx= (sp/storesnapshot-generation (sp/storepick-snapshot g2)) 2)
+                                                 (vfs-equal? (sp/storesnapshot-vfs (sp/storepick-snapshot g2)) v1)
+                                                 (notes-equal? (sp/storesnapshot-notes (sp/storepick-snapshot g2)) nb))))
+                                  (+ (+ (check "corrupting slot B through ops succeeds" (and wok rok sok))
+                                          (check "fresh boot falls back degraded to slot A gen 1"
+                                               (and (res/ok-p l3)
+                                                    (sp/storepick-degraded (res/ok-val l3))
+                                                    (s/contains (sp/storepick-peer-status (res/ok-val l3)) "corrupt")
+                                                    (fx= (sp/storepick-slot (res/ok-val l3)) (sp/STORE-SLOT-A))
+                                                    (fx= (sp/storesnapshot-generation (sp/storepick-snapshot (res/ok-val l3))) 1))))
+                                     (+ (check "remembered gen 2 refuses rollback to gen 1" (and (not (res/ok-p l4)) (s/contains (res/err-err l4) "rollback")))
+                                        (+ (check "commit advances to gen 3 on the damaged slot (never reuses 2)"
+                                                 (and (res/ok-p r3)
+                                                      (fx= (sp/storecommit-slot (res/ok-val r3)) (sp/STORE-SLOT-B))
+                                                      (fx= (sp/storecommit-generation (res/ok-val r3)) 3)))
+                                           (+ (check "fresh boot reads the healed gen 3 after mirror (tie prefers A)"
+                                                    (and (res/ok-p l5)
+                                                         (fx= (sp/storepick-slot (res/ok-val l5)) (sp/STORE-SLOT-A))
+                                                         (fx= (sp/storesnapshot-generation (sp/storepick-snapshot (res/ok-val l5))) 3)
+                                                         (vfs-equal? (sp/storesnapshot-vfs (sp/storepick-snapshot (res/ok-val l5))) v1)))
+                                              (+ (check "no temp files linger after commits"
+                                                        (let ((ta (host-read-tri (sp/store-tmp-path d (sp/STORE-SLOT-A))))
+                                                              (tb (host-read-tri (sp/store-tmp-path d (sp/STORE-SLOT-B)))))
+                                                          (and (fx= (sp/storeread-kind ta) (sp/STORE-READ-MISSING))
+                                                               (fx= (sp/storeread-kind tb) (sp/STORE-READ-MISSING)))))
+                                                 (check "deleting slot A at best 3 loads degraded peer lost"
+                                                        (and (res/ok-p l6)
+                                                             (sp/storepick-degraded (res/ok-val l6))
+                                                             (equal (sp/storepick-peer-status (res/ok-val l6)) "missing (peer lost)")
+                                                             (fx= (sp/storesnapshot-generation (sp/storepick-snapshot (res/ok-val l6))) 3))))))))))))))))))))))))
+
+;; Run the live filesystem suite inside a fresh temp dir.
+(def- test-live-fs () -> i64 (!io !exec !fs !fs-ro !try)
+  (sh/with-temp-dir "store-" (lambda ((d str)) (test-live-fs-inner d))))
+
+;; ---------------------------------------------------------------------------
+;; ---------------------------------------------------------------------------
+;; Suite 14: exact op-trace order plus pre/post-rename fault injection
+;; ---------------------------------------------------------------------------
+
+;; Tags: L lock, D slot read, X unlink, W temp write, R rename, S dir sync, N unlock.
+;; Bootstrap traces LDDXWRSXWRSN (dual write, single unlock); normal traces LDDXWRSN.
+;; Every scenario runs in a FRESH subdir with its own trace.log, and every check counts.
+
+;; Clean bootstrap traces LDDXWRSXWRSN and seals gen 1 to both slots.
+(def- trace-commit-success ((d str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((v0 (vfs/vfs-init)) (na (sample-notes-a))
+         (r (sp/store-commit-with tw-read tw-write tw-rename tw-sync tw-unlink tw-lock tw-unlock d 0 v0 na (live-incarn)))
+         (tr (trace-bytes d)))
+    (+ (check "traced seed commit seals gen 1"
+              (and (res/ok-p r) (fx= (sp/storecommit-generation (res/ok-val r)) 1)))
+       (+ (check "bootstrap traces LDDXWRSXWRSN" (equal tr "LDDXWRSXWRSN"))
+          (check "seeded slot A loads gen 1"
+                 (let ((l (sp/store-load-with host-read-tri d 0)))
+                   (and (res/ok-p l) (fx= (sp/storesnapshot-generation (sp/storepick-snapshot (res/ok-val l))) 1))))))))
+
+;; Busy lock traces L only and leaves the seeded store untouched.
+(def- trace-commit-busy ((d str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((v0 (vfs/vfs-init)) (na (sample-notes-a))
+         (seed (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 0 v0 na (live-incarn))))
+    (if (not (res/ok-p seed)) (check "busy scenario seeds gen 1" nil)
+      (let ((busy (sp/store-commit-with tw-read tw-write tw-rename tw-sync tw-unlink tw-busy tw-unlock d 1 v0 na (live-incarn))))
+        (+ (check "busy lock fails visibly" (and (not (res/ok-p busy)) (s/contains (res/err-err busy) "writer busy")))
+           (+ (check "busy lock traces L only" (equal (trace-bytes d) "L"))
+              (check "busy writer touches nothing (still gen 1)"
+                     (let ((l (sp/store-load-with host-read-tri d 0)))
+                       (and (res/ok-p l) (fx= (sp/storesnapshot-generation (sp/storepick-snapshot (res/ok-val l))) 1))))))))))
+
+;; Write failure traces LDDXWXN and changes nothing on disk.
+(def- trace-write-fail ((d str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((v0 (vfs/vfs-init)) (na (sample-notes-a))
+         (seed (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 0 v0 na (live-incarn))))
+    (if (not (res/ok-p seed)) (check "write-fail scenario seeds gen 1" nil)
+      (let ((rw (sp/store-commit-with tw-read tw-write-fail tw-rename tw-sync tw-unlink tw-lock tw-unlock d 1 v0 na (live-incarn))))
+        (+ (check "write failure reports temp write"
+                  (and (not (res/ok-p rw)) (s/contains (res/err-err rw) "temp write")))
+           (+ (check "write failure traces LDDXWXN" (equal (trace-bytes d) "LDDXWXN"))
+              (+ (check "write failure leaves disk at gen 1"
+                         (let ((l (sp/store-load-with host-read-tri d 0)))
+                           (and (res/ok-p l) (fx= (sp/storesnapshot-generation (sp/storepick-snapshot (res/ok-val l))) 1))))
+                 (check "no temp lingers after write failure"
+                        (let ((tb (host-read-tri (sp/store-tmp-path d (sp/STORE-SLOT-B)))))
+                          (fx= (sp/storeread-kind tb) (sp/STORE-READ-MISSING)))))))))))
+
+;; Partial-then-failing write still cleans its temp (traces LDDXWXN, temp missing).
+(def- trace-write-partial ((d str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((v0 (vfs/vfs-init)) (na (sample-notes-a))
+         (seed (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 0 v0 na (live-incarn))))
+    (if (not (res/ok-p seed)) (check "partial-write scenario seeds gen 1" nil)
+      (let ((rw (sp/store-commit-with tw-read tw-write-partial tw-rename tw-sync tw-unlink tw-lock tw-unlock d 1 v0 na (live-incarn))))
+        (+ (check "partial write failure reports temp write"
+                  (and (not (res/ok-p rw)) (s/contains (res/err-err rw) "temp write")))
+           (+ (check "partial write traces LDDXWXN" (equal (trace-bytes d) "LDDXWXN"))
+              (check "partial temp cleaned after write failure"
+                     (let ((tb (host-read-tri (sp/store-tmp-path d (sp/STORE-SLOT-B)))))
+                       (fx= (sp/storeread-kind tb) (sp/STORE-READ-MISSING))))))))))
+
+;; Rename failure traces LDDXWRXN and cleans its temp.
+(def- trace-rename-fail ((d str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((v0 (vfs/vfs-init)) (na (sample-notes-a))
+         (seed (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 0 v0 na (live-incarn))))
+    (if (not (res/ok-p seed)) (check "rename-fail scenario seeds gen 1" nil)
+      (let ((rr (sp/store-commit-with tw-read tw-write tw-rename-fail tw-sync tw-unlink tw-lock tw-unlock d 1 v0 na (live-incarn))))
+        (+ (check "rename failure reports rename"
+                  (and (not (res/ok-p rr)) (s/contains (res/err-err rr) "rename failed")))
+           (+ (check "rename failure traces LDDXWRXN" (equal (trace-bytes d) "LDDXWRXN"))
+              (+ (check "rename failure leaves disk at gen 1"
+                         (let ((l (sp/store-load-with host-read-tri d 0)))
+                           (and (res/ok-p l) (fx= (sp/storesnapshot-generation (sp/storepick-snapshot (res/ok-val l))) 1))))
+                 (check "temp cleaned after rename failure"
+                        (let ((tb (host-read-tri (sp/store-tmp-path d (sp/STORE-SLOT-B)))))
+                          (fx= (sp/storeread-kind tb) (sp/STORE-READ-MISSING)))))))))))
+
+;; Dir-sync failure traces LDDXWRSN, names slot+gen, leaves gen 2 loadable but uncertain.
+(def- trace-sync-fail ((d str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((v0 (vfs/vfs-init)) (na (sample-notes-a))
+         (seed (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 0 v0 na (live-incarn))))
+    (if (not (res/ok-p seed)) (check "sync-fail scenario seeds gen 1" nil)
+      (let ((rs (sp/store-commit-with tw-read tw-write tw-rename tw-sync-fail tw-unlink tw-lock tw-unlock d 1 v0 na (live-incarn))))
+        (+ (check "dir-sync failure names slot, gen, and uncertain durability"
+                  (and (not (res/ok-p rs))
+                       (s/contains (res/err-err rs) "after rename")
+                       (s/contains (res/err-err rs) "durability uncertain")
+                       (s/contains (res/err-err rs) "slot 2")
+                       (s/contains (res/err-err rs) "gen 2")))
+           (+ (check "dir-sync failure traces LDDXWRSN" (equal (trace-bytes d) "LDDXWRSN"))
+              (check "post-rename failure leaves gen 2 loadable (durability uncertain)"
+                     (let ((l (sp/store-load-with host-read-tri d 1)))
+                       (and (res/ok-p l) (fx= (sp/storesnapshot-generation (sp/storepick-snapshot (res/ok-val l))) 2))))))))))
+
+;; Run every op-trace scenario in a fresh subdir; every check counts toward the total.
+(def- test-op-trace-inner ((d str)) -> i64 (!io !fs !fs-ro !try)
+  (let ((s1 (cat d "/t-success")) (s2 (cat d "/t-busy")) (s3 (cat d "/t-write"))
+        (s4 (cat d "/t-partial")) (s5 (cat d "/t-rename")) (s6 (cat d "/t-sync")))
+    (if (not (and (sh/mkdir-p s1) (sh/mkdir-p s2) (sh/mkdir-p s3) (sh/mkdir-p s4) (sh/mkdir-p s5) (sh/mkdir-p s6)))
+      (check "op-trace scenario dirs created" nil)
+      (+ (+ (trace-commit-success s1) (trace-commit-busy s2))
+         (+ (+ (trace-write-fail s3) (trace-write-partial s4))
+            (+ (trace-rename-fail s5) (trace-sync-fail s6)))))))
+
+;; Run the op-trace suite inside a fresh temp dir.
+(def- test-op-trace () -> i64 (!io !exec !fs !fs-ro !try)
+  (sh/with-temp-dir "store-trace-" (lambda ((d str)) (test-op-trace-inner d))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 15: every single-byte corruption keeps saving alive (never future)
+;; ---------------------------------------------------------------------------
+
+;; Sweep every byte position: plan beside the corrupted peer; count refusals (bricked saves).
+(def- sweep-loop ((b7 str) (v0 vfs/VfsState) (na sp/NotesDoc) (i i64) (n i64) (bad i64)) -> i64
+  (if (fx>= i n)
+    bad
+    (let* ((fb (flip-byte b7 i))
+           (p (sp/store-plan-commit (sp/store-ok b7) (sp/store-ok fb) (sp/STORE-GEN-ANY) v0 na (live-incarn))))
+      (sweep-loop b7 v0 na (fx+ i 1) n (if (res/ok-p p) bad (fx+ bad 1))))))
+
+;; Verify all single-byte corruptions of the standard blob still plan (0 bricked saves).
+(def- test-flip-sweep () -> i64 !io
+  (let* ((v0 (vfs/vfs-init)) (na (sample-notes-a))
+         (b7 (res/ok-val (sp/store-encode v0 na 7 1)))
+         (n (len b7)) (bad (sweep-loop b7 v0 na 0 n 0)))
+    (+ (check (cat "single-byte sweep covers every position (" (str n) " flips)") (fx> n 3000))
+       (check (cat "zero bricked saves across " (str n) " single-byte corruptions") (fx= bad 0)))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 16: verified future envelopes refuse; flipped bytes stay corrupt
+;; ---------------------------------------------------------------------------
+
+;; A genuinely checksummed v2 envelope is preserved as future (never overwritten), while a
+;; single flipped version byte (8 or 9) without a reseal reads as corrupt and never bricks saving.
+(def- test-verified-future () -> i64 !io
+  (let* ((v0 (vfs/vfs-init)) (na (sample-notes-a))
+         (b7 (res/ok-val (sp/store-encode v0 na 7 1)))
+         (v2 (patch-reseal b7 8 (u16-bytes 2)))
+         (pickv2 (sp/store-pick-slots (sp/store-ok b7) (sp/store-ok v2) 0))
+         (planv2 (sp/store-plan-commit (sp/store-ok b7) (sp/store-ok v2) (sp/STORE-GEN-ANY) v0 na 1))
+         (flip8 (flip-byte b7 8))
+         (pickf8 (sp/store-pick-slots (sp/store-ok b7) (sp/store-ok flip8) 0))
+         (planf8 (sp/store-plan-commit (sp/store-ok b7) (sp/store-ok flip8) (sp/STORE-GEN-ANY) v0 na 1))
+         (flip9 (flip-byte b7 9))
+         (planf9 (sp/store-plan-commit (sp/store-ok b7) (sp/store-ok flip9) (sp/STORE-GEN-ANY) v0 na 1)))
+    (+ (+ (check "checksummed v2 peer loads degraded as future"
+                 (and (res/ok-p pickv2)
+                      (sp/storepick-degraded (res/ok-val pickv2))
+                      (s/contains (sp/storepick-peer-status (res/ok-val pickv2)) "future:")))
+           (check "checksummed v2 peer refuses commit (never overwritten)"
+                  (and (not (res/ok-p planv2)) (s/contains (res/err-err planv2) "future version"))))
+       (+ (+ (check "flipped version byte 8 is corrupt, not future"
+                    (and (res/ok-p pickf8)
+                         (sp/storepick-degraded (res/ok-val pickf8))
+                         (s/contains (sp/storepick-peer-status (res/ok-val pickf8)) "corrupt")))
+              (check "flipped version byte 8 plans gen 9 (never bricks)"
+                     (and (res/ok-p planf8) (fx= (sp/storeplan-generation (res/ok-val planf8)) 9))))
+          (check "flipped version byte 9 never bricks saving" (res/ok-p planf9))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 17: two interleaved writers cannot both win (stale base refused)
+;; ---------------------------------------------------------------------------
+
+;; Two writers load gen 1; writer 1 commits Ok 2, writer 2 is refused stale, gen 2 survives.
+(def- test-stale-live-inner ((d str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((v0 (vfs/vfs-init)) (na (sample-notes-a)) (nb (sample-notes-b))
+         (r1 (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 0 v0 na (live-incarn))))
+    (if (not (res/ok-p r1)) (check "stale-live seed seals gen 1" nil)
+      (let ((w1 (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 1 v0 nb (live-incarn)))
+            (w2 (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 1 (sample-vfs-plus) na (live-incarn))))
+        (+ (+ (check "writer 1 commits gen 2 Ok"
+                    (and (res/ok-p w1) (fx= (sp/storecommit-generation (res/ok-val w1)) 2)))
+               (check "writer 2 refused stale (cannot silently overwrite writer 1)"
+                      (and (not (res/ok-p w2)) (s/contains (res/err-err w2) "stale base"))))
+           (check "writer 1 save survives (load gen 2)"
+                  (let ((l (sp/store-load-with host-read-tri d 0)))
+                    (and (res/ok-p l) (fx= (sp/storesnapshot-generation (sp/storepick-snapshot (res/ok-val l))) 2)))))))))
+
+;; Run the stale-writer suite inside a fresh temp dir.
+(def- test-stale-live () -> i64 (!io !exec !fs !fs-ro !try)
+  (sh/with-temp-dir "store-stale-" (lambda ((d str)) (test-stale-live-inner d))))
+
+;; Always-Ok write for pure driver tests (writes nothing).
+(def- ok-write ((tmp str) (body str)) -> bool
+  (and (fx>= (len tmp) 0) (fx>= (len body) 0) t))
+
+;; Always-Ok rename for pure driver tests (renames nothing).
+(def- ok-rename ((src str) (dst str)) -> bool
+  (and (fx>= (len src) 0) (fx>= (len dst) 0) t))
+
+;; Always-Ok dir sync for pure driver tests (syncs nothing).
+(def- ok-sync ((dir str)) -> bool
+  (fx>= (len dir) 0))
+
+;; Always-zero unlink for pure driver tests (unlinks nothing).
+(def- zero-unlink ((path str)) -> i64
+  (if (fx>= (len path) 0) 0 0))
+
+;; ---------------------------------------------------------------------------
+;; Suite 18: explicit degraded recovery after newest-slot damage (High 2)
+;; ---------------------------------------------------------------------------
+
+;; Newest slot damaged with last-gen 2: strict load refuses rollback (naming the peer), while
+;; explicit recovery returns the older healthy gen 1 marked degraded + recovered with lost-gen 2.
+;; Live DD: recover reads each slot once (traced DD, never DDDD).
+(def- test-recover-inner ((d str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((v0 (vfs/vfs-init))
+         (na (sample-notes-a))
+         (nb (sample-notes-b))
+         (b1 (res/ok-val (sp/store-encode v0 na 1 1)))
+         (b2bad (flip-byte (res/ok-val (sp/store-encode (sample-vfs-plus) nb 2 1)) 100))
+         (strict (sp/store-pick-slots (sp/store-ok b1) (sp/store-ok b2bad) 2))
+         (rec (sp/store-load-recover-with
+                (lambda ((p str))
+                  (if (equal p (sp/store-slot-path "d" (sp/STORE-SLOT-A))) (sp/store-ok b1) (sp/store-ok b2bad)))
+                "d" 2))
+         (pass (sp/store-load-recover-with
+                 (lambda ((p str))
+                   (if (equal p (sp/store-slot-path "d" (sp/STORE-SLOT-A))) (sp/store-ok b1) (sp/store-ok b2bad)))
+                 "d" 0))
+         (w1 (host-write-temp (sp/store-slot-path d (sp/STORE-SLOT-A)) b1))
+         (w2 (host-write-temp (sp/store-slot-path d (sp/STORE-SLOT-B)) b2bad)))
+    (if (not (and w1 w2))
+      (check "recover slots written live" nil)
+      (let* ((live (sp/store-load-recover-with tw-read d 2))
+             (tr (trace-bytes d)))
+        (+ (+ (check "strict load refuses rollback and names the corrupt peer"
+                     (and (not (res/ok-p strict))
+                          (s/contains (res/err-err strict) "rollback")
+                          (s/contains (res/err-err strict) "peer corrupt")))
+               (check "explicit recovery returns degraded gen 1 with lost-gen 2"
+                      (and (res/ok-p rec)
+                           (sp/storepick-degraded (res/ok-val rec))
+                           (sp/storepick-recovered-from-rollback (res/ok-val rec))
+                           (fx= (sp/storepick-lost-gen (res/ok-val rec)) 2)
+                           (fx= (sp/storesnapshot-generation (sp/storepick-snapshot (res/ok-val rec))) 1)
+                           (notes-equal? (sp/storesnapshot-notes (sp/storepick-snapshot (res/ok-val rec))) na))))
+           (+ (check "recovery passes through when strict load succeeds"
+                     (and (res/ok-p pass)
+                          (not (sp/storepick-recovered-from-rollback (res/ok-val pass)))
+                          (fx= (sp/storepick-lost-gen (res/ok-val pass)) 0)
+                          (fx= (sp/storesnapshot-generation (sp/storepick-snapshot (res/ok-val pass))) 1)))
+              (check "recover reads each slot once (traced DD, never DDDD)"
+                     (and (res/ok-p live) (equal tr "DD")
+                          (fx= (sp/storepick-lost-gen (res/ok-val live)) 2)))))))))
+
+;; Run the recover suite inside a fresh temp dir for the live DD trace.
+(def- test-recover () -> i64 (!io !exec !fs !fs-ro !try)
+  (sh/with-temp-dir "store-recover-" (lambda ((d str)) (test-recover-inner d))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 19: reconcile-dir-sync then reload then commit (post-rename failure)
+;; ---------------------------------------------------------------------------
+
+;; Commit 1 Ok; commit 2 dir-sync fails (uncertain, slot+gen named); a stale retry is forced
+;; to reconcile first; reconcile reloads gen 2; commit 3 seals gen 3 above the reloaded best.
+(def- test-reconcile-inner ((d str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((v0 (vfs/vfs-init))
+         (na (sample-notes-a))
+         (nb (sample-notes-b))
+         (r1 (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 0 v0 na (live-incarn))))
+    (if (not (res/ok-p r1))
+      (check "reconcile seed seals gen 1" nil)
+      (let* ((sy-no (lambda ((q str)) nil))
+             (r2 (sp/store-commit-with host-read-tri host-write-temp host-rename sy-no host-unlink host-lock host-unlock d 1 v0 nb (live-incarn))))
+        (let ((retry (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 1 v0 nb (live-incarn)))
+              (recbad (sp/store-reconcile-dir-sync-with sy-no host-read-tri d 1)))
+          (let* ((rec (sp/store-reconcile-dir-sync-with host-sync-dir host-read-tri d 1))
+                 (r3 (if (res/ok-p rec)
+                       (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d (sp/storesnapshot-generation (sp/storepick-snapshot (res/ok-val rec))) v0 na (live-incarn))
+                       r2)))
+            (+ (+ (check "dir-sync failure is uncertain with slot 2 gen 2"
+                         (and (not (res/ok-p r2))
+                              (s/contains (res/err-err r2) "durability uncertain")
+                              (s/contains (res/err-err r2) "slot 2")
+                              (s/contains (res/err-err r2) "gen 2")))
+                   (check "stale retry forced to reconcile first"
+                          (and (not (res/ok-p retry)) (s/contains (res/err-err retry) "stale base"))))
+               (+ (+ (check "reconcile with failing sync stays uncertain"
+                            (and (not (res/ok-p recbad)) (s/contains (res/err-err recbad) "reconcile")))
+                      (check "reconcile reloads the live gen 2"
+                             (and (res/ok-p rec)
+                                  (fx= (sp/storesnapshot-generation (sp/storepick-snapshot (res/ok-val rec))) 2))))
+                  (check "commit above reloaded best seals gen 3"
+                         (and (res/ok-p r3) (fx= (sp/storecommit-generation (res/ok-val r3)) 3)))))))))))
+
+;; Run the reconcile suite inside a fresh temp dir.
+(def- test-reconcile () -> i64 (!io !exec !fs !fs-ro !try)
+  (sh/with-temp-dir "store-reconcile-" (lambda ((d str)) (test-reconcile-inner d))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 20: explicit repair of one unreadable slot beside one good slot
+;; ---------------------------------------------------------------------------
+
+;; Pure repair planning: one unreadable slot beside verified gen 2 repairs to gen 4 slot A;
+;; default commit refuses; anything without exactly one dead slot beside one good slot refuses.
+(def- test-repair-pure () -> i64 (!io !try)
+  (let* ((v0 (vfs/vfs-init)) (na (sample-notes-a))
+         (b2 (res/ok-val (sp/store-encode v0 na 2 1)))
+         (b2bad (flip-byte b2 100))
+         (refused (sp/store-commit-with (lambda ((p str)) (if (equal p (sp/store-slot-path "d" (sp/STORE-SLOT-A))) (sp/store-err "EACCES") (sp/store-ok b2))) ok-write ok-rename ok-sync zero-unlink open-lock noop-unlock "d" 2 v0 na 1))
+         (fixed (sp/store-repair-slot-with (lambda ((p str)) (if (equal p (sp/store-slot-path "d" (sp/STORE-SLOT-A))) (sp/store-err "EACCES") (sp/store-ok b2))) ok-write ok-rename ok-sync zero-unlink open-lock noop-unlock "d" 2 v0 na 1))
+         (botherr (sp/store-repair-slot-with (lambda ((p str)) (sp/store-err "EIO")) ok-write ok-rename ok-sync zero-unlink open-lock noop-unlock "d" 2 v0 na 1))
+         (errcorr (sp/store-repair-slot-with (lambda ((p str)) (if (equal p (sp/store-slot-path "d" (sp/STORE-SLOT-A))) (sp/store-err "EACCES") (sp/store-ok b2bad))) ok-write ok-rename ok-sync zero-unlink open-lock noop-unlock "d" 0 v0 na 1))
+         (errmiss (sp/store-repair-slot-with (lambda ((p str)) (if (equal p (sp/store-slot-path "d" (sp/STORE-SLOT-A))) (sp/store-err "EACCES") (sp/store-missing))) ok-write ok-rename ok-sync zero-unlink open-lock noop-unlock "d" 0 v0 na 1)))
+    (+ (+ (check "default commit refuses an unreadable slot fail-closed"
+                 (and (not (res/ok-p refused)) (s/contains (res/err-err refused) "unreadable")))
+           (check "repair seals gen 4 over the dead slot A (never reuses 3)"
+                  (and (res/ok-p fixed)
+                       (fx= (sp/storecommit-slot (res/ok-val fixed)) (sp/STORE-SLOT-A))
+                       (fx= (sp/storecommit-generation (res/ok-val fixed)) 4))))
+       (+ (check "repair refuses two unreadable slots"
+                 (and (not (res/ok-p botherr)) (s/contains (res/err-err botherr) "repair needs")))
+          (+ (check "repair refuses unreadable beside corrupt"
+                    (and (not (res/ok-p errcorr)) (s/contains (res/err-err errcorr) "repair needs")))
+             (check "repair refuses unreadable beside missing"
+                    (and (not (res/ok-p errmiss)) (s/contains (res/err-err errmiss) "repair needs"))))))))
+
+;; Live repair: chmod 000 slot A beside good gen 2 B; commit refuses, repair seals gen 4 in A.
+(def- test-repair-live-inner ((d str)) -> i64 (!io !exec !fs !fs-ro !try)
+  (let* ((v0 (vfs/vfs-init))
+         (na (sample-notes-a))
+         (r1 (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 0 v0 na (live-incarn))))
+    (if (not (res/ok-p r1))
+      (check "repair-live seed 1 seals gen 1" nil)
+      (let ((r2 (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 1 v0 na (live-incarn))))
+        (if (not (res/ok-p r2))
+          (check "repair-live seed 2 seals gen 2" nil)
+          (let ((pa (sp/store-slot-path d (sp/STORE-SLOT-A))))
+            (if (not (host-chmod pa "000"))
+              (check "slot A chmod 000 applies" nil)
+              (let ((denied (host-read-tri pa))
+                    (refused (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 2 v0 na (live-incarn)))
+                    (fixed (sp/store-repair-slot-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 2 v0 na (live-incarn))))
+                (let* ((_r (host-chmod pa "u+rw"))
+                       (l (sp/store-load-with host-read-tri d 0)))
+                  (+ (+ (check "EACCES slot reads back ERROR (not missing, not Ok)"
+                               (fx= (sp/storeread-kind denied) (sp/STORE-READ-ERROR)))
+                         (check "live commit refuses the EACCES slot fail-closed"
+                                (and (not (res/ok-p refused)) (s/contains (res/err-err refused) "unreadable"))))
+                     (+ (check "live repair seals gen 4 in slot A"
+                               (and (res/ok-p fixed)
+                                    (fx= (sp/storecommit-slot (res/ok-val fixed)) (sp/STORE-SLOT-A))
+                                    (fx= (sp/storecommit-generation (res/ok-val fixed)) 4)))
+                        (check "repaired gen 4 loads clean with peer ok after mirror heal"
+                               (and (res/ok-p l)
+                                    (not (sp/storepick-degraded (res/ok-val l)))
+                                    (equal (sp/storepick-peer-status (res/ok-val l)) "ok")
+                                    (fx= (sp/storesnapshot-generation (sp/storepick-snapshot (res/ok-val l))) 4))))))))))))))
+
+;; Run the live repair suite inside a fresh temp dir.
+(def- test-repair-live () -> i64 (!io !exec !fs !fs-ro !try)
+  (sh/with-temp-dir "store-repair-" (lambda ((d str)) (test-repair-live-inner d))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 21: raising callbacks still release; nil unlock never returns Ok
+;; ---------------------------------------------------------------------------
+
+;; Raising write: the safety release runs (trace LDDXWN, single N), the lock file is gone,
+;; and the next commit succeeds (the lock is not stuck). Nil unlock returns Err, never Ok.
+(def- test-raise-inner ((d str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((v0 (vfs/vfs-init))
+         (na (sample-notes-a))
+         (seed (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 0 v0 na (live-incarn))))
+    (if (not (res/ok-p seed))
+      (check "raise scenario seeds gen 1" nil)
+      (let* ((tr (xa-try (lambda () (sp/store-commit-with tw-read tw-write-boom tw-rename tw-sync tw-unlink tw-lock tw-unlock d 1 v0 na (live-incarn)))))
+             (lp (cat d "/store.lock"))
+             (lock-gone (host-read-tri lp)))
+        (let ((next (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 1 v0 na (live-incarn)))
+              (nil-unlock (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock (lambda ((q str)) nil) d 2 v0 na (live-incarn))))
+          (+ (+ (check "raising write re-raises after releasing (no silent Ok)"
+                       (and (not (eq (at tr 0) 'ok)) (s/contains (str (at tr 1)) "boom-write")))
+                 (check "raising write traces LDDXWN (safety release ran)"
+                        (equal (trace-bytes d) "LDDXWN")))
+             (+ (+ (check "lock file gone after raising write"
+                          (fx= (sp/storeread-kind lock-gone) (sp/STORE-READ-MISSING)))
+                    (check "next commit succeeds (lock not stuck)"
+                           (and (res/ok-p next) (fx= (sp/storecommit-generation (res/ok-val next)) 2))))
+                (check "nil unlock returns Err unlock-failed, never Ok"
+                       (and (not (res/ok-p nil-unlock)) (s/contains (res/err-err nil-unlock) "unlock failed"))))))))))
+
+;; Run the raise-safety suite inside a fresh temp dir.
+(def- test-raise () -> i64 (!io !exec !fs !fs-ro !try)
+  (sh/with-temp-dir "store-raise-" (lambda ((d str)) (test-raise-inner d))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 22: slot reads fail closed on dirs, EACCES, and broken symlinks
+;; ---------------------------------------------------------------------------
+
+;; Read one path back 20 times; first non-ERROR kind wins, else ERROR (never raises).
+(def- readtri-repeat ((p str) (i i64)) -> i64 (!fs !fs-ro !try)
+  (if (fx>= i 20) (sp/STORE-READ-ERROR)
+    (let ((k (sp/storeread-kind (host-read-tri p))))
+      (if (fx= k (sp/STORE-READ-ERROR)) (readtri-repeat p (fx+ i 1)) k))))
+
+;; Empty dir, non-empty dir, EACCES file, and broken symlink all read ERROR (never raise,
+;; never MISSING, never Ok); fd count is stable across repeated dir reads (no leaked fds).
+(def- test-readtri-inner ((d str)) -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((e1 (cat d "/r-empty")) (e2 (cat d "/r-full")) (e3 (cat d "/r-eacces")) (e4 (cat d "/r-symlink")))
+    (if (not (and (sh/mkdir-p e1) (sh/mkdir-p e2) (sh/mkdir-p e3) (sh/mkdir-p e4)))
+      (check "readtri scenario dirs created" nil)
+      (let ((p1 (sp/store-slot-path e1 (sp/STORE-SLOT-B)))
+            (p2 (sp/store-slot-path e2 (sp/STORE-SLOT-B)))
+            (p3 (sp/store-slot-path e3 (sp/STORE-SLOT-B)))
+            (p4 (sp/store-slot-path e4 (sp/STORE-SLOT-B))))
+        (if (not (and (sh/mkdir-p p1)
+                      (sh/mkdir-p p2)
+                      (host-write-temp (cat p2 "/inner.txt") "inner-bytes")
+                      (host-write-temp p3 "eacces-bytes")
+                      (host-chmod p3 "000")))
+          (check "readtri fixtures created" nil)
+          (let ((lnk (sys-exec (list "ln" "-s" "--" (cat e4 "/no-such-target") p4) "")))
+            (if (not (fx= (car lnk) 0)) (check "broken symlink created" nil)
+              (let ((f0 (fd-count)))
+                (let ((k1 (readtri-repeat p1 0))
+                      (k2 (readtri-repeat p2 0))
+                      (k3 (sp/storeread-kind (host-read-tri p3)))
+                      (k4 (sp/storeread-kind (host-read-tri p4))))
+                  (let ((f1 (fd-count))
+                        (_r (host-chmod p3 "u+rw")))
+                    (+ (+ (check "empty dir at slot reads ERROR" (fx= k1 (sp/STORE-READ-ERROR)))
+                           (check "non-empty dir at slot reads ERROR" (fx= k2 (sp/STORE-READ-ERROR))))
+                       (+ (+ (check "EACCES slot reads ERROR" (fx= k3 (sp/STORE-READ-ERROR)))
+                              (check "broken symlink reads ERROR (never MISSING)" (fx= k4 (sp/STORE-READ-ERROR))))
+                          (check "fd count stable across dir reads (no leaked fds)"
+                                 (if (or (null f0) (null f1)) t
+                                   (let (((a i64) f0) ((b i64) f1)) (fx= a b))))))))))))))))
+
+;; Run the read-hardening suite inside a fresh temp dir.
+(def- test-readtri () -> i64 (!io !exec !fs !fs-ro !try)
+  (sh/with-temp-dir "store-readtri-" (lambda ((d str)) (test-readtri-inner d))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 23: negative mtimes refused; generation space exhaustion explicit
+;; ---------------------------------------------------------------------------
+
+;; next-mtime -1 and -2 are refused fast; planning at U56-MAX reports exhaustion (not reuse).
+(def- test-mtime-overflow () -> i64 !io
+  (let* ((v0 (vfs/vfs-init)) (na (sample-notes-a))
+         (neg1 (vfs/make-VfsState (vfs/vfsstate-nodes v0) (vfs/vfsstate-tree-digest v0) -1))
+         (neg2 (vfs/make-VfsState (vfs/vfsstate-nodes v0) (vfs/vfsstate-tree-digest v0) -2))
+         (rneg1 (sp/store-encode neg1 na 9 1))
+         (rneg2 (sp/store-encode neg2 na 9 1))
+         (rmax (sp/store-plan-commit (sp/store-missing) (sp/store-missing) (amhal/U56-MAX) v0 na 1))
+         (bmax (res/ok-val (sp/store-encode v0 na (amhal/U56-MAX) 1)))
+         (rabove (sp/store-plan-commit (sp/store-ok bmax) (sp/store-missing) (sp/STORE-GEN-ANY) v0 na 1)))
+    (+ (+ (check "next-mtime -1 refused" (and (not (res/ok-p rneg1)) (s/contains (res/err-err rneg1) "bad next mtime")))
+           (check "next-mtime -2 refused" (and (not (res/ok-p rneg2)) (s/contains (res/err-err rneg2) "bad next mtime"))))
+       (+ (check "last-gen U56-MAX reports exhaustion"
+                 (and (not (res/ok-p rmax)) (s/contains (res/err-err rmax) "exhausted")))
+          (+ (check "gen U56-MAX still encodes (boundary valid)" (fx> (len bmax) 56))
+             (check "plan above disk best U56-MAX reports exhaustion"
+                    (and (not (res/ok-p rabove)) (s/contains (res/err-err rabove) "exhausted"))))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 24: unsorted notes round-trip preserves selection by id
+;; ---------------------------------------------------------------------------
+
+;; Callers pass notes in any order; the seal sorts by id and the selection follows the id.
+(def- test-notes-unsorted () -> i64 !io
+  (let* ((v0 (vfs/vfs-init))
+         (unsorted (sp/make-NotesDoc (vec (sp/make-NoteEntry "n2" "T2" "b2" 2 nil)
+                                          (sp/make-NoteEntry "n1" "T1" "b1" 1 nil))
+                                    0))
+         (b (res/ok-val (sp/store-encode v0 unsorted 1 0)))
+         (snap (res/ok-val (sp/store-decode b)))
+         (notes (sp/storesnapshot-notes snap))
+         (items (sp/notesdoc-notes notes)))
+    (+ (check "unsorted notes decode in id order"
+              (and (fx= (len items) 2)
+                   (equal (sp/noteentry-id (at items 0)) "n1")
+                   (equal (sp/noteentry-id (at items 1)) "n2")))
+       (check "selection follows the id across the sort"
+              (and (fx= (sp/notesdoc-selected notes) 1)
+                   (equal (sp/noteentry-id (at items (sp/notesdoc-selected notes))) "n2"))))))
+
+;; Zero-pad i below 10 ("7" -> "07", "12" -> "12") for sorted path fixtures.
+(def- pad2 ((i i64)) -> str
+  (if (fx< i 10) (cat "0" (str i)) (str i)))
+
+;; Fill a pre-sized node vector (root already at 0) with n big files at 1..n sharing content.
+(def- many-nodes-fill ((n i64) (content str) (digest str) (i i64) (v (!vec vfs/VfsNode))) -> (vec vfs/VfsNode)
+  (if (fx>= i n) v
+    (many-nodes-fill n content digest (fx+ i 1)
+      (vec-set v (fx+ i 1) (vfs/make-VfsNode (cat "/f" (pad2 i)) (cat "f" (pad2 i)) (vfs/NODE-FILE) nil content (len content) digest (fx+ 1000 i))))))
+
+;; Build a quota-busting state: sorted root plus n big files sharing one content and digest.
+(def- quota-state ((n i64) (content str)) -> vfs/VfsState
+  (let ((nodes (many-nodes-fill n content (amhal/sha256-hex content) 0 (vec-make (fx+ n 1) (hand-root)))))
+    (vfs/make-VfsState nodes (sp/store-tree-digest nodes) 5000)))
+
+;; ---------------------------------------------------------------------------
+;; Suite 25a: hostile re-sealed flags and digests (every decoder branch)
+;; ---------------------------------------------------------------------------
+
+;; Re-sealed bad node flags, bad note flags, and bad node digest each fail distinctly.
+;; Layouts are asserted first (282/310 bytes), so the patch offsets below cannot drift.
+(def- test-hostile-flags () -> i64 !io
+  (let* ((be (res/ok-val (sp/store-encode (vfs/vfs-empty) (sample-notes-empty) 1 0)))
+         (bn (res/ok-val (sp/store-encode (vfs/vfs-empty)
+                                          (sp/make-NotesDoc (vec (sp/make-NoteEntry "a" "t" "b" 1 nil)) 0)
+                                          1 0))))
+    (if (not (and (fx= (len be) 282) (fx= (len bn) 310))) (check "hostile flag layouts match" nil)
+      (let ((replacement (if (fx= (byte be (fx+ 56 110)) 97) 98 97)))
+        (let ((d-node-flags (sp/store-decode (patch-reseal be (fx+ 56 98) (u32-bytes 2))))
+              (d-note-flags (sp/store-decode (patch-reseal bn (fx+ 56 245) (u32-bytes 2))))
+              (d-digest (sp/store-decode (patch-reseal be (fx+ 56 110) (str-of-byte replacement)))))
+          (+ (+ (check "re-sealed bad node flags isolates flags"
+                       (and (not (res/ok-p d-node-flags)) (s/contains (res/err-err d-node-flags) "bad node flags")))
+                 (check "re-sealed bad note flags isolates note flags"
+                        (and (not (res/ok-p d-note-flags)) (s/contains (res/err-err d-note-flags) "bad note flags"))))
+             (check "re-sealed bad node digest isolates digest"
+                    (and (not (res/ok-p d-digest)) (s/contains (res/err-err d-digest) "node digest mismatch")))))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 25b: hostile re-sealed ids, counts, selection, and trailing bytes
+;; ---------------------------------------------------------------------------
+
+;; Re-sealed unordered once ids, 65 once ids, missing selection, and trailing bytes fail distinctly.
+(def- test-hostile-struct () -> i64 !io
+  (let* ((v0e (vfs/vfs-empty))
+         (st (vfs/vfs-restore-auth-record v0e (vfs/make-VfsAuthRecord 0 0 0 (list 11 13) 9)))
+         (bo (res/ok-val (sp/store-encode st (sample-notes-empty) 1 0)))
+         (be (res/ok-val (sp/store-encode v0e (sample-notes-empty) 1 0)))
+         (bn (res/ok-val (sp/store-encode v0e (sp/make-NotesDoc (vec (sp/make-NoteEntry "a" "t" "b" 1 nil)) 0) 1 0))))
+    (if (not (and (fx= (len bo) 298) (fx= (len be) 282) (fx= (len bn) 310))) (check "hostile struct layouts match" nil)
+      (let ((d-unordered (sp/store-decode (patch-reseal (patch-reseal bo (fx+ 56 218) (u56-bytes 13)) (fx+ 56 226) (u56-bytes 11))))
+            (d-many (sp/store-decode (patch-reseal be (fx+ 56 214) (u32-bytes 65))))
+            (d-sel (sp/store-decode (patch-reseal bn (fx+ 56 253) (str-of-byte 122))))
+            (d-trail (sp/store-decode (reseal (patch-u32 (cat be "Z") 20 227)))))
+        (+ (+ (check "re-sealed unordered once ids isolates order"
+                     (and (not (res/ok-p d-unordered)) (s/contains (res/err-err d-unordered) "once ids unordered")))
+               (check "re-sealed 65 once ids isolates count"
+                      (and (not (res/ok-p d-many)) (s/contains (res/err-err d-many) "too many once ids"))))
+           (+ (check "re-sealed missing selection isolates selection"
+                     (and (not (res/ok-p d-sel)) (s/contains (res/err-err d-sel) "selected note is missing")))
+              (check "re-sealed trailing byte isolates trailing check"
+                     (and (not (res/ok-p d-trail)) (s/contains (res/err-err d-trail) "trailing payload bytes")))))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 26: first-boot base semantics (M5/M6) and bootstrap mirror planning
+;; ---------------------------------------------------------------------------
+
+;; L=0 strictly expects empty, STORE-GEN-ANY skips, total loss is distinct from first boot.
+(def- test-first-boot () -> i64 !io
+  (let* ((v0 (vfs/vfs-init))
+         (na (sample-notes-a))
+         (b1 (res/ok-val (sp/store-encode v0 na 1 1)))
+         (w1-plan (sp/store-plan-commit (sp/store-missing) (sp/store-missing) 0 v0 na 1))
+         (w2-stale (sp/store-plan-commit (sp/store-ok b1) (sp/store-ok b1) 0 v0 na 1))
+         (any-ok (sp/store-plan-commit (sp/store-ok b1) (sp/store-ok b1) (sp/STORE-GEN-ANY) v0 na 1))
+         (loss (sp/store-pick-slots (sp/store-missing) (sp/store-missing) 5))
+         (boot (sp/store-pick-slots (sp/store-missing) (sp/store-missing) 0))
+         (boot-any (sp/store-pick-slots (sp/store-missing) (sp/store-missing) (sp/STORE-GEN-ANY)))
+         (solo (sp/store-pick-slots (sp/store-ok b1) (sp/store-missing) 0)))
+    (+ (+ (check "first writer with L=0 seals gen 1 dual-write A plus mirror B"
+                 (and (res/ok-p w1-plan)
+                      (fx= (sp/storeplan-generation (res/ok-val w1-plan)) 1)
+                      (fx= (sp/storeplan-slot (res/ok-val w1-plan)) (sp/STORE-SLOT-A))
+                      (fx= (sp/storeplan-mirror-slot (res/ok-val w1-plan)) (sp/STORE-SLOT-B))))
+           (check "second first writer with L=0 refused stale (never overwrites writer 1)"
+                  (and (not (res/ok-p w2-stale)) (s/contains (res/err-err w2-stale) "stale base"))))
+       (+ (+ (check "STORE-GEN-ANY skips the stale check and plans gen 2"
+                    (and (res/ok-p any-ok) (fx= (sp/storeplan-generation (res/ok-val any-ok)) 2)
+                         (fx= (sp/storeplan-mirror-slot (res/ok-val any-ok)) 0)))
+              (check "both missing with L=5 reports total loss, not first boot"
+                     (and (not (res/ok-p loss)) (s/contains (res/err-err loss) "total loss")
+                          (s/contains (res/err-err loss) "expected gen >= 5"))))
+          (+ (check "both missing with L=0 reports first boot"
+                    (and (not (res/ok-p boot)) (s/contains (res/err-err boot) "first boot")))
+             (check "both missing with ANY reports first boot"
+                    (and (not (res/ok-p boot-any)) (s/contains (res/err-err boot-any) "first boot")))))
+       (check "gen 1 beside a missing peer loads degraded peer lost (never clean first save)"
+              (and (res/ok-p solo) (sp/storepick-degraded (res/ok-val solo))
+                   (equal (sp/storepick-peer-status (res/ok-val solo)) "missing (peer lost)")
+                   (fx= (sp/storesnapshot-generation (sp/storepick-snapshot (res/ok-val solo))) 1))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 27: lost-slot rollback protection and consecutive-fault generation growth (C1/M4)
+;; ---------------------------------------------------------------------------
+
+;; Pure: (1,2) minus B loads degraded gen 1 and plans gen 3; (1,corrupt) heal plans gen 3 with
+;; mirror, then (3,corrupt) plans gen 5. Explicit recovery returns the degraded rollback;
+;; checking that degraded flag before any exact restore remains strictly the caller duty.
+(def- test-lost-gen () -> i64 !io
+  (let* ((v0 (vfs/vfs-init))
+         (na (sample-notes-a))
+         (nb (sample-notes-b))
+         (b1 (res/ok-val (sp/store-encode v0 na 1 1)))
+         (b2 (res/ok-val (sp/store-encode (sample-vfs-plus) nb 2 1)))
+         (b3 (res/ok-val (sp/store-encode (sample-vfs-plus) nb 3 1)))
+         (solo (sp/store-pick-slots (sp/store-ok b1) (sp/store-missing) 0))
+         (next-ok (sp/store-plan-commit (sp/store-ok b1) (sp/store-missing) 1 v0 na 1))
+         (heal (sp/store-plan-commit (sp/store-ok b1) (sp/store-ok (flip-byte b2 100)) 1 v0 na 1))
+         (second (sp/store-plan-commit (sp/store-ok b3) (sp/store-ok (flip-byte b3 100)) 3 v0 na 1))
+         (rec (sp/store-load-recover-with (lambda ((p str)) (if (equal p (sp/store-slot-path "d" (sp/STORE-SLOT-A))) (sp/store-ok b1) (sp/store-ok (flip-byte b2 100)))) "d" 2)))
+    (+ (+ (check "lost gen 2 loads degraded peer lost at gen 1 with L=0 (never clean)"
+                 (and (res/ok-p solo) (sp/storepick-degraded (res/ok-val solo))
+                      (equal (sp/storepick-peer-status (res/ok-val solo)) "missing (peer lost)")
+                      (fx= (sp/storesnapshot-generation (sp/storepick-snapshot (res/ok-val solo))) 1)))
+           (check "next commit beside lost peer seals gen 3 (never reissues gen 2)"
+                  (and (res/ok-p next-ok) (fx= (sp/storeplan-generation (res/ok-val next-ok)) 3)
+                       (fx= (sp/storeplan-mirror-slot (res/ok-val next-ok)) (sp/STORE-SLOT-A)))))
+       (+ (check "heal of corrupt gen 2 beside gen 1 seals gen 3 with mirror (both hold 3)"
+                 (and (res/ok-p heal) (fx= (sp/storeplan-generation (res/ok-val heal)) 3)
+                      (fx= (sp/storeplan-slot (res/ok-val heal)) (sp/STORE-SLOT-B))
+                      (fx= (sp/storeplan-mirror-slot (res/ok-val heal)) (sp/STORE-SLOT-A))))
+          (check "second consecutive fault at gen 3 seals gen 5 (never reissues gen 3)"
+                 (and (res/ok-p second) (fx= (sp/storeplan-generation (res/ok-val second)) 5))))
+       (check "exact degraded rollback recovery flags recovered with lost gen 2"
+              (and (res/ok-p rec) (sp/storepick-recovered-from-rollback (res/ok-val rec))
+                   (fx= (sp/storepick-lost-gen (res/ok-val rec)) 2)
+                   (fx= (sp/storesnapshot-generation (sp/storepick-snapshot (res/ok-val rec))) 1))))))
+
+;; Live: save 1, save 2, delete B, degraded load, next gen 3; corrupt B again, degraded gen 3,
+;; next gen 5 (never reissues). Exercises dual bootstrap, heal mirror, and consecutive faults.
+(def- test-lost-live-inner ((d str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((v0 (vfs/vfs-init))
+         (na (sample-notes-a))
+         (nb (sample-notes-b))
+         (r1 (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 0 v0 na (live-incarn))))
+    (if (not (res/ok-p r1))
+      (check "lost-live seed seals gen 1" nil)
+      (let ((r2 (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 1 v0 nb (live-incarn))))
+        (if (not (res/ok-p r2))
+          (check "lost-live second seals gen 2" nil)
+          (let* ((_u (host-unlink (sp/store-slot-path d (sp/STORE-SLOT-B))))
+                 (l1 (sp/store-load-with host-read-tri d 0)))
+            (if (not (res/ok-p l1))
+              (check "lost-live degraded load after deleting B" nil)
+              (let ((r3 (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 1 v0 nb (live-incarn))))
+                (if (not (res/ok-p r3))
+                  (check "lost-live heal seals gen 3" nil)
+                  (let ((l2 (sp/store-load-with host-read-tri d 0)))
+                    (if (not (res/ok-p l2))
+                      (check "lost-live healed load gen 3" nil)
+                      (let ((tmp-b (sp/store-tmp-path d (sp/STORE-SLOT-B)))
+                            (dst-b (sp/store-slot-path d (sp/STORE-SLOT-B))))
+                        (let* ((_w (host-write-temp tmp-b "garbage-again"))
+                               (_r (host-rename tmp-b dst-b))
+                               (l3 (sp/store-load-with host-read-tri d 0)))
+                          (if (not (res/ok-p l3))
+                            (check "lost-live degraded gen 3 after second corruption" nil)
+                            (let* ((r4 (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 3 v0 na (live-incarn)))
+                                   (l4 (if (res/ok-p r4) (sp/store-load-with host-read-tri d 0) l3)))
+                              (+ (+ (check "deleting B after gen 2 loads degraded peer lost gen 1"
+                                           (and (sp/storepick-degraded (res/ok-val l1))
+                                                (equal (sp/storepick-peer-status (res/ok-val l1)) "missing (peer lost)")
+                                                (fx= (sp/storesnapshot-generation (sp/storepick-snapshot (res/ok-val l1))) 1)))
+                                      (check "commit after lost peer seals gen 3 (never 2)"
+                                           (and (res/ok-p r3) (fx= (sp/storecommit-generation (res/ok-val r3)) 3))))
+                                  (+ (check "healed gen 3 loads at gen 3"
+                                           (and (res/ok-p l2) (fx= (sp/storesnapshot-generation (sp/storepick-snapshot (res/ok-val l2))) 3)))
+                                      (+ (check "second corruption falls back degraded to healed gen 3"
+                                           (and (res/ok-p l3) (sp/storepick-degraded (res/ok-val l3))
+                                                (fx= (sp/storesnapshot-generation (sp/storepick-snapshot (res/ok-val l3))) 3)))
+                                          (check "second heal seals gen 5 (never reissues 3) and loads gen 5"
+                                               (and (res/ok-p r4) (fx= (sp/storecommit-generation (res/ok-val r4)) 5)
+                                                    (res/ok-p l4) (fx= (sp/storesnapshot-generation (sp/storepick-snapshot (res/ok-val l4))) 5)))))))))))))))))))))
+
+;; Run the lost-slot live suite inside a fresh temp dir.
+(def- test-lost-live () -> i64 (!io !exec !fs !fs-ro !try)
+  (sh/with-temp-dir "store-lost-" (lambda ((d str)) (test-lost-live-inner d))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 28: slot B symmetry (M8): unreadable B, repair B, future-beside-unreadable,
+;; corrupt A beside good B, missing A beside good B
+;; ---------------------------------------------------------------------------
+
+;; Pure symmetry: default refuses unreadable B, repair targets B, corrupt/missing A beside good
+;; B plan +2 with mirror, and repair beside future refuses without healing.
+(def- test-slot-b-symmetry () -> i64 (!io !try)
+  (let* ((v0 (vfs/vfs-init))
+         (na (sample-notes-a))
+         (b7 (res/ok-val (sp/store-encode v0 na 7 1)))
+         (fut (patch-reseal b7 8 (u16-bytes 2)))
+         (bad-b-plan (sp/store-plan-commit (sp/store-ok b7) (sp/store-err "EACCES") 7 v0 na 1))
+         (repair-b (sp/store-repair-slot-with (lambda ((p str)) (if (equal p (sp/store-slot-path "d" (sp/STORE-SLOT-B))) (sp/store-err "EACCES") (sp/store-ok b7))) ok-write ok-rename ok-sync zero-unlink open-lock noop-unlock "d" 7 v0 na 1))
+         (repair-fut (sp/store-repair-slot-with (lambda ((p str)) (if (equal p (sp/store-slot-path "d" (sp/STORE-SLOT-A))) (sp/store-err "EACCES") (sp/store-ok fut))) ok-write ok-rename ok-sync zero-unlink open-lock noop-unlock "d" 7 v0 na 1))
+         (corr-a (sp/store-plan-commit (sp/store-ok (flip-byte b7 100)) (sp/store-ok b7) 7 v0 na 1))
+         (miss-a-pick (sp/store-pick-slots (sp/store-missing) (sp/store-ok b7) 0))
+         (miss-a-plan (sp/store-plan-commit (sp/store-missing) (sp/store-ok b7) 7 v0 na 1)))
+    (+ (+ (check "unreadable slot B refused by default commit (fail-closed)"
+                 (and (not (res/ok-p bad-b-plan)) (s/contains (res/err-err bad-b-plan) "unreadable")))
+           (check "repair with unreadable B targets slot B and preserves slot A"
+                  (and (res/ok-p repair-b) (fx= (sp/storecommit-slot (res/ok-val repair-b)) (sp/STORE-SLOT-B))
+                       (fx= (sp/storecommit-generation (res/ok-val repair-b)) 9))))
+       (+ (check "repair refuses unreadable beside verified future"
+                 (and (not (res/ok-p repair-fut)) (s/contains (res/err-err repair-fut) "repair needs")))
+          (check "corrupt slot A beside good B plans gen 9 with mirror (slot A primary)"
+                 (and (res/ok-p corr-a) (fx= (sp/storeplan-generation (res/ok-val corr-a)) 9)
+                      (fx= (sp/storeplan-slot (res/ok-val corr-a)) (sp/STORE-SLOT-A))
+                      (fx= (sp/storeplan-mirror-slot (res/ok-val corr-a)) (sp/STORE-SLOT-B)))))
+       (check "missing slot A beside good B loads degraded and plans gen 9 with mirror"
+              (and (res/ok-p miss-a-pick) (sp/storepick-degraded (res/ok-val miss-a-pick))
+                   (equal (sp/storepick-peer-status (res/ok-val miss-a-pick)) "missing (peer lost)")
+                   (res/ok-p miss-a-plan) (fx= (sp/storeplan-generation (res/ok-val miss-a-plan)) 9)
+                   (fx= (sp/storeplan-slot (res/ok-val miss-a-plan)) (sp/STORE-SLOT-A))
+                   (fx= (sp/storeplan-mirror-slot (res/ok-val miss-a-plan)) (sp/STORE-SLOT-B)))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 29: repair strict precondition (M7) and force-reinit brick escape (H3)
+;; ---------------------------------------------------------------------------
+
+;; Repair accepts only one unreadable beside good; force discards non-good slots at L+2.
+(def- test-repair-force-pure () -> i64 (!io !try)
+  (let* ((v0 (vfs/vfs-init))
+         (na (sample-notes-a))
+         (b7 (res/ok-val (sp/store-encode v0 na 7 1)))
+         (fut (patch-reseal b7 8 (u16-bytes 2)))
+         (gg (sp/store-repair-slot-with (lambda ((p str)) (sp/store-ok b7)) ok-write ok-rename ok-sync zero-unlink open-lock noop-unlock "d" 7 v0 na 1))
+         (gc (sp/store-repair-slot-with (lambda ((p str)) (if (equal p (sp/store-slot-path "d" (sp/STORE-SLOT-A))) (sp/store-ok b7) (sp/store-ok (flip-byte b7 100)))) ok-write ok-rename ok-sync zero-unlink open-lock noop-unlock "d" 7 v0 na 1))
+         (gm (sp/store-repair-slot-with (lambda ((p str)) (if (equal p (sp/store-slot-path "d" (sp/STORE-SLOT-A))) (sp/store-ok b7) (sp/store-missing))) ok-write ok-rename ok-sync zero-unlink open-lock noop-unlock "d" 7 v0 na 1))
+         (cm (sp/store-repair-slot-with (lambda ((p str)) (if (equal p (sp/store-slot-path "d" (sp/STORE-SLOT-A))) (sp/store-ok (flip-byte b7 100)) (sp/store-missing))) ok-write ok-rename ok-sync zero-unlink open-lock noop-unlock "d" 7 v0 na 1))
+         (mm (sp/store-repair-slot-with (lambda ((p str)) (sp/store-missing)) ok-write ok-rename ok-sync zero-unlink open-lock noop-unlock "d" 0 v0 na 1))
+         (force-um (sp/store-force-reinit-with (lambda ((p str)) (if (equal p (sp/store-slot-path "d" (sp/STORE-SLOT-A))) (sp/store-err "EACCES") (sp/store-missing))) ok-write ok-rename ok-sync zero-unlink open-lock noop-unlock "d" 7 v0 na 1))
+         (force-cu (sp/store-force-reinit-with (lambda ((p str)) (if (equal p (sp/store-slot-path "d" (sp/STORE-SLOT-A))) (sp/store-ok (flip-byte b7 100)) (sp/store-err "EIO"))) ok-write ok-rename ok-sync zero-unlink open-lock noop-unlock "d" 7 v0 na 1))
+         (force-uu (sp/store-force-reinit-with (lambda ((p str)) (sp/store-err "EIO")) ok-write ok-rename ok-sync zero-unlink open-lock noop-unlock "d" 7 v0 na 1))
+         (force-fut (sp/store-force-reinit-with (lambda ((p str)) (if (equal p (sp/store-slot-path "d" (sp/STORE-SLOT-A))) (sp/store-ok fut) (sp/store-err "EIO"))) ok-write ok-rename ok-sync zero-unlink open-lock noop-unlock "d" 7 v0 na 1))
+         (force-any (sp/store-force-reinit-with (lambda ((p str)) (sp/store-err "EIO")) ok-write ok-rename ok-sync zero-unlink open-lock noop-unlock "d" (sp/STORE-GEN-ANY) v0 na 1)))
+    (+ (+ (check "repair refuses good+good" (and (not (res/ok-p gg)) (s/contains (res/err-err gg) "repair needs")))
+           (check "repair refuses good+corrupt without unreadable" (and (not (res/ok-p gc)) (s/contains (res/err-err gc) "repair needs"))))
+       (+ (+ (check "repair refuses good+missing without unreadable" (and (not (res/ok-p gm)) (s/contains (res/err-err gm) "repair needs")))
+              (check "repair refuses corrupt+missing" (and (not (res/ok-p cm)) (s/contains (res/err-err cm) "repair needs"))))
+          (+ (check "repair refuses missing+missing" (and (not (res/ok-p mm)) (s/contains (res/err-err mm) "repair needs")))
+             (check "force seals gen 9 dual-write for unreadable+missing at L=7"
+                    (and (res/ok-p force-um) (fx= (sp/storecommit-generation (res/ok-val force-um)) 9)
+                         (fx= (sp/storecommit-slot (res/ok-val force-um)) (sp/STORE-SLOT-A))))))
+       (+ (check "force seals gen 9 for corrupt+unreadable at L=7"
+                 (and (res/ok-p force-cu) (fx= (sp/storecommit-generation (res/ok-val force-cu)) 9)))
+          (+ (check "force seals gen 9 for unreadable+unreadable at L=7"
+                    (and (res/ok-p force-uu) (fx= (sp/storecommit-generation (res/ok-val force-uu)) 9)))
+             (+ (check "force refuses verified future"
+                       (and (not (res/ok-p force-fut)) (s/contains (res/err-err force-fut) "future version")))
+                (check "force with ANY seals gen 1"
+                       (and (res/ok-p force-any) (fx= (sp/storecommit-generation (res/ok-val force-any)) 1)))))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 30: directory slot diagnosis and manual-removal recovery (H3)
+;; ---------------------------------------------------------------------------
+
+;; A directory at a slot path reads as a directory error; repair and force report manual
+;; removal, normal commit stays fail-closed, and after removal repair heals normally.
+(def- test-dir-slot-inner ((d str)) -> i64 (!io !exec !fs !fs-ro !try)
+  (let* ((v0 (vfs/vfs-init))
+         (na (sample-notes-a))
+         (r1 (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 0 v0 na (live-incarn))))
+    (if (not (res/ok-p r1))
+      (check "dir-slot seed seals gen 1" nil)
+      (let ((r2 (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 1 v0 na (live-incarn))))
+        (if (not (res/ok-p r2))
+          (check "dir-slot seed seals gen 2" nil)
+          (let* ((pa (sp/store-slot-path d (sp/STORE-SLOT-A)))
+                 (_u (host-unlink pa)))
+            (if (not (sh/mkdir-p pa))
+              (check "slot A directory created" nil)
+              (let ((denied (host-read-tri pa))
+                    (normal (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 2 v0 na (live-incarn)))
+                    (repair (sp/store-repair-slot-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 2 v0 na (live-incarn)))
+                    (force (sp/store-force-reinit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 2 v0 na (live-incarn))))
+                (let* ((rm (sys-exec (list "rmdir" "--" pa) ""))
+                       (fixed (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 2 v0 na (live-incarn))))
+                  (+ (+ (check "directory slot reads ERROR with directory reason"
+                               (and (fx= (sp/storeread-kind denied) (sp/STORE-READ-ERROR))
+                                    (s/contains (sp/storeread-reason denied) "directory")))
+                           (check "normal commit stays fail-closed on directory slot"
+                                  (and (not (res/ok-p normal)) (s/contains (res/err-err normal) "unreadable"))))
+                      (+ (check "repair reports manual removal for directory slot"
+                               (and (not (res/ok-p repair)) (s/contains (res/err-err repair) "directory")
+                                    (s/contains (res/err-err repair) "remove manually")))
+                         (check "force reports manual removal for directory slot"
+                                (and (not (res/ok-p force)) (s/contains (res/err-err force) "directory"))))
+                      (+ (check "rmdir removes the directory slot"
+                               (fx= (car rm) 0))
+                         (check "commit seals gen 4 after manual directory removal"
+                                (and (res/ok-p fixed) (fx= (sp/storecommit-generation (res/ok-val fixed)) 4))))))))))))))
+
+;; Run the directory suite inside a fresh temp dir.
+(def- test-dir-slot () -> i64 (!io !exec !fs !fs-ro !try)
+  (sh/with-temp-dir "store-dir-" (lambda ((d str)) (test-dir-slot-inner d))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 31: PID lock file semantics (M9): dead reclaim, live refusal, empty/garbage
+;; ---------------------------------------------------------------------------
+
+;; Dead PID is reclaimed and commits; live PID refuses busy without stealing; empty and
+;; garbage fail closed without hanging.
+(def- test-lockfiles-inner ((d str)) -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((ds (cat d "/dead")) (ls (cat d "/live")) (es (cat d "/empty")) (gs (cat d "/garbage")))
+    (if (not (and (sh/mkdir-p ds) (sh/mkdir-p ls) (sh/mkdir-p es) (sh/mkdir-p gs)))
+      (check "lockfile scenario dirs created" nil)
+      (let ((lp-d (cat ds "/store.lock")) (lp-l (cat ls "/store.lock")) (lp-e (cat es "/store.lock")) (lp-g (cat gs "/store.lock")))
+        (if (not (and (host-write-temp lp-d "99999999")
+                      (host-write-temp lp-l "1")
+                      (host-write-temp lp-e "")
+                      (host-write-temp lp-g "not-a-pid")))
+          (check "lockfile fixtures written" nil)
+          (let* ((reclaim (host-lock ds))
+                 (_rele (host-unlock ds))
+                 (commit-dead (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock ds 0 (vfs/vfs-init) (sample-notes-a) (live-incarn)))
+                 (busy (host-lock ls))
+                (commit-live (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock ls 0 (vfs/vfs-init) (sample-notes-a) (live-incarn)))
+                (busy-empty (host-lock es))
+                (busy-garbage (host-lock gs)))
+            (+ (+ (check "dead PID lock is reclaimed" reclaim)
+                   (check "dead PID commit seals gen 1 cleanly"
+                          (and (res/ok-p commit-dead) (fx= (sp/storecommit-generation (res/ok-val commit-dead)) 1))))
+               (+ (+ (check "live PID lock refuses writer busy without stealing"
+                            (and (not busy) (not (res/ok-p commit-live)) (s/contains (res/err-err commit-live) "writer busy")))
+                      (check "live PID lock file still present after busy"
+                             (fx= (sp/storeread-kind (host-read-tri lp-l)) (sp/STORE-READ-OK))))
+                  (+ (check "empty lock file fails closed without hanging" (not busy-empty))
+                     (check "garbage lock file fails closed without hanging" (not busy-garbage)))))))))))
+
+;; Run the lockfile suite inside a fresh temp dir.
+(def- test-lockfiles () -> i64 (!io !exec !fs !fs-ro !try)
+  (sh/with-temp-dir "store-locks-" (lambda ((d str)) (test-lockfiles-inner d))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 32: single-unlock ownership (H2) and nil-unlock-on-failure (M30) plus
+;; single-read recover (Lows)
+;; ---------------------------------------------------------------------------
+
+;; Pure: a failing body with a nil unlock reports both failures; recover reads each slot once
+;; (traced DD, not DDDD) and commits above the lost generation with max(snapshot, lost).
+(def- test-unlock-once-pure () -> i64 (!io !try)
+  (let* ((v0 (vfs/vfs-init))
+         (na (sample-notes-a))
+         (b1 (res/ok-val (sp/store-encode v0 na 1 1)))
+         (b2bad (flip-byte (res/ok-val (sp/store-encode (sample-vfs-plus) na 2 1)) 100))
+         (fail-nil (sp/store-commit-with (lambda ((p str)) (if (equal p (sp/store-slot-path "d" (sp/STORE-SLOT-A))) (sp/store-err "EACCES") (sp/store-ok b1))) ok-write ok-rename ok-sync zero-unlink open-lock (lambda ((q str)) nil) "d" 1 v0 na 1))
+         (plan-after (sp/store-plan-commit (sp/store-ok b1) (sp/store-ok b2bad) 2 v0 na 1)))
+    (+ (check "nil unlock on failing body reports unlock also failed"
+              (and (not (res/ok-p fail-nil)) (s/contains (res/err-err fail-nil) "unlock also failed")))
+       (check "commit above recovered lost gen plans above max(snapshot, lost)"
+              (and (res/ok-p plan-after) (fx= (sp/storeplan-generation (res/ok-val plan-after)) 4))))))
+
+;; Live contention: P1 holds, P2 busy, P1 releases, P2 acquires, sequential traced commits
+;; each show a single N and seal unique generations 1, 2, 3 with no duplicates. Recover reads
+;; each slot once (traced DD, not DDDD).
+(def- test-contention-inner ((d str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((v0 (vfs/vfs-init))
+         (na (sample-notes-a))
+         (p1 (host-lock d))
+         (p2busy (host-lock d))
+         (p1rel (if p1 (host-unlock d) nil))
+         (p2 (if p1rel (host-lock d) nil))
+         (lp (cat d "/store.lock"))
+         (present (host-read-tri lp))
+         (p2rel (if p2 (host-unlock d) nil))
+         (r1 (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 0 v0 na (live-incarn))))
+    (if (not (res/ok-p r1))
+      (check "contention seed seals gen 1" nil)
+      (let ((w1 (sp/store-commit-with tw-read tw-write tw-rename tw-sync tw-unlink tw-lock tw-unlock d 1 v0 (sample-notes-b) (live-incarn))))
+        (if (not (res/ok-p w1))
+          (check "contention writer 1 seals gen 2" nil)
+          (let* ((tr1 (trace-bytes d))
+                 (_u (host-unlink (cat d "/trace.log")))
+                 (w2 (sp/store-commit-with tw-read tw-write tw-rename tw-sync tw-unlink tw-lock tw-unlock d 2 (sample-vfs-plus) na (live-incarn))))
+            (if (not (res/ok-p w2))
+              (check "contention writer 2 seals gen 3" nil)
+              (let ((tr2 (trace-bytes d))
+                    (l (sp/store-load-with host-read-tri d 0)))
+                (let ((g1 (sp/storecommit-generation (res/ok-val r1)))
+                      (g2 (sp/storecommit-generation (res/ok-val w1)))
+                      (g3 (sp/storecommit-generation (res/ok-val w2))))
+                  (+ (+ (check "P1 acquires, P2 busy, P1 releases, P2 acquires"
+                               (and p1 (not p2busy) p1rel p2 p2rel))
+                           (check "P2 lock present while held (P1 never deleted it)"
+                                  (fx= (sp/storeread-kind present) (sp/STORE-READ-OK))))
+                      (+ (check "sequential writers acknowledge unique generations 1, 2, 3"
+                               (and (fx= g1 1) (fx= g2 2) (fx= g3 3)
+                                    (not (fx= g1 g2)) (not (fx= g2 g3)) (not (fx= g1 g3))))
+                         (+ (check "traced writer 1 shows single N (never NN)"
+                               (equal tr1 "LDDXWRSN"))
+                            (check "traced writer 2 shows single N and loads gen 3"
+                                   (and (equal tr2 "LDDXWRSN") (res/ok-p l)
+                                        (fx= (sp/storesnapshot-generation (sp/storepick-snapshot (res/ok-val l))) 3)))))))))))))))
+
+;; Run the contention suite inside a fresh temp dir.
+(def- test-contention () -> i64 (!io !exec !fs !fs-ro !try)
+  (sh/with-temp-dir "store-contention-" (lambda ((d str)) (test-contention-inner d))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 25c: hostile trees (order, quota, parents) via exact states
+;; ---------------------------------------------------------------------------
+
+;; Out-of-order nodes (via a path+name flip), >4 MiB quota, missing parent, file-as-parent.
+(def- test-hostile-shapes () -> i64 !io
+  (let* ((n0 (hand-root))
+         (n1 (hand-file "/a" "a" "x" 1001))
+         (n2 (hand-file "/b" "b" "x" 1002))
+         (st3 (vfs/make-VfsState (vec n0 n1 n2) (sp/store-tree-digest (vec n0 n1 n2)) 1003))
+         (b3 (res/ok-val (sp/store-encode st3 (sample-notes-empty) 1 0)))
+         (big (quota-state 70 (doubling "ab" 15)))
+         (rquota (sp/store-encode big (sample-notes-empty) 9 1))
+         (m1 (hand-file "/a/b" "b" "x" 1001))
+         (nopar (vfs/make-VfsState (vec n0 m1) (sp/store-tree-digest (vec n0 m1)) 1003))
+         (rnopar (sp/store-encode nopar (sample-notes-empty) 9 1))
+         (m2 (hand-file "/a/b" "b" "x" 1002))
+         (filepar (vfs/make-VfsState (vec n0 n1 m2) (sp/store-tree-digest (vec n0 n1 m2)) 1003))
+         (rfilepar (sp/store-encode filepar (sample-notes-empty) 9 1)))
+    (if (not (fx= (len b3) 482)) (check "hostile 3-node layout matches" nil)
+      (let ((d-dup (sp/store-decode (patch-reseal (patch-reseal b3 (fx+ 56 187) (str-of-byte 99)) (fx+ 56 192) (str-of-byte 99)))))
+        (+ (+ (check "re-sealed out-of-order nodes isolates order"
+                     (and (not (res/ok-p d-dup)) (s/contains (res/err-err d-dup) "duplicate node path")))
+               (check "hand-built >4 MiB state refuses quota"
+                      (and (not (res/ok-p rquota)) (s/contains (res/err-err rquota) "global quota exceeded"))))
+           (+ (check "missing parent refused"
+                     (and (not (res/ok-p rnopar)) (s/contains (res/err-err rnopar) "missing parent")))
+              (check "file-as-parent refused"
+                     (and (not (res/ok-p rfilepar)) (s/contains (res/err-err rfilepar) "parent not dir")))))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 33: force-reinit no-good-slot guard (H1) plus mirror-fail and split/gap (M3/M5)
+;; ---------------------------------------------------------------------------
+
+;; Force refuses whenever any verified good slot is in A or B, and only seals when zero good
+;; slots survive (corrupt+corrupt, unreadable+missing, corrupt+unreadable, unreadable+unreadable).
+(def- test-force-guard-pure () -> i64 (!io !try)
+  (let* ((v0 (vfs/vfs-init)) (na (sample-notes-a))
+         (bg (res/ok-val (sp/store-encode v0 na 7 1)))
+         (bc (flip-byte bg 100))
+         (fut (patch-reseal bg 8 (u16-bytes 2)))
+         (r-gg (sp/store-force-reinit-with (lambda ((p str)) (sp/store-ok bg)) ok-write ok-rename ok-sync zero-unlink open-lock noop-unlock "d" 7 v0 na 1))
+         (r-gc (sp/store-force-reinit-with (lambda ((p str)) (if (equal p (sp/store-slot-path "d" (sp/STORE-SLOT-A))) (sp/store-ok bg) (sp/store-ok bc))) ok-write ok-rename ok-sync zero-unlink open-lock noop-unlock "d" 7 v0 na 1))
+         (r-gm (sp/store-force-reinit-with (lambda ((p str)) (if (equal p (sp/store-slot-path "d" (sp/STORE-SLOT-A))) (sp/store-ok bg) (sp/store-missing))) ok-write ok-rename ok-sync zero-unlink open-lock noop-unlock "d" 7 v0 na 1))
+         (r-gu (sp/store-force-reinit-with (lambda ((p str)) (if (equal p (sp/store-slot-path "d" (sp/STORE-SLOT-A))) (sp/store-ok bg) (sp/store-err "EACCES"))) ok-write ok-rename ok-sync zero-unlink open-lock noop-unlock "d" 7 v0 na 1))
+         (r-cg (sp/store-force-reinit-with (lambda ((p str)) (if (equal p (sp/store-slot-path "d" (sp/STORE-SLOT-A))) (sp/store-ok bc) (sp/store-ok bg))) ok-write ok-rename ok-sync zero-unlink open-lock noop-unlock "d" 7 v0 na 1))
+         (r-mg (sp/store-force-reinit-with (lambda ((p str)) (if (equal p (sp/store-slot-path "d" (sp/STORE-SLOT-A))) (sp/store-missing) (sp/store-ok bg))) ok-write ok-rename ok-sync zero-unlink open-lock noop-unlock "d" 7 v0 na 1))
+         (r-ug (sp/store-force-reinit-with (lambda ((p str)) (if (equal p (sp/store-slot-path "d" (sp/STORE-SLOT-A))) (sp/store-err "EACCES") (sp/store-ok bg))) ok-write ok-rename ok-sync zero-unlink open-lock noop-unlock "d" 7 v0 na 1))
+         (r-cc (sp/store-force-reinit-with (lambda ((p str)) (sp/store-ok bc)) ok-write ok-rename ok-sync zero-unlink open-lock noop-unlock "d" 7 v0 na 1))
+         (r-um (sp/store-force-reinit-with (lambda ((p str)) (if (equal p (sp/store-slot-path "d" (sp/STORE-SLOT-A))) (sp/store-err "EACCES") (sp/store-missing))) ok-write ok-rename ok-sync zero-unlink open-lock noop-unlock "d" 7 v0 na 1))
+         (r-cu (sp/store-force-reinit-with (lambda ((p str)) (if (equal p (sp/store-slot-path "d" (sp/STORE-SLOT-A))) (sp/store-ok bc) (sp/store-err "EIO"))) ok-write ok-rename ok-sync zero-unlink open-lock noop-unlock "d" 7 v0 na 1))
+         (r-uu (sp/store-force-reinit-with (lambda ((p str)) (sp/store-err "EIO")) ok-write ok-rename ok-sync zero-unlink open-lock noop-unlock "d" 7 v0 na 1))
+         (r-fb (sp/store-force-reinit-with (lambda ((p str)) (if (equal p (sp/store-slot-path "d" (sp/STORE-SLOT-A))) (sp/store-err "EIO") (sp/store-ok fut))) ok-write ok-rename ok-sync zero-unlink open-lock noop-unlock "d" 7 v0 na 1)))
+    (+ (+ (check "force refuses good+good" (and (not (res/ok-p r-gg)) (s/contains (res/err-err r-gg) "verified good slot")))
+          (check "force refuses good+corrupt" (and (not (res/ok-p r-gc)) (s/contains (res/err-err r-gc) "verified good slot")))
+          (check "force refuses good+missing" (and (not (res/ok-p r-gm)) (s/contains (res/err-err r-gm) "verified good slot")))
+          (check "force refuses good+unreadable" (and (not (res/ok-p r-gu)) (s/contains (res/err-err r-gu) "verified good slot")))
+          (check "force refuses corrupt+good" (and (not (res/ok-p r-cg)) (s/contains (res/err-err r-cg) "verified good slot"))))
+       (+ (check "force refuses missing+good" (and (not (res/ok-p r-mg)) (s/contains (res/err-err r-mg) "verified good slot")))
+          (check "force refuses unreadable+good" (and (not (res/ok-p r-ug)) (s/contains (res/err-err r-ug) "verified good slot")))
+          (check "force seals gen 9 when corrupt+corrupt" (and (res/ok-p r-cc) (fx= (sp/storecommit-generation (res/ok-val r-cc)) 9)))
+          (check "force seals gen 9 when unreadable+missing" (and (res/ok-p r-um) (fx= (sp/storecommit-generation (res/ok-val r-um)) 9)))
+          (check "force seals gen 9 when corrupt+unreadable" (and (res/ok-p r-cu) (fx= (sp/storecommit-generation (res/ok-val r-cu)) 9)))
+          (check "force seals gen 9 when unreadable+unreadable" (and (res/ok-p r-uu) (fx= (sp/storecommit-generation (res/ok-val r-uu)) 9)))
+          (check "force refuses future in slot B" (and (not (res/ok-p r-fb)) (s/contains (res/err-err r-fb) "future version")))))))
+
+;; Same gen with different bytes is split-brain degraded; gap 2+ is unhealed-gap degraded;
+;; gap 1 stays clean older.
+(def- test-split-gap-pure () -> i64 !io
+  (let* ((v0 (vfs/vfs-init)) (na (sample-notes-a)) (nb (sample-notes-b))
+         (g1a (res/ok-val (sp/store-encode v0 na 1 1)))
+         (g1b (res/ok-val (sp/store-encode v0 nb 1 1)))
+         (g3 (res/ok-val (sp/store-encode v0 na 3 1)))
+         (g2 (res/ok-val (sp/store-encode v0 na 2 1)))
+         (split (sp/store-pick-slots (sp/store-ok g1a) (sp/store-ok g1b) 0))
+         (gap2 (sp/store-pick-slots (sp/store-ok g3) (sp/store-ok g1a) 0))
+         (gap1 (sp/store-pick-slots (sp/store-ok g2) (sp/store-ok g1a) 0))
+         (gap2b (sp/store-pick-slots (sp/store-ok g1a) (sp/store-ok g3) 0)))
+    (+ (+ (check "same-gen different content is split-brain degraded and slot A wins with A content"
+                 (and (res/ok-p split) (sp/storepick-degraded (res/ok-val split))
+                      (fx= (sp/storepick-slot (res/ok-val split)) (sp/STORE-SLOT-A))
+                      (fx= (sp/storesnapshot-generation (sp/storepick-snapshot (res/ok-val split))) 1)
+                      (notes-equal? (sp/storesnapshot-notes (sp/storepick-snapshot (res/ok-val split))) na)
+                      (not (notes-equal? (sp/storesnapshot-notes (sp/storepick-snapshot (res/ok-val split))) nb))
+                      (equal (sp/storepick-peer-status (res/ok-val split)) "split-brain (same gen, different content)")))
+          (check "gap of 2 is older unhealed-gap degraded"
+                 (and (res/ok-p gap2) (sp/storepick-degraded (res/ok-val gap2))
+                      (equal (sp/storepick-peer-status (res/ok-val gap2)) "older (unhealed gap)"))))
+       (+ (check "gap of 1 stays clean older"
+                 (and (res/ok-p gap1) (not (sp/storepick-degraded (res/ok-val gap1)))
+                      (equal (sp/storepick-peer-status (res/ok-val gap1)) "older")))
+          (check "gap of 2 mirrored to B is degraded"
+                 (and (res/ok-p gap2b) (sp/storepick-degraded (res/ok-val gap2b))
+                      (equal (sp/storepick-peer-status (res/ok-val gap2b)) "older (unhealed gap)")))))))
+
+;; Mirror write failure leaves the primary durable and names the stale mirror.
+(def- test-mirror-fail-pure () -> i64 (!io !try)
+  (let* ((v0 (vfs/vfs-init)) (na (sample-notes-a))
+         (mirror-fail (sp/store-commit-with (lambda ((p str)) (sp/store-missing))
+                                             (lambda ((tmp str) (body str)) (if (equal tmp (sp/store-tmp-path "d" (sp/STORE-SLOT-B))) nil t))
+                                             ok-rename ok-sync zero-unlink open-lock noop-unlock "d" 0 v0 na 1)))
+    (+ (check "mirror write failure returns Err naming durable primary and stale mirror"
+              (and (not (res/ok-p mirror-fail))
+                   (s/contains (res/err-err mirror-fail) "durable but mirror")
+                   (s/contains (res/err-err mirror-fail) "left stale")
+                   (s/contains (res/err-err mirror-fail) "slot 1")
+                   (s/contains (res/err-err mirror-fail) "gen 1")
+                   (s/contains (res/err-err mirror-fail) "mirror slot 2")))
+       (check "mirror failure is not a clean Ok"
+              (not (res/ok-p mirror-fail))))))
+
+;; Live force dual-write: both slots on disk hold the sealed generation after force.
+(def- test-force-disk-inner ((d str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((v0 (vfs/vfs-init))
+         (na (sample-notes-a))
+         (pa (sp/store-slot-path d (sp/STORE-SLOT-A)))
+         (pb (sp/store-slot-path d (sp/STORE-SLOT-B)))
+         (wa (host-write-temp pa "garbage-a-not-a-store"))
+         (wb (host-write-temp pb "garbage-b-not-a-store")))
+    (if (not (and wa wb))
+      (check "force-disk corrupt slots written" nil)
+      (let* ((f (sp/store-force-reinit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 0 v0 na (live-incarn)))
+             (ra (host-read-tri pa))
+             (rb (host-read-tri pb)))
+        (let ((da (sp/store-decode (sp/storeread-bytes ra)))
+              (db (sp/store-decode (sp/storeread-bytes rb))))
+          (+ (check "force seals gen 2 dual-write with both slots on disk"
+                    (and (res/ok-p f) (fx= (sp/storecommit-generation (res/ok-val f)) 2)
+                         (res/ok-p da) (res/ok-p db)
+                         (fx= (sp/storesnapshot-generation (res/ok-val da)) 2)
+                         (fx= (sp/storesnapshot-generation (res/ok-val db)) 2)
+                         (equal (sp/storeread-bytes ra) (sp/storeread-bytes rb))))
+             (check "force dual-write loads clean with peer ok"
+                    (let ((l (sp/store-load-with host-read-tri d 0)))
+                      (and (res/ok-p l) (not (sp/storepick-degraded (res/ok-val l)))
+                           (equal (sp/storepick-peer-status (res/ok-val l)) "ok"))))))))))
+
+;; Run the force-disk suite inside a fresh temp dir.
+(def- test-force-disk () -> i64 (!io !exec !fs !fs-ro !try)
+  (sh/with-temp-dir "store-force-disk-" (lambda ((d str)) (test-force-disk-inner d))))
+
+;; Directory at slot B reads ERROR and repair/force report manual removal (slot-A symmetry).
+(def- test-dir-slot-b-inner ((d str)) -> i64 (!io !exec !fs !fs-ro !try)
+  (let* ((v0 (vfs/vfs-init)) (na (sample-notes-a))
+         (r1 (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 0 v0 na (live-incarn))))
+    (if (not (res/ok-p r1))
+      (check "dir-slot-B seed seals gen 1" nil)
+      (let ((r2 (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 1 v0 na (live-incarn))))
+        (if (not (res/ok-p r2))
+          (check "dir-slot-B seed seals gen 2" nil)
+          (let* ((pb (sp/store-slot-path d (sp/STORE-SLOT-B)))
+                 (_u (host-unlink pb)))
+            (if (not (sh/mkdir-p pb))
+              (check "slot B directory created" nil)
+              (let ((denied (host-read-tri pb))
+                    (repair (sp/store-repair-slot-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 2 v0 na (live-incarn)))
+                    (force (sp/store-force-reinit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 2 v0 na (live-incarn))))
+                (let ((rm (sys-exec (list "rmdir" "--" pb) "")))
+                  (+ (check "directory slot B reads ERROR with directory reason"
+                            (and (fx= (sp/storeread-kind denied) (sp/STORE-READ-ERROR))
+                                 (s/contains (sp/storeread-reason denied) "directory")))
+                     (+ (check "repair reports manual removal for directory slot B"
+                               (and (not (res/ok-p repair)) (s/contains (res/err-err repair) "directory")
+                                    (s/contains (res/err-err repair) "remove manually")))
+                        (+ (check "force reports manual removal for directory slot B"
+                                  (and (not (res/ok-p force)) (s/contains (res/err-err force) "directory")))
+                           (check "rmdir removes the directory slot B" (fx= (car rm) 0))))))))))))))
+
+;; Run the slot-B directory suite inside a fresh temp dir.
+(def- test-dir-slot-b () -> i64 (!io !exec !fs !fs-ro !try)
+  (sh/with-temp-dir "store-dir-b-" (lambda ((d str)) (test-dir-slot-b-inner d))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 34: real multi-process race (M8): three child processes race commits on one dir
+;; ---------------------------------------------------------------------------
+
+;; Child mode: this same binary re-executed as a real OS process doing one retrying commit.
+;; Args are (--child-race DIR LASTGEN VARIANT). Prints the sealed gen on Ok, else exits 1.
+(def- race-child-run ((d str) (lg i64) (var i64)) -> (res/Result sp/StoreCommit str) (!io !fs !fs-ro !try)
+  (let* ((v0 (vfs/vfs-init))
+         (na
+           (cond
+             ((fx= var 1) (sample-notes-b))
+             ((fx= var 2) (sample-notes-empty))
+             (t (sample-notes-a))))
+         (st (if (fx= var 2) (sample-vfs-plus) v0)))
+    (if (fx= lg 99)
+      (let ((l (sp/store-load-with host-read-tri d 0)))
+        (if (res/ok-p l) (let ((p (sp/storepick-snapshot (res/ok-val l))))
+                           (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d (sp/storesnapshot-generation p) st na (live-incarn)))
+          (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 0 st na (live-incarn))))
+      (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d lg st na (live-incarn)))))
+
+;; One child attempt with a short retry loop so busy/stale partners serialize instead of failing.
+(def- race-child-try ((d str) (lg i64) (var i64) (tries i64)) -> i64 (!io !exec !fs !fs-ro !try)
+  (if (fx<= tries 0)
+    1
+    (let ((r (race-child-run d lg var)))
+      (cond
+        ((res/ok-p r)
+         (progn (print (str (sp/storecommit-generation (res/ok-val r)))) 0))
+        ((or (s/contains (res/err-err r) "writer busy") (s/contains (res/err-err r) "stale base"))
+         (let* ((_s (sys-exec (list "sleep" "0.02") ""))
+                (l (sp/store-load-with host-read-tri d 0)))
+           (race-child-try d (if (res/ok-p l) (sp/storesnapshot-generation (sp/storepick-snapshot (res/ok-val l))) lg) var (fx- tries 1))))
+        (t 1)))))
+
+;; Parse the child argv tail (--child-race DIR LASTGEN VARIANT) and run one child.
+(def- race-child-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((argv (sys-argv)))
+    (if (fx< (len argv) 5) 1
+      (let ((d (at argv 2)) (lg (let ((v (parse-pid (at argv 3)))) (if (null v) 0 v))) (var (let ((v (parse-pid (at argv 4)))) (if (null v) 0 v))))
+        (race-child-try d lg var 50)))))
+
+;; True when the argv names this binary as a race child.
+(def- is-race-child () -> bool !io
+  (let ((argv (sys-argv)))
+    (and (fx>= (len argv) 2) (equal (at argv 1) "--child-race"))))
+
+;; True when the argv asks this binary only to prove that it can execute itself.
+(def- is-self-exec-probe () -> bool !io
+  (let ((argv (sys-argv)))
+    (and (fx>= (len argv) 2) (equal (at argv 1) "--self-exec-probe"))))
+
+;; Remove exactly one trailing newline, which is the newline print or echo adds.
+(def- chomp-one-nl ((s str)) -> str
+  (if (and (fx> (len s) 0) (fx= (byte s (fx- (len s) 1)) 10))
+    (sub s 0 (fx- (len s) 1))
+    s))
+
+;; Parse a short unsigned decimal exactly, or -1 for empty, signed, spaced, or junk input.
+(def- parse-decimal ((s str)) -> i64
+  (let ((n (len s)))
+    (if (or (fx= n 0) (fx> n 10)) -1
+      (let ((v (parse-pid-loop s 0 n 0)))
+        (if (null v) -1 v)))))
+
+;; Positive generation from one child output file, or -1 when absent, empty, or malformed.
+(def- child-gen ((r sp/StoreRead)) -> i64
+  (if (not (fx= (sp/storeread-kind r) (sp/STORE-READ-OK))) -1
+    (let ((v (parse-decimal (chomp-one-nl (sp/storeread-bytes r)))))
+      (if (fx> v 0) v -1))))
+
+;; Exit status from one child status file, or -1 when absent, empty, or malformed.
+(def- child-status ((r sp/StoreRead)) -> i64
+  (if (not (fx= (sp/storeread-kind r) (sp/STORE-READ-OK))) -1
+    (parse-decimal (chomp-one-nl (sp/storeread-bytes r)))))
+
+;; Classify one self-exec probe result: 0 runs the race, 1 skips it, 2 fails it. The race
+;; runs only on exit 0 with the exact OK token and empty stderr. A skip needs proof that
+;; execution itself is unsupported, which is exactly the runtime's failed-execve result
+;; (127, no stdout, its cannot-execute line naming this binary) for a path that still is a
+;; regular file the OS confirms is executable, as happens under plain qemu-aarch64 without
+;; binfmt_misc. Everything else fails, including a probe that ran and printed the wrong
+;; token, any other exit code, and a cannot-execute line for a missing or unexecutable file.
+(def- probe-class ((bin str) (rc i64) (out str) (err str) (can-exec bool)) -> i64
+  (cond
+    ((and (fx= rc 0) (equal (chomp-one-nl out) "OK") (equal err "")) 0)
+    ((and can-exec (fx= rc 127) (equal out "")
+          (equal err (cat "sys-exec: cannot execute '" bin "'\n"))) 1)
+    (t 2)))
+
+;; Probe self-exec before the race by invoking argv[0] directly as argv, without a shell,
+;; and classify the result with probe-class. A bad probe prints what it really returned, so
+;; the failure that follows names its cause instead of hiding behind a skip.
+(def- self-exec-class () -> i64 (!io !exec !fs-ro !try)
+  (let ((argv (sys-argv)))
+    (if (fx< (len argv) 1)
+      (progn (print "[INFO] self-exec probe has no argv[0] to execute") 2)
+      (let* ((bin (car argv))
+             (ex (sys-exec (list bin "--self-exec-probe") ""))
+             (can-exec (and (s/contains bin "/")
+                            (let ((tr (xa-try (lambda () (sh/file-p bin)))))
+                              (and (eq (at tr 0) 'ok) (at tr 1)))
+                            (fx= (sys-eaccess-x-status bin) 1)))
+             (cls (probe-class bin (car ex) (cadr ex) (at ex 2) can-exec)))
+        (if (fx= cls 2)
+          (progn (print (cat "[INFO] self-exec probe of " bin " returned " (str ex))) 2)
+          cls)))))
+
+;; The probe classifier itself: an exact OK runs, the failed-execve result for a confirmed
+;; executable file is the only skip, and every bad token, exit code, or unproven path fails.
+(def- test-probe-class () -> i64 !io
+  (let ((bin "/tmp/store with space/t")
+        (noexec "sys-exec: cannot execute '/tmp/store with space/t'\n"))
+    (+ (+ (check "probe exit 0 with exact OK runs the race"
+                 (fx= (probe-class bin 0 "OK\n" "" t) 0))
+          (check "probe that runs and prints a wrong token fails, never skips"
+                 (and (fx= (probe-class bin 0 "NO\n" "" t) 2)
+                      (fx= (probe-class bin 0 "" "" t) 2)
+                      (fx= (probe-class bin 0 "OK\n" "noise\n" t) 2))))
+       (+ (check "probe with an unexpected exit code fails, never skips"
+                 (and (fx= (probe-class bin 3 "OK\n" "" t) 2)
+                      (fx= (probe-class bin 1 "" "" t) 2)
+                      (fx= (probe-class bin 127 "" "some other error\n" t) 2)
+                      (fx= (probe-class bin 127 "OK\n" noexec t) 2)))
+          (check "only a failed execve of a confirmed executable file skips"
+                 (and (fx= (probe-class bin 127 "" noexec t) 1)
+                      (fx= (probe-class bin 127 "" noexec nil) 2)))))))
+
+;; Seed gen 1, then spawn three real child processes in parallel. Each subshell records its
+;; own exit status because a bare wait would lose it. No path ever enters the script text:
+;; the script is a fixed constant, the binary and directory arrive as the shell's own argv
+;; ($1 and $2, the same argv passing the probe used), and every use of them is double-quoted,
+;; so a binary or directory path containing spaces runs the children exactly as a plain one
+;; does. Every child must exit 0 and print a non-empty positive integer generation, all three
+;; generations must differ, and the final load must equal the exact maximum child generation
+;; rather than merely clearing a floor.
+(def- test-race-inner ((d str)) -> i64 (!io !fs !fs-ro !try !exec)
+  (let* ((v0 (vfs/vfs-init))
+         (na (sample-notes-a))
+         (seed (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 0 v0 na (live-incarn)))
+         (bin (car (sys-argv))))
+    (if (not (res/ok-p seed))
+      (check "race seed seals gen 1" nil)
+      (let* ((script (cat "(\"$1\" --child-race \"$2\" 1 0 > \"$2/g1.txt\" 2>/dev/null; echo $? > \"$2/s1.txt\") & "
+                          "(\"$1\" --child-race \"$2\" 1 1 > \"$2/g2.txt\" 2>/dev/null; echo $? > \"$2/s2.txt\") & "
+                          "(\"$1\" --child-race \"$2\" 1 2 > \"$2/g3.txt\" 2>/dev/null; echo $? > \"$2/s3.txt\") & wait"))
+             (par (sys-exec (list "/bin/sh" "-c" script "sh" bin d) ""))
+             (g1 (child-gen (host-read-tri (cat d "/g1.txt"))))
+             (g2 (child-gen (host-read-tri (cat d "/g2.txt"))))
+             (g3 (child-gen (host-read-tri (cat d "/g3.txt"))))
+             (s1 (child-status (host-read-tri (cat d "/s1.txt"))))
+             (s2 (child-status (host-read-tri (cat d "/s2.txt"))))
+             (s3 (child-status (host-read-tri (cat d "/s3.txt"))))
+             (mx
+               (cond
+                 ((fx>= g1 g2) (if (fx>= g1 g3) g1 g3))
+                 ((fx>= g2 g3) g2)
+                 (t g3)))
+             (fin (sp/store-load-with host-read-tri d 0)))
+        (+ (+ (check "race child 1 exited 0 with a positive integer generation"
+                     (and (fx= (car par) 0) (fx= s1 0) (fx> g1 0)))
+              (check "race child 2 exited 0 with a positive integer generation"
+                     (and (fx= s2 0) (fx> g2 0)))
+              (check "race child 3 exited 0 with a positive integer generation"
+                     (and (fx= s3 0) (fx> g3 0))))
+           (+ (check "race child generations are strictly distinct"
+                     (and (not (fx= g1 g2)) (not (fx= g2 g3)) (not (fx= g1 g3))))
+              (check "race final loaded generation equals the exact maximum child generation"
+                     (and (res/ok-p fin) (fx> mx 1)
+                          (fx= (sp/storesnapshot-generation (sp/storepick-snapshot (res/ok-val fin))) mx)))))))))
+
+;; Run the full race whenever the upfront probe returns the exact OK token. The skip covers
+;; only a confirmed unsupported execve, as under foreign user-mode QEMU without binfmt_misc.
+;; A probe that ran badly fails this check outright, and a real child failure after self-exec
+;; has already worked fails inside the race itself.
+(def- test-race () -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((cls (self-exec-class)))
+    (cond
+      ((fx= cls 0) (sh/with-temp-dir "store-race-" (lambda ((d str)) (test-race-inner d))))
+      ((fx= cls 1) (progn (print "[SKIP] race test: binary cannot self-exec under foreign emulator") 0))
+      (t (check "self-exec probe returned the exact OK token or a confirmed unsupported execve" nil)))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 35: raise in every callback still releases exactly once (single N)
+;; ---------------------------------------------------------------------------
+
+;; Seed, raise in one callback, verify re-raise plus a single N (or none for lock),
+;; lock gone, and the next commit succeeds. Each helper is one scenario dir.
+(def- raise-scenario ((d str) (tag str) (read-op (fn (str) sp/StoreRead (!fs !fs-ro !try))) (write-op (fn (str str) bool (!fs !fs-ro !try))) (rename-op (fn (str str) bool (!fs !fs-ro !try))) (sync-op (fn (str) bool (!fs !fs-ro !try))) (unlink-op (fn (str) i64 (!fs !fs-ro !try))) (lock-op (fn (str) bool (!fs !fs-ro !try))) (unlock-op (fn (str) bool (!fs !fs-ro !try)))) -> i64 (!io !fs !fs-ro !try)
+  (let* ((v0 (vfs/vfs-init))
+         (na (sample-notes-a))
+         (seed (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 0 v0 na (live-incarn))))
+    (if (not (res/ok-p seed))
+      (check (cat tag " seed seals gen 1") nil)
+      (let* ((tr (xa-try (lambda () (sp/store-commit-with read-op write-op rename-op sync-op unlink-op lock-op unlock-op d 1 v0 na (live-incarn)))))
+             (lp (cat d "/store.lock"))
+             (tb (trace-bytes d))
+             (lock-gone (host-read-tri lp))
+             (bnext (sp/store-load-with host-read-tri d 0))
+             (blg (if (res/ok-p bnext) (sp/storesnapshot-generation (sp/storepick-snapshot (res/ok-val bnext))) 1))
+             (next (if (equal tag "unlock")
+                     (let ((_u (host-unlock d)))
+                       (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d blg v0 na (live-incarn)))
+                     (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d blg v0 na (live-incarn)))))
+        (+ (check (cat "raise in " tag " re-raises")
+                  (not (eq (at tr 0) 'ok)))
+           (+ (check (cat "raise in " tag " traces a single N (never NN)")
+                    (if (equal tag "lock")
+                      (not (s/contains tb "N"))
+                      (and (s/contains tb "N") (not (s/contains tb "NN")))))
+              (check (cat "raise in " tag " leaves no lock and next commit succeeds")
+                     (and (or (equal tag "unlock") (fx= (sp/storeread-kind lock-gone) (sp/STORE-READ-MISSING)))
+                          (res/ok-p next) (fx>= (sp/storecommit-generation (res/ok-val next)) 2)))))))))
+
+;; Every callback raising still releases exactly once (lock raises with zero N, all others
+;; with one N). Contention covers normal Ok traces, and the counted nil-unlock suite below
+;; asserts an exact call count of 1 after both an Ok body and an Err body.
+(def- test-raise-all-inner ((d str)) -> i64 (!io !fs !fs-ro !try)
+  (let ((s1 (cat d "/r-read")) (s2 (cat d "/r-write")) (s3 (cat d "/r-rename"))
+        (s4 (cat d "/r-sync")) (s5 (cat d "/r-unlink")) (s6 (cat d "/r-lock")) (s7 (cat d "/r-unlock")))
+    (if (not (and (sh/mkdir-p s1) (sh/mkdir-p s2) (sh/mkdir-p s3) (sh/mkdir-p s4) (sh/mkdir-p s5) (sh/mkdir-p s6) (sh/mkdir-p s7)))
+      (check "raise-all scenario dirs created" nil)
+      (+ (+ (raise-scenario s1 "read" tw-read-boom tw-write tw-rename tw-sync tw-unlink tw-lock tw-unlock)
+            (raise-scenario s2 "write" tw-read tw-write-boom tw-rename tw-sync tw-unlink tw-lock tw-unlock))
+         (+ (+ (raise-scenario s3 "rename" tw-read tw-write tw-rename-boom tw-sync tw-unlink tw-lock tw-unlock)
+               (raise-scenario s4 "sync" tw-read tw-write tw-rename tw-sync-boom tw-unlink tw-lock tw-unlock))
+            (+ (raise-scenario s5 "unlink" tw-read tw-write tw-rename tw-sync tw-unlink-boom tw-lock tw-unlock)
+               (+ (raise-scenario s6 "lock" tw-read tw-write tw-rename tw-sync tw-unlink tw-lock-boom tw-unlock)
+                  (raise-scenario s7 "unlock" tw-read tw-write tw-rename tw-sync tw-unlink tw-lock tw-unlock-boom))))))))
+
+;; Run the raise-all suite inside a fresh temp dir.
+(def- test-raise-all () -> i64 (!io !exec !fs !fs-ro !try)
+  (sh/with-temp-dir "store-raise-all-" (lambda ((d str)) (test-raise-all-inner d))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 36: counted nil unlock, SecretSlot flag stress, and surviving-fault kills
+;; ---------------------------------------------------------------------------
+
+;; A nil unlock must surface as Err after exactly one call, whether the body itself
+;; succeeded or failed. The dedicated counter file makes a retry after nil visible as 2.
+(def- test-nil-unlock-count-inner ((d str)) -> i64 (!io !fs !fs-ro !try)
+  (let ((d1 (cat d "/ok-body")) (d2 (cat d "/err-body")))
+    (if (not (and (sh/mkdir-p d1) (sh/mkdir-p d2)))
+      (check "nil-unlock scenario dirs created" nil)
+      (let* ((v0 (vfs/vfs-init))
+             (na (sample-notes-a))
+             (ok-nil (sp/store-commit-with (lambda ((p str)) (sp/store-missing)) ok-write ok-rename ok-sync zero-unlink open-lock nil-unlock-counted d1 0 v0 na 1))
+             (err-nil (sp/store-commit-with (lambda ((p str)) (sp/store-err "EACCES")) ok-write ok-rename ok-sync zero-unlink open-lock nil-unlock-counted d2 0 v0 na 1)))
+        (+ (+ (check "nil unlock after an Ok body returns Err, never Ok"
+                     (and (not (res/ok-p ok-nil)) (s/contains (res/err-err ok-nil) "unlock failed")))
+              (check "nil unlock after an Ok body was called exactly once"
+                     (fx= (nil-unlock-calls d1) 1)))
+           (+ (check "nil unlock after an Err body reports both failures"
+                     (and (not (res/ok-p err-nil)) (s/contains (res/err-err err-nil) "unreadable")
+                          (s/contains (res/err-err err-nil) "unlock also failed")))
+              (check "nil unlock after an Err body was called exactly once"
+                     (fx= (nil-unlock-calls d2) 1))))))))
+
+;; Run the counted nil-unlock suite inside a fresh temp dir.
+(def- test-nil-unlock-count () -> i64 (!io !exec !fs !fs-ro !try)
+  (sh/with-temp-dir "store-nil-unlock-" (lambda ((d str)) (test-nil-unlock-count-inner d))))
+
+;; Raising slot read for flag stress, with no file effects to slow the loop down.
+(def- boom-read ((p str)) -> sp/StoreRead !try
+  (if (fx>= (len p) 0) (error "boom-read") (sp/store-missing)))
+
+;; Raising writer lock for flag stress; it raises before acquiring anything.
+(def- boom-lock ((dir str)) -> bool !try
+  (if (fx>= (len dir) 0) (error "boom-lock") nil))
+
+;; Run n commits whose read (mode 0) or lock (mode 1) callback raises, counting the raises
+;; that really reached xa-try so a loop that stopped raising cannot pass quietly.
+(def- raising-callback-loop ((mode i64) (n i64) (v0 vfs/VfsState) (na sp/NotesDoc) (raises i64)) -> i64 !try
+  (if (fx<= n 0) raises
+    (let ((tr (xa-try (lambda () (if (fx= mode 0)
+                                    (sp/store-commit-with boom-read ok-write ok-rename ok-sync zero-unlink open-lock noop-unlock "d" 0 v0 na 1)
+                                    (sp/store-commit-with (lambda ((p str)) (sp/store-missing)) ok-write ok-rename ok-sync zero-unlink boom-lock noop-unlock "d" 0 v0 na 1))))))
+      (raising-callback-loop mode (fx- n 1) v0 na (fx+ raises (if (eq (at tr 0) 'ok) 0 1))))))
+
+;; The SecretSlot table holds 4,096 slots, so 4,200 raising reads followed by 4,200 raising
+;; locks would exhaust it if either exit leaked a guard flag. A normal commit must still work.
+(def- test-flag-stress () -> i64 (!io !try)
+  (let* ((v0 (vfs/vfs-init))
+         (na (sample-notes-a))
+         (reads (raising-callback-loop 0 4200 v0 na 0))
+         (locks (raising-callback-loop 1 4200 v0 na 0))
+         (next (sp/store-commit-with (lambda ((p str)) (sp/store-missing)) ok-write ok-rename ok-sync zero-unlink open-lock noop-unlock "d" 0 v0 na 1)))
+    (+ (+ (check "4200 consecutive raising reads all re-raised" (fx= reads 4200))
+          (check "4200 consecutive raising locks all re-raised" (fx= locks 4200)))
+       (check "normal commit still succeeds after 8400 raising callbacks"
+              (and (res/ok-p next) (fx= (sp/storecommit-generation (res/ok-val next)) 1))))))
+
+;; Verified generation in one slot read, or -1 when the slot does not verify.
+(def- read-gen ((r sp/StoreRead)) -> i64
+  (if (not (fx= (sp/storeread-kind r) (sp/STORE-READ-OK))) -1
+    (let ((d (sp/store-decode (sp/storeread-bytes r))))
+      (if (res/ok-p d) (sp/storesnapshot-generation (res/ok-val d)) -1))))
+
+;; True when both slots on disk hold the same non-empty verified bytes at generation g.
+(def- both-slots-at? ((d str) (g i64)) -> bool (!fs !fs-ro !try)
+  (let ((ra (host-read-tri (sp/store-slot-path d (sp/STORE-SLOT-A))))
+        (rb (host-read-tri (sp/store-slot-path d (sp/STORE-SLOT-B)))))
+    (and (fx= (read-gen ra) g) (fx= (read-gen rb) g)
+         (fx> (len (sp/storeread-bytes ra)) 0)
+         (equal (sp/storeread-bytes ra) (sp/storeread-bytes rb)))))
+
+;; Normal commits with no good slot must write both slots on disk. Corrupt+corrupt,
+;; corrupt+missing, and missing+corrupt all start from caller last-gen 7 and seal gen 8.
+(def- test-damaged-dual-inner ((d str)) -> i64 (!io !fs !fs-ro !try)
+  (let ((cc (cat d "/cc")) (cm (cat d "/cm")) (mc (cat d "/mc")))
+    (if (not (and (sh/mkdir-p cc) (sh/mkdir-p cm) (sh/mkdir-p mc)
+                  (host-write-temp (sp/store-slot-path cc (sp/STORE-SLOT-A)) "garbage-a")
+                  (host-write-temp (sp/store-slot-path cc (sp/STORE-SLOT-B)) "garbage-b")
+                  (host-write-temp (sp/store-slot-path cm (sp/STORE-SLOT-A)) "garbage-a")
+                  (host-write-temp (sp/store-slot-path mc (sp/STORE-SLOT-B)) "garbage-b")))
+      (check "damaged-slot scenario dirs written" nil)
+      (let* ((v0 (vfs/vfs-init))
+             (na (sample-notes-a))
+             (rcc (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock cc 7 v0 na (live-incarn)))
+             (rcm (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock cm 7 v0 na (live-incarn)))
+             (rmc (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock mc 7 v0 na (live-incarn))))
+        (+ (+ (check "normal commit on corrupt+corrupt writes both slots at gen 8"
+                     (and (res/ok-p rcc) (fx= (sp/storecommit-generation (res/ok-val rcc)) 8)
+                          (both-slots-at? cc 8)))
+              (check "normal commit on corrupt+missing writes both slots at gen 8"
+                     (and (res/ok-p rcm) (fx= (sp/storecommit-generation (res/ok-val rcm)) 8)
+                          (both-slots-at? cm 8))))
+           (check "normal commit on missing+corrupt writes both slots at gen 8"
+                  (and (res/ok-p rmc) (fx= (sp/storecommit-generation (res/ok-val rmc)) 8)
+                       (both-slots-at? mc 8))))))))
+
+;; Run the damaged-slot dual-write suite inside a fresh temp dir.
+(def- test-damaged-dual () -> i64 (!io !exec !fs !fs-ro !try)
+  (sh/with-temp-dir "store-damaged-" (lambda ((d str)) (test-damaged-dual-inner d))))
+
+;; A gap of 2 in either orientation must commit over the older slot only. The newest slot
+;; keeps its original bytes exactly, while the older slot advances from gen 1 to gen 4.
+(def- test-gap-commit-inner ((d str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((v0 (vfs/vfs-init))
+         (na (sample-notes-a))
+         (g1 (res/ok-val (sp/store-encode v0 na 1 (live-incarn))))
+         (g3 (res/ok-val (sp/store-encode v0 (sample-notes-b) 3 (live-incarn))))
+         (da (cat d "/a-new"))
+         (db (cat d "/b-new")))
+    (if (not (and (sh/mkdir-p da) (sh/mkdir-p db)
+                  (host-write-temp (sp/store-slot-path da (sp/STORE-SLOT-A)) g3)
+                  (host-write-temp (sp/store-slot-path da (sp/STORE-SLOT-B)) g1)
+                  (host-write-temp (sp/store-slot-path db (sp/STORE-SLOT-A)) g1)
+                  (host-write-temp (sp/store-slot-path db (sp/STORE-SLOT-B)) g3)))
+      (check "gap scenario dirs written" nil)
+      (let* ((ra (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock da 3 v0 na (live-incarn)))
+             (rb (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock db 3 v0 na (live-incarn)))
+             (aa (host-read-tri (sp/store-slot-path da (sp/STORE-SLOT-A))))
+             (ab (host-read-tri (sp/store-slot-path da (sp/STORE-SLOT-B))))
+             (ba (host-read-tri (sp/store-slot-path db (sp/STORE-SLOT-A))))
+             (bb (host-read-tri (sp/store-slot-path db (sp/STORE-SLOT-B)))))
+        (+ (check "gap commit with newest A overwrites older B and leaves A bytes exact"
+                  (and (res/ok-p ra) (fx= (sp/storecommit-slot (res/ok-val ra)) (sp/STORE-SLOT-B))
+                       (fx= (sp/storecommit-generation (res/ok-val ra)) 4)
+                       (equal (sp/storeread-bytes aa) g3) (fx= (read-gen aa) 3)
+                       (fx= (read-gen ab) 4)))
+           (check "gap commit with newest B overwrites older A and leaves B bytes exact"
+                  (and (res/ok-p rb) (fx= (sp/storecommit-slot (res/ok-val rb)) (sp/STORE-SLOT-A))
+                       (fx= (sp/storecommit-generation (res/ok-val rb)) 4)
+                       (equal (sp/storeread-bytes bb) g3) (fx= (read-gen bb) 3)
+                       (fx= (read-gen ba) 4))))))))
+
+;; Run the gap-commit suite inside a fresh temp dir.
+(def- test-gap-commit () -> i64 (!io !exec !fs !fs-ro !try)
+  (sh/with-temp-dir "store-gap-" (lambda ((d str)) (test-gap-commit-inner d))))
+
+;; A failed mirror write during a +2 heal must not return Ok in either orientation. The
+;; primary may be durable, but the error has to name it and the stale mirror explicitly.
+(def- test-heal-mirror-fail () -> i64 (!io !try)
+  (let* ((v0 (vfs/vfs-init))
+         (na (sample-notes-a))
+         (g1 (res/ok-val (sp/store-encode v0 na 1 1)))
+         (bad (flip-byte (res/ok-val (sp/store-encode v0 na 2 1)) 100))
+         (heal-b (sp/store-commit-with (lambda ((p str)) (if (equal p (sp/store-slot-path "d" (sp/STORE-SLOT-A))) (sp/store-ok g1) (sp/store-ok bad)))
+                                       (lambda ((tmp str) (body str)) (if (equal tmp (sp/store-tmp-path "d" (sp/STORE-SLOT-A))) nil t))
+                                       ok-rename ok-sync zero-unlink open-lock noop-unlock "d" 1 v0 na 1))
+         (heal-a (sp/store-commit-with (lambda ((p str)) (if (equal p (sp/store-slot-path "d" (sp/STORE-SLOT-A))) (sp/store-ok bad) (sp/store-ok g1)))
+                                       (lambda ((tmp str) (body str)) (if (equal tmp (sp/store-tmp-path "d" (sp/STORE-SLOT-B))) nil t))
+                                       ok-rename ok-sync zero-unlink open-lock noop-unlock "d" 1 v0 na 1)))
+    (+ (check "heal mirror failure over A returns Err naming primary B gen 3 and stale mirror"
+              (and (not (res/ok-p heal-b)) (s/contains (res/err-err heal-b) "durable but mirror")
+                   (s/contains (res/err-err heal-b) "slot 2") (s/contains (res/err-err heal-b) "gen 3")
+                   (s/contains (res/err-err heal-b) "mirror slot 1")
+                   (s/contains (res/err-err heal-b) "left stale")))
+       (check "heal mirror failure over B returns Err naming primary A gen 3 and stale mirror"
+              (and (not (res/ok-p heal-a)) (s/contains (res/err-err heal-a) "durable but mirror")
+                   (s/contains (res/err-err heal-a) "slot 1") (s/contains (res/err-err heal-a) "gen 3")
+                   (s/contains (res/err-err heal-a) "mirror slot 2")
+                   (s/contains (res/err-err heal-a) "left stale"))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 37: reconcile vouches only for a state its own dir sync covered
+;; ---------------------------------------------------------------------------
+
+;; One reconcile race. Gen 2 sits renamed over B after a failed dir sync. The reconcile's
+;; sync-op runs the real directory sync first, and only then does a concurrent writer move
+;; the disk without syncing anything itself: mode 0 renames gen 3 over A and dies before its
+;; own sync, while mode 1 drops slot A outright. Reconcile must refuse both, because its
+;; sync provably covers neither state now on disk -- in particular it must never return a
+;; clean gen 3. A second reconcile, whose sync really does cover the new state, succeeds.
+(def- test-reconcile-race-one ((d str) (mode i64)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((v0 (vfs/vfs-init))
+         (na (sample-notes-a))
+         (tag (if (fx= mode 0) "rename" "peer loss"))
+         (g3 (res/ok-val (sp/store-encode v0 na 3 (live-incarn))))
+         (r1 (sp/store-commit-with host-read-tri host-write-temp host-rename host-sync-dir host-unlink host-lock host-unlock d 0 v0 na (live-incarn))))
+    (if (not (res/ok-p r1))
+      (check (cat "reconcile " tag " race seed seals gen 1") nil)
+      (let* ((r2 (sp/store-commit-with host-read-tri host-write-temp host-rename (lambda ((q str)) nil) host-unlink host-lock host-unlock d 1 v0 (sample-notes-b) (live-incarn)))
+             (pa (sp/store-slot-path d (sp/STORE-SLOT-A)))
+             (tmp (sp/store-tmp-path d (sp/STORE-SLOT-A)))
+             (rec (sp/store-reconcile-dir-sync-with (lambda ((q str))
+                                                      (let* ((sy (host-sync-dir q))
+                                                             (moved (if (fx= mode 0)
+                                                                      (and (host-write-temp tmp g3) (host-rename tmp pa))
+                                                                      (fx= (host-unlink pa) 0))))
+                                                        (and sy moved)))
+                                                    host-read-tri d 1))
+             (again (sp/store-reconcile-dir-sync-with host-sync-dir host-read-tri d 1)))
+        (+ (+ (check (cat "reconcile " tag " race starts from an unsynced gen 2")
+                     (and (not (res/ok-p r2))
+                          (s/contains (res/err-err r2) "durability uncertain")
+                          (s/contains (res/err-err r2) "gen 2")))
+              (check (cat "reconcile refuses the concurrent " tag " its sync never covered")
+                     (and (not (res/ok-p rec))
+                          (s/contains (res/err-err rec) "slots changed during reconcile")
+                          (s/contains (res/err-err rec) "retry reconcile"))))
+           (check (cat "a fresh reconcile after the " tag " race vouches for the settled state")
+                  (if (fx= mode 0)
+                    (and (res/ok-p again)
+                         (fx= (sp/storesnapshot-generation (sp/storepick-snapshot (res/ok-val again))) 3)
+                         (fx= (sp/storepick-slot (res/ok-val again)) (sp/STORE-SLOT-A))
+                         (not (sp/storepick-degraded (res/ok-val again))))
+                    (and (res/ok-p again)
+                         (fx= (sp/storesnapshot-generation (sp/storepick-snapshot (res/ok-val again))) 2)
+                         (sp/storepick-degraded (res/ok-val again))
+                         (equal (sp/storepick-peer-status (res/ok-val again)) "missing (peer lost)")))))))))
+
+;; Run both reconcile races in their own subdirectories.
+(def- test-reconcile-race-inner ((d str)) -> i64 (!io !fs !fs-ro !try)
+  (let ((d1 (cat d "/rename")) (d2 (cat d "/loss")))
+    (if (not (and (sh/mkdir-p d1) (sh/mkdir-p d2)))
+      (check "reconcile race scenario dirs created" nil)
+      (+ (test-reconcile-race-one d1 0) (test-reconcile-race-one d2 1)))))
+
+;; Run the reconcile-race suite inside a fresh temp dir.
+(def- test-reconcile-race () -> i64 (!io !exec !fs !fs-ro !try)
+  (sh/with-temp-dir "store-reconcile-race-" (lambda ((d str)) (test-reconcile-race-inner d))))
+
+;; Run every suite; exit 0 iff every check passes. A self-exec probe prints OK, while a race
+;; child re-executes this same binary with --child-race and runs one retrying commit.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (cond
+    ((is-self-exec-probe) (progn (print "OK") 0))
+    ((is-race-child) (race-child-main))
+    (t
+     (let ((bad (+ (test-round-trip) (test-watermark) (test-tristate) (test-floor)
+                   (test-degraded) (test-unique) (test-tree) (test-fault-injection)
+                   (test-bounds) (test-hostile-tree) (test-lock) (test-cold)
+                   (test-same-authority) (test-live-fs) (test-op-trace)
+                   (test-flip-sweep) (test-verified-future) (test-stale-live) (test-recover)
+                   (test-reconcile) (test-repair-pure) (test-repair-live) (test-raise)
+                   (test-readtri) (test-mtime-overflow) (test-notes-unsorted) (test-hostile-flags)
+                   (test-hostile-struct) (test-hostile-shapes) (test-first-boot)
+                   (test-lost-gen) (test-lost-live) (test-slot-b-symmetry)
+                   (test-repair-force-pure) (test-dir-slot) (test-lockfiles)
+                   (test-unlock-once-pure) (test-contention)
+                   (test-force-guard-pure) (test-split-gap-pure) (test-mirror-fail-pure)
+                   (test-force-disk) (test-dir-slot-b) (test-race) (test-raise-all)
+                   (test-nil-unlock-count) (test-flag-stress) (test-damaged-dual)
+                   (test-gap-commit) (test-heal-mirror-fail) (test-probe-class)
+                   (test-reconcile-race))))
+       (if (= bad 0) (progn (print "[PASS] test_linux_store_persist") 0) 1)))))

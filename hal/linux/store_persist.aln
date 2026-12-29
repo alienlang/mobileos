@@ -1,0 +1,1606 @@
+;;; hal/linux/store_persist.aln -- Backend B /data atomic snapshot persistence and crash recovery.
+;;;
+;;; Persists the /system/store state (a core.vfs VfsState plus a Notes document) on the mounted
+;;; GPT mobileos-data /data ext4 partition. Layout of one snapshot file, all integers little-endian:
+;;;
+;;;   header (56 bytes):
+;;;     magic 8B "MOSTORE1" (LE u64 0x3145524F54534F4D), version u16 (1), flags u16 (0),
+;;;     generation u56 in 1..2^56-1, payload length u32, SHA-256 digest 32B over header[0..24)+payload
+;;;   payload:
+;;;     next mtime u56, auth incarnation u56, tree digest 64B hex, node count u32,
+;;;     nodes in path order, barrier u56, session epoch u56, focus epoch u56, once floor u56,
+;;;     once count u32, once ids u56, note count u32, notes in id order,
+;;;     selected note id (length-prefixed, "" means none)
+;;;   node: path, name, kind u32, flags u32, content, size u32, digest 64B hex, mtime u56
+;;;   note: id, title, body, mtime u56, flags u32 (bit 0 means deleted)
+;;;   strings are u32 length plus raw bytes; total file size is bounded by 16 MiB.
+;;;
+;;; Notes are stored in canonical ID-sorted order (callers pass any order; the seal sorts by id,
+;;; rejects duplicate ids, and decoders return the sorted vector, so selected-id round-trips).
+;;; Nodes are stored in canonical path-sorted order with the same duplicate rejection.
+;;;
+;;; Dual slots store-a.snap and store-b.snap: each commit seals the next generation and renames it
+;;; over the older slot (unlink stale temp, temp write, file sync, atomic rename, parent dir sync),
+;;; so a power cut leaves the newest verified generation intact. Loading picks the newest verified
+;;; generation and refuses anything below the last seen generation (rollback rejection); an equal
+;;; generation is accepted (reboot with last-gen = G succeeds) while any gen < G is refused.
+;;; Callers MUST NOT advance their binding last-gen until store-commit-with returns Ok (after BOTH
+;;; rename AND directory sync succeed), so an unsynced rename never becomes a binding last-gen.
+;;;
+;;; Self-describing slots: slots carry their own generation, so a lost slot is never mistaken for
+;;; a clean first save. The very first commit seals gen 1 to BOTH slots (primary A, mirror B), so
+;;; after a completed first save the on-disk state is (good(1), good(1)). Every recovery or
+;;; repair commit that sacrifices a possibly-acknowledged generation (+2 over a corrupt, missing,
+;;; or unreadable peer) first seals the new generation over the damaged slot, fsyncs and dirsyncs,
+;;; then mirrors the SAME generation over the older slot, so a completed recovery leaves both
+;;; slots holding the new generation (for example (3, 3)). A crash between the primary and
+;;; mirror writes instead leaves a state with a gap of at least 2 (for example (1, 3), or
+;;; wider when last-gen sits far above the disk best), and the newer slot may then be lost
+;;; before any later commit. Mirror healing by itself therefore does not remember
+;;; a generation that no surviving slot and no caller input still names; the exact contract
+;;; below states the only generation guarantee.
+;;;
+;;; Two-slot state table. Each slot reads as one of: good(G) holding verified generation G,
+;;; corrupt(E) holding bytes that fail verification with reason E, missing (confirmed absent),
+;;; unreadable(R) (EACCES, EIO, short read, oversize, ELOOP, non-regular file, directory), or
+;;; verified-future(F) (a checksummed envelope above STORE-VERSION). With remembered last-gen L:
+;;;
+;;;   missing + missing with L <= 0: true first boot. Commit seals gen 1 to both slots.
+;;;   missing + missing with L > 0: total loss. Load reports
+;;;     "store: total loss (both slots missing, expected gen >= L)"; a normal commit seals
+;;;     max(L,0)+1 dual-write to both slots; store-force-reinit-with seals max(1,L+2) dual-write.
+;;;   good(G) + good(H): load newest (ties prefer A), peer "ok"/"older", clean.
+;;;     Same gen with different envelope bytes loads degraded with peer
+;;;     "split-brain (same gen, different content)"; a gap of 2 or more loads degraded
+;;;     with peer "older (unhealed gap)" so the next commit heals it cleanly.
+;;;     Commit seals max(G,H,L)+1 over the older slot (ties write B), single write, no mirror.
+;;;     Last-gen far above disk also lands here: (good(1), good(1)) with L=9 commits SAVED|10
+;;;     to B alone, leaving (1, 10), so reload reports LOAD|10|D|older (unhealed gap); the next
+;;;     commit with L=10 seals 11 over the older A and clears the degraded gap.
+;;;   good(G) + corrupt(E): load G degraded, peer "corrupt: E".
+;;;     Commit seals max(G,L)+2 over the corrupt slot, then mirrors over the older slot.
+;;;   good(G) + missing for any G >= 1: the peer slot was lost, load G degraded,
+;;;     peer "missing (peer lost)". Commit seals max(G,L)+2 over the missing slot, then mirrors.
+;;;     A crash between the bootstrap writes therefore reads degraded (never clean), and a
+;;;     commit with L=1 seals gen 3. There is no clean good+missing state after bootstrap.
+;;;   good(G) + unreadable(R): load G degraded, peer "unreadable: R". Commit refuses fail-closed;
+;;;     store-repair-slot-with explicitly overwrites the dead slot with max(G,L)+2, then mirrors.
+;;;   good(G) + verified-future(F): load G degraded, peer "future: ...". Commit refuses: a newer
+;;;     envelope is never overwritten by an older writer.
+;;;   no good slot: first boot (both missing, L <= 0), total loss (both missing, L > 0),
+;;;     unreadable (any ERROR, refused), or no-verified corruption. A no-good-slot normal
+;;;     commit (both missing, corrupt+corrupt, corrupt+missing, missing+corrupt) always
+;;;     dual-writes both slots cleanly at max(best,L)+1 so reload is clean, never degraded;
+;;;     suspect (+2) requires best>=1 so it never applies with no good slot. force-reinit
+;;;     always dual-writes both slots at max(1,L+2), but only when zero good slots exist.
+;;;   best < L with L > 0: strict load refuses rollback (naming best, L, and peer status);
+;;;     store-load-recover-with explicitly returns the older best marked degraded + recovered.
+;;;
+;;; Exact generation contract: the next committed generation is strictly greater than every
+;;; generation that still verifies on disk AND strictly greater than the last-gen passed by the
+;;; caller -- and nothing more. Normal and repair commits allocate max(best, L)+1, or +2 when
+;;; a verified best sits beside a corrupt, missing, or repaired peer; force-reinit has no
+;;; verified slot and allocates above L. A generation that is no longer present on disk and is
+;;; not supplied via last-gen can be reissued. For example, an incomplete mirror leaving
+;;; (1, 3) followed by loss of the newer slot leaves degraded gen 1, and a commit passing
+;;; L=1 or STORE-GEN-ANY seals gen 3 again. A caller that persists the last reported
+;;; generation durably (for example, outside the damaged slot) and passes it on restart never
+;;; sees a reported generation reissued. A caller that rebinds last-gen to a degraded loaded
+;;; generation does NOT get that guarantee after a degraded load. A stale base (disk best
+;;; above a nonzero L, or any verified slot above L=0 expect-empty) is refused instead of
+;;; silently overwriting another writer's acknowledged commit; reload first, then commit
+;;; above the reload without dropping any larger last-gen the caller has persisted.
+;;;
+;;; Reads are tri-state (StoreRead): STORE-READ-OK carries bytes, STORE-READ-MISSING means the slot
+;;; is confirmed absent (ENOENT), and STORE-READ-ERROR carries a reason (EACCES, EIO, EMFILE,
+;;; short read, oversize, directory, unknown). Commit fails closed on any ERROR (never overwrites,
+;;; never allocates a generation for that commit, never resets to gen 1 when a slot is
+;;; unreadable). Load reports distinct errors so callers tell fresh first boot (both MISSING, L <= 0) from total loss
+;;; (both MISSING, L > 0) from failed reads (any ERROR) from corruption (both present but
+;;; unverified). A slot carrying a VERIFIED future envelope (magic plus version above
+;;; STORE-VERSION plus exact framing plus matching outer SHA-256) is never overwritten; commit
+;;; and force-reinit refuse with a future-version error. A single flipped version byte fails
+;;; the checksum, so bit rot classifies as corrupt (saving continues) rather than future.
+;;; Generations use 1..U56-MAX inclusive, where U56-MAX is 2^56-1 in core.amhal; a next
+;;; generation above U56-MAX reports generation space exhausted and never wraps. Next-mtime
+;;; is stricter: encoding and tree checking both require 0 <= next-mtime < U56-MAX, so the
+;;; largest accepted value is U56-MAX-1 (2^56-2) and exactly one u56 value, U56-MAX itself,
+;;; remains as headroom above it. The two fields therefore do not share identical bounds.
+;;;
+;;; Last-gen semantics: for load, last-gen is a rollback floor (L=0 and STORE-GEN-ANY mean no
+;;; floor, L>0 refuses any verified best below L). For commit, last-gen is an expected base:
+;;; L=0 STRICTLY means expect an empty store (any verified slot above 0 is stale and refused),
+;;; L>0 refuses a disk best above L, and STORE-GEN-ANY (-1) means unchecked (skip the stale
+;;; check and allocate above the disk best). Two first writers both passing 0 therefore resolve
+;;; as writer 1 Ok gen 1 and writer 2 stale base refused. Callers that deliberately skip the
+;;; base check pass STORE-GEN-ANY; otherwise they pass the higher of the reloaded generation
+;;; and the one the caller has kept, so a reload never drops a larger persisted last-gen.
+;;;
+;;; Commits are single-writer: lock-op on the store dir must be held from before reading slots
+;;; through after rename plus dir sync; a second overlapping commit fails visibly with
+;;; "store: writer busy" before touching the first writer's temp file or target slot. The temp
+;;; file is owned by the lock holder only. All callbacks MUST be non-raising; the commit driver
+;;; releases the lock exactly once on every non-raising commit (Ok or Err). When a callback
+;;; raises, the driver still releases the lock once before re-raising. Lock ownership is
+;;; single-owner: the checked unlock runs once, so a released writer never unlocks a lock it
+;;; no longer owns. A nil unlock return after commit surfaces as an explicit unlock-failed
+;;; error instead of a clean Ok. Production locks MUST be kernel-owned crash-released locks
+;;; (flock or F_OFD_SETLK on a lock fd), so SIGKILL releases the lock automatically; PID
+;;; files with stale-PID recovery are test-only.
+;;;
+;;; Write-op contract (explicit): truncate the temp path, write all bytes, fdatasync the file,
+;;; checked close, never raise (report failure as false), and tolerate a stale temp left by a
+;;; crash (the driver unlinks the stale temp before writing). File sync is part of write-op;
+;;; rename-op must be atomic; sync-op must fsync the parent dir. Pre-rename failures mean nothing
+;;; on disk changed (temp cleaned); a post-rename dir-sync failure means durability is UNCERTAIN
+;;; ("store: dir sync failed after rename (slot S gen G; durability uncertain; reconcile dir sync
+;;; and reload before next commit)", naming the tentative slot and generation, never claiming the
+;;; new slot is live across a power cut). Recover with store-reconcile-dir-sync-with: it reads
+;;; both slots, re-syncs the dir, reads both slots again, and vouches only for the state it saw
+;;; before its own sync, and only when that state is still on disk exactly afterwards, so a
+;;; concurrent rename that lands during or after the sync can never ride on it. Any change
+;;; still visible in the second read returns a retryable error instead of a pick. The caller
+;;; then commits passing the higher of the reloaded generation and the one the caller has kept.
+;;;
+;;; Authority binding: each snapshot carries an auth-incarnation u56 token (0 means cold reboot or
+;;; reset authority). Live nonzero tokens are minted at boot by PID 1 (or the authority
+;;; supervisor): a strictly monotonic boot counter or a CSPRNG nonzero 56-bit token unique
+;;; across reboots, never 0. store-restore-cold clears the ephemeral VfsAuthRecord onto a
+;;; freshly-booted auth-init (which restarts counters at 1) while preserving VFS files and Notes,
+;;; so user files and new single-use grants work (never "AUTH DENIED"). store-restore-same-authority
+;;; restores the exact VfsAuthRecord only when the incarnation matches AND both sides are
+;;; nonzero (ROLE-STORE restart while ROLE-AUTHORITY stays live, keeping used-once-ids denied);
+;;; a cold 0 incarnation on either side is unconditionally refused.
+;;;
+;;; store-repair-slot-with accepts ONLY strictly one unreadable slot beside one verified good
+;;; slot and fails closed on every other combination (good+good, good+corrupt, good+missing,
+;;; corrupt+missing, missing+missing, unreadable+future, two unreadable, and so on). When the
+;;; unreadable reason names a directory ("store: slot is a directory"), rename cannot replace
+;;; it, so repair and force-reinit refuse with a manual-removal message instead of attempting
+;;; the overwrite; the operator removes the directory, then retries. No-good-slot brick states
+;;; (unreadable+missing, corrupt+unreadable, unreadable+unreadable) have no repair path by
+;;; design; they need the explicit destructive store-force-reinit-with, which discards any
+;;; unreadable or corrupt slots and dual-writes both slots at max(1,last-gen+2) (gen 1 when
+;;; last-gen is STORE-GEN-ANY). Before repair, recover, or force-reinit the caller retries
+;;; transient EMFILE/EIO reads first; after recover the caller commits with
+;;; max(snapshot generation, lost generation) as last-gen, which makes the next generation
+;;; strictly greater than the lost one because the caller supplied it.
+;;; store-restore-same-authority receives only the snapshot, so checking
+;;; degraded before restoring authority state is strictly the caller duty: the caller must
+;;; inspect the pick degraded flag before calling exact restore.
+;;;
+;;; StorePick carries degraded plus peer-status ("ok", "older", "missing (peer lost)" beside any
+;;; verified generation including gen 1, "corrupt: ...", "unreadable: ...", "future: ...") so
+;;; fallback to an older slot when the peer is corrupt, unreadable, lost, or newer is never
+;;; silent. Explicit rollback recovery adds recovered-from-rollback plus the lost last-gen. On a
+;;; degraded same-authority fallback the caller must raise the live authority
+;;; with vfs-note-authority, refuse when fenced (locked, revoking, quarantined, display locked),
+;;; and re-verify single-use grants against the live authority instead of trusting the restored
+;;; record alone.
+;;;
+;;; Integrity uses unkeyed SHA-256, which detects accidental corruption and torn writes, not a
+;;; malicious /data forgery (anyone with /data write access can recompute the seal).
+;;;
+;;; The codec, verifier, picker, and planner below are pure (no effects), so they run in-process,
+;;; on Wasm32, and on the target alike. File access enters only through caller-supplied operation
+;;; arguments (never stored, only called, like a temp-dir thunk), because the static target bans
+;;; filesystem capabilities: the host test passes the standard file and syscall primitives, while
+;;; the store role passes its own layer.
+
+(module hal.linux.store_persist
+  (export
+    STORE-VERSION STORE-MAGIC STORE-MAGIC-LO STORE-MAGIC-HI
+    STORE-HEADER-BYTES STORE-MAX-BYTES STORE-MAX-PAYLOAD-BYTES
+    STORE-SLOT-A STORE-SLOT-B STORE-NAME-A STORE-NAME-B STORE-NAME-TMP-A STORE-NAME-TMP-B
+    STORE-READ-MISSING STORE-READ-OK STORE-READ-ERROR STORE-AUTH-COLD STORE-GEN-ANY
+    STORE-MAX-NOTES STORE-MAX-NOTE-ID-BYTES STORE-MAX-NOTE-TITLE-BYTES STORE-MAX-NOTE-BODY-BYTES
+    NoteEntry make-noteentry noteentry-p noteentry-id noteentry-title noteentry-body
+    noteentry-mtime-ms noteentry-deleted
+    NotesDoc make-notesdoc notesdoc-p notesdoc-notes notesdoc-selected
+    StoreSnapshot make-storesnapshot storesnapshot-p
+    storesnapshot-generation storesnapshot-auth-incarnation storesnapshot-vfs storesnapshot-notes
+    StorePlan make-storeplan storeplan-p storeplan-slot storeplan-generation storeplan-blob
+    storeplan-mirror-slot
+    StorePick make-storepick storepick-p storepick-snapshot storepick-slot
+    storepick-degraded storepick-peer-status storepick-recovered-from-rollback storepick-lost-gen
+    StoreCommit make-storecommit storecommit-p storecommit-slot storecommit-generation storecommit-bytes
+    StoreRead make-storeread storeread-p storeread-kind storeread-bytes storeread-reason
+    store-missing store-ok store-err
+    store-encode store-decode store-pick-slots store-plan-commit
+    store-tree-digest store-restore-cold store-restore-same-authority
+    store-slot-path store-tmp-path store-load-with store-load-recover-with
+    store-reconcile-dir-sync-with store-commit-with store-repair-slot-with
+    store-force-reinit-with)
+
+  (import result :as res)
+  (import core.amhal :as amhal)
+  (import core.vfs :as vfs)
+
+  ;; Sequence fallible cursor reads, returning the first Err unchanged.
+  ;; Each binding is (val off expr) where expr yields (Result (pair any i64) str).
+  (defmacro decode-seq (bs body)
+    (if (null bs) body
+      (let ((b (car bs)))
+        `(match ,(car (cdr (cdr b)))
+           ((res/Err e#) (res/Err e#))
+           ((res/Ok p#) (let ((,(car b) (car p#)) (,(car (cdr b)) (cdr p#)))
+                          (decode-seq ,(cdr bs) ,body)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Constants
+  ;; ---------------------------------------------------------------------------
+
+  ;; Snapshot envelope version; decoders refuse anything else.
+  (def STORE-VERSION () -> i64 1)
+
+  ;; Eight envelope magic bytes identifying a store snapshot.
+  (def STORE-MAGIC () -> str "MOSTORE1")
+
+  ;; Low half of the magic read as little-endian u32.
+  (def STORE-MAGIC-LO () -> i64 (amhal/le-read-u32 (STORE-MAGIC) 0))
+
+  ;; High half of the magic read as little-endian u32.
+  (def STORE-MAGIC-HI () -> i64 (amhal/le-read-u32 (STORE-MAGIC) 4))
+
+  ;; Fixed envelope header byte size (24-byte prefix plus 32-byte digest).
+  (def STORE-HEADER-BYTES () -> i64 56)
+
+  ;; Maximum total snapshot file byte size (16 MiB).
+  (def STORE-MAX-BYTES () -> i64 16777216)
+
+  ;; Maximum snapshot payload byte size (file cap minus header).
+  (def STORE-MAX-PAYLOAD-BYTES () -> i64 (fx- (STORE-MAX-BYTES) (STORE-HEADER-BYTES)))
+
+  ;; First persistence slot.
+  (def STORE-SLOT-A () -> i64 1)
+
+  ;; Second persistence slot.
+  (def STORE-SLOT-B () -> i64 2)
+
+  ;; Snapshot file name of slot A.
+  (def STORE-NAME-A () -> str "store-a.snap")
+
+  ;; Snapshot file name of slot B.
+  (def STORE-NAME-B () -> str "store-b.snap")
+
+  ;; Commit temp file name of slot A.
+  (def STORE-NAME-TMP-A () -> str "store-a.tmp")
+
+  ;; Commit temp file name of slot B.
+  (def STORE-NAME-TMP-B () -> str "store-b.tmp")
+
+  ;; Tri-state read kind: slot confirmed absent (ENOENT).
+  (def STORE-READ-MISSING () -> i64 0)
+
+  ;; Tri-state read kind: slot bytes read fully.
+  (def STORE-READ-OK () -> i64 1)
+
+  ;; Tri-state read kind: slot unreadable (EACCES, EIO, EMFILE, short read, oversize, unknown).
+  (def STORE-READ-ERROR () -> i64 2)
+
+  ;; Auth incarnation token meaning cold reboot or reset authority (clears the record).
+  (def STORE-AUTH-COLD () -> i64 0)
+
+  ;; Commit last-gen meaning unchecked: skip the stale-base check and allocate above disk best.
+  (def STORE-GEN-ANY () -> i64 -1)
+
+  ;; Maximum persisted note count.
+  (def STORE-MAX-NOTES () -> i64 1024)
+
+  ;; Maximum note id byte length.
+  (def STORE-MAX-NOTE-ID-BYTES () -> i64 64)
+
+  ;; Maximum note title byte length.
+  (def STORE-MAX-NOTE-TITLE-BYTES () -> i64 128)
+
+  ;; Maximum note body byte length.
+  (def STORE-MAX-NOTE-BODY-BYTES () -> i64 65536)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Records
+  ;; ---------------------------------------------------------------------------
+
+  ;; One persisted note: stable id, title, body, modification time, and deleted marker.
+  (struct NoteEntry
+    (id str)
+    (title str)
+    (body str)
+    (mtime-ms i64)
+    (deleted bool))
+
+  ;; Persisted notes document: notes plus the selected index (-1 means none).
+  (struct NotesDoc
+    (notes (vec NoteEntry))
+    (selected i64))
+
+  ;; One verified snapshot: monotonic generation, authority incarnation, VFS state, notes.
+  (struct StoreSnapshot
+    (generation i64)
+    (auth-incarnation i64)
+    (vfs vfs/VfsState)
+    (notes NotesDoc))
+
+  ;; A commit plan: primary slot, next generation, sealed bytes, and the mirror slot to heal
+  ;; with the same generation and bytes after the primary lands (0 means no mirror, else the
+  ;; other slot for a bootstrap or a +2 recovery heal that leaves both slots at the generation).
+  (struct StorePlan
+    (slot i64)
+    (generation i64)
+    (blob str)
+    (mirror-slot i64))
+
+  ;; A load result: verified snapshot, slot it came from, degraded flag, peer status,
+  ;; explicit-recovery flag, and lost generation (0 unless recovered from a rollback refusal).
+  ;; degraded is true when the peer slot is corrupt, unreadable, verified-future, missing
+  ;; beside any verified generation including gen 1, same-gen with different content
+  ;; (split-brain), or older by 2 or more (unhealed gap). peer-status is "ok" (peer verified,
+  ;; same gen, same bytes), "older" (peer verified, older by 1), "split-brain (same gen,
+  ;; different content)", "older (unhealed gap)", "missing (peer lost)", "corrupt: ...",
+  ;; "unreadable: ...", or "future: ...".
+  ;; On a degraded same-authority fallback the caller must raise the live authority with
+  ;; vfs-note-authority, refuse when fenced, and re-verify single-use grants against live
+  ;; authority instead of trusting the record alone.
+  (struct StorePick
+    (snapshot StoreSnapshot)
+    (slot i64)
+    (degraded bool)
+    (peer-status str)
+    (recovered-from-rollback bool)
+    (lost-gen i64))
+
+  ;; A commit result: slot written, generation sealed, and envelope byte size.
+  (struct StoreCommit
+    (slot i64)
+    (generation i64)
+    (bytes i64))
+
+  ;; Tri-state slot read: kind is STORE-READ-OK (bytes valid), STORE-READ-MISSING (confirmed
+  ;; ENOENT, bytes and reason empty), or STORE-READ-ERROR (reason explains EACCES, EIO, EMFILE,
+  ;; short read, oversize, or unknown; bytes empty).
+  (struct StoreRead
+    (kind i64)
+    (bytes str)
+    (reason str))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Small pure helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when v fits the canonical unsigned 56-bit range [0, 2^56 - 1].
+  (def- u56-ok? ((v i64)) -> bool
+    (and (fx>= v 0) (fx<= v (amhal/U56-MAX))))
+
+  ;; True when every byte of s[i..n) is lowercase hexadecimal ASCII.
+  (def- lower-hex-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((c (byte s i)))
+        (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102)))
+          (lower-hex-loop s (fx+ i 1) n)
+          nil))))
+
+  ;; True when s is a 64-byte lowercase SHA-256 hex digest.
+  (def- valid-digest? ((s str)) -> bool
+    (and (fx= (len s) 64) (lower-hex-loop s 0 64)))
+
+  ;; Compare strings a and b by unsigned byte value (-1, 0, or 1).
+  (def- str-cmp-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> i64
+    (cond
+      ((and (fx>= i na) (fx>= i nb)) 0)
+      ((fx>= i na) -1)
+      ((fx>= i nb) 1)
+      (t
+       (let ((ca (byte a i)) (cb (byte b i)))
+         (cond
+           ((fx< ca cb) -1)
+           ((fx> ca cb) 1)
+           (t (str-cmp-loop a b (fx+ i 1) na nb)))))))
+
+  ;; Return -1 if a < b, 0 if a == b, or 1 if a > b, comparing unsigned bytes.
+  (def- str-cmp ((a str) (b str)) -> i64
+    (str-cmp-loop a b 0 (len a) (len b)))
+
+  ;; Format s with its decimal byte length prefix, matching the VFS manifest form.
+  (def- len-pref ((s str)) -> str
+    (cat (str (len s)) ":" s))
+
+  ;; Recompute the canonical digest of file content, matching core.vfs file nodes.
+  (def- file-digest ((content str)) -> str
+    (amhal/sha256-hex content))
+
+  ;; Recompute the canonical digest of directory path, matching core.vfs dir nodes.
+  (def- dir-digest ((path str)) -> str
+    (amhal/sha256-hex (cat "dir:" (len-pref path))))
+
+  ;; Tri-state read meaning the slot is confirmed absent (ENOENT).
+  (def store-missing () -> StoreRead
+    (make-StoreRead (STORE-READ-MISSING) "" ""))
+
+  ;; Tri-state read carrying fully-read slot bytes.
+  (def store-ok ((bytes str)) -> StoreRead
+    (make-StoreRead (STORE-READ-OK) bytes ""))
+
+  ;; Tri-state read meaning the slot is unreadable; reason names the failure.
+  (def store-err ((reason str)) -> StoreRead
+    (make-StoreRead (STORE-READ-ERROR) "" reason))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Total bounded cursor readers (each yields (value . next offset) or Err)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Read a little-endian u16 at off, or Err when off runs past the buffer end.
+  (def- read-u16 ((buf str) (off i64)) -> (res/Result (pair any i64) str)
+    (if (or (fx< off 0) (fx> off (fx- (len buf) 2))) (res/Err "store: truncated u16")
+      (res/Ok (cons (amhal/le-read-u16 buf off) (fx+ off 2)))))
+
+  ;; Read a little-endian u32 at off, or Err when off runs past the buffer end.
+  (def- read-u32 ((buf str) (off i64)) -> (res/Result (pair any i64) str)
+    (if (or (fx< off 0) (fx> off (fx- (len buf) 4))) (res/Err "store: truncated u32")
+      (res/Ok (cons (amhal/le-read-u32 buf off) (fx+ off 4)))))
+
+  ;; Read a canonical little-endian u56 at off (top byte must be zero), or Err.
+  (def- read-u56 ((buf str) (off i64)) -> (res/Result (pair any i64) str)
+    (if (or (fx< off 0) (fx> off (fx- (len buf) 8))) (res/Err "store: truncated u56")
+      (let ((v (amhal/le-read-u56 buf off)))
+        (if (fx< v 0) (res/Err "store: non-canonical u56")
+          (res/Ok (cons v (fx+ off 8)))))))
+
+  ;; Read exactly n bytes at off, or Err when n is negative or runs past the end.
+  (def- read-bytes ((buf str) (off i64) (n i64)) -> (res/Result (pair any i64) str)
+    (if (or (fx< n 0) (fx< off 0) (fx> off (fx- (len buf) n))) (res/Err "store: truncated bytes")
+      (res/Ok (cons (sub buf off (fx+ off n)) (fx+ off n)))))
+
+  ;; Read a u32 length followed by that many bytes (at most maxlen), or Err.
+  (def- read-lenstr ((buf str) (off i64) (maxlen i64)) -> (res/Result (pair any i64) str)
+    (decode-seq ((n o1 (read-u32 buf off)))
+      (if (fx> n maxlen) (res/Err "store: length exceeds bound")
+        (read-bytes buf o1 n))))
+
+  ;; Read 64 lowercase hex bytes (a SHA-256 digest), or Err.
+  (def- read-hex64 ((buf str) (off i64)) -> (res/Result (pair any i64) str)
+    (decode-seq ((h o1 (read-bytes buf off 64)))
+      (if (valid-digest? h) (res/Ok (cons h o1))
+        (res/Err "store: bad hex digest"))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Stable keyed merge sort over (key . index) pairs (O(n log n), O(1) stack)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Tail-recursively reverse a keyed list onto tail acc in O(|xs|) time and O(1) stack.
+  (def- rev-append-keyed ((xs (list (pair str i64))) (acc (list (pair str i64)))) -> (list (pair str i64))
+    (if (null xs) acc (rev-append-keyed (cdr xs) (cons (car xs) acc))))
+
+  ;; Tail-recursively reverse a list of sorted keyed runs in O(|runs|) time and O(1) stack.
+  (def- rev-runs-keyed ((runs (list (list (pair str i64)))) (acc (list (list (pair str i64))))) -> (list (list (pair str i64)))
+    (if (null runs) acc (rev-runs-keyed (cdr runs) (cons (car runs) acc))))
+
+  ;; True when keyed element a sorts strictly before keyed element b (ties keep input order).
+  (def- keyed-before? ((a (pair str i64)) (b (pair str i64))) -> bool
+    (fx< (str-cmp (car a) (car b)) 0))
+
+  ;; Tail-recursively merge two sorted keyed lists in O(|a| + |b|) time and O(1) stack.
+  (def- merge-two-keyed ((a (list (pair str i64))) (b (list (pair str i64))) (acc (list (pair str i64)))) -> (list (pair str i64))
+    (cond
+      ((null a) (rev-append-keyed acc b))
+      ((null b) (rev-append-keyed acc a))
+      ((keyed-before? (car b) (car a)) (merge-two-keyed a (cdr b) (cons (car b) acc)))
+      (t (merge-two-keyed (cdr a) b (cons (car a) acc)))))
+
+  ;; Tail-recursively merge adjacent pairs of sorted runs in O(n) total work and O(1) stack.
+  (def- merge-run-pairs-keyed ((runs (list (list (pair str i64)))) (acc (list (list (pair str i64))))) -> (list (list (pair str i64)))
+    (cond
+      ((null runs) acc)
+      ((null (cdr runs)) (cons (car runs) acc))
+      (t
+       (let ((m (merge-two-keyed (car runs) (car (cdr runs)) nil)))
+         (merge-run-pairs-keyed (cdr (cdr runs)) (cons m acc))))))
+
+  ;; Repeatedly merge adjacent sorted runs until one sorted list remains (O(n log n), O(1) stack).
+  (def- merge-all-runs-keyed ((runs (list (list (pair str i64))))) -> (list (pair str i64))
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (merge-all-runs-keyed (rev-runs-keyed (merge-run-pairs-keyed runs nil) nil)))))
+
+  ;; Wrap each keyed pair into its own singleton run, preserving order.
+  (def- singleton-runs ((xs (list (pair str i64))) (acc (list (list (pair str i64))))) -> (list (list (pair str i64)))
+    (if (null xs) (reverse acc)
+      (singleton-runs (cdr xs) (cons (list (car xs)) acc))))
+
+  ;; Drop the keys of a sorted keyed list, keeping the sorted payload order.
+  (def- strip-keys ((xs (list (pair str i64))) (acc (list i64))) -> (list i64)
+    (if (null xs) (reverse acc)
+      (strip-keys (cdr xs) (cons (cdr (car xs)) acc))))
+
+  ;; Pair each node index with its path key, preserving order, in O(n) time and O(1) stack.
+  (def- key-node-idx-loop ((nodes (vec vfs/VfsNode)) (i i64) (n i64) (acc (list (pair str i64)))) -> (list (pair str i64))
+    (if (fx>= i n) (reverse acc)
+      (key-node-idx-loop nodes (fx+ i 1) n (cons (cons (vfs/vfsnode-path (at nodes i)) i) acc))))
+
+  ;; Pair each note index with its id key, preserving order, in O(n) time and O(1) stack.
+  (def- key-note-idx-loop ((items (vec NoteEntry)) (i i64) (n i64) (acc (list (pair str i64)))) -> (list (pair str i64))
+    (if (fx>= i n) (reverse acc)
+      (key-note-idx-loop items (fx+ i 1) n (cons (cons (noteentry-id (at items i)) i) acc))))
+
+  ;; Fill a pre-sized affine node vector from nodes in idx order in O(n) time and O(1) stack.
+  (def- nodes-by-idx-fill ((idx (list i64)) (nodes (vec vfs/VfsNode)) (i i64) (v (!vec vfs/VfsNode))) -> (vec vfs/VfsNode)
+    (if (null idx) v
+      (nodes-by-idx-fill (cdr idx) nodes (fx+ i 1) (vec-set v i (at nodes (car idx))))))
+
+  ;; Fill a pre-sized affine note vector from items in idx order in O(n) time and O(1) stack.
+  (def- notes-by-idx-fill ((idx (list i64)) (items (vec NoteEntry)) (i i64) (v (!vec NoteEntry))) -> (vec NoteEntry)
+    (if (null idx) v
+      (notes-by-idx-fill (cdr idx) items (fx+ i 1) (vec-set v i (at items (car idx))))))
+
+  ;; Return node indices sorted by node path (stable) through the shared keyed merge sort.
+  (def- sort-idx-by-key ((keyed (list (pair str i64)))) -> (list i64)
+    (strip-keys (merge-all-runs-keyed (singleton-runs keyed nil)) nil))
+
+  ;; Return the nodes of vec sorted by path (stable), or the input when it holds under two nodes.
+  (def- sort-nodes-by-path ((nodes (vec vfs/VfsNode))) -> (vec vfs/VfsNode)
+    (let ((n (len nodes)))
+      (if (fx<= n 1) nodes
+        (let ((idx (sort-idx-by-key (key-node-idx-loop nodes 0 n nil))))
+          (nodes-by-idx-fill idx nodes 0 (vec-make n (at nodes 0)))))))
+
+  ;; Return the notes of vec sorted by id (stable), or the input when it holds under two notes.
+  (def- sort-notes-by-id ((items (vec NoteEntry))) -> (vec NoteEntry)
+    (let ((n (len items)))
+      (if (fx<= n 1) items
+        (let ((idx (sort-idx-by-key (key-note-idx-loop items 0 n nil))))
+          (notes-by-idx-fill idx items 0 (vec-make n (at items 0)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Encode-time validation (fail closed before sealing anything)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Refuse a node whose stored fields disagree with its canonical recomputation, else Ok.
+  (def- encode-node-check ((nd vfs/VfsNode)) -> (res/Result bool str)
+    (let ((p (vfs/vfsnode-path nd)))
+      (cond
+        ((not (vfs/vfs-path-valid? p)) (res/Err "store: node path is not canonical"))
+        ((not (equal (vfs/vfsnode-name nd) (vfs/vfs-base-name p))) (res/Err "store: node name mismatch"))
+        ((not (or (fx= (vfs/vfsnode-kind nd) (vfs/NODE-DIR)) (fx= (vfs/vfsnode-kind nd) (vfs/NODE-FILE)))) (res/Err "store: bad node kind"))
+        ((not (fx= (vfs/vfsnode-size nd) (len (vfs/vfsnode-content nd)))) (res/Err "store: node size mismatch"))
+        ((and (fx= (vfs/vfsnode-kind nd) (vfs/NODE-DIR)) (not (fx= (len (vfs/vfsnode-content nd)) 0))) (res/Err "store: dir carries content"))
+        ((fx> (len (vfs/vfsnode-content nd)) (vfs/VFS-MAX-FILE-BYTES)) (res/Err "store: file exceeds size cap"))
+        ((not (u56-ok? (vfs/vfsnode-mtime-ms nd))) (res/Err "store: bad node time"))
+        ((not (equal (vfs/vfsnode-digest nd)
+                     (if (fx= (vfs/vfsnode-kind nd) (vfs/NODE-DIR)) (dir-digest p) (file-digest (vfs/vfsnode-content nd)))))
+         (res/Err "store: node digest mismatch"))
+        (t (res/Ok t)))))
+
+  ;; Validate nodes[i..n), returning the first refusal or Ok.
+  (def- encode-nodes-check-loop ((nodes (vec vfs/VfsNode)) (i i64) (n i64)) -> (res/Result bool str)
+    (if (fx>= i n) (res/Ok t)
+      (let ((r (encode-node-check (at nodes i))))
+        (if (res/err-p r) r
+          (encode-nodes-check-loop nodes (fx+ i 1) n)))))
+
+  ;; Refuse a note outside the store size bounds, else Ok.
+  (def- encode-note-check ((nt NoteEntry)) -> (res/Result bool str)
+    (let ((nid (noteentry-id nt)))
+      (cond
+        ((or (fx<= (len nid) 0) (fx> (len nid) (STORE-MAX-NOTE-ID-BYTES))) (res/Err "store: bad note id"))
+        ((fx> (len (noteentry-title nt)) (STORE-MAX-NOTE-TITLE-BYTES)) (res/Err "store: note title too large"))
+        ((fx> (len (noteentry-body nt)) (STORE-MAX-NOTE-BODY-BYTES)) (res/Err "store: note body too large"))
+        ((not (u56-ok? (noteentry-mtime-ms nt))) (res/Err "store: bad note time"))
+        (t (res/Ok t)))))
+
+  ;; Validate items[i..n), returning the first refusal or Ok.
+  (def- encode-notes-check-loop ((items (vec NoteEntry)) (i i64) (n i64)) -> (res/Result bool str)
+    (if (fx>= i n) (res/Ok t)
+      (let ((r (encode-note-check (at items i))))
+        (if (res/err-p r) r
+          (encode-notes-check-loop items (fx+ i 1) n)))))
+
+  ;; Refuse a notes document outside count and selection bounds, else Ok.
+  (def- encode-notes-check ((notes NotesDoc)) -> (res/Result bool str)
+    (let ((items (notesdoc-notes notes)) (sel (notesdoc-selected notes)))
+      (cond
+        ((fx> (len items) (STORE-MAX-NOTES)) (res/Err "store: too many notes"))
+        ((not (or (fx= sel -1) (and (fx>= sel 0) (fx< sel (len items))))) (res/Err "store: bad note selection"))
+        (t (encode-notes-check-loop items 0 (len items))))))
+
+  ;; Check once ids strictly ascend above prev with every id in u56 range, or first refusal.
+  (def- encode-once-loop ((ids (list i64)) (prev i64)) -> (res/Result bool str)
+    (cond
+      ((null ids) (res/Ok t))
+      ((not (u56-ok? (car ids))) (res/Err "store: once id out of range"))
+      ((not (fx> (car ids) prev)) (res/Err "store: once ids unordered"))
+      (t (encode-once-loop (cdr ids) (car ids)))))
+
+  ;; Refuse a malformed authority record (bad epochs, over 64 once ids, or unordered ids), else Ok.
+  (def- encode-record-check ((rec vfs/VfsAuthRecord)) -> (res/Result bool str)
+    (let ((ids (vfs/vfsauthrecord-used-once-ids rec)))
+      (cond
+        ((not (u56-ok? (vfs/vfsauthrecord-barrier-gen rec))) (res/Err "store: bad barrier gen"))
+        ((not (u56-ok? (vfs/vfsauthrecord-session-epoch rec))) (res/Err "store: bad session epoch"))
+        ((not (u56-ok? (vfs/vfsauthrecord-focus-epoch rec))) (res/Err "store: bad focus epoch"))
+        ((not (u56-ok? (vfs/vfsauthrecord-used-once-floor rec))) (res/Err "store: bad once floor"))
+        ((fx> (len ids) 64) (res/Err "store: too many once ids"))
+        (t (encode-once-loop ids (vfs/vfsauthrecord-used-once-floor rec))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Canonical tree digest and full VFS tree invariants (M1, shared by encode and decode)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Format one node manifest entry, matching core.vfs and upstream os.vfs_cap exactly.
+  (def- tree-line ((nd vfs/VfsNode)) -> str
+    (cat (len-pref (vfs/vfsnode-path nd)) "|"
+         (len-pref (vfs/vfsnode-name nd)) "|"
+         (str (vfs/vfsnode-kind nd)) "|"
+         (if (vfs/vfsnode-read-only nd) "R" "W") "|"
+         (str (vfs/vfsnode-size nd)) "|"
+         (len-pref (vfs/vfsnode-digest nd)) "\n"))
+
+  ;; Serialize sorted nodes i..n-1 into sb for tree hashing.
+  (def- tree-manifest-loop ((nodes (vec vfs/VfsNode)) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let (((sb1 !strbuf) (strbuf-push-str! sb (tree-line (at nodes i)))))
+        (tree-manifest-loop nodes (fx+ i 1) n sb1))))
+
+  ;; Recompute the canonical SHA-256 hex digest over path-sorted nodes (input must be sorted).
+  (def store-tree-digest ((nodes (vec vfs/VfsNode))) -> str
+    (amhal/sha256-hex (tree-manifest-loop nodes 0 (len nodes) (strbuf-new 512))))
+
+  ;; Binary-search path-sorted nodes[lo..hi) for p, returning its index or -1 in O(log n).
+  (def- node-bsearch ((nodes (vec vfs/VfsNode)) (p str) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi)
+      -1
+      (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
+             (c (str-cmp (vfs/vfsnode-path (at nodes mid)) p)))
+        (cond
+          ((fx= c 0) mid)
+          ((fx< c 0) (node-bsearch nodes p (fx+ mid 1) hi))
+          (t (node-bsearch nodes p lo mid))))))
+
+  ;; Check sorted nodes[i..n) for strict ascending paths (duplicate or reorder is refused).
+  (def- sorted-nodes-unique-loop ((nodes (vec vfs/VfsNode)) (i i64) (n i64) (prev str)) -> (res/Result bool str)
+    (if (fx>= i n) (res/Ok t)
+      (let ((p (vfs/vfsnode-path (at nodes i))))
+        (if (fx<= (str-cmp p prev) 0) (res/Err "store: duplicate node path")
+          (sorted-nodes-unique-loop nodes (fx+ i 1) n p)))))
+
+  ;; Refuse duplicate node paths in path-sorted nodes, else Ok.
+  (def- sorted-nodes-unique? ((nodes (vec vfs/VfsNode))) -> (res/Result bool str)
+    (if (fx<= (len nodes) 1) (res/Ok t)
+      (sorted-nodes-unique-loop nodes 1 (len nodes) (vfs/vfsnode-path (at nodes 0)))))
+
+  ;; Check sorted notes[i..n) for strictly ascending ids (duplicates refused for bijection).
+  (def- sorted-notes-unique-loop ((items (vec NoteEntry)) (i i64) (n i64) (prev str)) -> (res/Result bool str)
+    (if (fx>= i n) (res/Ok t)
+      (let ((nid (noteentry-id (at items i))))
+        (if (fx<= (str-cmp nid prev) 0) (res/Err "store: duplicate note id")
+          (sorted-notes-unique-loop items (fx+ i 1) n nid)))))
+
+  ;; Refuse duplicate note ids in id-sorted notes, else Ok.
+  (def- sorted-notes-unique? ((items (vec NoteEntry))) -> (res/Result bool str)
+    (if (fx<= (len items) 1) (res/Ok t)
+      (sorted-notes-unique-loop items 1 (len items) (noteentry-id (at items 0)))))
+
+  ;; Sum node costs i..n-1 with saturation awareness (plain fx+ is safe far below 2^60).
+  (def- tree-bytes-loop ((nodes (vec vfs/VfsNode)) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (tree-bytes-loop nodes (fx+ i 1) n (fx+ acc (vfs/vfs-node-cost (at nodes i))))))
+
+  ;; Check one node against tree-wide rules that need no sibling scan beyond its parent.
+  (def- tree-node-self-check ((nd vfs/VfsNode)) -> (res/Result bool str)
+    (let ((p (vfs/vfsnode-path nd)))
+      (cond
+        ((and (vfs/vfs-path-is-system? p) (not (vfs/vfsnode-read-only nd)))
+         (res/Err "store: system node must be read-only"))
+        ((and (vfs/vfs-path-is-apps? p) (not (equal p "/apps")) (equal (vfs/vfs-path-app-owner p) ""))
+         (res/Err "store: bad app namespace"))
+        (t (res/Ok t)))))
+
+  ;; Check nodes[i..n) self rules, returning the first refusal or Ok.
+  (def- tree-self-loop ((nodes (vec vfs/VfsNode)) (i i64) (n i64)) -> (res/Result bool str)
+    (if (fx>= i n) (res/Ok t)
+      (let ((r (tree-node-self-check (at nodes i))))
+        (if (res/err-p r) r (tree-self-loop nodes (fx+ i 1) n)))))
+
+  ;; Check the parent of nodes[i]: root has none, others need an existing NODE-DIR parent.
+  (def- tree-parent-check ((nodes (vec vfs/VfsNode)) (n i64) (i i64)) -> (res/Result bool str)
+    (if (fx>= i n) (res/Ok t)
+      (let ((p (vfs/vfsnode-path (at nodes i))))
+        (if (equal p "/") (tree-parent-check nodes n (fx+ i 1))
+          (let* ((par (vfs/vfs-parent-path p)) (pi (node-bsearch nodes par 0 n)))
+            (cond
+              ((fx< pi 0) (res/Err "store: missing parent"))
+              ((not (fx= (vfs/vfsnode-kind (at nodes pi)) (vfs/NODE-DIR))) (res/Err "store: parent not dir"))
+              (t (tree-parent-check nodes n (fx+ i 1)))))))))
+
+  ;; Verify the full VFS tree: sorted unique paths, root present as DIR, parents are DIRs,
+  ;; system read-only, apps namespaces valid, bytes within 4 MiB, digest matches recomputation.
+  (def- check-tree ((nodes (vec vfs/VfsNode)) (digest str) (mtime i64)) -> (res/Result bool str)
+    (let ((n (len nodes)))
+      (cond
+        ((not (and (fx>= mtime 0) (fx< mtime (amhal/U56-MAX)))) (res/Err "store: bad next mtime"))
+        ((fx> n (vfs/VFS-MAX-NODES)) (res/Err "store: too many nodes"))
+        (t
+         (let ((dup (sorted-nodes-unique? nodes)))
+           (if (res/err-p dup)
+             dup
+             (let ((ri (node-bsearch nodes "/" 0 n)))
+               (cond
+                 ((fx< ri 0) (res/Err "store: missing root"))
+                 ((not (fx= (vfs/vfsnode-kind (at nodes ri)) (vfs/NODE-DIR))) (res/Err "store: root not dir"))
+                 (t
+                  (let ((par (tree-parent-check nodes n 0)))
+                    (if (res/err-p par)
+                      par
+                      (let ((slf (tree-self-loop nodes 0 n)))
+                        (cond
+                          ((res/err-p slf) slf)
+                          ((fx> (tree-bytes-loop nodes 0 n 0) (vfs/VFS-MAX-GLOBAL-BYTES))
+                           (res/Err "store: global quota exceeded"))
+                          ((not (equal (store-tree-digest nodes) digest)) (res/Err "store: tree digest mismatch"))
+                          (t (res/Ok t)))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Canonical writers (all inputs validated before sealing)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Append a u32 length followed by raw bytes to sb.
+  (def- push-lenstr ((sb !strbuf) (bytes str)) -> !strbuf
+    (let* (((s1 !strbuf) (amhal/le-push-u32! sb (len bytes))))
+      (strbuf-push-str! s1 bytes)))
+
+  ;; Append one node in canonical field order to sb.
+  (def- push-node ((sb !strbuf) (nd vfs/VfsNode)) -> !strbuf
+    (let* (((s1 !strbuf) (push-lenstr sb (vfs/vfsnode-path nd)))
+           ((s2 !strbuf) (push-lenstr s1 (vfs/vfsnode-name nd)))
+           ((s3 !strbuf) (amhal/le-push-u32! s2 (vfs/vfsnode-kind nd)))
+           ((s4 !strbuf) (amhal/le-push-u32! s3 (if (vfs/vfsnode-read-only nd) 1 0)))
+           ((s5 !strbuf) (push-lenstr s4 (vfs/vfsnode-content nd)))
+           ((s6 !strbuf) (amhal/le-push-u32! s5 (vfs/vfsnode-size nd)))
+           ((s7 !strbuf) (strbuf-push-str! s6 (vfs/vfsnode-digest nd)))
+           ((s8 !strbuf) (amhal/le-push-u56! s7 (vfs/vfsnode-mtime-ms nd))))
+      s8))
+
+  ;; Append nodes[i..n) in order to sb in O(n) time and O(1) stack.
+  (def- push-nodes-loop ((sb !strbuf) (nodes (vec vfs/VfsNode)) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb
+      (push-nodes-loop (push-node sb (at nodes i)) nodes (fx+ i 1) n)))
+
+  ;; Append one note in canonical field order to sb.
+  (def- push-note ((sb !strbuf) (nt NoteEntry)) -> !strbuf
+    (let* (((s1 !strbuf) (push-lenstr sb (noteentry-id nt)))
+           ((s2 !strbuf) (push-lenstr s1 (noteentry-title nt)))
+           ((s3 !strbuf) (push-lenstr s2 (noteentry-body nt)))
+           ((s4 !strbuf) (amhal/le-push-u56! s3 (noteentry-mtime-ms nt)))
+           ((s5 !strbuf) (amhal/le-push-u32! s4 (if (noteentry-deleted nt) 1 0))))
+      s5))
+
+  ;; Append items[i..n) in order to sb in O(n) time and O(1) stack.
+  (def- push-notes-loop ((sb !strbuf) (items (vec NoteEntry)) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb
+      (push-notes-loop (push-note sb (at items i)) items (fx+ i 1) n)))
+
+  ;; Append once ids in order to sb in O(n) time and O(1) stack.
+  (def- push-once-loop ((sb !strbuf) (ids (list i64))) -> !strbuf
+    (if (null ids) sb
+      (push-once-loop (amhal/le-push-u56! sb (car ids)) (cdr ids))))
+
+  ;; Append the authority record (barrier, epochs, floor, once ids) to sb.
+  (def- push-auth-record ((sb !strbuf) (rec vfs/VfsAuthRecord)) -> !strbuf
+    (let* (((s1 !strbuf) (amhal/le-push-u56! sb (vfs/vfsauthrecord-barrier-gen rec)))
+           ((s2 !strbuf) (amhal/le-push-u56! s1 (vfs/vfsauthrecord-session-epoch rec)))
+           ((s3 !strbuf) (amhal/le-push-u56! s2 (vfs/vfsauthrecord-focus-epoch rec)))
+           ((s4 !strbuf) (amhal/le-push-u56! s3 (vfs/vfsauthrecord-used-once-floor rec)))
+           ((s5 !strbuf) (amhal/le-push-u32! s4 (len (vfs/vfsauthrecord-used-once-ids rec)))))
+      (push-once-loop s5 (vfs/vfsauthrecord-used-once-ids rec))))
+
+  ;; Return the id of the selected note, or "" when no note is selected.
+  (def- selected-id ((notes NotesDoc)) -> str
+    (let ((sel (notesdoc-selected notes)))
+      (if (fx= sel -1) "" (noteentry-id (at (notesdoc-notes notes) sel)))))
+
+  ;; Sum exact encoded node bytes for nodes[i..n) without allocating any payload.
+  (def- nodes-size-loop ((nodes (vec vfs/VfsNode)) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let ((nd (at nodes i)))
+        (nodes-size-loop nodes (fx+ i 1) n
+          (fx+ acc (fx+ (fx+ (len (vfs/vfsnode-path nd)) (len (vfs/vfsnode-name nd)))
+                        (fx+ (len (vfs/vfsnode-content nd)) 96)))))))
+
+  ;; Sum exact encoded note bytes for items[i..n) without allocating any payload.
+  (def- notes-size-loop ((items (vec NoteEntry)) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let ((nt (at items i)))
+        (notes-size-loop items (fx+ i 1) n
+          (fx+ acc (fx+ (fx+ (len (noteentry-id nt)) (len (noteentry-title nt)))
+                        (fx+ (len (noteentry-body nt)) 24)))))))
+
+  ;; Pre-compute the exact payload byte count in O(count) time with ~0 allocation.
+  ;; Covers mtime (8), incarnation (8), digest (64), counts, nodes, auth record, notes, selection.
+  (def- estimate-payload-bytes ((st vfs/VfsState) (notes NotesDoc) (nodes (vec vfs/VfsNode)) (items (vec NoteEntry))) -> i64
+    (let ((selid (selected-id notes)) (rec (vfs/vfs-auth-record st)))
+      (fx+ (fx+ (fx+ 8 8) (fx+ 64 4))
+           (fx+ (nodes-size-loop nodes 0 (len nodes) 0)
+                (fx+ (fx+ (fx+ (fx+ 8 8) (fx+ 8 8)) (fx+ 4 (fxshl (len (vfs/vfsauthrecord-used-once-ids rec)) 3)))
+                     (fx+ (fx+ 4 (notes-size-loop items 0 (len items) 0)) (fx+ 4 (len selid))))))))
+
+  ;; Build the sealed envelope for validated inputs (nodes and items arrive pre-sorted by the
+  ;; caller, digest over header plus payload). The payload buffer is pre-sized from one estimate.
+  (def- encode-envelope ((st vfs/VfsState) (notes NotesDoc) (nodes (vec vfs/VfsNode)) (items (vec NoteEntry)) (generation i64) (incarn i64)) -> (res/Result str str)
+    (let* ((est (estimate-payload-bytes st notes nodes items))
+           (dup-nodes (sorted-nodes-unique? nodes)))
+      (if (res/err-p dup-nodes)
+        (res/Err (res/err-err dup-nodes))
+        (let ((dup-notes (sorted-notes-unique? items)))
+          (cond
+            ((res/err-p dup-notes) (res/Err (res/err-err dup-notes)))
+            ((fx> est (STORE-MAX-PAYLOAD-BYTES))
+             (res/Err "store: snapshot exceeds 16 MiB"))
+            (t
+             (let* (((p0 !strbuf) (strbuf-new est))
+                    ((p1 !strbuf) (amhal/le-push-u56! p0 (vfs/vfsstate-next-mtime-ms st)))
+                    ((p1b !strbuf) (amhal/le-push-u56! p1 incarn))
+                    ((p2 !strbuf) (strbuf-push-str! p1b (vfs/vfsstate-tree-digest st)))
+                    ((p3 !strbuf) (amhal/le-push-u32! p2 (len nodes)))
+                    ((p4 !strbuf) (push-nodes-loop p3 nodes 0 (len nodes)))
+                    ((p5 !strbuf) (push-auth-record p4 (vfs/vfs-auth-record st)))
+                    ((p6 !strbuf) (amhal/le-push-u32! p5 (len items)))
+                    ((p7 !strbuf) (push-notes-loop p6 items 0 (len items)))
+                    ((p8 !strbuf) (push-lenstr p7 (selected-id notes)))
+                    (payload (strbuf-to-str p8)))
+               (if (fx> (len payload) (STORE-MAX-PAYLOAD-BYTES)) (res/Err "store: snapshot exceeds 16 MiB")
+                 (let* (((h0 !strbuf) (strbuf-new 24))
+                        ((h1 !strbuf) (strbuf-push-str! h0 (STORE-MAGIC)))
+                        ((h2 !strbuf) (amhal/le-push-u16! h1 (STORE-VERSION)))
+                        ((h3 !strbuf) (amhal/le-push-u16! h2 0))
+                        ((h4 !strbuf) (amhal/le-push-u56! h3 generation))
+                        ((h5 !strbuf) (amhal/le-push-u32! h4 (len payload)))
+                        (hdr (strbuf-to-str h5))
+                        (sum (sha256 (cat hdr payload))))
+                   (res/Ok (cat hdr sum payload)))))))))))
+
+  ;; Serialize vfs state plus notes into a digest-sealed envelope at generation and incarnation, or Err.
+  ;; Refuses out-of-range generations, bad incarnations, malformed states, duplicate ids or paths,
+  ;; invalid trees, oversized payloads (pre-checked before allocating), and anything over 16 MiB.
+  (def store-encode ((st vfs/VfsState) (notes NotesDoc) (generation i64) (incarn i64)) -> (res/Result str str)
+    (cond
+      ((not (and (fx>= generation 1) (u56-ok? generation))) (res/Err "store: bad generation"))
+      ((not (u56-ok? incarn)) (res/Err "store: bad auth incarnation"))
+      ((not (and (fx>= (vfs/vfsstate-next-mtime-ms st) 0) (fx< (vfs/vfsstate-next-mtime-ms st) (amhal/U56-MAX)))) (res/Err "store: bad next mtime"))
+      ((not (valid-digest? (vfs/vfsstate-tree-digest st))) (res/Err "store: bad tree digest"))
+      ((fx> (len (vfs/vfsstate-nodes st)) (vfs/VFS-MAX-NODES)) (res/Err "store: too many nodes"))
+      (t
+       (let ((rn (encode-nodes-check-loop (vfs/vfsstate-nodes st) 0 (len (vfs/vfsstate-nodes st)))))
+         (if (res/err-p rn) (res/Err (res/err-err rn))
+           (let ((rr (encode-record-check (vfs/vfs-auth-record st))))
+             (if (res/err-p rr) (res/Err (res/err-err rr))
+               (let ((rnotes (encode-notes-check notes)))
+                 (if (res/err-p rnotes) (res/Err (res/err-err rnotes))
+                   (let* ((snodes (sort-nodes-by-path (vfs/vfsstate-nodes st)))
+                          (sitems (sort-notes-by-id (notesdoc-notes notes)))
+                          (tree (check-tree snodes
+                                            (vfs/vfsstate-tree-digest st)
+                                            (vfs/vfsstate-next-mtime-ms st))))
+                     (if (res/err-p tree) (res/Err (res/err-err tree))
+                       (encode-envelope st notes snodes sitems generation incarn))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Verifying decoders (every field rechecked against its canonical form)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Decode and fully verify one node at off (a path at or below prev is refused); the value is the node.
+  (def- decode-one-node ((buf str) (off i64) (prev str)) -> (res/Result (pair any i64) str)
+    (decode-seq ((path o1 (read-lenstr buf off (vfs/VFS-MAX-PATH-BYTES)))
+                 (name o2 (read-lenstr buf o1 (vfs/VFS-MAX-PATH-BYTES)))
+                 (kind o3 (read-u32 buf o2))
+                 (flags o4 (read-u32 buf o3))
+                 (content o5 (read-lenstr buf o4 (vfs/VFS-MAX-FILE-BYTES)))
+                 (size o6 (read-u32 buf o5))
+                 (digest o7 (read-hex64 buf o6))
+                 (mtime o8 (read-u56 buf o7)))
+      (let ((dir? (fx= kind (vfs/NODE-DIR))))
+        (cond
+          ((not (vfs/vfs-path-valid? path)) (res/Err "store: node path is not canonical"))
+          ((fx<= (str-cmp path prev) 0) (res/Err "store: duplicate node path"))
+          ((not (equal name (vfs/vfs-base-name path))) (res/Err "store: node name mismatch"))
+          ((not (or dir? (fx= kind (vfs/NODE-FILE)))) (res/Err "store: bad node kind"))
+          ((not (or (fx= flags 0) (fx= flags 1))) (res/Err "store: bad node flags"))
+          ((not (fx= size (len content))) (res/Err "store: node size mismatch"))
+          ((and dir? (not (fx= (len content) 0))) (res/Err "store: dir carries content"))
+          ((not (equal digest (if dir? (dir-digest path) (file-digest content)))) (res/Err "store: node digest mismatch"))
+          (t (res/Ok (cons (vfs/make-VfsNode path name kind (fx= flags 1) content size digest mtime) o8)))))))
+
+  ;; Decode n nodes from off, enforcing path order, returning (forward node list . next off).
+  (def- decode-nodes-loop ((buf str) (off i64) (n i64) (prev str) (acc (list vfs/VfsNode))) -> (res/Result (pair any i64) str)
+    (if (fx<= n 0) (res/Ok (cons (reverse acc) off))
+      (match (decode-one-node buf off prev)
+        ((res/Err e) (res/Err e))
+        ((res/Ok p) (decode-nodes-loop buf (cdr p) (fx- n 1) (vfs/vfsnode-path (car p)) (cons (car p) acc))))))
+
+  ;; Decode and fully verify one note at off (an id at or below prev is refused); the value is the note.
+  (def- decode-one-note ((buf str) (off i64) (prev str)) -> (res/Result (pair any i64) str)
+    (decode-seq ((nid o1 (read-lenstr buf off (STORE-MAX-NOTE-ID-BYTES)))
+                 (title o2 (read-lenstr buf o1 (STORE-MAX-NOTE-TITLE-BYTES)))
+                 (body o3 (read-lenstr buf o2 (STORE-MAX-NOTE-BODY-BYTES)))
+                 (mtime o4 (read-u56 buf o3))
+                 (flags o5 (read-u32 buf o4)))
+      (cond
+        ((or (fx<= (len nid) 0) (fx> (len nid) (STORE-MAX-NOTE-ID-BYTES))) (res/Err "store: bad note id"))
+        ((fx<= (str-cmp nid prev) 0) (res/Err "store: duplicate note id"))
+        ((not (or (fx= flags 0) (fx= flags 1))) (res/Err "store: bad note flags"))
+        (t (res/Ok (cons (make-NoteEntry nid title body mtime (fx= flags 1)) o5))))))
+
+  ;; Decode n notes from off, enforcing id order, returning (forward note list . next off).
+  (def- decode-notes-loop ((buf str) (off i64) (n i64) (prev str) (acc (list NoteEntry))) -> (res/Result (pair any i64) str)
+    (if (fx<= n 0) (res/Ok (cons (reverse acc) off))
+      (match (decode-one-note buf off prev)
+        ((res/Err e) (res/Err e))
+        ((res/Ok p) (decode-notes-loop buf (cdr p) (fx- n 1) (noteentry-id (car p)) (cons (car p) acc))))))
+
+  ;; Decode n once ids above prev in strict order, returning (forward id list . next off).
+  (def- decode-once-loop ((buf str) (off i64) (n i64) (prev i64) (acc (list i64))) -> (res/Result (pair any i64) str)
+    (if (fx<= n 0) (res/Ok (cons (reverse acc) off))
+      (decode-seq ((v o1 (read-u56 buf off)))
+        (if (not (fx> v prev)) (res/Err "store: once ids unordered")
+          (decode-once-loop buf o1 (fx- n 1) v (cons v acc))))))
+
+  ;; Fill a pre-sized affine node vector forward from a list in O(n) time and O(1) stack.
+  (def- node-vec-fill ((xs (list vfs/VfsNode)) (i i64) (v (!vec vfs/VfsNode))) -> (vec vfs/VfsNode)
+    (if (null xs) v (node-vec-fill (cdr xs) (fx+ i 1) (vec-set v i (car xs)))))
+
+  ;; Materialize a forward node list into a flat vector in a single O(n) allocation.
+  (def- node-list-to-vec ((xs (list vfs/VfsNode))) -> (vec vfs/VfsNode)
+    (if (null xs) (vec)
+      (node-vec-fill xs 0 (vec-make (len xs) (car xs)))))
+
+  ;; Fill a pre-sized affine note vector forward from a list in O(n) time and O(1) stack.
+  (def- note-vec-fill ((xs (list NoteEntry)) (i i64) (v (!vec NoteEntry))) -> (vec NoteEntry)
+    (if (null xs) v (note-vec-fill (cdr xs) (fx+ i 1) (vec-set v i (car xs)))))
+
+  ;; Materialize a forward note list into a flat vector in a single O(n) allocation.
+  (def- note-list-to-vec ((xs (list NoteEntry))) -> (vec NoteEntry)
+    (if (null xs) (vec)
+      (note-vec-fill xs 0 (vec-make (len xs) (car xs)))))
+
+  ;; Scan items for selid from i on, returning its index or -2 when missing.
+  (def- selected-index-loop ((items (list NoteEntry)) (selid str) (i i64)) -> i64
+    (cond
+      ((null items) -2)
+      ((equal (noteentry-id (car items)) selid) i)
+      (t (selected-index-loop (cdr items) selid (fx+ i 1)))))
+
+  ;; Return the index of the selected note id, -1 when none, or -2 when missing.
+  (def- selected-index ((items (list NoteEntry)) (selid str)) -> i64
+    (if (fx= (len selid) 0) -1
+      (selected-index-loop items selid 0)))
+
+  ;; Assemble a verified snapshot from decoded parts (lists are in forward order).
+  ;; Verifies the full tree (root, parents, system, apps, quota, digest) so decode and encode agree.
+  (def- finish-snapshot ((gen i64) (mtime i64) (incarn i64) (digest str) (nodes (list vfs/VfsNode)) (barrier i64) (sep i64) (fep i64) (floor i64) (once (list i64)) (items (list NoteEntry)) (selid str)) -> (res/Result StoreSnapshot str)
+    (let ((sel (selected-index items selid)))
+      (if (fx< sel -1)
+        (res/Err "store: selected note is missing")
+        (let* ((nvec (node-list-to-vec nodes))
+               (tree (check-tree nvec digest mtime)))
+          (cond
+            ((res/err-p tree) (res/Err (res/err-err tree)))
+            ((not (u56-ok? incarn)) (res/Err "store: bad auth incarnation"))
+            (t
+             (let ((st0 (vfs/make-VfsState nvec digest mtime)))
+               (res/Ok (make-StoreSnapshot gen incarn
+                         (vfs/vfs-restore-auth-record st0 (vfs/make-VfsAuthRecord barrier sep fep once floor))
+                         (make-NotesDoc (note-list-to-vec items) sel))))))))))
+
+  ;; Decode the selected-note id, require end of payload, and assemble the snapshot.
+  (def- decode-selected-then ((buf str) (gen i64) (mtime i64) (incarn i64) (digest str) (nodes (list vfs/VfsNode)) (barrier i64) (sep i64) (fep i64) (floor i64) (once (list i64)) (items (list NoteEntry)) (off i64)) -> (res/Result StoreSnapshot str)
+    (decode-seq ((selid o1 (read-lenstr buf off (STORE-MAX-NOTE-ID-BYTES))))
+      (if (not (fx= o1 (len buf))) (res/Err "store: trailing payload bytes")
+        (finish-snapshot gen mtime incarn digest nodes barrier sep fep floor once items selid))))
+
+  ;; Decode the notes section, then continue with the selected-note id.
+  (def- decode-notes-then ((buf str) (gen i64) (mtime i64) (incarn i64) (digest str) (nodes (list vfs/VfsNode)) (barrier i64) (sep i64) (fep i64) (floor i64) (once (list i64)) (off i64)) -> (res/Result StoreSnapshot str)
+    (decode-seq ((nnotes o1 (read-u32 buf off)))
+      (if (fx> nnotes (STORE-MAX-NOTES)) (res/Err "store: too many notes")
+        (match (decode-notes-loop buf o1 nnotes "" nil)
+          ((res/Err e) (res/Err e))
+          ((res/Ok ps) (decode-selected-then buf gen mtime incarn digest nodes barrier sep fep floor once (car ps) (cdr ps)))))))
+
+  ;; Decode the authority record, then continue with the notes section.
+  (def- decode-record-then ((buf str) (gen i64) (mtime i64) (incarn i64) (digest str) (nodes (list vfs/VfsNode)) (off i64)) -> (res/Result StoreSnapshot str)
+    (decode-seq ((barrier o1 (read-u56 buf off))
+                 (sep o2 (read-u56 buf o1))
+                 (fep o3 (read-u56 buf o2))
+                 (floor o4 (read-u56 buf o3))
+                 (nids o5 (read-u32 buf o4)))
+      (if (fx> nids 64) (res/Err "store: too many once ids")
+        (match (decode-once-loop buf o5 nids floor nil)
+          ((res/Err e) (res/Err e))
+          ((res/Ok po) (decode-notes-then buf gen mtime incarn digest nodes barrier sep fep floor (car po) (cdr po)))))))
+
+  ;; Decode the node section, then continue with the authority record.
+  (def- decode-nodes-then ((buf str) (gen i64) (mtime i64) (incarn i64) (digest str) (off i64) (ncount i64)) -> (res/Result StoreSnapshot str)
+    (if (fx> ncount (vfs/VFS-MAX-NODES)) (res/Err "store: too many nodes")
+      (match (decode-nodes-loop buf off ncount "" nil)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pn) (decode-record-then buf gen mtime incarn digest (car pn) (cdr pn))))))
+
+  ;; Decode a verified payload (digest already checked) into snapshot state at generation.
+  (def- decode-payload ((buf str) (gen i64)) -> (res/Result StoreSnapshot str)
+    (decode-seq ((mtime o1 (read-u56 buf 0))
+                 (incarn o2 (read-u56 buf o1))
+                 (digest o3 (read-hex64 buf o2))
+                 (ncount o4 (read-u32 buf o3)))
+      (decode-nodes-then buf gen mtime incarn digest o4 ncount)))
+
+  ;; Verify and decode a snapshot envelope, refusing any truncation, corruption, or malformed field.
+  ;; Unkeyed SHA-256 detects accidental corruption and torn writes, not malicious /data forgery.
+  (def store-decode ((blob str)) -> (res/Result StoreSnapshot str)
+    (let ((n (len blob)))
+      (cond
+        ((fx> n (STORE-MAX-BYTES)) (res/Err "store: snapshot exceeds 16 MiB"))
+        ((fx< n (STORE-HEADER-BYTES)) (res/Err "store: truncated header"))
+        ((not (equal (sub blob 0 8) (STORE-MAGIC))) (res/Err "store: bad magic"))
+        (t
+         (decode-seq ((version o1 (read-u16 blob 8))
+                      (flags o2 (read-u16 blob o1))
+                      (gen o3 (read-u56 blob o2))
+                      (plen o4 (read-u32 blob o3)))
+           (cond
+             ((not (fx= version (STORE-VERSION))) (res/Err "store: unsupported version"))
+             ((not (fx= flags 0)) (res/Err "store: bad header flags"))
+             ((fx< gen 1) (res/Err "store: bad generation"))
+             ((not (fx= (fx+ (STORE-HEADER-BYTES) plen) n)) (res/Err "store: length mismatch"))
+             (t
+              (let ((hdr (sub blob 0 24)) (stored (sub blob 24 56)) (payload (sub blob 56 n)))
+                (if (not (equal stored (sha256 (cat hdr payload)))) (res/Err "store: digest mismatch")
+                  (decode-payload payload gen))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Dual-slot picker, commit planner, and paths (all pure)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when blob is a VERIFIED future envelope: magic matches, version above STORE-VERSION,
+  ;; generation canonical nonzero, framing exact (len == 56 + payload-len within the 16 MiB cap),
+  ;; and the outer SHA-256 over header[0..24] plus payload matches. A lone flipped version byte
+  ;; fails the checksum, so bit rot reads as corrupt (saving continues), never as future.
+  (def- blob-verified-future? ((blob str)) -> bool
+    (let ((n (len blob)))
+      (cond
+        ((or (fx< n (STORE-HEADER-BYTES)) (fx> n (STORE-MAX-BYTES))) nil)
+        ((not (equal (sub blob 0 8) (STORE-MAGIC))) nil)
+        ((not (fx> (amhal/le-read-u16 blob 8) (STORE-VERSION))) nil)
+        (t
+         (let ((gen (amhal/le-read-u56 blob 12)) (plen (amhal/le-read-u32 blob 20)))
+           (cond
+             ((or (fx< gen 1) (fx< plen 0)) nil)
+             ((not (fx= (fx+ (STORE-HEADER-BYTES) plen) n)) nil)
+             (t (equal (sub blob 24 56) (sha256 (cat (sub blob 0 24) (sub blob 56 n)))))))))))
+
+  ;; Decode a StoreRead payload exactly once: (verified snapshot or nil . decode error or "").
+  (def- read-decoded ((r StoreRead)) -> (pair (? StoreSnapshot) str)
+    (if (not (fx= (storeread-kind r) (STORE-READ-OK))) (cons nil "")
+      (match (store-decode (storeread-bytes r))
+        ((res/Err e) (cons nil e))
+        ((res/Ok s) (cons s "")))))
+
+  ;; Detail one analyzed slot for peer-status: "verified", "missing", "unreadable: ...",
+  ;; "future: envelope version V", or "corrupt: ...".
+  (def- decoded-status ((r StoreRead) (dc (pair (? StoreSnapshot) str))) -> str
+    (cond
+      ((fx= (storeread-kind r) (STORE-READ-MISSING)) "missing")
+      ((fx= (storeread-kind r) (STORE-READ-ERROR)) (cat "unreadable: " (storeread-reason r)))
+      ((not (null (car dc))) "verified")
+      ((blob-verified-future? (storeread-bytes r))
+       (cat "future: envelope version " (str (amhal/le-read-u16 (storeread-bytes r) 8))))
+      (t (cat "corrupt: " (cdr dc)))))
+
+  ;; Verified generation of one analyzed slot, or 0 when absent, corrupt, or future.
+  (def- decoded-gen ((dc (pair (? StoreSnapshot) str))) -> i64
+    (let ((s (car dc)))
+      (if (null s) 0 (storesnapshot-generation s))))
+
+  ;; True when one analyzed slot carries a verified future envelope (refused, never overwritten).
+  (def- decoded-future? ((r StoreRead) (dc (pair (? StoreSnapshot) str))) -> bool
+    (and (fx= (storeread-kind r) (STORE-READ-OK)) (null (car dc))
+         (blob-verified-future? (storeread-bytes r))))
+
+  ;; True when a peer status means a degraded fallback (corrupt, unreadable, future,
+  ;; same-gen split-brain, or an unhealed gap that the next commit must heal).
+  ;; Plain "older" (gap 1, one normal commit ahead) stays clean; only "older (unhealed"
+  ;; is degraded.
+  (def- peer-bad? ((peer str)) -> bool
+    (or (and (fx>= (len peer) 7) (equal (sub peer 0 7) "corrupt"))
+        (and (fx>= (len peer) 10) (equal (sub peer 0 10) "unreadable"))
+        (and (fx>= (len peer) 6) (equal (sub peer 0 6) "future"))
+        (and (fx>= (len peer) 11) (equal (sub peer 0 11) "split-brain"))
+        (and (fx>= (len peer) 7) (equal (sub peer 0 7) "older ("))))
+
+  ;; Accept one verified snapshot with computed degraded fallback flags, refusing rollback below
+  ;; last-gen (equal passes, STORE-GEN-ANY means no floor). A missing peer beside any verified
+  ;; generation is a lost slot ("missing (peer lost)", degraded), including beside gen 1 after
+  ;; the dual-slot bootstrap, so a lost gen 2 is never mistaken for a clean first save.
+  (def- pick-one ((snap (? StoreSnapshot)) (slot i64) (last-gen i64) (peer str)) -> (res/Result StorePick str)
+    (cond
+      ((null snap) (res/Err "store: missing snapshot"))
+      ((fx< last-gen -1) (res/Err "store: bad last-gen"))
+      (t
+       (let* ((gen (storesnapshot-generation snap))
+              (lost (equal peer "missing"))
+              (peer* (if lost "missing (peer lost)" peer)))
+         (cond
+           ((and (fx> last-gen 0) (fx< gen last-gen))
+            (res/Err (cat "store: generation rollback refused (best " (str gen) ", last " (str last-gen) ", peer " peer* ")")))
+           (t (res/Ok (make-StorePick snap slot (or (peer-bad? peer) lost) peer* nil 0))))))))
+
+  ;; Pick the newest verified slot with degraded fallback flags, refusing rollback below last-gen.
+  ;; Both missing with last-gen > 0 reports total loss; both missing with last-gen <= 0 reports
+  ;; first boot; any ERROR reports unreadable distinctly. Each slot is verified exactly once;
+  ;; the single analysis feeds status, generation, and pick. Same-gen slots with different
+  ;; envelope bytes are split-brain (degraded); a gap of 2 or more is an unhealed gap.
+  (def store-pick-slots ((a StoreRead) (b StoreRead) (last-gen i64)) -> (res/Result StorePick str)
+    (if (fx< last-gen -1) (res/Err "store: bad last-gen")
+      (let* ((da (read-decoded a)) (db (read-decoded b))
+             (sa (car da)) (sb (car db))
+             (wa (decoded-status a da)) (wb (decoded-status b db)))
+        (cond
+          ((and (null sa) (null sb))
+           (cond
+             ((and (fx= (storeread-kind a) (STORE-READ-MISSING)) (fx= (storeread-kind b) (STORE-READ-MISSING)))
+              (if (fx> last-gen 0)
+                  (res/Err (cat "store: total loss (both slots missing, expected gen >= " (str last-gen) ")"))
+                  (res/Err "store: no verified snapshot (first boot, both slots missing)")))
+             ((or (fx= (storeread-kind a) (STORE-READ-ERROR)) (fx= (storeread-kind b) (STORE-READ-ERROR)))
+              (res/Err (cat "store: unreadable slot (A: " wa "; B: " wb ")")))
+             (t (res/Err (cat "store: no verified snapshot (A: " wa "; B: " wb ")")))))
+          ((null sb) (pick-one sa (STORE-SLOT-A) last-gen wb))
+          ((null sa) (pick-one sb (STORE-SLOT-B) last-gen wa))
+          ((fx>= (storesnapshot-generation sa) (storesnapshot-generation sb))
+           (pick-one sa (STORE-SLOT-A) last-gen
+                     (if (equal wb "verified")
+                       (if (fx= (storesnapshot-generation sb) (storesnapshot-generation sa))
+                         (if (equal (storeread-bytes a) (storeread-bytes b)) "ok" "split-brain (same gen, different content)")
+                         (if (fx>= (fx- (storesnapshot-generation sa) (storesnapshot-generation sb)) 2) "older (unhealed gap)" "older")) wb)))
+          (t
+           (pick-one sb (STORE-SLOT-B) last-gen
+                     (if (equal wa "verified")
+                       (if (fx= (storesnapshot-generation sa) (storesnapshot-generation sb))
+                         (if (equal (storeread-bytes a) (storeread-bytes b)) "ok" "split-brain (same gen, different content)")
+                         (if (fx>= (fx- (storesnapshot-generation sb) (storesnapshot-generation sa)) 2) "older (unhealed gap)" "older")) wa)))))))
+
+  ;; True when a stored reason names a directory slot that rename cannot replace.
+  (def- reason-directory? ((r str)) -> bool
+    (equal r "store: slot is a directory"))
+
+  ;; The slot opposite s (A becomes B, otherwise B becomes A).
+  (def- other-slot ((s i64)) -> i64
+    (if (fx= s (STORE-SLOT-A)) (STORE-SLOT-B) (STORE-SLOT-A)))
+
+  ;; Plan the next commit: fail closed on unreadable or verified-future slots, refuse a stale
+  ;; base (L=0 expects empty, STORE-GEN-ANY skips), and allocate max(disk best, last-gen)+1, or
+  ;; +2 with a mirror heal when a verified best sits beside a corrupt or missing peer (the
+  ;; shared repair planner adds the repaired-peer case). The result exceeds every generation still verifying on disk and the passed last-gen,
+  ;; and nothing more; an absent generation the caller does not supply can be reissued.
+  (def store-plan-commit ((a StoreRead) (b StoreRead) (last-gen i64) (st vfs/VfsState) (notes NotesDoc) (incarn i64)) -> (res/Result StorePlan str)
+    (plan-commit-impl a b last-gen st notes incarn nil))
+
+  ;; Shared planner: repair? allows exactly one unreadable slot beside one verified good slot
+  ;; (explicit operator override) and refuses repair when neither slot is unreadable; default
+  ;; planning refuses any unreadable slot fail-closed.
+  (def- plan-commit-impl ((a StoreRead) (b StoreRead) (last-gen i64) (st vfs/VfsState) (notes NotesDoc) (incarn i64) (repair? bool)) -> (res/Result StorePlan str)
+    (cond
+      ((fx< last-gen -1) (res/Err "store: bad last-gen"))
+      (t
+       (let* ((da (read-decoded a))
+              (db (read-decoded b))
+              (sa (car da))
+              (sb (car db))
+              (ga (decoded-gen da))
+              (gb (decoded-gen db))
+              (ka (storeread-kind a))
+              (kb (storeread-kind b))
+              (best (if (fx> ga gb) ga gb)))
+         (let ((erra (fx= ka (STORE-READ-ERROR)))
+               (errb (fx= kb (STORE-READ-ERROR)))
+               (futa (decoded-future? a da))
+               (futb (decoded-future? b db)))
+           (cond
+             ((and (fx>= last-gen 0) (fx> best last-gen))
+              (res/Err (cat "store: stale base generation (disk " (str best) " > expected " (str last-gen) "); reload before committing")))
+             ((and repair? (not (or erra errb)))
+              (res/Err "store: repair needs one unreadable slot beside one verified good slot"))
+             ((and repair? (or erra errb)
+                   (not (or (and erra (not (null sb))) (and errb (not (null sa))))))
+              (res/Err "store: repair needs one unreadable slot beside one verified good slot"))
+             ((and repair? (or (and erra (reason-directory? (storeread-reason a)))
+                                (and errb (reason-directory? (storeread-reason b)))))
+              (res/Err "store: unreadable slot is a directory; remove manually before repair"))
+             ((and (not repair?) (or erra errb))
+              (res/Err "store: unreadable slot (refusing to overwrite an unknown state)"))
+             ((or futa futb)
+              (res/Err "store: future version slot (refusing to overwrite a newer envelope)"))
+             (t
+              (let* ((base (if (fx> best last-gen) best last-gen))
+                     (corrupt-peer? (or (and (fx= ka (STORE-READ-OK)) (null sa) (not futa))
+                                        (and (fx= kb (STORE-READ-OK)) (null sb) (not futb))))
+                     (lost-peer? (or (and (fx= ka (STORE-READ-MISSING)) (not (null sb)) (fx>= gb 1))
+                                     (and (fx= kb (STORE-READ-MISSING)) (not (null sa)) (fx>= ga 1))))
+                     (dead-peer? (and repair? (or erra errb)))
+                     (suspect? (and (fx>= best 1) (or corrupt-peer? lost-peer? dead-peer?)))
+                     (both-miss (and (fx= ka (STORE-READ-MISSING)) (fx= kb (STORE-READ-MISSING))))
+                     (next (fx+ base (if suspect? 2 1))))
+                (cond
+                  ((or (fx< next 1) (fx> next (amhal/U56-MAX))) (res/Err "store: generation space exhausted"))
+                  (t
+                   (let* ((slot (cond
+                                  ((and repair? erra) (STORE-SLOT-A))
+                                  ((and repair? errb) (STORE-SLOT-B))
+                                  ((and both-miss) (STORE-SLOT-A))
+                                  ((and (not (null sa)) (not (null sb)) (fx= ga gb)) (STORE-SLOT-B))
+                                  ((fx< gb ga) (STORE-SLOT-B))
+                                  (t (STORE-SLOT-A))))
+                          (mirror (cond
+                                    ((fx= next 0) 0)
+                                    ((fx= best 0) (other-slot slot))
+                                    ((and both-miss) (other-slot slot))
+                                    (suspect? (other-slot slot))
+                                    (t 0))))
+                     (match (store-encode st notes next incarn)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok blob) (res/Ok (make-StorePlan slot next blob mirror)))))))))))))))
+
+  ;; Pure force-reinit planner: refuses whenever any verified good slot exists (fail-closed),
+  ;; discards any non-good slots only when ZERO good slots survive, and dual-writes both slots
+  ;; at max(1,last-gen+2), never overwriting a verified future envelope or a directory slot.
+  ;; A directory slot reports manual removal (with the good-slot reason appended when both
+  ;; apply); otherwise the no-good-slot guard refuses good+good/good+corrupt/good+missing/
+  ;; good+unreadable and the slot-B mirrors before any future check.
+  (def- plan-force-impl ((a StoreRead) (b StoreRead) (last-gen i64) (st vfs/VfsState) (notes NotesDoc) (incarn i64)) -> (res/Result StorePlan str)
+    (cond
+      ((fx< last-gen -1) (res/Err "store: bad last-gen"))
+      (t
+       (let* ((da (read-decoded a)) (db (read-decoded b))
+              (sa (car da)) (sb (car db))
+              (futa (decoded-future? a da)) (futb (decoded-future? b db))
+              (erra (fx= (storeread-kind a) (STORE-READ-ERROR)))
+              (errb (fx= (storeread-kind b) (STORE-READ-ERROR)))
+              (next (if (fx< last-gen 0) 1 (fx+ last-gen 2))))
+         (cond
+           ((or (and erra (reason-directory? (storeread-reason a)))
+                (and errb (reason-directory? (storeread-reason b))))
+            (if (or (not (null sa)) (not (null sb)))
+              (res/Err "store: unreadable slot is a directory; remove manually before force-reinit; store: force-reinit refused, verified good slot exists")
+              (res/Err "store: unreadable slot is a directory; remove manually before force-reinit")))
+           ((or (not (null sa)) (not (null sb)))
+            (res/Err "store: force-reinit refused, verified good slot exists"))
+           ((or futa futb)
+            (res/Err "store: future version slot (refusing to overwrite a newer envelope)"))
+           ((or (fx< next 1) (fx> next (amhal/U56-MAX))) (res/Err "store: generation space exhausted"))
+           (t
+            (match (store-encode st notes next incarn)
+              ((res/Err e) (res/Err e))
+              ((res/Ok blob) (res/Ok (make-StorePlan (STORE-SLOT-A) next blob (STORE-SLOT-B)))))))))))
+
+  ;; Join dir with a file name; "" dir yields "", "/" yields "/name", one trailing slash is tolerated.
+  (def- join-name ((dir str) (name str)) -> str
+    (cond
+      ((fx= (len dir) 0) "")
+      ((equal dir "/") (cat "/" name))
+      ((and (fx> (len dir) 1) (fx= (byte dir (fx- (len dir) 1)) 47))
+       (cat (sub dir 0 (fx- (len dir) 1)) "/" name))
+      (t (cat dir "/" name))))
+
+  ;; Return the snapshot path of slot in dir, or "" for a bad slot or empty dir.
+  (def store-slot-path ((dir str) (slot i64)) -> str
+    (cond
+      ((fx= (len dir) 0) "")
+      ((fx= slot (STORE-SLOT-A)) (join-name dir (STORE-NAME-A)))
+      ((fx= slot (STORE-SLOT-B)) (join-name dir (STORE-NAME-B)))
+      (t "")))
+
+  ;; Return the temp path of slot in dir, or "" for a bad slot or empty dir.
+  (def store-tmp-path ((dir str) (slot i64)) -> str
+    (cond
+      ((fx= (len dir) 0) "")
+      ((fx= slot (STORE-SLOT-A)) (join-name dir (STORE-NAME-TMP-A)))
+      ((fx= slot (STORE-SLOT-B)) (join-name dir (STORE-NAME-TMP-B)))
+      (t "")))
+
+  ;; Restore files and Notes onto a cold authority: clears the ephemeral record.
+  ;; Takes the persisted snapshot plus a freshly-booted state (auth-init); returns a snapshot
+  ;; with the persisted nodes, digest, mtime, notes, generation, and cold incarnation 0.
+  (def store-restore-cold ((snap StoreSnapshot) (fresh vfs/VfsState)) -> StoreSnapshot
+    (let* ((sv (storesnapshot-vfs snap))
+           (base (vfs/make-VfsState (vfs/vfsstate-nodes sv) (vfs/vfsstate-tree-digest sv) (vfs/vfsstate-next-mtime-ms sv))))
+      (make-StoreSnapshot (storesnapshot-generation snap) (STORE-AUTH-COLD)
+        (vfs/vfs-restore-auth-record base (vfs/vfs-auth-record fresh))
+        (storesnapshot-notes snap))))
+
+  ;; Restore the exact record only when the incarnation matches the live authority.
+  ;; A cold 0 incarnation on either side is unconditionally refused: exact restore needs a live
+  ;; nonzero authority token (minted at boot by PID 1 or the authority supervisor, strictly
+  ;; monotonic or a CSPRNG nonzero 56-bit token unique across reboots, never 0).
+  ;; This receives only the snapshot, so checking the pick degraded flag before restoring
+  ;; authority state is strictly the caller duty.
+  (def store-restore-same-authority ((snap StoreSnapshot) (expected i64)) -> (res/Result StoreSnapshot str)
+    (cond
+      ((or (fx<= expected 0) (fx<= (storesnapshot-auth-incarnation snap) 0))
+       (res/Err "store: exact restore requires nonzero live authority incarnation"))
+      ((not (u56-ok? expected)) (res/Err "store: bad auth incarnation"))
+      ((not (fx= (storesnapshot-auth-incarnation snap) expected)) (res/Err "store: authority incarnation mismatch"))
+      (t (res/Ok snap))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Effect-polymorphic commit and load drivers (caller owns every file effect)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Load the newest verified snapshot from dir, refusing rollback below last-gen.
+  ;; read-op returns a StoreRead tri-state (MISSING for ENOENT, ERROR with reason otherwise).
+  (def (store-load-with !e) ((read-op (fn (str) StoreRead !e)) (dir str) (last-gen i64)) -> (res/Result StorePick str) (!e)
+    (cond
+      ((fx= (len dir) 0) (res/Err "store: empty dir"))
+      ((fx< last-gen -1) (res/Err "store: bad last-gen"))
+      (t
+       (store-pick-slots (read-op (store-slot-path dir (STORE-SLOT-A)))
+                         (read-op (store-slot-path dir (STORE-SLOT-B)))
+                         last-gen))))
+
+  ;; Explicit degraded recovery when strict load refuses a rollback: return the older healthy
+  ;; best marked degraded plus recovered-from-rollback with the lost last-gen. When strict load
+  ;; succeeds, or when no verified snapshot exists at all, behave exactly like strict load.
+  ;; Reads each slot once (the single analysis feeds both picks). Retry transient EMFILE/EIO
+  ;; reads first; after recovering, commit with max(snapshot generation, lost generation).
+  (def (store-load-recover-with !e) ((read-op (fn (str) StoreRead !e)) (dir str) (last-gen i64)) -> (res/Result StorePick str) (!e)
+    (cond
+      ((fx= (len dir) 0) (res/Err "store: empty dir"))
+      ((fx< last-gen -1) (res/Err "store: bad last-gen"))
+      (t
+       (let ((ra (read-op (store-slot-path dir (STORE-SLOT-A))))
+             (rb (read-op (store-slot-path dir (STORE-SLOT-B)))))
+         (match (store-pick-slots ra rb last-gen)
+           ((res/Ok pick) (res/Ok pick))
+           ((res/Err strict-err)
+            (match (store-pick-slots ra rb 0)
+              ((res/Err _) (res/Err strict-err))
+              ((res/Ok best)
+               (if (or (fx<= last-gen 0) (not (fx< (storesnapshot-generation (storepick-snapshot best)) last-gen)))
+                 (res/Err strict-err)
+                 (res/Ok (make-StorePick (storepick-snapshot best) (storepick-slot best) t
+                                         (storepick-peer-status best) t last-gen)))))))))))
+
+  ;; True when two reads of one slot agree exactly, in kind, bytes, and error reason.
+  (def- read-same? ((a StoreRead) (b StoreRead)) -> bool
+    (and (fx= (storeread-kind a) (storeread-kind b))
+         (equal (storeread-bytes a) (storeread-bytes b))
+         (equal (storeread-reason a) (storeread-reason b))))
+
+  ;; Reconcile after "dir sync failed after rename": read both slots, re-sync the directory,
+  ;; then read both slots again and pick from the state seen BEFORE the sync, but only when
+  ;; that exact state (both slots, kind, bytes, and reason) is still on disk afterwards. The
+  ;; rename behind every byte read before the sync had already completed when the sync ran, so
+  ;; this call's own successful sync covers it. A concurrent writer that renames, drops, or
+  ;; damages either slot during or after the sync therefore cannot be vouched for: any such
+  ;; change still visible in the second read gets a retryable error instead of a pick. It
+  ;; returns the verified pick so the caller commits passing the higher of the reloaded
+  ;; generation and the one the caller has kept (a stale base is refused until then). Needs
+  ;; no writer lock.
+  (def (store-reconcile-dir-sync-with !e) ((sync-op (fn (str) bool !e)) (read-op (fn (str) StoreRead !e)) (dir str) (last-gen i64)) -> (res/Result StorePick str) (!e)
+    (cond
+      ((fx= (len dir) 0) (res/Err "store: empty dir"))
+      ((fx< last-gen -1) (res/Err "store: bad last-gen"))
+      (t
+       (let* ((pa (store-slot-path dir (STORE-SLOT-A)))
+              (pb (store-slot-path dir (STORE-SLOT-B)))
+              (ba (read-op pa))
+              (bb (read-op pb)))
+         (if (not (sync-op dir))
+           (res/Err "store: dir sync failed during reconcile (durability still uncertain; retry reconcile before committing)")
+           (let* ((aa (read-op pa))
+                  (ab (read-op pb)))
+             (if (and (read-same? ba aa) (read-same? bb ab))
+               (store-pick-slots ba bb last-gen)
+               (res/Err "store: slots changed during reconcile (the dir sync did not provably cover the state now on disk, so durability is still uncertain; retry reconcile before committing)"))))))))
+
+  ;; Write one slot durably: unlink stale temp, write, rename, dir sync. Ok(dummy) on success.
+  ;; Pre-rename failures leave nothing changed (temp cleaned); a post-rename dir-sync failure
+  ;; names the tentative slot and generation as durability uncertain, never live.
+  (def- (write-one-slot !e) ((write-op (fn (str str) bool !e))
+                             (rename-op (fn (str str) bool !e))
+                             (sync-op (fn (str) bool !e))
+                             (unlink-op (fn (str) i64 !e))
+                             (dir str)
+                             (slot i64)
+                             (gen i64)
+                             (blob str)) -> (res/Result bool str) (!e)
+    (let ((tmp (store-tmp-path dir slot))
+          (dst (store-slot-path dir slot)))
+      (let ((_c (unlink-op tmp)))
+        (cond
+          ((not (write-op tmp blob))
+           (let ((_u (unlink-op tmp)))
+             (res/Err "store: temp write failed")))
+          ((not (rename-op tmp dst))
+           (let ((_u (unlink-op tmp)))
+             (res/Err "store: rename failed")))
+          ((not (sync-op dir))
+           (res/Err (cat "store: dir sync failed after rename (slot " (str slot)
+                           " gen " (str gen)
+                           "; durability uncertain; reconcile dir sync and reload before next commit)")))
+          (t (res/Ok t))))))
+
+  ;; Locked commit body: plan from tri-state reads, then write the primary slot durably and,
+  ;; when the plan carries a mirror (bootstrap or +2 heal), write the same generation and bytes
+  ;; over the mirror slot. A mirror failure leaves the primary durable and reports the stale
+  ;; mirror explicitly; the caller reloads before the next commit.
+  (def- (store-commit-locked !e) ((read-op (fn (str) StoreRead !e))
+                                  (write-op (fn (str str) bool !e))
+                                  (rename-op (fn (str str) bool !e))
+                                  (sync-op (fn (str) bool !e))
+                                  (unlink-op (fn (str) i64 !e))
+                                  (dir str)
+                                  (last-gen i64)
+                                  (st vfs/VfsState)
+                                  (notes NotesDoc)
+                                  (incarn i64)
+                                  (mode i64)) -> (res/Result StoreCommit str) (!e)
+    (match (if (fx= mode 2)
+               (plan-force-impl (read-op (store-slot-path dir (STORE-SLOT-A)))
+                                (read-op (store-slot-path dir (STORE-SLOT-B)))
+                                last-gen st notes incarn)
+               (plan-commit-impl (read-op (store-slot-path dir (STORE-SLOT-A)))
+                                 (read-op (store-slot-path dir (STORE-SLOT-B)))
+                                 last-gen st notes incarn (fx= mode 1)))
+      ((res/Err e) (res/Err e))
+      ((res/Ok plan)
+        (match (write-one-slot write-op rename-op sync-op unlink-op dir
+                               (storeplan-slot plan) (storeplan-generation plan)
+                               (storeplan-blob plan))
+          ((res/Err e) (res/Err e))
+          ((res/Ok _)
+            (let ((m (storeplan-mirror-slot plan)))
+              (if (fx= m 0)
+                  (res/Ok (make-StoreCommit (storeplan-slot plan) (storeplan-generation plan)
+                                            (len (storeplan-blob plan))))
+                  (match (write-one-slot write-op rename-op sync-op unlink-op dir
+                                         m (storeplan-generation plan) (storeplan-blob plan))
+                    ((res/Err e)
+                     (res/Err (cat e "; store: primary slot " (str (storeplan-slot plan))
+                               " gen " (str (storeplan-generation plan))
+                               " durable but mirror slot " (str m)
+                               " left stale; reload before next commit")))
+                    ((res/Ok _) (res/Ok (make-StoreCommit (storeplan-slot plan)
+                                                           (storeplan-generation plan)
+                                                           (len (storeplan-blob plan)))))))))))))
+
+  ;; Combine a locked commit body result with its checked unlock: a nil unlock return never
+  ;; yields a clean Ok (the generation, slot, and byte size are named for forensics).
+  (def- combine-unlock ((b (res/Result StoreCommit str)) (unlocked bool)) -> (res/Result StoreCommit str)
+    (cond
+      ((res/ok-p b)
+       (let ((c (res/ok-val b)))
+         (if unlocked (res/Ok c)
+           (res/Err (cat "store: committed gen " (str (storecommit-generation c))
+                         " to slot " (str (storecommit-slot c))
+                         " (" (str (storecommit-bytes c)) " bytes) but unlock failed (release the lock before next commit)")))))
+      (unlocked b)
+      (t (res/Err (cat (res/err-err b) "; store: unlock also failed (release the lock before next commit)")))))
+
+  ;; Shared locked commit: acquire and run the body under nested unwind-protects, using two
+  ;; pure SecretSlot guard flags for exact single-release without the try capability (100
+  ;; percent pure under --caps none, the same one-byte guard pattern as secret_slots).
+  ;; "pending" stays live until lock-op returns true, while "held" stays live until an unlock
+  ;; is about to be attempted. Both flags come before the lock, so an allocation trap holds
+  ;; no lock, and the outer cleanup also recovers pending if allocating held raises. A busy or
+  ;; raising lock-op reaches cleanup with pending live, and the cleanups wipe both flags
+  ;; without unlocking a lock this writer never acquired. After acquisition the driver wipes
+  ;; pending; a normal body then wipes held before its one checked unlock, while a raising
+  ;; body reaches cleanup with only held live, so cleanup wipes held before its one unlock.
+  ;; Every other exit finds both flags wiped. The SecretSlot table therefore gets both
+  ;; slots back on normal Ok and Err, busy, lock-op raises, callback raises, and unlock raises,
+  ;; and an acquired lock is released exactly once. Mode 0 is normal, 1 is repair, 2 is force.
+  (def- (commit-with-impl !e) ((read-op (fn (str) StoreRead !e))
+                                (write-op (fn (str str) bool !e))
+                                (rename-op (fn (str str) bool !e))
+                                (sync-op (fn (str) bool !e))
+                                (unlink-op (fn (str) i64 !e))
+                                (lock-op (fn (str) bool !e))
+                                (unlock-op (fn (str) bool !e))
+                                (dir str)
+                                (last-gen i64)
+                                (st vfs/VfsState)
+                                (notes NotesDoc)
+                                (incarn i64)
+                                (mode i64)) -> (res/Result StoreCommit str) (!e)
+    (cond
+      ((fx= (len dir) 0) (res/Err "store: empty dir"))
+      ((fx< last-gen -1) (res/Err "store: bad last-gen"))
+      (t
+       (let ((pending (secret-slot-from-bytes "P")))
+         (unwind-protect
+           (let ((held (secret-slot-from-bytes "R")))
+             (unwind-protect
+               (if (not (lock-op dir))
+                 (res/Err "store: writer busy")
+                 (progn
+                   (secret-slot-wipe! pending)
+                   (let ((body (store-commit-locked read-op write-op rename-op sync-op unlink-op dir last-gen st notes incarn mode)))
+                     (secret-slot-wipe! held)
+                     (combine-unlock body (unlock-op dir)))))
+               (cond
+                 ((secret-slot-live-p pending) (progn (secret-slot-wipe! held) t))
+                 ((secret-slot-live-p held) (progn (secret-slot-wipe! held) (unlock-op dir)))
+                 (t t))))
+           (if (secret-slot-live-p pending) (progn (secret-slot-wipe! pending) t) t))))))
+
+  ;; Commit vfs plus notes to dir: single-writer lock, temp write, rename over older slot, dir
+  ;; sync, plus a mirror write for bootstrap and +2 heals. lock-op takes dir and returns true
+  ;; when the writer lock is acquired (false means busy); unlock-op takes dir and releases the
+  ;; owned lock exactly once. The lock is held from before reading slots through after rename
+  ;; plus dir sync, so overlapping commits cannot share a generation; the temp file is owned
+  ;; by the lock holder only. write-op must truncate, write all, fdatasync, checked close, and
+  ;; never raise (false on failure); every callback MUST be non-raising, and a raising callback
+  ;; still releases the lock once before re-raising. A nil unlock return surfaces as an
+  ;; explicit unlock-failed error instead of a clean Ok. Every new generation is strictly
+  ;; greater than every generation still verifying on disk and the passed last-gen, and
+  ;; nothing more; it uses +2 above that base when a verified best sits beside a corrupt or
+  ;; missing peer. An absent generation not supplied via last-gen can therefore
+  ;; be reissued. A stale base is refused until the caller reloads. Last-gen 0
+  ;; strictly expects an empty store; STORE-GEN-ANY skips the stale check. The file
+  ;; operations arrive as direct arguments and are only ever called, never stored.
+  ;; Public pure driver (def, no try capability): single-release via unwind-protect plus a pure
+  ;; SecretSlot guard, so --caps none holds and a /tmp caller calling this def passes.
+  (def (store-commit-with !e) ((read-op (fn (str) StoreRead !e))
+                                (write-op (fn (str str) bool !e))
+                                (rename-op (fn (str str) bool !e))
+                                (sync-op (fn (str) bool !e))
+                                (unlink-op (fn (str) i64 !e))
+                                (lock-op (fn (str) bool !e))
+                                (unlock-op (fn (str) bool !e))
+                                (dir str)
+                                (last-gen i64)
+                                (st vfs/VfsState)
+                                (notes NotesDoc)
+                                (incarn i64)) -> (res/Result StoreCommit str) (!e)
+    (commit-with-impl read-op write-op rename-op sync-op unlink-op lock-op unlock-op dir last-gen st notes incarn 0))
+
+  ;; Public pure driver (def, no try capability): single-release via unwind-protect plus a pure
+  ;; SecretSlot guard, so --caps none holds. Explicit repair commit for one persistently
+  ;; unreadable slot (EACCES, broken symlink) beside one verified good slot: seals
+  ;; max(best,last-gen)+2 over the dead slot, then mirrors over the older slot. Accepts
+  ;; ONLY strictly one unreadable slot beside one verified good slot; refuses good+good,
+  ;; good+corrupt, good+missing, corrupt+missing, missing+missing, unreadable+future,
+  ;; two unreadable, and every other pair fail-closed. A directory reason requires manual
+  ;; removal first. Retry transient EMFILE/EIO reads first; after recovering, commit with
+  ;; max(snapshot generation, lost generation). Default store-commit-with stays fail-closed.
+  (def (store-repair-slot-with !e) ((read-op (fn (str) StoreRead !e))
+                                     (write-op (fn (str str) bool !e))
+                                     (rename-op (fn (str str) bool !e))
+                                     (sync-op (fn (str) bool !e))
+                                     (unlink-op (fn (str) i64 !e))
+                                     (lock-op (fn (str) bool !e))
+                                     (unlock-op (fn (str) bool !e))
+                                     (dir str)
+                                     (last-gen i64)
+                                     (st vfs/VfsState)
+                                     (notes NotesDoc)
+                                     (incarn i64)) -> (res/Result StoreCommit str) (!e)
+    (commit-with-impl read-op write-op rename-op sync-op unlink-op lock-op unlock-op dir last-gen st notes incarn 1))
+
+  ;; Public pure driver (def, no try capability): single-release via unwind-protect plus a pure
+  ;; SecretSlot guard, so --caps none holds. Explicit destructive reset with a no-good-slot
+  ;; guard for brick states (unreadable+missing, corrupt+unreadable, unreadable+unreadable,
+  ;; corrupt+corrupt, corrupt+missing, missing+corrupt, and any non-future pair with ZERO
+  ;; verified good slots): refuses whenever ANY verified good slot exists in A or B, and
+  ;; only when zero good slots survive dual-writes both slots at max(1,last-gen+2) (gen 1
+  ;; when last-gen is STORE-GEN-ANY). Refuses verified-future slots (never overwrite a newer
+  ;; envelope) and directory slots (remove manually first). This is the only named way out
+  ;; when no verified good slot survives; it never runs implicitly.
+  (def (store-force-reinit-with !e) ((read-op (fn (str) StoreRead !e))
+                                      (write-op (fn (str str) bool !e))
+                                      (rename-op (fn (str str) bool !e))
+                                      (sync-op (fn (str) bool !e))
+                                      (unlink-op (fn (str) i64 !e))
+                                      (lock-op (fn (str) bool !e))
+                                      (unlock-op (fn (str) bool !e))
+                                      (dir str)
+                                      (last-gen i64)
+                                      (st vfs/VfsState)
+                                      (notes NotesDoc)
+                                      (incarn i64)) -> (res/Result StoreCommit str) (!e)
+    (commit-with-impl read-op write-op rename-op sync-op unlink-op lock-op unlock-op dir last-gen st notes incarn 2)))
