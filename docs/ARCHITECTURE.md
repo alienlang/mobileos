@@ -568,8 +568,9 @@ contains an input-injection or screenshot-capture API.
   scanout report `[SKIP]`.
 - **P2, tested on x86-64 and Wasm32:** `tests/test_p1_determinism.aln` and `tests/test_p2_render.aln` check state and
   rendering on x86-64. `tests/test_wasm_parity.aln` compares both targets at scripted checkpoints. Most standalone modules
-  have their own parity check. Terminal and the two HAL adapters have no native-versus-Wasm32 check. The A64 adapter
-  compares a fixed parity digest instead. The shell flows of P2 do not run on AArch64.
+  have their own parity check. `tests/workers/test_terminal_surface_v1.aln` compares Terminal wire bytes and rendered
+  RGBA pixels on x86-64 and Wasm32. The two HAL adapters have no native-versus-Wasm32 check. The A64 adapter compares
+  a fixed parity digest. The shell flows of P2 do not run on AArch64.
 - **P3, tested:** `tests/test_p1_determinism.aln` round-trips the implemented codecs, applies nine wire mutations and
   checks that a decode error leaves the state unchanged. Despite its name, `tests/test_p3_authority.aln` checks the
   lock, PIN entry, revocation and the shared lock rule.
