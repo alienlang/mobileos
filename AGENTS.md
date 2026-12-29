@@ -88,6 +88,9 @@ opinions from different families, not particular providers. The lists named here
 - Restrict Typed Alien-S (`.als`) to `hal/` for kernel, device, zero-GC and C-ABI boundaries.
 - Non-Alien glue is restricted to `hal/web/` (`.mjs`, `.css`, `.html`) and `hal/bare/` (`.S`, `.ld`), within the
   600-line, 48 KiB and 240-byte-per-line limits enforced by `tools/scripts/check_pre_push.aln`.
+- Documentation media assets are restricted to direct files under `docs/assets/` (no subdirectories or non-media files,
+  mode `100644`, clean ASCII filenames, `.gif`, `.png`, and static allowlisted `.svg`, capped at 5 MiB per file and
+  20 MiB total across the tree), structurally validated and private-text scanned by `tools/scripts/check_pre_push.aln`.
 - Put a one or two line `;;` comment above each definition saying what it does and why.
 
 ## Local gates
