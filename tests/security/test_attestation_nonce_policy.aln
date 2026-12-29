@@ -1,0 +1,2040 @@
+#!/usr/bin/env alien-run
+;;; tests/security/test_attestation_nonce_policy.aln -- Tests of the attestation admission policy.
+;;;   Fixed cases: the exact claim set, the signed bytes (which hold no time), root of trust access, forbidden claims,
+;;;     each gate with a real AuthorityState and a real attestation grant, boot state, nonce, audience and key id format,
+;;;     replay, the nonce ring and how long it lasts, restarts of the broker and the phone, the life of a challenge, the
+;;;     rate window across data clears and uninstalls, clocks (also through hal/linux/clock_base.aln), system facts, key
+;;;     scope and key ids of other apps, what two scopes share, and the partitions. Each refused request differs from an
+;;;     accepted one in one thing and must name that thing. Every refusal must give back the very same state.
+;;;   Walks: two walks of 2000 random steps each, with broker restarts, reboots, data clears, uninstalls, revoked grants
+;;;     and a package table that is full or nearly so. After every step the result and the state must match a reference
+;;;     model that shares no code with the module. The model keeps a log of everything that happened, collects every
+;;;     reason to refuse and reports the lowest; the module keeps short lists and stops at the first reason. The model
+;;;     has its own HMAC and its own encoder. It also compares each accepted request with all earlier ones: two scopes
+;;;     may share no boot epoch. A SHA-256 over every step is pinned.
+;;;   Targets: the part between the two PORTABLE lines is compiled again, with --caps none, to Wasm32 without imports
+;;;     and to AArch64, and must give the same digests in Node.js and qemu-aarch64. Without qemu-aarch64 that half is
+;;;     reported as SKIP. The module must also compile for aarch64-alienos.
+;;; Run it from the repository root, with ALIEN_HOME set.
+
+(import sh :as shcmd)
+(import str :as s)
+(import core.attestation_nonce_policy :as ap)
+(import core.authority :as auth)
+(import hal.linux.clock_base :as clk)
+(import os.consent_state :as cs)
+
+;; BEGIN PORTABLE
+
+;; ---------------------------------------------------------------------------
+;; Requests, run on the module and on the model
+;; ---------------------------------------------------------------------------
+
+;; One call as plain values. kind is 0 for a request, 1 for the uninstall of app, 2 for a restart of the broker, 3 for a
+;; data clear of app and 4 for a restart of the phone. front is the word of the window manager, named is the app that
+;; the authority has in front. lock is 0 for an unlocked phone, 1 before the first PIN, 2 after a PIN without the neutral
+;; frame, 3 locked again. grant says what the authority ledger holds, see phone-with. clock is the clock id of the
+;; reading and status its step status. Fields with k belong to the key, fields with c to the challenge, which also has
+;; nonce, aud, issued and expires.
+(struct Op
+  (kind i64) (app str) (signer str) (service bool) (front bool) (named str) (quarantined bool) (epoch i64)
+  (key str) (kowner str) (kaud str) (kepoch i64) (kboot str) (kgen i64) (anon bool)
+  (lock i64) (bfu bool) (lockdown bool) (verified bool) (loader bool) (patch i64) (claims i64) (grant i64) (clock i64)
+  (nonce str) (cowner str) (aud str) (cepoch i64) (cboot str) (cgen i64) (issued i64) (expires i64) (now i64) (status i64)
+  (cgrant i64) (csess i64) (cfocus i64) (cbar i64))
+
+;; (upd o :field value ...) is o with these fields replaced.
+(defmacro upd (o &rest kvs)
+  (if (null kvs) o
+    (let ((k (str (car kvs))))
+      (append (list 'upd (list (sym (cat "op-with-" (sub k 1 (len k)))) o (cadr kvs))) (cddr kvs)))))
+
+;; What a call gives back: code, then the claims and the root of trust as text, and the signed bytes. A refusal has "".
+(struct Out (code i64) (claims str) (root str) (tbs str))
+
+;; "1" or "0".
+(def- b1 ((b bool)) -> str (if b "1" "0"))
+
+;; The boot key and manifest id of the test phone.
+(def- ROOT-KEY () -> str "b00710c4b00710c4b00710c4b00710c4")
+(def- ROOT-MANIFEST () -> str "3a41fe573a41fe573a41fe573a41fe57")
+
+;; Bytes of x from i on in lowercase hex.
+(def- hex ((x str) (i i64)) -> str
+  (if (fx>= i (len x)) ""
+    (cat (sub "0123456789abcdef" (fxshr (byte x i) 4) (fx+ (fxshr (byte x i) 4) 1))
+         (sub "0123456789abcdef" (fxand (byte x i) 15) (fx+ (fxand (byte x i) 15) 1)) (hex x (fx+ i 1)))))
+
+;; 128 hex digits that name x.
+(def- digits ((x str)) -> str (let ((h (hex (sha256 x) 0))) (cat h h)))
+
+;; Secret session id of boot number n.
+(def- boot-name ((n i64)) -> str (sub (digits (cat "boot " (str n))) 0 64))
+
+;; The key that an honest keystore makes for this scope.
+(def- key-for ((app str) (aud str) (epoch i64) (boot str) (gen i64)) -> str
+  (sub (digits (cat "key " app "|" aud "|" (str epoch) "|" boot "|" (str gen))) 0 64))
+
+;; An acceptable request: from the foreground of an unlocked and verified phone, with a live attestation grant, for all
+;; six claims, with a key and a new challenge that both belong to this scope, in the first start of the broker. The grant
+;; and epoch fields of the challenge are -1 here: the broker stamps the live values of the phone at ask time.
+(def- op-in ((app str) (aud str) (epoch i64) (boot str) (nonce str) (now i64)) -> Op
+  (make-Op 0 app "signer-a" (fx= (string-find app "sys." 0) 0) t app nil epoch (key-for app aud epoch boot 1) app aud
+           epoch boot 1 t 0 nil nil t t 202612 63 1 7 nonce app aud epoch boot 1 now (fx+ now 300000) now 0 -1 -1 -1 -1))
+
+;; o as it comes from start gen of the broker: a key and a challenge of that start.
+(def- at-gen ((o Op) (gen i64)) -> Op
+  (upd o :kgen gen :cgen gen :key (key-for (op-app o) (op-aud o) (op-epoch o) (op-cboot o) gen)))
+
+;; One heartbeat of source src, while a decision waits for it.
+(def- hb ((a auth/AuthorityState) (src i64) (ms i64) (seq i64)) -> auth/AuthorityState
+  (let ((pd (auth/authoritystate-pending-decision a)))
+    (if (null pd) a
+      (auth/authresult-state
+        (auth/auth-on-source-heartbeat a src (auth/pendingdecision-query-id pd) ms seq ms)))))
+
+;; a after app asked for kind with lifetime life and the user tapped Allow, all through public steps of the authority,
+;; from time t on and event number n on. It gives no grant when the authority refuses to show the prompt.
+(def- allow ((a auth/AuthorityState) (app str) (kind i64) (life i64) (t0 i64) (n i64)) -> auth/AuthorityState
+  (let* ((a1 (auth/authresult-state
+               (auth/auth-request-consent (auth/auth-record-user-gesture (auth/auth-advance-trusted-ms a t0) t0)
+                                          app kind life "attest" (fx+ t0 50) n 24 210 312 340)))
+         (pr (auth/authoritystate-active-prompt a1)))
+    (if (null pr) a1
+      (let* ((a2 (auth/auth-on-presented (auth/auth-advance-trusted-ms a1 (fx+ t0 100))
+                                         (auth/promptrequest-present-gen pr) (auth/promptrequest-content-digest pr)
+                                         (fx+ t0 100) (fx+ n 1) 360 800))
+             (a3 (auth/authresult-state (auth/auth-touch-down (auth/auth-advance-trusted-ms a2 (fx+ t0 700)) 1
+                                          (auth/BTN-ALLOW) (fx+ t0 700) (fx+ n 2))))
+             (a4 (auth/authresult-state (auth/auth-touch-up (auth/auth-advance-trusted-ms a3 (fx+ t0 750)) 1
+                                          (auth/BTN-ALLOW) (fx+ t0 750) (fx+ n 3))))
+             (ms (fx+ t0 750)) (k (fx+ n 3)))
+        (hb (hb (hb (hb (hb a4 0 ms k) 1 ms k) 2 ms k) 3 ms k) 4 ms k)))))
+
+;; The phone in lock state mode with app front in front, made only with public steps of the authority. No grants.
+(def- phone ((mode i64) (front str)) -> auth/AuthorityState
+  (let* ((a0 (auth/auth-init "1234")) (s0 (auth/authoritystate-scanout a0))
+         (a1 (auth/auth-on-lock-frame-presented a0 (cs/scanoutauthority-fence-gen s0)
+               (cs/scanoutauthority-scanout-gen s0) 1000 1))
+         (a2 (auth/authresult-state (auth/auth-verify-pin (auth/auth-advance-trusted-ms a1 1001) "1234" 1001)))
+         (s2 (auth/authoritystate-scanout a2))
+         (a3 (auth/auth-on-neutral-frame-presented a2 (cs/scanoutauthority-handoff-token s2)
+               (cs/scanoutauthority-scanout-gen s2) 1002 2))
+         (a (cond ((fx= mode 1) a0) ((fx= mode 2) a2) ((fx= mode 3) (auth/auth-lock-immediate a3 (list 1) 1002)) (t a3))))
+    (auth/auth-focus-change a front 1003 3)))
+
+;; a once every service has confirmed the revocation that is waiting, so that the barrier no longer locks the phone.
+(def- acked ((a auth/AuthorityState)) -> auth/AuthorityState
+  (let ((g (auth/authoritystate-barrier-gen a)))
+    (auth/auth-ack-revoke (auth/auth-ack-revoke (auth/auth-ack-revoke a (auth/SVC-STORE) g) (auth/SVC-NET) g)
+                          (auth/SVC-AUDIO) g)))
+
+;; The phone in lock state mode with app front in front. grant is 1 for a live while-in-use attestation grant of front,
+;; 2 for a once grant, 3 for a camera grant, 4 for a grant that was revoked, 5 for a grant from before front left and
+;; came back, 0 for none. The services have confirmed the revocation of 4 and 5. Lock state 3 locks after the grant.
+(def- phone-with ((mode i64) (front str) (grant i64)) -> auth/AuthorityState
+  (if (or (fx= grant 0) (fx= mode 1) (fx= mode 2)) (phone mode front)
+    (let* ((a0 (phone 0 front))
+           (a1 (allow a0 front (if (fx= grant 3) (auth/CAP-CAMERA) (auth/CAP-ATTEST))
+                      (if (fx= grant 2) (auth/LIFE-ONCE) (auth/LIFE-WHILE-IN-USE)) 2000 4))
+           (a2 (cond ((fx= grant 4) (acked (auth/auth-revoke-all-grants a1)))
+                     ((fx= grant 5)
+                      (auth/auth-focus-change (acked (auth/auth-focus-change a1 "app.home" 3000 20)) front 3001 21))
+                     (t a1))))
+      (if (fx= mode 3) (auth/auth-focus-change (auth/auth-lock-immediate a2 (list 1) 3002) front 3003 22) a2))))
+
+;; Text of the claims of the module.
+(def- claims-text ((c ap/AttestClaims)) -> str
+  (cat (str (ap/attestclaims-verified-boot-state c)) " " (str (ap/attestclaims-os-patch-level c)) " "
+       (ap/attestclaims-caller-app-id c) " " (ap/attestclaims-caller-signer-id c) " " (ap/attestclaims-audience c) " "
+       (ap/attestclaims-app-scoped-ephemeral-key-id c) " " (ap/attestclaims-challenge-nonce c) " "
+       (ap/attestclaims-boot-epoch c)))
+
+;; Text of a root of trust with these fields.
+(def- root-text ((key str) (manifest str) (rollback i64) (loader bool)) -> str
+  (cat key " " manifest " " (str rollback) " " (b1 loader)))
+
+;; Result of a step of the module.
+(def- out-of ((r ap/AttestStep)) -> Out
+  (let ((c (ap/atteststep-claims r)) (root (ap/atteststep-root r)))
+    (make-Out (ap/atteststep-code r)
+              (if (null c) "" (claims-text c))
+              (if (null root) ""
+                (root-text (ap/rootoftrust-boot-key-id root) (ap/rootoftrust-manifest-id root)
+                           (ap/rootoftrust-rollback-index root) (ap/rootoftrust-bootloader-locked root)))
+              (ap/atteststep-tbs r))))
+
+;; Live while-in-use attestation grant id of app in the ledger of a, or 0 when there is none.
+(def- live-grant-id-loop ((a auth/AuthorityState) (gs (list auth/CapGrant)) (app str)) -> i64
+  (cond ((null gs) 0)
+        ((and (fx= (auth/capgrant-cap-kind (car gs)) (auth/CAP-ATTEST))
+              (fx= (auth/capgrant-lifetime (car gs)) (auth/LIFE-WHILE-IN-USE))
+              (auth/auth-grant-live? a (car gs) app))
+         (auth/capgrant-grant-id (car gs)))
+        (t (live-grant-id-loop a (cdr gs) app))))
+
+;; Live grant id of app on the phone a.
+(def- live-grant-id ((a auth/AuthorityState) (app str)) -> i64
+  (live-grant-id-loop a (auth/authoritystate-grants a) app))
+
+;; True when o is from one of the two root readers.
+(def- op-root-reader? ((o Op)) -> bool
+  (and (op-service o) (or (equal (op-app o) "sys.ota") (equal (op-app o) "sys.keymaster"))))
+
+;; Run the request o on the module, on the phone a. An o whose grant field is -1 gets the live grant and epochs of a,
+;; as an honest broker stamps them; any other value is used as given, to test a stale challenge.
+(def- ask-on ((st ap/AttestState) (a auth/AuthorityState) (o Op)) -> ap/AttestStep
+  (let* ((honest (fx= (op-cgrant o) -1))
+         (gid (if honest (if (op-root-reader? o) 0 (live-grant-id a (op-app o))) (op-cgrant o)))
+         (sess (if honest (auth/authoritystate-session-epoch a) (op-csess o)))
+         (focus (if honest (auth/authoritystate-focus-epoch a) (op-cfocus o)))
+         (bar (if honest (auth/authoritystate-barrier-gen a) (op-cbar o))))
+    (ap/attest-request st
+      (ap/make-DeviceFacts a (op-bfu o) (op-lockdown o) (op-verified o) (op-patch o)
+                           (ap/make-RootOfTrust (ROOT-KEY) (ROOT-MANIFEST) 7 (op-loader o)))
+      (ap/make-AttestCaller (op-app o) (op-signer o) (op-service o) (op-front o) (op-quarantined o) (op-epoch o))
+      (ap/make-AttestKey (op-key o) (op-kowner o) (op-kaud o) (op-kepoch o) (op-kboot o) (op-kgen o) (op-anon o))
+      (op-claims o)
+      (ap/make-AttestChallenge (op-nonce o) (op-cowner o) (op-aud o) (op-cepoch o) (op-cboot o) (op-cgen o) (op-issued o)
+                               (op-expires o) gid sess focus bar)
+      (ap/make-BootReading (op-clock o) (op-now o) (op-status o)))))
+
+;; Run the request o on the module.
+(def- ask ((st ap/AttestState) (o Op)) -> ap/AttestStep
+  (ask-on st (phone-with (op-lock o) (op-named o) (op-grant o)) o))
+
+;; Forget app at epoch with an honest CLOCK_BOOTTIME CLOCK-OK reading at now.
+(def- forget-at ((st ap/AttestState) (app str) (epoch i64) (now i64)) -> ap/AttestState
+  (ap/attest-forget-app st app epoch (ap/make-BootReading 7 now 0)))
+
+;; Forget app at epoch with the reading clock, now and status.
+(def- forget-reading ((st ap/AttestState) (app str) (epoch i64) (clock i64) (now i64) (status i64)) -> ap/AttestState
+  (ap/attest-forget-app st app epoch (ap/make-BootReading clock now status)))
+
+;; ---------------------------------------------------------------------------
+;; Reference model: a log of facts, newest first
+;; ---------------------------------------------------------------------------
+
+;; One thing that happened. kind is 1 for an uninstall, 2 for a restart of the broker, 3 for a data clear, 4 for an
+;; accepted request and 5 for a restart of the phone. tag is the boot epoch that was shown.
+(struct Fact (kind i64) (app str) (aud str) (epoch i64) (boot i64) (gen i64) (key str) (nonce str) (t i64) (tag str))
+
+;; True for a fact that starts a new broker.
+(def- new-broker? ((f Fact)) -> bool (or (fx= (fact-kind f) 2) (fx= (fact-kind f) 5)))
+
+;; How many restarts of the phone are in fs.
+(def- m-boot ((fs (list Fact)) (n i64)) -> i64
+  (if (null fs) n (m-boot (cdr fs) (if (fx= (fact-kind (car fs)) 5) (fx+ n 1) n))))
+
+;; The number of the running broker: one more than the broker starts in fs.
+(def- m-gen ((fs (list Fact)) (n i64)) -> i64
+  (if (null fs) n (m-gen (cdr fs) (if (new-broker? (car fs)) (fx+ n 1) n))))
+
+;; Data epoch of app: one more than its data clears and uninstalls.
+(def- m-epoch ((fs (list Fact)) (app str) (n i64)) -> i64
+  (cond ((null fs) n)
+        ((and (equal (fact-app (car fs)) app) (in-i64? (fact-kind (car fs)) (list 1 3))) (m-epoch (cdr fs) app (fx+ n 1)))
+        (t (m-epoch (cdr fs) app n))))
+
+;; Time of the last clock advance of this broker, or 0. An accepted request always advances to its time. An uninstall
+;; advances only when its stored reading is CLOCK_BOOTTIME CLOCK-OK at or after the clock of older facts and at or below
+;; MAX-CLOCK-MS. For an uninstall, boot holds the clock id and gen the status.
+(def- m-clock ((fs (list Fact))) -> i64
+  (cond ((null fs) 0) ((new-broker? (car fs)) 0) ((fx= (fact-kind (car fs)) 4) (fact-t (car fs)))
+        ((fx= (fact-kind (car fs)) 1)
+         (let ((older (m-clock (cdr fs))))
+           (if (and (fx= (fact-boot (car fs)) 7) (fx= (fact-gen (car fs)) 0) (fx>= (fact-t (car fs)) older)
+                    (fx<= (fact-t (car fs)) 999999999999999999))
+             (fact-t (car fs)) older)))
+    (t (m-clock (cdr fs)))))
+
+;; Every accepted request of app by this broker since its last uninstall, newest first, without any limit.
+(def- m-grants ((fs (list Fact)) (app str) (acc (list Fact))) -> (list Fact)
+  (cond ((null fs) (reverse acc))
+        ((new-broker? (car fs)) (reverse acc))
+        ((not (equal (fact-app (car fs)) app)) (m-grants (cdr fs) app acc))
+        ((fx= (fact-kind (car fs)) 1) (reverse acc))
+        ((fx= (fact-kind (car fs)) 4) (m-grants (cdr fs) app (cons (car fs) acc)))
+        (t (m-grants (cdr fs) app acc))))
+
+;; Data epoch of the newest accepted request of app in this broker, or 0.
+(def- m-newest-epoch ((fs (list Fact)) (app str)) -> i64
+  (cond ((null fs) 0)
+        ((new-broker? (car fs)) 0)
+        ((and (fx= (fact-kind (car fs)) 4) (equal (fact-app (car fs)) app)) (fact-epoch (car fs)))
+        (t (m-newest-epoch (cdr fs) app))))
+
+;; True when app was uninstalled in this broker. The walks never forget more than MAX-FORGOTTEN-APPS app ids, so the
+;; forgotten and floors tables stay within bounds through the walk and only the per-app forgotten epoch matters here.
+(def- m-was-forgotten? ((fs (list Fact)) (app str)) -> bool
+  (cond ((null fs) nil)
+        ((new-broker? (car fs)) nil)
+        ((and (fx= (fact-kind (car fs)) 1) (equal (fact-app (car fs)) app)) t)
+        (t (m-was-forgotten? (cdr fs) app))))
+
+;; How many requests of app this broker accepted after time from, over all data epochs and installs.
+(def- m-recent ((fs (list Fact)) (app str) (from i64) (n i64)) -> i64
+  (cond ((null fs) n)
+        ((new-broker? (car fs)) n)
+        (t (m-recent (cdr fs) app from
+                     (if (and (fx= (fact-kind (car fs)) 4) (equal (fact-app (car fs)) app) (fx> (fact-t (car fs)) from))
+                       (fx+ n 1) n)))))
+
+;; True when a remembered request used the key of o in another scope or for another app. A request is remembered while it
+;; is among the last 64 of its install, and after an uninstall only while it was less than 60000 ms old at the latest
+;; uninstall of anything, whose time is at. at is -1 before the walk back meets an uninstall, then the reading time of
+;; that uninstall.
+(def- m-held ((fs (list Fact)) (o Op) (newer (map str i64)) (gone (map str i64)) (at i64)) -> bool
+  (cond ((null fs) nil)
+        ((new-broker? (car fs)) nil)
+        ((fx= (fact-kind (car fs)) 1)
+         (m-held (cdr fs) o (put newer (fact-app (car fs)) 0) (put gone (fact-app (car fs)) 1)
+                 (if (fx< at 0) (fact-t (car fs)) at)))
+        ((not (fx= (fact-kind (car fs)) 4)) (m-held (cdr fs) o newer gone at))
+        (t
+         (let* ((g (car fs)) (n (get-or newer (fact-app g) 0)))
+           (or (and (fx< n 64)
+                    (or (fx= (get-or gone (fact-app g) 0) 0) (fx< (fx- at (fact-t g)) 60000))
+                    (equal (fact-key g) (op-key o))
+                    (not (and (equal (fact-app g) (op-app o)) (equal (fact-aud g) (op-kaud o))
+                              (fx= (fact-epoch g) (op-kepoch o)))))
+               (m-held (cdr fs) o (put newer (fact-app g) (fx+ n 1)) gone at))))))
+
+;; Position in gs of the newest use of the nonce of o in its scope, or -1.
+(def- m-place ((gs (list Fact)) (o Op) (i i64)) -> i64
+  (cond ((null gs) -1)
+        ((and (equal (fact-nonce (car gs)) (op-nonce o)) (equal (fact-aud (car gs)) (op-aud o))
+           (fx= (fact-epoch (car gs)) (op-epoch o))) i)
+        (t (m-place (cdr gs) o (fx+ i 1)))))
+
+;; True when x is in xs.
+(def- in? ((x str) (xs (list str))) -> bool
+  (cond ((null xs) nil) ((equal x (car xs)) t) (t (in? x (cdr xs)))))
+
+;; True when x is in xs.
+(def- in-i64? ((x i64) (xs (list i64))) -> bool
+  (cond ((null xs) nil) ((fx= x (car xs)) t) (t (in-i64? x (cdr xs)))))
+
+;; The app ids of the walk that are well formed: built-in apps, packages, a system service and the root readers. The
+;; crowd, packages that only fill the table, comes on top.
+(def- APPS () -> (list str)
+  (list "app.notes" "app.calc" "com.example.bank" "org.example.chat" "net.example.mail" "sys.power" "sys.ota"
+        "sys.keymaster"))
+
+;; Number of APPS.
+(def- N-APPS () -> i64 8)
+
+;; Packages in the crowd. With the three of APPS there is one package too many for the table.
+(def- N-CROWD () -> i64 126)
+
+;; The apps of the walk that the authority can give a grant: it shows a prompt only to the apps that it knows.
+(def- grantable? ((app str)) -> bool
+  (or (in? app (list "app.notes" "app.calc" "com.example.bank" "org.example.chat" "net.example.mail")) (crowd? app)))
+
+;; True when app is in the crowd.
+(def- crowd? ((app str)) -> bool (fx= (string-find app "org.crowd.a" 0) 0))
+
+;; The kind of table that app belongs to: "root", "sys", "app" or "pkg".
+(def- m-table ((app str)) -> str
+  (cond ((in? app (list "sys.ota" "sys.keymaster")) "root")
+        ((in? (sub app 0 4) (list "app." "sys.")) "app")
+        (t "pkg")))
+
+;; Most apps in the table of that kind.
+(def- m-most ((table str)) -> i64 (cond ((equal table "root") 2) ((equal table "pkg") 128) (t 64)))
+
+;; How many apps in live belong to table.
+(def- m-count ((live (list str)) (table str) (n i64)) -> i64
+  (if (null live) n (m-count (cdr live) table (if (equal (m-table (car live)) table) (fx+ n 1) n))))
+
+;; xs without x.
+(def- without ((xs (list str)) (x str)) -> (list str)
+  (cond ((null xs) nil) ((equal (car xs) x) (without (cdr xs) x)) (t (cons (car xs) (without (cdr xs) x)))))
+
+;; Audiences of the walk.
+(def- AUDS () -> (list str) (list "bank.example" "chat.example.org" "a--1.x"))
+
+;; How many characters of x from i on are lowercase hex digits.
+(def- m-digits ((x str) (i i64) (n i64)) -> i64
+  (if (fx>= i (len x)) n
+    (m-digits x (fx+ i 1) (if (fx>= (string-find "0123456789abcdef" (sub x i (fx+ i 1)) 0) 0) (fx+ n 1) n))))
+
+;; True when x stands for 16 to 64 bytes in lowercase hex.
+(def- m-hex? ((x str)) -> bool
+  (let ((bytes (/ (len x) 2))) (and (fx> bytes 15) (fx< bytes 65) (fx= (fx* bytes 2) (len x))
+                                 (fx= (m-digits x 0 0) (len x)))))
+
+;; First number in xs below 99, or 99. The list is in the order the module reports refusals.
+(def- first-code ((xs (list i64))) -> i64
+  (if (null xs) 99 (let ((c (car xs))) (if (fx< c 99) c (first-code (cdr xs))))))
+
+;; code when the reason holds, else a number above every code.
+(def- if-so ((holds bool) (code i64)) -> i64 (if holds code 99))
+
+;; v as n bytes, highest first. Division rounds down, so a negative v gives its two's complement.
+(def- be ((v i64) (n i64)) -> str
+  (if (fx= n 0) "" (cat (be (/ v 256) (fx- n 1)) (bytes-byte (mod v 256)))))
+
+;; Each item of xs after its length in 4 bytes.
+(def- m-fields ((xs (list str))) -> str
+  (if (null xs) "" (cat (be (len (car xs)) 4) (car xs) (m-fields (cdr xs)))))
+
+;; Bytes of k from i on, each xor p.
+(def- xor-from ((k str) (i i64) (p i64)) -> str
+  (if (fx>= i (len k)) "" (cat (bytes-byte (fxxor (byte k i) p)) (xor-from k (fx+ i 1) p))))
+
+;; HMAC-SHA256 in hex, for a key of exactly one block of 64 bytes.
+(def- m-hmac ((k str) (x str)) -> str
+  (hex (sha256 (cat (xor-from k 0 92) (sha256 (cat (xor-from k 0 54) x)))) 0))
+
+;; Scope MAC of o in hex.
+(def- m-mac ((o Op)) -> str
+  (m-hmac (op-cboot o) (cat "MOBILEOS-ATTEST-SCOPE-V1" (m-fields (list (op-app o) (op-aud o))) (be (op-epoch o) 8)
+                            (be (op-cgen o) 8))))
+
+;; Boot epoch that o has to show.
+(def- m-tag ((o Op)) -> str (sub (m-mac o) 0 32))
+
+;; What an accepted request o has to give.
+(def- m-out ((o Op)) -> Out
+  (let* ((boot
+           (if (and (op-loader o) (op-verified o))
+             1
+             0))
+         (tag (m-tag o))
+         (root? (fx>= (op-claims o) 64)))
+    (make-Out 0
+      (cat (str boot) " " (str (op-patch o)) " " (op-app o) " " (op-signer o) " " (op-aud o) " " (op-key o) " "
+        (op-nonce o) " " tag)
+      (if root? (root-text (ROOT-KEY) (ROOT-MANIFEST) 7 (op-loader o)) "")
+      (cat "MOBILEOS-ATTEST-V1" (be 1 4) (m-fields (list tag)) (be boot 8) (be (op-patch o) 8)
+           (m-fields (list (op-app o) (op-signer o) (op-aud o) (op-key o) (op-nonce o)))
+           (if root? (cat (be 1 4) (m-fields (list (ROOT-KEY) (ROOT-MANIFEST))) (be 7 8) (be (if (op-loader o) 1 0) 4))
+             (be 0 4))))))
+
+;; What the model expects from one call: the log, the apps with a place in a table, and the result.
+(struct Want (facts (list Fact)) (live (list str)) (out Out))
+
+;; Every reason to refuse o is worked out in the order the module reports them, and the first one wins. 99 means
+;; accepted. fs is the log, boot the session id.
+(def- m-code ((fs (list Fact)) (live (list str)) (o Op) (boot str)) -> i64
+  (let* ((app (op-app o)) (now (op-now o)) (e (op-epoch o)) (table (m-table app)) (gs (m-grants fs app nil))
+         (clock (m-clock fs)) (gen (m-gen fs 1)) (sys (in? (sub app 0 4) (list "sys.")))
+         (reader (and (op-service o) (equal table "root"))) (place (m-place gs o 0)))
+    (first-code (list (if-so (or (fx< (op-claims o) 0) (fx>= (op-claims o) (if reader 128 64))) 2)
+                      (if-so (or (not (or (in? app (APPS)) (crowd? app))) (equal (op-signer o) "")
+                               (not (eq sys (op-service o)))) 3)
+                      (if-so (op-quarantined o) 4)
+                      (if-so (and (not reader) (or (not (op-front o))
+                                                 (and (not (op-service o)) (not (equal (op-named o) app))))) 5)
+                      (if-so (and (not reader) (op-lockdown o)) 6)
+                      (if-so (and (not reader) (op-bfu o)) 7)
+                      (if-so (and (not reader) (fx> (op-lock o) 0)) 8)
+                      (if-so (and (not reader) (not (and (fx= (op-grant o) 1) (grantable? (op-named o))
+                                                         (equal (op-named o) app)))) 9)
+                      (if-so (or (not (fx= (op-clock o) 7)) (not (fx= (op-status o) 0)) (fx< now clock)
+                                 (fx> now 999999999999999999)) 1)
+                      (if-so (not (m-hex? (op-nonce o))) 10)
+                      (if-so (not (in? (op-aud o) (AUDS))) 11)
+                      (if-so (or (not (in-i64? (op-patch o) (list 202612 202701))) (not (m-hex? (op-key o))) (fx< e 1)
+                                 (fx>= e 72057594037927936) (fx> (m-newest-epoch fs app) e)
+                                 (and (m-was-forgotten? fs app) (null gs) (fx= e (m-newest-epoch fs app))))
+                             12)
+                      (if-so (not (and (equal (op-kowner o) app) (equal (op-kaud o) (op-aud o)) (fx= (op-kepoch o) e)
+                                       (equal (op-kboot o) boot) (fx= (op-kgen o) gen)
+                                       (not (m-held fs o (map) (map) -1))))
+                             13)
+                      (if-so (not (op-anon o)) 14)
+                      (if-so (not (and (equal (op-cowner o) app) (fx= (op-cepoch o) e) (equal (op-cboot o) boot)
+                                       (fx= (op-cgen o) gen) (fx= (op-cgrant o) -1)))
+                             15)
+                      (if-so (or (fx< (op-issued o) 0) (fx> (op-issued o) now) (fx<= (op-expires o) now)
+                                 (fx> (fx- (op-expires o) (op-issued o)) 300000))
+                             16)
+                      (if-so (and (fx>= place 0) (fx< place 64)) 17)
+                      (if-so (fx> (m-recent fs app (fx- now 60000) 0) 2) 18)
+                      (if-so (and (not (in? app live)) (fx>= (m-count live table 0) (m-most table))) 19)))))
+
+;; A fact without an attestation.
+(def- plain-fact ((kind i64) (app str)) -> Fact (make-Fact kind app "" 0 0 0 "" "" 0 ""))
+
+;; Run o on the model.
+(def- run-model ((fs (list Fact)) (live (list str)) (o Op)) -> Want
+  (let ((app (op-app o)) (none (make-Out 0 "" "" "")))
+    (cond
+      ((fx= (op-kind o) 1)
+       (if (and (fx= (op-clock o) 7) (fx= (op-status o) 0) (fx>= (op-now o) (m-clock fs))
+                (fx<= (op-now o) 999999999999999999))
+         (make-Want (cons (make-Fact 1 app "" (m-epoch fs app 1) (op-clock o) (op-status o) "" "" (op-now o) "") fs)
+                    (without live app) none)
+         (make-Want fs live none)))
+      ((fx= (op-kind o) 2) (make-Want (cons (plain-fact 2 "") fs) nil none))
+      ((fx= (op-kind o) 3) (make-Want (cons (plain-fact 3 app) fs) live none))
+      ((fx= (op-kind o) 4) (make-Want (cons (plain-fact 5 "") fs) nil none))
+      (t
+       (let* ((n (m-boot fs 0)) (code (m-code fs live o (boot-name n))))
+         (if (fx< code 99) (make-Want fs live (make-Out code "" "" ""))
+           (make-Want (cons (make-Fact 4 app (op-aud o) (op-epoch o) n (m-gen fs 1) (op-key o) (op-nonce o) (op-now o)
+                              (m-tag o)) fs)
+                      (if (in? app live) live (cons app live)) (m-out o))))))))
+
+;; ---------------------------------------------------------------------------
+;; Comparison
+;; ---------------------------------------------------------------------------
+
+;; True when a and b come from one scope.
+(def- one-scope? ((a Fact) (b Fact)) -> bool
+  (and (equal (fact-app a) (fact-app b)) (equal (fact-aud a) (fact-aud b)) (fx= (fact-epoch a) (fact-epoch b))
+       (fx= (fact-boot a) (fact-boot b)) (fx= (fact-gen a) (fact-gen b))))
+
+;; How many facts in fs could be linked with f although they come from another scope, or could not although they come
+;; from the same one. The boot epoch must tell exactly the scope. Keys are covered by the model, see m-held.
+(def- links ((fs (list Fact)) (f Fact) (n i64)) -> i64
+  (if (null fs) n
+    (let ((g (car fs)))
+      (links (cdr fs) f
+             (if (or (not (fx= (fact-kind g) 4)) (eq (one-scope? g f) (equal (fact-tag g) (fact-tag f)))) n (fx+ n 1))))))
+
+;; Nonces that the module remembers for each app in xs, as text.
+(def- counts ((st ap/AttestState) (xs (list str))) -> str
+  (if (null xs) "" (cat " " (str (ap/attest-seen-count st (car xs))) (counts st (cdr xs)))))
+
+;; The same as the model expects it.
+(def- m-counts ((fs (list Fact)) (xs (list str))) -> str
+  (if (null xs) ""
+    (let ((n (len (m-grants fs (car xs) nil)))) (cat " " (str (if (fx> n 64) 64 n)) (m-counts fs (cdr xs))))))
+
+;; Clock, number of apps in each partition and nonce counts of the module.
+(def- view ((st ap/AttestState)) -> str
+  (cat (str (ap/atteststate-last-ms st)) " root " (str (ap/attest-part-count st (ap/PART-ROOT))) " app "
+       (str (ap/attest-part-count st (ap/PART-BUILTIN))) " pkg " (str (ap/attest-part-count st (ap/PART-PACKAGE)))
+       (counts st (APPS))))
+
+;; The same as the model expects it.
+(def- m-view ((fs (list Fact)) (live (list str))) -> str
+  (cat (str (m-clock fs)) " root " (str (m-count live "root" 0)) " app " (str (m-count live "app" 0)) " pkg "
+       (str (m-count live "pkg" 0)) (m-counts fs (APPS))))
+
+;; True when both results are equal.
+(def- outs-equal? ((a Out) (b Out)) -> bool
+  (and (fx= (out-code a) (out-code b)) (equal (out-claims a) (out-claims b)) (equal (out-root a) (out-root b))
+       (equal (out-tbs a) (out-tbs b))))
+
+;; ---------------------------------------------------------------------------
+;; Random walk
+;; ---------------------------------------------------------------------------
+
+;; k rounds of the MINSTD generator. The shift between rounds makes choices with nearby numbers independent.
+(def- minstd ((x i64) (k i64)) -> i64
+  (if (fx= k 0) x
+    (let ((y (mod (fx* x 48271) 2147483647))) (minstd (fxxor y (fxshr y 15)) (fx- k 1)))))
+
+;; A number below n that depends only on seed r and the name of the choice.
+(def- pick ((r i64) (salt i64) (n i64)) -> i64
+  (mod (/ (minstd (fx+ 1 (mod (fx+ r (fx* salt 7919)) 2147483646)) 3) 64) n))
+
+;; x with character i replaced by c.
+(def- patch-at ((x str) (i i64) (c str)) -> str (cat (sub x 0 i) c (sub x (fx+ i 1) (len x))))
+
+;; Item i of xs, or the last one.
+(def- nth-str ((xs (list str)) (i i64)) -> str
+  (if (or (fx= i 0) (null (cdr xs))) (car xs) (nth-str (cdr xs) (fx- i 1))))
+
+;; Item i of xs.
+(def- nth-num ((xs (list i64)) (i i64)) -> i64 (if (fx= i 0) (car xs) (nth-num (cdr xs) (fx- i 1))))
+
+;; The accepted request number i in fs, counted from the newest, or none.
+(def- nth-grant ((fs (list Fact)) (i i64) (none Fact)) -> Fact
+  (cond ((null fs) none)
+        ((not (fx= (fact-kind (car fs)) 4)) (nth-grant (cdr fs) i none))
+        ((fx= i 0) (car fs))
+        (t (nth-grant (cdr fs) (fx- i 1) none))))
+
+;; A nonce for app: mostly new, sometimes one that app or anybody used before, sometimes malformed.
+(def- gen-nonce ((fs (list Fact)) (app str) (r i64) (step i64)) -> str
+  (let* ((x (digits (cat "nonce " (str step) " " (str r)))) (i (pick r 20 100)) (j (pick r 21 32))
+         (new (fact-with-nonce (plain-fact 4 "") x)))
+    (cond ((fx< i 10) (fact-nonce (nth-grant (m-grants fs app nil) (pick r 22 12) new)))
+          ((fx< i 22) (fact-nonce (nth-grant (m-grants fs app nil) (fx+ 63 (pick r 22 4)) new)))
+          ((fx< i 30) (fact-nonce (nth-grant fs (pick r 23 40) new)))
+          ((fx< i 35)
+           (nth-str (list "" (sub x 0 30) (sub x 0 31) (sub x 0 33) (cat x "0") (cat x "00") (patch-at (sub x 0 64) j "A")
+                          (patch-at (sub x 0 64) j "g") (patch-at (sub x 0 32) 31 "/") (patch-at x 0 ":"))
+                    (pick r 24 10)))
+          (t (sub x 0 (fx+ 32 (fx* 2 (pick r 25 49))))))))
+
+;; The next clock value, at most spread after the last one in the common case. Often it lands 1 ms before the end of
+;; the rate window of app, or exactly on it.
+(def- gen-now ((fs (list Fact)) (app str) (r i64) (spread i64)) -> i64
+  (let* ((i (pick r 1 100)) (now (m-clock fs)) (third (nth-grant (m-grants fs app nil) 2
+                                                        (fact-with-t (plain-fact 4 "") now)))
+         (edge (fx+ (fact-t third) (fx- 60000 (mod i 2)))))
+    (cond ((and (fx< i 14) (fx>= edge now)) edge)
+          ((fx< i 17) (fx- now (fx+ 1 (pick r 3 90000))))
+          ((fx< i 19) (nth-num (list (fx+ now 31622400001) 1000000000000000000 1152921504606846975) (pick r 3 3)))
+          ((fx< i 23) (fx+ now (pick r 3 200000)))
+          (t (fx+ now (pick r 3 spread))))))
+
+;; A set of claims: usually all six, sometimes fewer, with the root of trust, or with something forbidden.
+(def- gen-claims ((r i64)) -> i64
+  (let ((i (pick r 30 60)))
+    (cond ((fx< i 8) (fx+ 64 (pick r 31 64))) ((fx< i 14) (pick r 31 64)) ((fx= i 14) 128) ((fx= i 15) (fx+ 63 256))
+          ((fx= i 16) (fx+ 63 512)) ((fx= i 17) 1024) ((fx= i 18) (fx+ 63 2048)) ((fx= i 19) -1) (t 63))))
+
+;; o with the times of its challenge: usually a few seconds old, often just inside or just outside a limit.
+(def- gen-times ((o Op) (r i64)) -> Op
+  (let* ((now (op-now o)) (old (fx- now (pick r 71 5000))) (issued (if (fx< old 0) 0 old)) (i (pick r 70 50)))
+    (cond ((fx= i 0) (upd o :issued (fx+ now 1) :expires (fx+ now 300)))
+          ((fx= i 1) (upd o :issued now :expires (fx+ now 300000)))
+          ((fx= i 2) (upd o :issued issued :expires now))
+          ((fx= i 3) (upd o :issued issued :expires (fx+ now 1)))
+          ((fx= i 4) (upd o :issued issued :expires (fx+ issued 300001)))
+          ((fx= i 5) (upd o :issued -1 :expires (fx+ now 1)))
+          (t (upd o :issued issued :expires (fx+ issued 300000))))))
+
+;; One random call. It starts from an acceptable request, and each field goes wrong now and then.
+(def- gen-op ((fs (list Fact)) (r i64) (burst i64) (step i64)) -> Op
+  (let* ((rare (lambda ((salt i64) (n i64)) -> bool (fx= (pick r salt n) 0)))
+         ;; Half of the calls come from the same app for 12 steps, so that apps meet their rate limit. The second
+         ;; half of the walk is mostly app.notes, without restarts and data clears, so that its ring runs over.
+         (early (fx< step 1000))
+         (i (cond ((and (not early) (not (rare 85 3))) 0) ((rare 40 2) (pick burst 41 (N-APPS))) (t (pick r 41 (N-APPS)))))
+         (good (nth-str (APPS) i)) (other (nth-str (APPS) (mod (fx+ i 1) (N-APPS)))) (gs (m-grants fs good nil))
+         (boot (boot-name (m-boot fs 0))) (gen (m-gen fs 1)) (e (m-epoch fs good 1))
+         (epoch (if (rare 60 60) (nth-num (list 0 -1 72057594037927936 (fx- e 1)) (pick r 61 4)) e))
+         (aud (cond ((rare 62 60) (nth-str (list "" "Bank.example" "a..b" "-a.b" "a-.b" "a_b") (pick r 63 6)))
+                    ((rare 64 4) (nth-str (AUDS) (pick r 65 3)))
+                    (t "bank.example")))
+         (o (at-gen (op-in good aud epoch boot (gen-nonce fs good r step) (gen-now fs good r (if early 14000 30000))) gen))
+         (o1 (upd o :app (cond ((rare 42 60) "Bad App") ((rare 43 60) "app..notes") (t good))
+                    :signer (if (rare 45 60) "" (cat "signer-" (str (mod i 3))))
+                    :service (if (rare 46 30) (not (op-service o)) (op-service o))
+                    :front (not (rare 47 30)) :named (if (rare 72 30) other good) :quarantined (rare 48 40)
+                    :lock (if (rare 52 12) (pick r 73 4) 0) :bfu (rare 53 40) :lockdown (rare 54 40)
+                    :verified (not (rare 55 5)) :loader (not (rare 56 6)) :anon (not (rare 74 30))
+                    :patch (cond ((rare 57 60) (nth-num (list 0 199912 202600 202613 1000001) (pick r 58 5)))
+                                 ((rare 59 2) 202612)
+                                 (t 202701))
+                    :claims (if (or early (rare 99 3)) (gen-claims r) 63)
+                    :grant (if (rare 90 12) (nth-num (list 0 2 3 4 5) (pick r 91 5)) 1)
+                    :clock (if (rare 92 60) (nth-num (list 1 -1 0) (pick r 93 3)) 7)
+                    :status (if (rare 100 60) (nth-num (list 1 2 3 -1) (pick r 101 4)) 0)))
+         (o2 (upd o1 :key (cond ((rare 49 70) (nth-str (list "" (sub (digits good) 0 31) "KEY") (pick r 50 3)))
+                                ((rare 75 25) (fact-key (nth-grant gs (pick r 76 70)
+                                                          (fact-with-key (plain-fact 4 "") (op-key o)))))
+                                ((rare 94 25) (fact-key (nth-grant fs (pick r 95 12)
+                                                          (fact-with-key (plain-fact 4 "") (op-key o)))))
+                                (t (op-key o)))
+                     :kowner (if (rare 51 80) other good) :kaud (if (rare 77 80) "chat.example.org" aud)
+                     :kepoch (if (rare 78 80) (fx- epoch 1) epoch)
+                     :kboot (if (rare 79 80) (boot-name (fx+ (m-boot fs 0) 1)) boot)
+                     :kgen (if (rare 96 80) (fx- gen 1) gen) :cgen (if (rare 97 60) (fx- gen 1) gen)
+                     :cowner (if (rare 80 80) other good) :cepoch (if (rare 81 80) (fx- epoch 1) epoch)
+                     :cboot (if (rare 82 80) (boot-name (fx+ (m-boot fs 0) 1)) boot))))
+    (cond ((and early (rare 83 350)) (upd o2 :kind 2))
+          ((and early (rare 98 700)) (upd o2 :kind 4))
+          ((and (rare 44 150) (equal (m-table good) "pkg")) (upd o2 :kind 1 :app good))
+          ((and early (rare 84 60)) (upd o2 :kind 3 :app good))
+          (t (gen-times o2 r)))))
+
+;; A running walk: module, log and live apps of the model, digest so far, steps that differ, the first such step, and how
+;; often each kind of result came up.
+(struct Walk (st ap/AttestState) (facts (list Fact)) (live (list str)) (digest str) (bad i64) (first-bad str)
+  (seen (map str i64)))
+
+;; Count key in m.
+(def- count-with ((key str) (hit bool) (m (map str i64))) -> (map str i64)
+  (if hit (put m key (fx+ (get-or m key 0) 1)) m))
+
+;; True when a request in fs with the nonce of f fits: it is from another app; or from the same app but for another
+;; audience; or for the same audience but in another data epoch; or it differs only in the boot.
+(def- used-where? ((fs (list Fact)) (f Fact) (where str)) -> bool
+  (cond ((null fs) nil)
+        ((and (fx= (fact-kind (car fs)) 4) (equal (fact-nonce (car fs)) (fact-nonce f))
+              (equal where (cond ((not (equal (fact-app (car fs)) (fact-app f))) "other app")
+                                 ((not (equal (fact-aud (car fs)) (fact-aud f))) "other audience")
+                                 ((not (fx= (fact-epoch (car fs)) (fact-epoch f))) "other data epoch")
+                                 ((not (fx= (fact-boot (car fs)) (fact-boot f))) "other boot")
+                                 ((not (fx= (fact-gen (car fs)) (fact-gen f))) "other broker")
+                                 (t ""))))
+         t)
+        (t (used-where? (cdr fs) f where))))
+
+;; How many of gs are of data epoch e and later than from.
+(def- m-same-epoch ((gs (list Fact)) (e i64) (from i64) (n i64)) -> i64
+  (if (null gs) n
+    (m-same-epoch (cdr gs) e from (if (and (fx= (fact-epoch (car gs)) e) (fx> (fact-t (car gs)) from)) (fx+ n 1) n))))
+
+;; Count the result of o. fs is the log before the call. Some kinds of accepted request are also counted by name, and
+;; the refusals that the rate limit and the key ids owe to more than the current install and data epoch.
+(def- tally ((m (map str i64)) (fs (list Fact)) (o Op) (code i64)) -> (map str i64)
+  (let* ((ok (and (fx= code 0) (fx= (op-kind o) 0)))
+         (f (make-Fact 4 (op-app o) (op-aud o) (op-epoch o) (m-boot fs 0) (m-gen fs 1) (op-key o) (op-nonce o) 0 ""))
+         (gs (m-grants fs (op-app o) nil)) (from (fx- (op-now o) 60000)))
+    (->> (count-with (cat (nth-str (list "code:" "uninstall:" "restart:" "clear:" "reboot:") (op-kind o)) (str code)) t m)
+      (count-with "after ring" (and ok (fx>= (m-place gs o 0) 64)))
+      (count-with "other app" (and ok (used-where? fs f "other app")))
+      (count-with "other audience" (and ok (used-where? fs f "other audience")))
+      (count-with "other data epoch" (and ok (used-where? fs f "other data epoch")))
+      (count-with "other boot" (and ok (used-where? fs f "other boot")))
+      (count-with "other broker" (and ok (used-where? fs f "other broker")))
+      (count-with "rate over data clears" (and (fx= code 18) (fx< (m-same-epoch gs (op-epoch o) from 0) 3)))
+      (count-with "key of another app" (and (fx= code 13) (equal (op-kowner o) (op-app o))
+                                            (fx= (op-kgen o) (m-gen fs 1)) (m-held fs o (map) (map) -1))))))
+
+;; Run one call on both sides and compare. A refusal must give back the state that went in, not only an equal one.
+(def- walk-one ((w Walk) (o Op) (i i64)) -> Walk
+  (let* ((e (run-model (walk-facts w) (walk-live w) o)) (kind (op-kind o))
+         (r (if (fx= kind 0) (ask (walk-st w) o) nil))
+         (st (cond ((not (null r)) (ap/atteststep-state r))
+                   ((fx= kind 1)
+                    (ap/attest-forget-app (walk-st w) (op-app o) (m-epoch (walk-facts w) (op-app o) 1)
+                                          (ap/make-BootReading (op-clock o) (op-now o) (op-status o))))
+                   ((or (fx= kind 2) (fx= kind 4))
+                    (ap/attest-init (boot-name (m-boot (want-facts e) 0)) (m-gen (want-facts e) 1)))
+                   (t (walk-st w))))
+         (got (if (null r) (make-Out 0 "" "" "") (out-of r)))
+         (v (view st)) (granted (and (fx= kind 0) (fx= (out-code got) 0)))
+         (linked (if (and granted (fx= (out-code (want-out e)) 0)) (links (walk-facts w) (car (want-facts e)) 0) 0))
+         (ok (and (outs-equal? got (want-out e)) (equal v (m-view (want-facts e) (want-live e))) (fx= linked 0)
+                  (fx<= (ap/attest-forgotten-count st) (ap/MAX-FORGOTTEN-APPS))
+                  (fx<= (len (ap/atteststate-floors st)) (ap/MAX-FORGOTTEN-APPS))
+                  (or granted (fx> kind 0) (eq st (walk-st w)))))
+         (line (cat (str i) " " (str kind) " " (op-app o) " " (op-aud o) " " (op-nonce o) " " (str (op-now o)) " "
+                    (str (out-code got)) "|" (out-claims got) "|" (out-root got) "|" (hex (sha256 (out-tbs got)) 0) "|" v)))
+    (make-Walk st (want-facts e) (want-live e) (sha256 (cat (walk-digest w) line)) (fx+ (walk-bad w) (if ok 0 1))
+               (if (or ok (fx> (walk-bad w) 0)) (walk-first-bad w)
+                 (cat "got " line ", want code " (str (out-code (want-out e))) "|"
+                   (m-view (want-facts e) (want-live e)) ", linked "
+                      (str linked)))
+               (tally (walk-seen w) (walk-facts w) o (out-code got)))))
+
+;; Let n packages of the crowd attest once.
+(def- walk-crowd ((w Walk) (n i64)) -> Walk
+  (if (fx= n 0) w
+    (let ((boot (boot-name (m-boot (walk-facts w) 0))) (gen (m-gen (walk-facts w) 1)))
+      (walk-crowd (walk-one w (at-gen (op-in (cat "org.crowd.a" (str n)) "bank.example" 1 boot
+                                        (sub (digits "crowd") 0 64) 0) gen) -1) (fx- n 1)))))
+
+;; Steps i up to n. After a restart the crowd comes first.
+(def- walk-loop ((w Walk) (seed i64) (i i64) (n i64)) -> Walk
+  (if (fx>= i n) w
+    (let* ((r0 (fx* seed 100003))
+           (o (gen-op (walk-facts w) (fx+ r0 (fx* i 104729)) (fx+ r0 (fx* (/ i 12) 15485863)) i))
+           (w1 (walk-one w o i)))
+      (walk-loop (if (or (fx= (op-kind o) 2) (fx= (op-kind o) 4)) (walk-crowd w1 (N-CROWD)) w1) seed (fx+ i 1) n))))
+
+;; The walk of 2000 steps for seed.
+(def- walk ((seed i64)) -> Walk
+  (walk-loop (walk-crowd (make-Walk (ap/attest-init (boot-name 0) 1) nil nil "" 0 "" (map)) (N-CROWD)) seed 0 2000))
+
+;; Digest of a walk in hex, or an error text that can't equal a digest.
+(def- walk-hex ((w Walk)) -> str
+  (if (fx= (walk-bad w) 0) (hex (walk-digest w) 0) "module and model differ"))
+
+;; END PORTABLE
+
+;; ---------------------------------------------------------------------------
+;; Fixed cases
+;; ---------------------------------------------------------------------------
+
+;; Print one failure and return 1, or return 0.
+(def- check ((name str) (ok bool)) -> i64 !io
+  (if ok 0 (progn (print (cat "[FAIL] " name)) 1)))
+
+;; Nonce number i, 32 bytes.
+(def- nx ((i i64)) -> str (sub (digits (cat "fixed " (str i))) 0 64))
+
+;; An acceptable request of app for one audience, in the first data epoch of the first boot.
+(def- req ((app str) (nonce str) (now i64)) -> Op (op-in app "bank.example" 1 (boot-name 0) nonce now))
+
+;; The request that most cases start from.
+(def- base () -> Op (req "app.notes" (nx 1) 1000))
+
+;; The phone after boot.
+(def- new () -> ap/AttestState (ap/attest-init (boot-name 0) 1))
+
+;; State of a result.
+(def- st-of ((r ap/AttestStep)) -> ap/AttestState (ap/atteststep-state r))
+
+;; State after the request o on st.
+(def- after ((st ap/AttestState) (o Op)) -> ap/AttestState (st-of (ask st o)))
+
+;; Check that o on st gives code. A refusal must carry nothing and must give back the state that went in.
+(def- on ((name str) (st ap/AttestState) (o Op) (code i64)) -> i64 !io
+  (let* ((r (ask st o)) (got (out-of r)))
+    (+ (check (cat name ": got code " (str (out-code got)) ", want " (str code)) (fx= (out-code got) code))
+       (check (cat name ": claims and signed bytes only with code 0")
+              (if (fx= code 0) (and (fx> (len (out-claims got)) 0) (fx> (len (out-tbs got)) 0))
+                (and (equal (out-claims got) "") (equal (out-root got) "") (equal (out-tbs got) ""))))
+       (check (cat name ": a refusal changes nothing") (or (fx= code 0) (eq (st-of r) st)))
+       (check (cat name ": an accepted request sets the clock")
+         (or (fx> code 0) (fx= (ap/atteststate-last-ms (st-of r)) (op-now o)))))))
+
+;; The same on a phone where nobody attested yet.
+(def- gives ((name str) (o Op) (code i64)) -> i64 !io (on name (new) o code))
+
+;; Check that o is accepted with exactly the claims, root and bytes that the model works out.
+(def- says ((name str) (o Op)) -> i64 !io
+  (let ((got (out-of (ask (new) o))))
+    (check (cat name ": got " (out-claims got) "|" (out-root got)) (outs-equal? got (m-out o)))))
+
+;; An app gets the same fields whatever it asks for, and nothing else in the whole result.
+(def- test-claims () -> i64 !io
+  (let* ((b (base)) (r (ask (new) b)) (all (out-of r))
+         (whole (lambda ((claims i64)) -> bool (outs-equal? (out-of (ask (new) (upd b :claims claims))) all))))
+    (+ (says "all six claims" b)
+       (check "claims as text"
+              (equal (out-claims all)
+                     (cat "1 202612 app.notes signer-a bank.example " (op-key b) " " (nx 1) " " (m-tag b))))
+       (check "no claim named" (whole 0))
+       (check "boot state left out" (whole (fx- 63 (ap/CLAIM-BOOT-STATE))))
+       (check "only the nonce" (whole (ap/CLAIM-NONCE)))
+       (check "six claims make up APP-CLAIMS"
+              (fx= (ap/APP-CLAIMS) (+ (ap/CLAIM-BOOT-STATE) (ap/CLAIM-PATCH-LEVEL) (ap/CLAIM-APP-ID) (ap/CLAIM-SIGNER-ID)
+                                      (ap/CLAIM-KEY-ID) (ap/CLAIM-NONCE))))
+       (check "no root of trust, boot session id or uptime in what an app gets"
+              (let ((x (cat (out-claims all) (out-root all) (out-tbs all))))
+                (not (or (s/contains x (ROOT-KEY)) (s/contains x (ROOT-MANIFEST)) (s/contains x (boot-name 0))
+                         (s/contains x (be 1000 8)))))))))
+
+;; Hex SHA-256 of x.
+(def- hash ((x str)) -> str (hex (sha256 x) 0))
+
+;; The encoding with these five texts and fixed numbers.
+(def- texts ((app str) (signer str) (aud str) (key str) (nonce str)) -> str
+  (ap/attest-tbs "e" 1 202612 app signer aud key nonce nil))
+
+;; Encodings of every way to fill n more texts from a small set with many common prefixes, added to m.
+(def- all-texts ((xs (list str)) (n i64) (acc (list str)) (m (map str i64))) -> (map str i64)
+  (cond ((null xs) m)
+        ((fx= n 0) (put m (texts (nth-str acc 0) (nth-str acc 1) (nth-str acc 2) (nth-str acc 3) (nth-str acc 4)) 1))
+        (t (all-texts (cdr xs) n acc (all-texts (list "" "a" "aa" (cat (be 1 4) "a")) (fx- n 1) (cons (car xs) acc) m)))))
+
+;; Encodings with each number of xs in each of the two places for a number, and as rollback index, added to m.
+(def- all-numbers ((xs (list i64)) (m (map str i64))) -> (map str i64)
+  (if (null xs) m
+    (let* ((v (car xs)) (root (ap/make-RootOfTrust "k" "m" v t))
+           (e (lambda ((a i64) (b i64)) -> str (ap/attest-tbs "e" a b "a" "s" "u" "k" "n" nil))))
+      (all-numbers (cdr xs)
+        (put (put (put m (e v 5) 1) (e 5 v) 1) (ap/attest-tbs "e" 5 5 "a" "s" "u" "k" "n" root) 1)))))
+
+;; The signed bytes: the exact layout, and that nothing else has the same bytes.
+(def- test-tbs () -> i64 !io
+  (let* ((small (ap/attest-tbs "0f" 1 202612 "a.b" "s" "x.y" "aa" "bbbb" nil)) (z "00000000") (o (base))
+         (root (lambda ((k str) (m str) (r i64) (l bool)) -> str
+                 (ap/attest-tbs "e" 1 202612 "a" "s" "u" "k" "n" (ap/make-RootOfTrust k m r l))))
+         (nums (list 0 1 -1 255 256 65536 4294967295 4294967296 1099511627776 -4294967296 72057594037927936)))
+    (+ (check (cat "layout byte by byte: " (hex small 0))
+              (equal (hex small 0)
+                     (cat (hex "MOBILEOS-ATTEST-V1" 0) "00000001" "00000002" "3066" z "00000001" z
+                          "00031774" "00000003" "612e62" "00000001" "73" "00000003" "782e79" "00000002" "6161" "00000004" "62626262" z)))
+       (check "root layout"
+              (equal (hex (root "kk" "m" 7 t) 0)
+                     (cat (let ((x (hex (ap/attest-tbs "e" 1 202612 "a" "s" "u" "k" "n" nil) 0)))
+                            (sub x 0 (fx- (len x) 8)))
+                          "00000001" "00000002" "6b6b" "00000001" "6d" z "00000007" "00000001")))
+       (check "key aa with nonce bbbb is not key aaa with nonce bbb"
+              (not (equal (texts "a" "s" "u" "aa" "bbbb") (texts "a" "s" "u" "aaa" "bbb"))))
+       (check "key aa with nonce abbb is not key aaa with nonce bbb"
+              (not (equal (texts "a" "s" "u" "aa" "abbb") (texts "a" "s" "u" "aaa" "bbb"))))
+       (check "app, signer and audience do not run together"
+              (and (not (equal (texts "ab" "c" "d" "k" "n") (texts "a" "bc" "d" "k" "n")))
+                   (not (equal (texts "a" "bc" "d" "k" "n") (texts "a" "b" "cd" "k" "n")))
+                   (not (equal (texts "a" "b" "ck" "" "n") (texts "a" "b" "c" "k" "n")))))
+       (check "boot epoch and root do not run together with their neighbours"
+              (and (not (equal (root "ab" "c" 1 t) (root "a" "bc" 1 t)))
+                (not (equal (root "a" "b" 1 t) (root "a" "b" 1 nil)))))
+       (check "all 1024 ways to fill five texts give different bytes"
+              (fx= (len (all-texts (list "" "a" "aa" (cat (be 1 4) "a")) 5 nil (map))) 1024))
+       (check "all numbers in all places give different bytes" (fx= (len (all-numbers nums (map))) 33))
+       (check "the bytes of a request are those of its claims" (equal (out-tbs (out-of (ask (new) o))) (out-tbs (m-out o))))
+       (check "the root is signed"
+              (let ((x (out-tbs (out-of (ask (new) (upd (req "sys.ota" (nx 1) 1000) :claims 127))))))
+                (and (s/contains x (ROOT-KEY)) (s/contains x (ROOT-MANIFEST)))))
+       ;; Worked out with Python's hmac and hashlib, so that module and model can't be wrong together.
+       (check (cat "boot epoch from another implementation: " (m-tag o))
+         (equal (m-tag o) "7411df09af3002e1db31ce248f32194a"))
+       (check (cat "bytes from another implementation: " (hash (out-tbs (out-of (ask (new) o)))))
+              (equal (hash (out-tbs (out-of (ask (new) o)))) "ecbb1839ce4a0947cd3dd55fc584a85eec4d80ce5797586b3680bf8d0a4728b8")))))
+
+;; Who may read the root of trust.
+(def- test-root () -> i64 !io
+  (let* ((ota (upd (req "sys.ota" (nx 1) 1000) :claims 127)) (km (upd (req "sys.keymaster" (nx 1) 1000) :claims 64))
+         (shut (upd ota :front nil :lock 1 :bfu t :lockdown t)) (b (base)))
+    (+ (says "sys.ota" ota)
+       (says "sys.keymaster" km)
+       (check "root of trust as text" (equal (out-root (out-of (ask (new) ota)))
+                                        (cat (ROOT-KEY) " " (ROOT-MANIFEST) " 7 1")))
+       (check "sys.ota that does not ask" (equal (out-root (out-of (ask (new) (upd ota :claims 63)))) ""))
+       (gives "sys.ota on a locked phone in the background" shut 0)
+       (gives "sys.ota needs no grant" (upd ota :grant 0) 0)
+       (gives "sys.keymaster needs no grant" (upd km :grant 0) 0)
+       (gives "quarantined sys.ota" (upd ota :quarantined t) 4)
+       (gives "an app" (upd b :claims 127) 2)
+       (gives "an app, only the root" (upd b :claims 64) 2)
+       (gives "an app that is wrongly marked as service" (upd b :service t :claims 127) 2)
+       (gives "another service" (upd (req "sys.power" (nx 1) 1000) :claims 127) 2)
+       (gives "a longer name" (upd (req "sys.ota.x" (nx 1) 1000) :claims 127) 2)
+       (gives "an app named sys.ota" (upd ota :service nil) 2)
+       (gives "an app named sys.ota, ordinary claims" (upd ota :service nil :claims 63) 3))))
+
+;; Every forbidden claim is refused with one code, from everybody and in every situation.
+(def- forbid ((name str) (claim i64)) -> i64 !io
+  (let ((b (base)))
+    (+ (gives (cat name " alone") (upd b :claims claim) 2)
+       (gives (cat name " with the six") (upd b :claims (fx+ 63 claim)) 2)
+       (gives (cat name " for sys.ota") (upd (req "sys.ota" (nx 1) 1000) :claims (fx+ 127 claim)) 2)
+       (gives (cat name " for sys.keymaster") (upd (req "sys.keymaster" (nx 1) 1000) :claims claim) 2)
+       (gives (cat name " on a locked phone") (upd b :claims claim :lock 1) 2)
+       (on (cat name " with a used nonce") (after (new) b) (upd b :claims claim) 2))))
+
+;; Claims that nobody may ask for.
+(def- test-forbidden () -> i64 !io
+  (+ (forbid "hardware serial" (ap/CLAIM-HW-SERIAL)) (forbid "IMEI" (ap/CLAIM-IMEI))
+    (forbid "Wi-Fi MAC" (ap/CLAIM-WIFI-MAC))
+     (forbid "global id" (ap/CLAIM-GLOBAL-ID)) (forbid "unknown claim" 2048)
+     (gives "negative claims" (upd (base) :claims -1) 2)
+     (gives "negative claims for sys.ota" (upd (req "sys.ota" (nx 1) 1000) :claims -1) 2)
+     (gives "smallest claims" (upd (base) :claims -1152921504606846976) 2)))
+
+;; The phone at the start of a request from app.notes, after the grant g.
+(def- granted ((g i64)) -> auth/AuthorityState (phone-with 0 "app.notes" g))
+
+;; a after a lock, the acks of the services, the PIN, the neutral frame and app.notes in front again.
+(def- relocked ((a auth/AuthorityState)) -> auth/AuthorityState
+  (let* ((a2 (acked (auth/auth-lock-immediate a nil 4000)))
+         (s2 (auth/authoritystate-scanout a2))
+         (a3 (auth/auth-on-lock-frame-presented a2 (cs/scanoutauthority-fence-gen s2)
+               (cs/scanoutauthority-scanout-gen s2) 4100 40))
+         (a4 (auth/authresult-state (auth/auth-verify-pin (auth/auth-advance-trusted-ms a3 4200) "1234" 4200)))
+         (s4 (auth/authoritystate-scanout a4))
+         (a5 (auth/auth-on-neutral-frame-presented a4 (cs/scanoutauthority-handoff-token s4)
+               (cs/scanoutauthority-scanout-gen s4) 4300 41)))
+    (auth/auth-focus-change a5 "app.notes" 4400 42)))
+
+;; Code of the base request on the phone a.
+(def- code-on ((a auth/AuthorityState)) -> i64 (ap/atteststep-code (ask-on (new) a (base))))
+
+;; The attestation grant: foreground alone is not a grant, and every way to end one ends this one.
+(def- test-grant () -> i64 !io
+  (let* ((b (base)) (live (granted 1)))
+    (+ (check "the attestation capability"
+              (and (fx= (auth/CAP-ATTEST) 6) (auth/auth-valid-cap-kind? 6) (not (auth/auth-valid-cap-kind? 7))
+                   (equal (auth/cap-kind-name (auth/CAP-ATTEST)) "Device Attestation")
+                   (fx= (auth/cap-service-id (auth/CAP-ATTEST)) (auth/SVC-STORE))))
+       (check "the live grant is in the ledger" (auth/auth-has-grant? live "app.notes" (auth/CAP-ATTEST)))
+       (gives "a live grant" b 0)
+       (gives "in front, unlocked, zero grants" (upd b :grant 0) 9)
+       (check "zero grants in the ledger" (null (auth/authoritystate-grants (granted 0))))
+       (gives "a once grant" (upd b :grant 2) 9)
+       (check "the once grant is live, only this module may not use it"
+              (auth/auth-has-grant? (granted 2) "app.notes" (auth/CAP-ATTEST)))
+       (gives "a grant of another kind" (upd b :grant 3) 9)
+       (gives "a revoked grant" (upd b :grant 4) 9)
+       (gives "a grant from before the app left the foreground" (upd b :grant 5) 9)
+       (check "after lock and unlock the grant is gone" (fx= (code-on (relocked live)) 9))
+       (check "a new grant after lock and unlock"
+              (fx= (code-on (allow (relocked (granted 0)) "app.notes" (auth/CAP-ATTEST) 2 6000 60)) 0))
+       (check "the attestation grant under a newer grant of another kind"
+              (let ((two (allow live "app.notes" (auth/CAP-CAMERA) 2 6000 60)))
+                (and (fx= (len (auth/authoritystate-grants two)) 2) (fx= (code-on two) 0))))
+       (check "a grant of one app is none for another"
+              (fx= (ap/atteststep-code (ask-on (new) (acked (auth/auth-focus-change live "app.calc" 5000 50))
+                                         (req "app.calc" (nx 1) 1000)))
+                   9))
+       (check "a revocation that waits for a service counts as locked"
+              (fx= (code-on (auth/auth-revoke-all-grants live)) 8))
+       (gives "a grant does not help a background app" (upd b :front nil) 5)
+       (gives "an app that the authority never prompts for" (req "app.unknown" (nx 1) 1000) 9)
+       (gives "a service that is no root reader gets no grant" (req "sys.power" (nx 1) 1000) 9)
+       (on "a revoked grant after an accepted request" (after (new) b) (upd b :nonce (nx 2) :grant 4) 9))))
+
+;; Phone and caller gates, and which of two reasons is named.
+(def- test-gates () -> i64 !io
+  (let* ((b (base)) (power (req "sys.power" (nx 1) 1000)) (waiting (phone 2 "app.notes")))
+    (+ (gives "control" b 0)
+       (gives "locked since boot" (upd b :lock 1) 8)
+       (check "after the PIN the raw lock field is false, but the phone still counts as locked"
+              (and (not (auth/authoritystate-locked waiting)) (auth/lock-fenced? waiting)))
+       (gives "after the PIN, before the neutral frame" (upd b :lock 2) 8)
+       (gives "locked again" (upd b :lock 3) 8)
+       (gives "before first unlock" (upd b :bfu t) 7)
+       (gives "lockdown" (upd b :lockdown t) 6)
+       (gives "background" (upd b :front nil) 5)
+       (gives "in front by the window manager, but not by the authority" (upd b :named "app.calc") 5)
+       (gives "nobody in front" (upd b :named "") 5)
+       (gives "quarantined" (upd b :quarantined t) 4)
+       (gives "a background app does not learn that the phone is locked" (upd b :front nil :lock 1) 5)
+       (gives "a locked app does not learn that it has no grant" (upd b :lock 1 :grant 0) 8)
+       (gives "no grant is named before a bad nonce" (upd b :grant 0 :nonce "") 9)
+       (gives "no grant is named before a bad clock" (upd b :grant 0 :clock 1) 9)
+       (gives "no lock is named before a bad clock" (upd b :lock 1 :clock 1) 8)
+       (gives "no grant is named before a bad status" (upd b :grant 0 :status 2) 9)
+       (gives "no quarantine is named before a bad status" (upd b :quarantined t :status 1) 4)
+       (gives "a service that is no root reader, on a locked phone" (upd power :lock 1) 8)
+       (gives "a service that is no root reader, after the PIN" (upd power :lock 2) 8)
+       (gives "a service that is no root reader, in the background" (upd power :front nil) 5)
+       (gives "app id in capitals" (req "App.Notes" (nx 1) 1000) 3)
+       (gives "empty app id" (req "" (nx 1) 1000) 3)
+       (gives "reserved app id" (upd (req "sys.other" (nx 1) 1000) :service nil) 3)
+       (gives "service mark on a built-in app" (upd b :service t) 3)
+       (gives "service mark on a package" (upd (req "com.example.bank" (nx 1) 1000) :service t) 3)
+       (gives "a name that only starts like a reserved one" (req "system.app.one" (nx 1) 1000) 0)
+       (gives "empty signer id" (upd b :signer "") 3)
+       (gives "signer id with a space" (upd b :signer "signer a") 3))))
+
+;; An unverified phone always says so.
+(def- test-boot () -> i64 !io
+  (let* ((b (base)) (ota (upd (req "sys.ota" (nx 1) 1000) :claims 127))
+         (first (lambda ((o Op)) -> str (sub (out-claims (out-of (ask (new) o))) 0 2))))
+    (+ (check "the two states differ" (and (fx= (ap/BOOT-VERIFIED) 1) (fx= (ap/BOOT-UNVERIFIED) 0)))
+       (check "verified" (equal (first b) "1 "))
+       (check "manifest not verified" (equal (first (upd b :verified nil)) "0 "))
+       (check "bootloader unlocked" (equal (first (upd b :loader nil)) "0 "))
+       (check "both" (equal (first (upd b :verified nil :loader nil)) "0 "))
+       (check "not verified, boot state not asked for" (equal (first (upd b :verified nil :claims 62)) "0 "))
+       (check "not verified, sys.ota" (equal (first (upd ota :verified nil)) "0 "))
+       (says "unlocked, sys.ota" (upd ota :loader nil)))))
+
+;; Check the nonce x on a new phone.
+(def- nonce-is ((name str) (x str) (code i64)) -> i64 !io (gives (cat "nonce: " name) (upd (base) :nonce x) code))
+
+;; Check a good nonce with character c at its start, in the middle and at its end.
+(def- bad-char ((c str)) -> i64 !io
+  (let ((name (cat "byte " (str (byte c 0)))))
+    (+ (nonce-is (cat name " first") (patch-at (nx 1) 0 c) 10) (nonce-is (cat name " inside") (patch-at (nx 1) 31 c) 10)
+       (nonce-is (cat name " last") (patch-at (nx 1) 63 c) 10))))
+
+;; Length and characters of a nonce. The characters are the direct neighbours of 0-9 and a-f, capitals and others.
+(def- test-nonce () -> i64 !io
+  (let ((x (cat (digits "long") "0123456789abcdef")))
+    (+ (nonce-is "empty" "" 10) (nonce-is "2 digits" "ab" 10) (nonce-is "30 digits" (sub x 0 30) 10)
+       (nonce-is "31 digits" (sub x 0 31) 10) (nonce-is "32 digits" (sub x 0 32) 0) (nonce-is "33 digits" (sub x 0 33) 10)
+       (nonce-is "34 digits" (sub x 0 34) 0) (nonce-is "127 digits" (sub x 0 127) 10) (nonce-is "128 digits" (sub x 0 128) 0)
+       (nonce-is "129 digits" (sub x 0 129) 10) (nonce-is "130 digits" (sub x 0 130) 10)
+       (nonce-is "every digit" "0123456789abcdef0123456789abcdef" 0)
+       (nonce-is "capitals" "0123456789ABCDEF0123456789ABCDEF" 10)
+       (nonce-is "0x in front" (cat "0x" (sub x 0 32)) 10)
+       (bad-char "A") (bad-char "F") (bad-char "g") (bad-char "z") (bad-char "`") (bad-char "/") (bad-char ":")
+         (bad-char " ")
+       (bad-char "-") (bad-char "\n") (bad-char (bytes-byte 0)) (bad-char (bytes-byte 255)))))
+
+;; Check the audience x, with a key for it, on a new phone.
+(def- aud-is ((x str) (code i64)) -> i64 !io
+  (gives (cat "audience '" x "'") (op-in "app.notes" x 1 (boot-name 0) (nx 1) 1000) code))
+
+;; n times "a.".
+(def- labels ((n i64)) -> str (if (fx= n 0) "" (cat "a." (labels (fx- n 1)))))
+
+;; n letters.
+(def- letters ((n i64)) -> str (if (fx= n 0) "" (cat "x" (letters (fx- n 1)))))
+
+;; Format of an audience.
+(def- test-audience () -> i64 !io
+  (let ((l63 (letters 63)) (l64 (letters 64)))
+    (+ (aud-is "bank.example" 0) (aud-is "a" 0) (aud-is "0" 0) (aud-is "z9" 0) (aud-is "a-b.c--d" 0) (aud-is "" 11)
+       (aud-is "." 11) (aud-is "-" 11) (aud-is ".a" 11) (aud-is "a." 11) (aud-is "a..b" 11) (aud-is "-a" 11)
+       (aud-is "a-" 11) (aud-is "a.-b" 11) (aud-is "a-.b" 11) (aud-is "Bank.example" 11) (aud-is "a_b" 11)
+       (aud-is "a/b" 11) (aud-is "a:b" 11) (aud-is "a`b" 11) (aud-is "a{b" 11) (aud-is "a b" 11)
+       (aud-is (cat "a" (bytes-byte 0)) 11) (aud-is (cat (labels 126) "a") 0) (aud-is (cat (labels 126) "ab") 11)
+       (check "limits of an audience" (and (fx= (ap/MAX-LABEL-CHARS) 63) (fx= (ap/MAX-AUDIENCE-CHARS) 253)))
+       (aud-is l63 0) (aud-is l64 11) (aud-is (cat l63 ".example") 0) (aud-is (cat l64 ".example") 11)
+       (aud-is (cat "a." l63) 0) (aud-is (cat "a." l64) 11) (aud-is (cat "a." l64 ".b") 11)
+       (aud-is (cat l63 "-") 11) (aud-is (cat (letters 62) "-x") 11)
+       (aud-is (cat l63 "." l63 "." l63 "." (letters 61)) 0) (aud-is (cat l63 "." l63 "." l63 "." (letters 62)) 11))))
+
+;; State after app got n nonces accepted, numbered from i, three at once every 60000 ms from time 0 on. That is as fast
+;; as the rate limit lets them through.
+(def- filled ((st ap/AttestState) (app str) (i i64) (n i64)) -> ap/AttestState
+  (if (fx= n 0) st
+    (let ((r (ask st (req app (nx i) (fx* (/ i 3) 60000)))))
+      (filled (if (fx= (ap/atteststep-code r) 0) (st-of r) (new)) app (fx+ i 1) (fx- n 1)))))
+
+;; o with the challenge that arrived at time issued.
+(def- issued-at ((o Op) (issued i64)) -> Op (upd o :issued issued :expires (fx+ issued 300000)))
+
+;; A nonce works once in its scope, and no challenge works twice.
+(def- test-replay () -> i64 !io
+  (let* ((b (base)) (st (after (new) b)) (full (filled (new) "app.notes" 0 64)) (late 1260000)
+          (n0 (req "app.notes" (nx 0) late))
+         (more (after full (req "app.notes" (nx 64) late)))
+         (scope (lambda ((app str) (aud str) (e i64)) -> Op (op-in app aud e (boot-name 0) (nx 1) 1000))))
+    (+ (on "the same nonce at once" st b 17)
+       (on "the same nonce after a long time" st (req "app.notes" (nx 1) 900000000) 17)
+       (on "the same nonce under another key of the scope" st (upd b :key (nx 9)) 17)
+       (on "the same nonce for fewer claims" st (upd b :claims 1) 17)
+       (on "another nonce" st (upd b :nonce (nx 2)) 0)
+       (on "a nonce that differs in the last digit" st
+           (upd b :nonce (cat (sub (nx 1) 0 63) (if (equal (sub (nx 1) 63 64) "0") "1" "0"))) 0)
+       (on "a nonce that starts the same" st (upd b :nonce (sub (nx 1) 0 62)) 0)
+       (on "a refused request leaves its nonce unused" (after (new) (upd b :lock 1)) b 0)
+       ;; Nobody may learn from a refusal that two scopes are on one phone.
+       (on "another app can't tell that the nonce was used" st (scope "com.example.bank" "bank.example" 1) 0)
+       (on "another audience can't tell that the nonce was used" st (scope "app.notes" "chat.example.org" 1) 0)
+       (on "after a data clear nobody can tell that the nonce was used" st (scope "app.notes" "bank.example" 2) 0)
+       (check "64 nonces are remembered" (fx= (ap/attest-seen-count full "app.notes") 64))
+       (on "ring of 64: the oldest" full n0 17)
+       (on "ring of 64: the newest" full (req "app.notes" (nx 63) late) 17)
+       (check "still 64 after one more" (fx= (ap/attest-seen-count more "app.notes") 64))
+       (check "at the full rate a nonce is pushed out after 21 minutes, 4 times the life of a challenge"
+              (and (fx= (ap/atteststate-last-ms more) (fx* 21 (ap/RATE-WINDOW-MS)))
+                (fx< (fx* 4 (ap/MAX-CHALLENGE-MS)) late)))
+       (on "after one more: the oldest nonce in a new challenge" more n0 0)
+       (on "after one more: the oldest nonce in its own challenge" more (issued-at n0 0) 16)
+       (on "after one more: the second oldest" more (req "app.notes" (nx 1) late) 17)
+       (on "after one more: the newest" more (req "app.notes" (nx 64) late) 17)
+       (on "other apps push nothing out" (after full (req "com.example.bank" (nx 99) late)) n0 17)
+       ;; One challenge after a data clear and after an uninstall.
+       (on "the same challenge after a data clear" st (upd (scope "app.notes" "bank.example" 2) :cepoch 1) 15)
+       (on "the same challenge after an uninstall"
+           (forget-at (after (new) (scope "com.example.bank" "bank.example" 1)) "com.example.bank" 1 1000)
+           (upd (scope "com.example.bank" "bank.example" 2) :cepoch 1) 15)
+       (gives "the challenge of another app" (upd b :cowner "com.example.bank") 15))))
+
+;; A restart of the broker or of the phone loses the history, so every challenge from before it is refused.
+(def- test-restart () -> i64 !io
+  (let* ((b (base)) (again (ap/attest-init (boot-name 0) 2)) (rebooted (ap/attest-init (boot-name 1) 2))
+         (tag (lambda ((st ap/AttestState) (o Op)) -> str
+                (let ((c (ap/atteststep-claims (ask st o)))) (if (null c) "" (ap/attestclaims-boot-epoch c))))))
+    (+ (on "the used challenge and key after a broker restart" again b 13)
+       (on "the used challenge with a new key after a broker restart" again (upd (at-gen b 2) :cgen 1) 15)
+       (on "a key from before a broker restart, a new challenge" again (upd (at-gen b 2) :kgen 1) 13)
+       (on "a challenge of a later broker" (new) (upd b :cgen 2) 15)
+       (on "a new challenge for the same nonce after a broker restart" again (at-gen b 2) 0)
+       (check "a broker restart changes the boot epoch"
+              (and (not (equal (tag (new) b) "")) (not (equal (tag (new) b) (tag again (at-gen b 2))))))
+       (on "the used challenge after a reboot" rebooted
+           (upd (at-gen (op-in "app.notes" "bank.example" 1 (boot-name 1) (nx 1) 1000) 2) :cboot (boot-name 0)) 15)
+       (gives "broker-gen 1 of the first start" b 0)
+       (check "broker-gen out of range"
+              (and (fx= (ap/atteststep-code (ask (ap/attest-init (boot-name 0) 0) (at-gen b 0))) 12)
+                   (fx= (ap/atteststep-code (ask (ap/attest-init (boot-name 0) -1) (at-gen b -1))) 12)
+                   (fx= (ap/atteststep-code (ask (ap/attest-init (boot-name 0) 72057594037927936)
+                                              (at-gen b 72057594037927936))) 12)))
+       (check "the largest broker-gen"
+              (fx= (ap/atteststep-code (ask (ap/attest-init (boot-name 0) (ap/MAX-BROKER-GEN))
+                                         (at-gen b 72057594037927935))) 0)))))
+
+;; When a challenge begins and ends.
+(def- test-challenge () -> i64 !io
+  (let* ((o (lambda ((issued i64) (expires i64) (now i64)) -> Op
+              (upd (req "app.notes" (nx 1) now) :issued issued :expires expires))))
+    (+ (check "limits" (and (fx= (ap/MAX-CHALLENGE-MS) 300000) (fx= (ap/MAX-SEEN-NONCES) 64)))
+       (gives "from now on" (o 5000 305000 5000) 0)
+       (gives "from the future" (o 5001 305000 5000) 16)
+       (gives "last ms" (o 5000 305000 304999) 0)
+       (gives "over" (o 5000 305000 305000) 16)
+       (gives "over long ago" (o 5000 6000 900000) 16)
+       (gives "1 ms too long" (o 5000 305001 5000) 16)
+       (gives "without an end" (o 5000 72057594037927935 5000) 16)
+       (gives "short" (o 5000 5001 5000) 0)
+       (gives "empty" (o 5000 5000 5000) 16)
+       (gives "ends before it begins" (o 5000 4000 5000) 16)
+       (gives "issued at 0" (o 0 1 0) 0)
+       (gives "issued before boot" (o -1 1 0) 16)
+       (gives "smallest numbers" (o -1152921504606846976 -1152921504606846976 0) 16)
+       (gives "largest numbers" (o 0 1152921504606846975 0) 16))))
+
+;; State after app.notes had nonces from number i on accepted at each of times.
+(def- at-times ((st ap/AttestState) (i i64) (times (list i64))) -> ap/AttestState
+  (if (null times) st
+    (at-times (after st (req "app.notes" (nx i) (car times))) (fx+ i 1) (cdr times))))
+
+;; app.notes asks n times at time 1000, clearing its data before each request. Returns the state and how many were
+;; accepted.
+(def- clears ((st ap/AttestState) (e i64) (n i64) (ok i64)) -> (vec any)
+  (if (fx= n 0) (vec st ok)
+    (let ((r (ask st (op-in "app.notes" "bank.example" e (boot-name 0) (nx e) 1000))))
+      (clears (st-of r) (fx+ e 1) (fx- n 1) (if (fx= (ap/atteststep-code r) 0) (fx+ ok 1) ok)))))
+
+;; Like filled, but with a data clear before every request.
+(def- filled-clearing ((st ap/AttestState) (i i64) (n i64)) -> ap/AttestState
+  (if (fx= i n) st
+    (let ((r (ask st (op-in "app.notes" "bank.example" (fx+ i 1) (boot-name 0) (nx i) (fx* (/ i 3) 60000)))))
+      (filled-clearing (if (fx= (ap/atteststep-code r) 0) (st-of r) (new)) (fx+ i 1) n))))
+
+;; Three requests in every half-open window (t - 60000, t].
+(def- test-rate () -> i64 !io
+  (let* ((three (at-times (new) 1 (list 1000 1000 1000))) (slide (at-times (new) 1 (list 0 30000 59999 60000)))
+         (o4 (lambda ((now i64)) -> Op (req "app.notes" (nx 10) now)))
+         (epoch2 (lambda ((now i64)) -> Op (op-in "app.notes" "bank.example" 2 (boot-name 0) (nx 10) now)))
+         (cleared (clears (new) 1 22 0)) (ring (filled-clearing (new) 0 64))
+         (svc (lambda ((st ap/AttestState) (i i64)) -> ap/AttestState (after st (req "sys.ota" (nx i) 1000)))))
+    (+ (on "third" (at-times (new) 1 (list 1000 1000)) (o4 1000) 0)
+       (check "three were accepted" (fx= (ap/attest-seen-count three "app.notes") 3))
+       (on "fourth at once" three (o4 1000) 18)
+       (on "fourth 1 ms before the window ends" three (o4 60999) 18)
+       (on "fourth when the window ends" three (o4 61000) 0)
+       (check "the window slides: 0, 30000, 59999 and 60000 are accepted" (fx= (ap/attest-seen-count slide "app.notes") 4))
+       (on "the window slides: 89999" slide (o4 89999) 18)
+       (on "the window slides: 90000" slide (o4 90000) 0)
+       (on "a replay is named before the limit" three (req "app.notes" (nx 1) 1000) 17)
+       (on "another app has its own limit" three (req "com.example.bank" (nx 10) 1000) 0)
+       (on "another audience of the app shares the limit" three
+         (op-in "app.notes" "chat.example.org" 1 (boot-name 0) (nx 10) 1000) 18)
+       (on "a data clear does not reset the limit" three (epoch2 1000) 18)
+       (on "a data clear does not reset the limit, 1 ms before the window ends" three (epoch2 60999) 18)
+       (on "after a data clear the window ends as before" three (epoch2 61000) 0)
+       (check "22 data clears at one time let 3 through" (fx= (at cleared 1) 3))
+       (check "22 data clears leave 3 nonces" (fx= (ap/attest-seen-count (at cleared 0) "app.notes") 3))
+       (check "with a data clear before each, 64 requests take 21 minutes"
+              (and (fx= (ap/attest-seen-count ring "app.notes") 64)
+                   (fx= (ap/atteststate-last-ms ring) (fx* 21 (ap/RATE-WINDOW-MS)))))
+       (on "a limited request leaves its nonce unused" (after three (o4 1000)) (o4 61000) 0)
+       (on "refused requests do not count"
+           (after (after (after (at-times (new) 1 (list 1000 1000)) (upd (o4 1000) :front nil)) (upd (o4 1000) :nonce ""))
+                  (req "app.notes" (nx 1) 1000))
+           (o4 1000) 0)
+       (on "root readers have the same limit" (svc (svc (svc (new) 1) 2) 3) (req "sys.ota" (nx 4) 1000) 18))))
+
+;; Check that bad is refused with code, right after a request of app.notes at 100000, and that nothing is changed by it.
+(def- inert ((name str) (bad Op) (code i64)) -> i64 !io
+  (let* ((st (after (new) (req "app.notes" (nx 1) 100000))) (next (after st bad)))
+    (+ (on (cat name " is refused") st bad code)
+       (check (cat name " leaves the clock") (fx= (ap/atteststate-last-ms next) 100000))
+       (check (cat name " leaves the whole state") (equal (str next) (str st)))
+       (on (cat name ": then the same app goes on") next (req "app.notes" (nx 10) 100001) 0)
+       (on (cat name ": then another app goes on") next (req "com.example.bank" (nx 1) 100000) 0))))
+
+;; Clocks that are wrong, long uptimes and long quiet spells. A refused request never moves the clock.
+(def- test-clock () -> i64 !io
+  (let* ((top (ap/MAX-CLOCK-MS)) (year 31622400001) (st (after (new) (req "app.notes" (nx 1) 100000)))
+         (o (lambda ((now i64)) -> Op (req "app.notes" (nx 10) now)))
+         (other (after st (req "com.example.bank" (nx 1) year))))
+    (+ (check "the largest reading is the largest that clock_base makes"
+              (and (fx= top (clk/timespec-to-ms (clk/CLOCK-MAX-SEC) 999999999)) (fx= top 999999999999999999)
+                   (fx= (ap/CLOCK-BOOTTIME) (clk/CLOCK-BOOTTIME)) (fx= (ap/CLOCK-OK) (clk/CLOCK-OK))))
+       (gives "the first request 366 days and 1 ms after boot" (o year) 0)
+       (gives "the first request of sys.ota 366 days and 1 ms after boot" (req "sys.ota" (nx 1) year) 0)
+       (on "366 days and 1 ms after the last request" st (o (fx+ 100000 year)) 0)
+       (on "10 years after the last request" st (o 315360000001) 0)
+       (on "another app attesting in between changes nothing" other (o (fx+ 100000 year)) 0)
+       (on "the last reading" st (o top) 0)
+       (inert "a reading above MAX-CLOCK-MS" (o (fx+ top 1)) 1)
+       (inert "the largest number" (o 1152921504606846975) 1)
+       (inert "a reading 1 ms back" (o 99999) 1)
+       (inert "a negative reading" (o -1) 1)
+       (inert "a CLOCK_MONOTONIC reading" (upd (o 500000) :clock (clk/CLOCK-MONOTONIC)) 1)
+       (inert "a wall clock reading" (upd (o 500000) :clock 0) 1)
+       (inert "a reading without a clock" (upd (o 500000) :clock -1) 1)
+       (inert "a clamped step" (upd (o 500000) :status 1) 1)
+       (inert "an invalid step" (upd (o 500000) :status 2) 1)
+       (inert "a wrong-clock step" (upd (o 500000) :status 3) 1)
+       (inert "a step without a status" (upd (o 500000) :status -1) 1)
+       (on "a regressing clock hides no lock" st (upd (o 99999) :lock 1) 8)
+       (on "a clamped step hides no lock" st (upd (o 500000) :status 1 :lock 1) 8)
+       (on "a bad clock hides no quarantine" st (upd (o 99999) :quarantined t) 4)
+       (on "a bad clock hides no lockdown" st (upd (o 99999) :lockdown t) 6)
+       (on "a bad clock hides no BFU" st (upd (o 99999) :bfu t) 7)
+       (on "a bad clock hides no background" st (upd (o 99999) :front nil) 5)
+       (on "a bad clock hides no missing grant" st (upd (o 99999) :grant 0) 9)
+       (on "a bad clock hides no forbidden claim" st (upd (o 99999) :claims 128) 2)
+       (on "a bad clock hides no bad caller" st (upd (o 99999) :signer "") 3)
+       (on "a bad clock is still named after every gate passes" st (upd (o 99999) :nonce (nx 10)) 1)
+       (inert "a locked phone at a later time" (upd (o 500000) :lock 1) 8)
+       (inert "a forbidden claim at a later time" (upd (o 500000) :claims 128) 2)
+       (inert "a used nonce at a later time" (req "app.notes" (nx 1) 500000) 17)
+       (inert "a bad caller at MAX-CLOCK-MS" (upd (o top) :signer "") 3)
+       (on "the same time again" st (o 100000) 0)
+       (gives "the first request at time 0" (o 0) 0)
+       (gives "a negative time on a new phone" (o -1) 1))))
+
+;; The clock as the broker reads it, through hal/linux/clock_base.aln: CLOCK_BOOTTIME, which counts suspend.
+(def- test-clock-base () -> i64 !io
+  (let* ((boot (clk/CLOCK-BOOTTIME)) (mono (clk/CLOCK-MONOTONIC))
+         (c0 (clk/clockstep-state (clk/clock-base-observe (clk/clock-base-init) boot 500 0)))
+         (c1 (clk/clock-base-observe c0 boot 600 5000000))
+         (s1 (clk/clockstep-state c1))
+         (back (clk/clock-base-observe s1 boot 599 0))
+         (bad (clk/clock-base-observe s1 boot 700 1000000000))
+         (wall (clk/clock-base-observe s1 0 1798596490 0))
+         (other (clk/clock-base-observe s1 mono 700 0))
+         (year (clk/clock-base-observe s1 boot 31623000 0))
+         (night (clk/clock-base-observe s1 boot 29400 0))
+         (m0 (clk/clockstep-state (clk/clock-base-observe (clk/clock-base-init) mono 500 0)))
+         (next (clk/clock-base-observe (clk/clockstep-state wall) boot 601 0))
+         (o (lambda ((c clk/ClockStep) (i i64)) -> Op
+              (upd (req "app.notes" (nx i) (clk/clockstep-ms c)) :clock
+                   (clk/clockbase-clock-id (clk/clockstep-state c)) :status (clk/clockstep-status c))))
+         (st (after (new) (o c1 1))))
+    (+ (check "time counts from the first reading" (fx= (ap/atteststate-last-ms st) 100005))
+       (check "a clock that went back stands still in clock_base" (fx= (clk/clockstep-status back) (clk/CLOCK-CLAMPED)))
+       (on "a clamped reading is refused here, though its time stands still" st (o back 2) 1)
+       (on "a malformed reading" st (o bad 2) 1)
+       (on "the wall clock" st (o wall 2) 1)
+       (on "a CLOCK_MONOTONIC reading fed to the anchor" st (o other 2) 1)
+       (on "a ClockBase of CLOCK_MONOTONIC" (new) (o (clk/clock-base-observe m0 mono 600 0) 2) 1)
+       (on "the next good reading" st (o next 2) 0)
+       (on "366 days of quiet through clock_base" st (o year 2) 0)
+       (on "a challenge does not live through a night of suspend" st
+           (upd (o night 2) :issued 100005 :expires 400005) 16))))
+
+;; Facts that the system got wrong.
+(def- test-facts () -> i64 !io
+  (let* ((b (base)) (p (lambda ((v i64)) -> Op (upd b :patch v))) (k (op-key b)) (boot (boot-name 0))
+         (e (lambda ((v i64) (i i64)) -> Op (op-in "app.notes" "bank.example" v (boot-name 0) (nx i) 1000)))
+         (with-boot (lambda ((x str)) -> i64 (ap/atteststep-code
+                                               (ask (ap/attest-init x 1)
+                                                 (op-in "app.notes" "bank.example" 1 x (nx 1) 1000))))))
+    (+ (gives "patch level 0" (p 0) 12) (gives "patch level in 1999" (p 199912) 12) (gives "month 0" (p 202600) 12)
+       (gives "month 1" (p 202601) 0) (gives "month 12" (p 202612) 0) (gives "month 13" (p 202613) 12)
+       (gives "patch level with a day" (p 20261201) 12) (gives "year 10000" (p 1000001) 12)
+       (gives "negative patch level" (p -202612) 12)
+       (gives "empty key id" (upd b :key "") 12) (gives "key id of 30 digits" (upd b :key (sub k 0 30)) 12)
+       (gives "key id of 31 digits" (upd b :key (sub k 0 31)) 12)
+       (gives "key id of 32 digits, the shortest" (upd b :key (sub k 0 32)) 0)
+       (gives "key id of 128 digits, the longest" (upd b :key (cat k k)) 0)
+       (gives "key id of 130 digits" (upd b :key (cat k k "ab")) 12)
+       (gives "key id in capitals" (upd b :key "ABCDEF0123456789ABCDEF0123456789") 12)
+       (gives "data epoch 0" (e 0 1) 12) (gives "negative data epoch" (e -1 1) 12)
+         (gives "largest data epoch" (e 72057594037927935 1) 0)
+       (gives "data epoch out of range" (e 72057594037927936 1) 12)
+       (on "a data epoch that went back" (after (new) (e 5 1)) (e 4 2) 12)
+       (on "the same data epoch" (after (new) (e 5 1)) (e 5 2) 0)
+       (check "good boot session id" (fx= (with-boot boot) 0))
+       (check "no boot session id" (fx= (with-boot "") 12))
+       (check "short boot session id" (fx= (with-boot (sub boot 0 62)) 12))
+       (check "long boot session id" (fx= (with-boot (cat boot "00")) 12))
+       (check "boot session id that is no hex" (fx= (with-boot (patch-at boot 63 "x")) 12)))))
+
+;; A key signs only for the scope it was made for.
+(def- test-key () -> i64 !io
+  (let* ((b (base)) (st (after (new) b)) (bank (lambda ((e i64) (i i64)) -> Op
+                                                 (op-in "app.notes" "bank.example" e (boot-name 0) (nx i) 1000)))
+         (chat (op-in "app.notes" "chat.example.org" 1 (boot-name 0) (nx 2) 1000))
+         (pkg (req "com.example.bank" (nx 2) 1000)) (ota (req "sys.ota" (nx 2) 1000))
+         (gone (forget-at (after (new) pkg) "com.example.bank" 1 1000))
+         (later (after gone (req "app.calc" (nx 3) 61000)))
+         (reuse (upd (req "app.notes" (nx 9) 61000) :key (op-key pkg))))
+    (+ (gives "key of another app" (upd b :kowner "com.example.bank") 13)
+       (gives "key of nobody" (upd b :kowner "") 13)
+       (gives "key of an app, for sys.ota" (upd (req "sys.ota" (nx 1) 1000) :kowner "app.notes") 13)
+       (gives "key for another audience" (upd b :kaud "chat.example.org") 13)
+       (gives "key from before the data clear" (upd (bank 2 1) :kepoch 1) 13)
+       (gives "key from a later data epoch" (upd b :kepoch 2) 13)
+       (gives "key from before the reboot" (upd b :kboot (boot-name 1)) 13)
+       (gives "key from another broker start" (upd b :kgen 2) 13)
+       (on "the key again in its scope" st (bank 1 2) 0)
+       (on "a new key for another audience" st chat 0)
+       (on "the used key for another audience, whatever the keystore says" st (upd chat :key (op-key b)) 13)
+       (on "the used key after a data clear, whatever the keystore says" st (upd (bank 2 2) :key (op-key b)) 13)
+       (on "a new key after a data clear" st (bank 2 2) 0)
+       (on "the key id of a built-in app for a package" st (upd pkg :key (op-key b)) 13)
+       (on "the key id of a built-in app for another built-in app" st
+           (upd (req "app.calc" (nx 2) 1000) :key (op-key b)) 13)
+       (on "the key id of a built-in app for sys.ota" st (upd ota :key (op-key b)) 13)
+       (on "the key id of a package for a built-in app" (after (new) pkg) (upd b :key (op-key pkg)) 13)
+       (on "the key id of sys.ota for a built-in app" (after (new) ota) (upd b :key (op-key ota)) 13)
+       (on "the key id of a package that was just uninstalled" gone (upd b :key (op-key pkg)) 13)
+       (on "the key id of its own install from before" gone
+           (upd (op-in "com.example.bank" "bank.example" 2 (boot-name 0) (nx 5) 1000) :key (op-key pkg)) 13)
+       (on "an older key id of another app" (after (after (new) pkg) (req "com.example.bank" (nx 7) 1000))
+           (upd b :key (op-key pkg)) 13)
+       (on "an older key id of another app, behind a newer key"
+           (after (after (new) pkg) (upd (req "com.example.bank" (nx 7) 1000) :key (nx 8))) (upd b :key (op-key pkg)) 13)
+       (on "an uninstalled package is remembered until the next uninstall" later reuse 13)
+       (on "and then forgotten" (forget-at later "org.example.chat" 1 61000) reuse 0)
+       (gives "a certificate that names the phone" (upd b :anon nil) 14)
+       (gives "a certificate that names the phone, for sys.ota" (upd (req "sys.ota" (nx 1) 1000) :anon nil) 14))))
+
+;; Everything in o's result that is a number or text of this phone and not a coarse claim: key id and boot epoch.
+(def- traces ((o Op)) -> (list str)
+  (let ((c (ap/atteststep-claims (ask (ap/attest-init (op-cboot o) (op-cgen o)) o))))
+    (if (null c) (list "refused" "refused")
+      (list (ap/attestclaims-app-scoped-ephemeral-key-id c) (ap/attestclaims-boot-epoch c)))))
+
+;; How many of xs are in ys.
+(def- common ((xs (list str)) (ys (list str)) (n i64)) -> i64
+  (if (null xs) n (common (cdr xs) ys (if (in? (car xs) ys) (fx+ n 1) n))))
+
+;; Check that the results of a and b share nothing that is special to the phone.
+(def- apart ((name str) (a Op) (b Op)) -> i64 !io
+  (let ((x (traces a)) (y (traces b)))
+    (check (cat name " share nothing of this phone") (and (fx= (common x y 0) 0) (not (in? "refused" x))
+                                                       (not (in? "refused" y))))))
+
+;; The signed bytes of app for nonce 1, with a challenge and a request at now.
+(def- bytes-at ((app str) (now i64)) -> str (out-tbs (out-of (ask (new) (req app (nx 1) now)))))
+
+;; Two apps ask at the same moments, 1371 ms and a night of suspend apart. No signed byte tells when.
+(def- timeless ((app str)) -> i64 !io
+  (let ((x (bytes-at app 1000)))
+    (check (cat app ": the signed bytes don't depend on the time")
+           (and (not (equal x "")) (equal x (bytes-at app 2371)) (equal x (bytes-at app 28801371))
+                (equal x (out-tbs (out-of (ask (new) (upd (req app (nx 1) 2371) :issued 1000 :expires 9000)))))
+                (not (or (s/contains x (be 1000 8)) (s/contains x (be 301000 8))))))))
+
+;; Two scopes on one phone, at the same time and with the same nonce and signer, give nothing to link them by.
+(def- test-unlinkable () -> i64 !io
+  (let* ((o (lambda ((app str) (aud str) (e i64) (boot i64)) -> Op (op-in app aud e (boot-name boot) (nx 1) 1000)))
+         (a (o "com.example.bank" "bank.example" 1 0)))
+    (+ (apart "two apps" a (o "org.example.chat" "bank.example" 1 0))
+       (apart "a built-in app and a package" a (o "app.notes" "bank.example" 1 0))
+       (apart "an app and a root reader" a (o "sys.ota" "bank.example" 1 0))
+       (apart "two audiences of one app" a (o "com.example.bank" "chat.example.org" 1 0))
+       (apart "one app before and after a data clear or a new install" a (o "com.example.bank" "bank.example" 2 0))
+       (apart "one app before and after a reboot" a (o "com.example.bank" "bank.example" 1 1))
+       (apart "one app before and after a broker restart" a (at-gen a 2))
+       (apart "names that run together" (o "com.a.x" "bb.c" 1 0) (o "com.a.xb" "b.c" 1 0))
+       (timeless "com.example.bank")
+       (timeless "org.example.chat"))))
+
+;; State where the apps prefix 1 to n attested once.
+(def- crowd ((st ap/AttestState) (prefix str) (n i64)) -> ap/AttestState
+  (if (fx= n 0) st (crowd (after st (req (cat prefix (str n)) (nx 1) 1000)) prefix (fx- n 1))))
+
+;; State where each of the apps attested once.
+(def- each ((st ap/AttestState) (apps (list str))) -> ap/AttestState
+  (if (null apps) st (each (after st (req (car apps) (nx 1) 1000)) (cdr apps))))
+
+;; The built-in apps that the authority can give a grant.
+(def- BUILTINS () -> (list str)
+  (list "app.home" "app.notes" "app.calc" "app.clock" "app.settings" "app.browser" "app.files" "app.power" "app.weather"))
+
+;; Number of apps in each partition, as text.
+(def- sizes ((st ap/AttestState)) -> str
+  (cat (str (ap/attest-part-count st 0)) " " (str (ap/attest-part-count st 1)) " " (str (ap/attest-part-count st 2))))
+
+;; Partitions: everybody who may attest has a place, whatever the others do.
+(def- test-partitions () -> i64 !io
+  (let* ((pkgs (crowd (new) "org.crowd.a" 128)) (full (each pkgs (BUILTINS)))
+         (roots (after (after full (req "sys.ota" (nx 1) 1000)) (req "sys.keymaster" (nx 1) 1000)))
+         (r (lambda ((app str)) -> Op (req app (nx 2) 1000))) (freed (forget-at roots "org.crowd.a7" 1 1000)))
+    (+ (check "limits"
+              (and (fx= (ap/attest-part-limit (ap/PART-ROOT)) 2) (fx= (ap/attest-part-limit (ap/PART-BUILTIN)) 64)
+                   (fx= (ap/attest-part-limit (ap/PART-PACKAGE)) 128)))
+       (check "partition of an id"
+              (and (fx= (ap/attest-part-of "sys.ota") (ap/PART-ROOT))
+                (fx= (ap/attest-part-of "sys.keymaster") (ap/PART-ROOT))
+                   (fx= (ap/attest-part-of "sys.ota.x") (ap/PART-BUILTIN))
+                     (fx= (ap/attest-part-of "app.notes") (ap/PART-BUILTIN))
+                   (fx= (ap/attest-part-of "apps.notes") (ap/PART-PACKAGE))
+                     (fx= (ap/attest-part-of "a.b") (ap/PART-PACKAGE))))
+       (check (cat "128 packages and 9 built-in apps: " (sizes full)) (equal (sizes full) "0 9 128"))
+       (on "then sys.ota is not blocked" full (upd (r "sys.ota") :claims 127) 0)
+       (on "then sys.keymaster is not blocked" full (upd (r "sys.keymaster") :claims 127) 0)
+       (on "then a built-in app that has a place" full (r "app.notes") 0)
+       (on "then a package that has a place" full (r "org.crowd.a1") 0)
+       (check (cat "with both root readers: " (sizes roots)) (equal (sizes roots) "2 9 128"))
+       (on "sys.ota again" roots (r "sys.ota") 0)
+       (on "sys.ota was not evicted" roots (req "sys.ota" (nx 1) 1000) 17)
+       (on "a package too many" roots (r "com.example.bank") 19)
+       (on "a full package table is no news for a built-in app" pkgs (r "app.notes") 0)
+       (on "room again after an uninstall" freed (r "com.example.bank") 0))))
+
+;; Uninstall.
+(def- test-forget () -> i64 !io
+  (let* ((o (req "com.example.bank" (nx 1) 1000)) (st (after (after (new) o) (base)))
+          (gone (forget-at st "com.example.bank" 1 1000))
+         (bank (lambda ((e i64) (i i64) (now i64)) -> Op
+                 (op-in "com.example.bank" "bank.example" e (boot-name 0) (nx i) now)))
+         (forget (lambda ((s ap/AttestState) (e i64)) -> ap/AttestState (forget-at s "com.example.bank" e 1000)))
+         (spent (forget (after (after (after (new) (bank 1 1 1000)) (bank 1 2 1000)) (bank 1 3 1000)) 1))
+         (twice (forget (after (forget (after (after (new) (bank 1 1 1000)) (bank 1 2 1000)) 1) (bank 2 3 1000)) 2)))
+    (+ (check "two apps" (equal (sizes st) "0 1 1"))
+       (check "forgotten app" (and (equal (sizes gone) "0 1 0") (fx= (ap/attest-seen-count gone "com.example.bank") 0)))
+       (check "forgetting keeps the clock" (fx= (ap/atteststate-last-ms gone) 1000))
+       (on "installed again" gone (bank 2 1 1000) 0)
+       (on "another app is forgotten" (forget-at st "org.example.chat" 1 1000) o 17)
+       (on "a built-in app can't be forgotten" (forget-at st "app.notes" 1 1000) (base) 17)
+       (on "sys.ota can't be forgotten" (forget-at (after (new) (req "sys.ota" (nx 1) 1000)) "sys.ota" 1 1000)
+         (req "sys.ota" (nx 1) 1000) 17)
+       (on "a new install gets no fresh rate limit" spent (bank 2 4 1000) 18)
+       (on "a new install, 1 ms before the window ends" spent (bank 2 4 60999) 18)
+       (on "a new install, when the window ends" spent (bank 2 4 61000) 0)
+       (on "two installs in one minute share the limit" twice (bank 3 4 1000) 18)
+       (on "a later uninstall of another app keeps the count" (forget-at spent "org.example.chat" 1 1000)
+           (bank 2 4 1000) 18))))
+
+;; A challenge issued under one grant is dead after a lock, a focus change, a revocation or a quarantine, even when
+;; the app now holds a fresh grant. The stale challenge must name the scope, and an honest one must pass.
+(def- test-challenge-epochs () -> i64 !io
+  (let* ((b (base)) (phone1 (phone-with 0 "app.notes" 1))
+         (og (live-grant-id phone1 "app.notes"))
+         (os (auth/authoritystate-session-epoch phone1))
+         (of (auth/authoritystate-focus-epoch phone1))
+         (ob (auth/authoritystate-barrier-gen phone1))
+         (locked (relocked phone1))
+         (phone2 (allow locked "app.notes" (auth/CAP-ATTEST) 2 8000 80))
+         (stale (upd (req "app.notes" (nx 2) 1000) :cgrant og :csess os :cfocus of :cbar ob))
+         (fresh (req "app.notes" (nx 3) 1000))
+         (away (acked (auth/auth-focus-change phone1 "app.home" 5000 50)))
+         (back (acked (auth/auth-focus-change away "app.notes" 5001 51)))
+         (phone3 (allow back "app.notes" (auth/CAP-ATTEST) 2 7000 70))
+         (revoked (acked (auth/auth-revoke-all-grants phone1)))
+         (phone4 (allow revoked "app.notes" (auth/CAP-ATTEST) 2 9000 90))
+         (root1 (phone 0 "app.notes"))
+         (rs (auth/authoritystate-session-epoch root1))
+         (rf (auth/authoritystate-focus-epoch root1))
+         (rb (auth/authoritystate-barrier-gen root1))
+         (root-locked (auth/auth-lock-immediate root1 nil 5000))
+         (root-stale (upd (req "sys.ota" (nx 2) 1000) :claims 127 :cgrant 0 :csess rs :cfocus rf :cbar rb))
+         (root-fresh (upd (req "sys.ota" (nx 3) 1000) :claims 127)))
+    (+ (check "control under the first grant" (fx= (ap/atteststep-code (ask-on (new) phone1 b)) 0))
+       (check "lock: fresh grant is live" (auth/auth-has-grant? phone2 "app.notes" (auth/CAP-ATTEST)))
+       (check "lock: grant, session and focus moved"
+              (and (not (fx= (live-grant-id phone2 "app.notes") og))
+                   (not (fx= (auth/authoritystate-session-epoch phone2) os))
+                   (not (fx= (auth/authoritystate-focus-epoch phone2) of))))
+       (check "lock: stale challenge refused" (fx= (ap/atteststep-code (ask-on (new) phone2 stale)) 15))
+       (check "lock: honest challenge accepted" (fx= (ap/atteststep-code (ask-on (new) phone2 fresh)) 0))
+       (check "focus: stale challenge refused" (fx= (ap/atteststep-code (ask-on (new) phone3 stale)) 15))
+       (check "focus: honest challenge accepted" (fx= (ap/atteststep-code (ask-on (new) phone3 fresh)) 0))
+       (check "revocation: stale challenge refused" (fx= (ap/atteststep-code (ask-on (new) phone4 stale)) 15))
+       (check "revocation: honest challenge accepted" (fx= (ap/atteststep-code (ask-on (new) phone4 fresh)) 0))
+       (check "quarantined caller: grant on the same phone is refused"
+              (fx= (ap/atteststep-code (ask-on (new) phone1 (upd b :quarantined t))) 4))
+       (check "root: control" (fx= (ap/atteststep-code (ask-on (new) root1 (upd (req "sys.ota" (nx 1) 1000) :claims 127))) 0))
+       (check "root: stale after lock refused" (fx= (ap/atteststep-code (ask-on (new) root-locked root-stale)) 15))
+       (check "root: honest after lock accepted" (fx= (ap/atteststep-code (ask-on (new) root-locked root-fresh)) 0))
+       ;; Each epoch field is isolated on the same phone, so dropping any one check fails the suite.
+       (check "isolated: all four explicit and correct accepted"
+              (fx= (ap/atteststep-code
+                     (ask-on (new) phone1 (upd (req "app.notes" (nx 4) 1000) :cgrant og :csess os :cfocus of :cbar ob))) 0))
+       (check "isolated: wrong grant id alone refused"
+              (fx= (ap/atteststep-code
+                     (ask-on (new) phone1 (upd (req "app.notes" (nx 5) 1000) :cgrant (fx+ og 1) :csess os :cfocus of :cbar ob))) 15))
+       (check "isolated: wrong session epoch alone refused"
+              (fx= (ap/atteststep-code
+                     (ask-on (new) phone1 (upd (req "app.notes" (nx 6) 1000) :cgrant og :csess (fx+ os 1) :cfocus of :cbar ob))) 15))
+       (check "isolated: wrong focus epoch alone refused"
+              (fx= (ap/atteststep-code
+                     (ask-on (new) phone1 (upd (req "app.notes" (nx 7) 1000) :cgrant og :csess os :cfocus (fx+ of 1) :cbar ob))) 15))
+       (check "isolated: wrong barrier alone refused"
+              (fx= (ap/atteststep-code
+                     (ask-on (new) phone1 (upd (req "app.notes" (nx 8) 1000) :cgrant og :csess os :cfocus of :cbar (fx+ ob 1)))) 15))
+       (check "isolated: grant id 0 for an app alone refused"
+              (fx= (ap/atteststep-code
+                     (ask-on (new) phone1 (upd (req "app.notes" (nx 9) 1000) :cgrant 0 :csess os :cfocus of :cbar ob))) 15))
+       (check "isolated root: wrong grant id alone refused"
+              (fx= (ap/atteststep-code
+                     (ask-on (new) root1 (upd (req "sys.ota" (nx 4) 1000) :claims 127 :cgrant 1 :csess rs :cfocus rf :cbar rb))) 15))
+       (check "isolated root: wrong session alone refused"
+              (fx= (ap/atteststep-code
+                     (ask-on (new) root1 (upd (req "sys.ota" (nx 5) 1000) :claims 127 :cgrant 0 :csess (fx+ rs 1) :cfocus rf :cbar rb))) 15))
+       (check "isolated root: wrong focus alone refused"
+              (fx= (ap/atteststep-code
+                     (ask-on (new) root1 (upd (req "sys.ota" (nx 6) 1000) :claims 127 :cgrant 0 :csess rs :cfocus (fx+ rf 1) :cbar rb))) 15))
+       (check "isolated root: wrong barrier alone refused"
+              (fx= (ap/atteststep-code
+                     (ask-on (new) root1 (upd (req "sys.ota" (nx 7) 1000) :claims 127 :cgrant 0 :csess rs :cfocus rf :cbar (fx+ rb 1)))) 15)))))
+
+;; After an uninstall the old data epoch is stale while the forgotten entry or its floor is kept, even when its requests
+;; have aged out of the rate window, and a spent challenge can never come back. Once the floor recycles after the window,
+;; stale-epoch protection ends and relies on the trusted registry supplying a higher data epoch. The forgotten and floors
+;; tables each keep at most MAX-FORGOTTEN-APPS entries, and one app's floor never locks out another app.
+(def- test-forget-floors () -> i64 !io
+  (let* ((bank (lambda ((e i64) (i i64) (now i64)) -> Op
+                (op-in "com.example.bank" "bank.example" e (boot-name 0) (nx i) now)))
+         (one (after (new) (bank 1 1 1000)))
+         (gone (forget-at one "com.example.bank" 1 1000))
+         (aged (after gone (req "app.notes" (nx 1) 61001)))
+         (aged-gone (forget-at aged "org.example.chat" 1 61001))
+         (spent (after (after (new) (bank 1 1 1000)) (bank 1 2 1000))))
+    (+ (check "forget keeps the floor" (fx= (ap/attest-app-floor gone "com.example.bank") 0))
+       (on "stale epoch after uninstall" gone (bank 1 5 1000) 12)
+       (on "new epoch after uninstall" gone (bank 2 5 1000) 0)
+       (on "spent challenge after uninstall" gone (bank 1 1 1000) 12)
+       (check "aging the forgotten entry keeps its floor"
+              (fx= (ap/attest-app-floor aged-gone "com.example.bank") 1))
+       (on "stale epoch after aging" aged-gone (bank 1 5 61001) 12)
+       (on "spent nonce after aging" aged-gone (bank 1 1 61001) 12)
+       (on "new epoch after aging" aged-gone (bank 2 5 61001) 0)
+       (on "spent challenge before uninstall" (forget-at spent "com.example.bank" 1 1000) (bank 1 1 1000) 12))))
+
+;; Attest and forget one crowd package. The caller keeps the state in st.
+(def- fill-one ((st ap/AttestState) (n i64)) -> ap/AttestState
+  (forget-at (after st (req (cat "org.crowd.a" (str n)) (nx n) 1000)) (cat "org.crowd.a" (str n)) 1 1000))
+
+;; Repeat fill-one for n.
+(def- fill-forgotten ((st ap/AttestState) (n i64)) -> ap/AttestState
+  (if (fx= n 0) st (fill-forgotten (fill-one st n) (fx- n 1))))
+
+;; The forgotten and floors tables are bounded, and package churn never locks out unrelated apps.
+(def- test-forget-bound () -> i64 !io
+  (let* ((st (fill-forgotten (new) (ap/MAX-FORGOTTEN-APPS)))
+         (st1 (fill-one st (fx+ (ap/MAX-FORGOTTEN-APPS) 1)))
+         (st2 (fill-forgotten (new) (fx+ (fx* (ap/MAX-FORGOTTEN-APPS) 2) 1)))
+         (victim "org.crowd.a1")
+         (stale1 (op-in victim "bank.example" 1 (boot-name 0) (nx 999) 1000))
+         (fresh2 (op-in victim "bank.example" 2 (boot-name 0) (nx 998) 1000))
+         (newapp1 (op-in "com.example.bank" "bank.example" 1 (boot-name 0) (nx 997) 1000)))
+    (+ (check "the bound itself" (fx= (ap/MAX-FORGOTTEN-APPS) 128))
+       (check "at the bound" (fx= (ap/attest-forgotten-count st) 128))
+       (check "one past the bound stays bounded" (fx= (ap/attest-forgotten-count st1) 128))
+       (check "floors at the bound" (fx= (len (ap/atteststate-floors st)) 0))
+       (check "floors one past the bound" (fx= (len (ap/atteststate-floors st1)) 1))
+       (check "two waves of eviction stay bounded" (and (fx= (ap/attest-forgotten-count st2) 128)
+                                                      (fx= (len (ap/atteststate-floors st2)) 128)))
+       (check "the victim floor is kept" (fx= (ap/attest-app-floor st1 victim) 1))
+       (check "stale epoch after eviction is refused"
+              (fx= (ap/atteststep-code (ask st1 stale1)) 12))
+       (check "new epoch after eviction is accepted"
+              (fx= (ap/atteststep-code (ask st1 fresh2)) 0))
+       (check "a fresh unrelated app is accepted"
+              (fx= (ap/atteststep-code (ask st1 newapp1)) 0))
+       (check "package churn never locks out a fresh app"
+              (fx= (ap/atteststep-code (ask st2 newapp1)) 0))
+       (check "a broker restart clears the floor"
+              (fx= (ap/atteststep-code (ask (ap/attest-init (boot-name 0) 1) stale1)) 0)))))
+
+;; A service that misses its revocation deadline stays quarantined, so no grant for it is live. After the service
+;; restarts and a fresh grant is given, a pre-quarantine challenge is still dead under the scope rule.
+(def- test-quarantine-grant () -> i64 !io
+  (let* ((phone1 (phone-with 0 "app.notes" 1))
+         (og (live-grant-id phone1 "app.notes"))
+         (os (auth/authoritystate-session-epoch phone1))
+         (of (auth/authoritystate-focus-epoch phone1))
+         (ob (auth/authoritystate-barrier-gen phone1))
+         (revoked (auth/auth-revoke-all-grants phone1))
+         (barrier (auth/authoritystate-barrier-gen revoked))
+         (quar (auth/authresult-state (auth/auth-quarantine-service revoked (auth/SVC-STORE) barrier)))
+         (torn (auth/authresult-state (auth/auth-confirm-service-teardown quar (auth/SVC-STORE) barrier)))
+         (clean (acked torn))
+         (restarted (auth/auth-service-restarted clean (auth/SVC-STORE)))
+         (recovered (allow restarted "app.notes" (auth/CAP-ATTEST) 2 8000 80))
+         (stale-q (upd (req "app.notes" (nx 2) 1000) :cgrant og :csess os :cfocus of :cbar ob))
+         (fresh-q (req "app.notes" (nx 3) 1000)))
+    (+ (check "quarantine blocks the verifier" (not (auth/auth-has-grant? clean "app.notes" (auth/CAP-ATTEST))))
+       (check "no grant while quarantined" (fx= (ap/atteststep-code (ask-on (new) clean (base))) 9))
+       (check "no fresh grant after quarantine"
+              (not (auth/auth-has-grant? (allow clean "app.notes" (auth/CAP-ATTEST) 2 8000 80)
+                                         "app.notes" (auth/CAP-ATTEST))))
+       (check "recovery gives a fresh grant" (auth/auth-has-grant? recovered "app.notes" (auth/CAP-ATTEST)))
+       (check "pre-quarantine challenge after recovery is dead"
+              (fx= (ap/atteststep-code (ask-on (new) recovered stale-q)) 15))
+       (check "honest challenge after recovery is accepted"
+              (fx= (ap/atteststep-code (ask-on (new) recovered fresh-q)) 0)))))
+
+;; Four waves of package churn spaced past the rate window. Aging alone must keep the floors bounded.
+(def- wave-one ((st ap/AttestState) (prefix str) (n i64) (now i64)) -> ap/AttestState
+  (forget-at (after st (req (cat prefix (str n)) (nx (fx+ n 1000)) now)) (cat prefix (str n)) 1 now))
+
+;; Repeat wave-one for n.
+(def- fill-wave ((st ap/AttestState) (prefix str) (n i64) (now i64)) -> ap/AttestState
+  (if (fx= n 0) st (fill-wave (wave-one st prefix n now) prefix (fx- n 1) now)))
+
+;; Move the clock to now with one built-in request, then prune every forgotten entry by forgetting an empty app.
+(def- age-once ((st ap/AttestState) (now i64) (i i64)) -> ap/AttestState
+  (forget-at (after st (req "app.notes" (nx i) now)) "org.empty.x" 1 now))
+
+;; H1: aging plus eviction keep the forgotten and floors tables at or below the bound.
+(def- test-floors-aging () -> i64 !io
+  (let* ((w1 (fill-wave (new) "org.w1.a" 128 1000))
+         (a1 (age-once w1 61001 2001))
+         (w2 (fill-wave a1 "org.w2.a" 128 61001))
+         (a2 (age-once w2 122001 2002))
+         (w3 (fill-wave a2 "org.w3.a" 128 122001))
+         (a3 (age-once w3 183001 2003))
+         (w4 (fill-wave a3 "org.w4.a" 128 183001))
+         (fresh (op-in "com.example.bank" "bank.example" 1 (boot-name 0) (nx 997) 183001)))
+    (+ (check "H1 wave1 forgotten" (fx= (ap/attest-forgotten-count w1) 128))
+       (check "H1 aging moves to floors" (fx= (len (ap/atteststate-floors a1)) 128))
+       (check "H1 aging empties forgotten" (fx= (ap/attest-forgotten-count a1) 0))
+       (check "H1 wave2 bounded" (and (fx<= (ap/attest-forgotten-count w2) 128)
+                                      (fx<= (len (ap/atteststate-floors w2)) 128)))
+       (check "H1 wave3 bounded" (and (fx<= (ap/attest-forgotten-count w3) 128)
+                                      (fx<= (len (ap/atteststate-floors w3)) 128)))
+       (check "H1 wave4 forgotten bounded" (fx<= (ap/attest-forgotten-count w4) 128))
+       (check "H1 wave4 floors bounded" (fx<= (len (ap/atteststate-floors w4)) 128))
+       (check "H1 a fresh unrelated app is not locked out"
+              (fx= (ap/atteststep-code (ask w4 fresh)) 0)))))
+
+;; H2: package churn never locks out the root readers, built-in apps, live or new packages.
+(def- test-churn-isolation () -> i64 !io
+  (let* ((st (fill-forgotten (new) (fx+ (fx* (ap/MAX-FORGOTTEN-APPS) 2) 1)))
+         (ota (upd (req "sys.ota" (nx 1) 1000) :claims 127))
+         (km (upd (req "sys.keymaster" (nx 1) 1000) :claims 127))
+         (notes (req "app.notes" (nx 2) 1000))
+         (live (op-in "com.live.app" "bank.example" 1 (boot-name 0) (nx 3) 1000))
+         (brand (op-in "com.brand.new" "bank.example" 1 (boot-name 0) (nx 4) 1000)))
+    (+ (check "H2 forgotten bounded" (fx= (ap/attest-forgotten-count st) 128))
+       (check "H2 floors bounded" (fx= (len (ap/atteststate-floors st)) 128))
+       (check "H2 sys.ota survives churn" (fx= (ap/atteststep-code (ask st ota)) 0))
+       (check "H2 sys.keymaster survives churn" (fx= (ap/atteststep-code (ask st km)) 0))
+       (check "H2 app.notes survives churn" (fx= (ap/atteststep-code (ask st notes)) 0))
+       (check "H2 live package survives churn" (fx= (ap/atteststep-code (ask st live)) 0))
+       (check "H2 new package survives churn" (fx= (ap/atteststep-code (ask st brand)) 0)))))
+
+;; H3: eviction keeps still-fresh rate history, so reinstall never resets the limit.
+(def- test-evict-rate () -> i64 !io
+  (let* ((bank (lambda ((e i64) (i i64) (now i64)) -> Op
+                (op-in "com.example.bank" "bank.example" e (boot-name 0) (nx i) now)))
+         (three (after (after (after (new) (bank 1 1 1000)) (bank 1 2 1000)) (bank 1 3 1000)))
+         (gone (forget-at three "com.example.bank" 1 1000))
+         (control (ap/atteststep-code (ask gone (bank 2 4 1000))))
+         (churned (fill-forgotten gone (ap/MAX-FORGOTTEN-APPS)))
+         (retry (ap/atteststep-code (ask churned (bank 2 4 1000))))
+         (later (ap/atteststep-code (ask churned (bank 2 4 61000)))))
+    (+ (check "H3 control: reinstall without eviction is limited" (fx= control 18))
+       (check "H3 evicted victim floor is kept" (fx= (ap/attest-app-floor churned "com.example.bank") 1))
+       (check "H3 reinstall after eviction keeps the limit" (fx= retry 18))
+       (check "H3 after the window the limit passes" (fx= later 0)))))
+
+;; H4: the oldest entry is evicted, with lexicographic tie-break. An old high epoch is evicted before a new low one.
+(def- test-victim () -> i64 !io
+  (let* ((old (op-in "com.example.bank" "bank.example" 5 (boot-name 0) (nx 1) 1000))
+         (st-old (forget-at (after (new) old) "com.example.bank" 5 1000))
+         (recent (fill-wave st-old "org.crowd.a" 127 2000))
+         (extra (wave-one recent "org.crowd.a" 128 2000))
+         (stale-old (op-in "com.example.bank" "bank.example" 5 (boot-name 0) (nx 999) 2000))
+         (fresh-old (op-in "com.example.bank" "bank.example" 6 (boot-name 0) (nx 998) 2000))
+         (eq (fill-forgotten (new) 128))
+         (eq1 (fill-one eq 129))
+         (eq-stale (op-in "org.crowd.a1" "bank.example" 1 (boot-name 0) (nx 997) 1000)))
+    (+ (check "H4 oldest with a high epoch is evicted" (fx= (ap/attest-app-floor extra "com.example.bank") 5))
+       (check "H4 a new low epoch stays forgotten" (fx= (ap/attest-app-floor extra "org.crowd.a1") 0))
+       (check "H4 stale high epoch after eviction is refused"
+              (fx= (ap/atteststep-code (ask extra stale-old)) 12))
+       (check "H4 new epoch after eviction is accepted"
+              (fx= (ap/atteststep-code (ask extra fresh-old)) 0))
+       (check "H4 equal entries evict the smallest id" (fx= (ap/attest-app-floor eq1 "org.crowd.a1") 1))
+       (check "H4 equal second id stays forgotten" (fx= (ap/attest-app-floor eq1 "org.crowd.a2") 0))
+       (check "H4 equal stale is refused" (fx= (ap/atteststep-code (ask eq1 eq-stale)) 12)))))
+
+;; The second eviction in one window never drops still-counting history: rate, key and stale epoch survive 257 churns,
+;; and aged floors recycle after the window passes. sys.ota is never locked out by package churn.
+(def- test-second-evict () -> i64 !io
+  (let* ((bank (lambda ((e i64) (i i64) (now i64)) -> Op
+                (op-in "com.example.bank" "bank.example" e (boot-name 0) (nx i) now)))
+         (three (after (after (after (new) (bank 1 1 1000)) (bank 1 2 1000)) (bank 1 3 1000)))
+         (gone (forget-at three "com.example.bank" 1 1000))
+         (churned (fill-forgotten gone 256))
+         (victim-key (key-for "com.example.bank" "bank.example" 1 (boot-name 0) 1))
+         (reuse-other (upd (req "org.example.chat" (nx 998) 1000) :key victim-key))
+         (ota (upd (req "sys.ota" (nx 1) 1000) :claims 127))
+         (notes (req "app.notes" (nx 996) 1000))
+         (advanced (after churned (req "app.notes" (nx 995) 61000)))
+         (recycled (forget-at advanced "org.empty.x" 1 61000)))
+    (+ (check "second evict forgotten bounded" (fx= (ap/attest-forgotten-count churned) 128))
+       (check "second evict floors bounded" (fx= (len (ap/atteststate-floors churned)) 128))
+       (check "second evict victim floor kept" (fx= (ap/attest-app-floor churned "com.example.bank") 1))
+       (check "second evict rate kept" (fx= (ap/atteststep-code (ask churned (bank 2 4 1000))) 18))
+       (check "second evict key kept" (fx= (ap/atteststep-code (ask churned reuse-other)) 13))
+       (check "second evict stale kept" (fx= (ap/atteststep-code (ask churned (bank 1 5 1000))) 12))
+       (check "second evict sys.ota never locked out" (fx= (ap/atteststep-code (ask churned ota)) 0))
+       (check "second evict established app survives" (fx= (ap/atteststep-code (ask churned notes)) 0))
+       (check "aged floors recycle bounded"
+              (and (fx<= (ap/attest-forgotten-count recycled) 128)
+                   (fx<= (len (ap/atteststate-floors recycled)) 128)))
+       (check "aged rate passes after window" (fx= (ap/atteststep-code (ask recycled (bank 2 4 61000))) 0)))))
+
+;; An evicted floor keeps its key ids against other apps, and frees them once expired.
+(def- test-floor-key () -> i64 !io
+  (let* ((st1 (fill-forgotten (new) 129))
+         (victim-key (key-for "org.crowd.a1" "bank.example" 1 (boot-name 0) 1))
+         (reuse (upd (req "com.example.bank" (nx 999) 1000) :key victim-key))
+         (advanced (after st1 (req "app.notes" (nx 998) 61000)))
+         (recycled (forget-at advanced "org.empty.x" 1 61000))
+         (reuse-later (upd (req "com.example.bank" (nx 997) 61000) :key victim-key)))
+    (+ (check "floor victim floor kept" (fx= (ap/attest-app-floor st1 "org.crowd.a1") 1))
+       (check "evicted key refused for another app" (fx= (ap/atteststep-code (ask st1 reuse)) 13))
+       (check "expired evicted key freed" (fx= (ap/atteststep-code (ask recycled reuse-later)) 0)))))
+
+;; Only an aged empty floor is evicted when the floors table overflows; a fresh live floor always survives.
+(def- test-floor-victim () -> i64 !io
+  (let* ((w1 (fill-wave (new) "org.w1.a" 128 1000))
+         (a1 (age-once w1 61001 2001))
+         (fresh (lambda ((e i64) (i i64)) -> Op
+                  (op-in "com.fresh.bank" "bank.example" e (boot-name 0) (nx i) 61001)))
+         (three (after (after (after a1 (fresh 1 1)) (fresh 1 2)) (fresh 1 3)))
+         (gone (forget-at three "com.fresh.bank" 1 61001))
+         (full (fill-wave gone "org.w2.a" 128 61001)))
+    (+ (check "aged wave floors bounded" (fx= (len (ap/atteststate-floors a1)) 128))
+       (check "fresh forgotten admitted" (fx= (ap/attest-forgotten-count gone) 1))
+       (check "fresh evicted to floor" (fx= (ap/attest-app-floor full "com.fresh.bank") 1))
+       (check "fresh rate kept over aged" (fx= (ap/atteststep-code (ask full (fresh 2 4))) 18))
+       (check "victim floors bounded" (fx= (len (ap/atteststate-floors full)) 128)))))
+
+;; An app evicted twice in one window keeps its earlier requests, so the merged floor still limits it.
+(def- test-double-evict () -> i64 !io
+  (let* ((bank (lambda ((e i64) (i i64)) -> Op
+                (op-in "com.example.bank" "bank.example" e (boot-name 0) (nx i) 1000)))
+         (two (after (after (new) (bank 1 1)) (bank 1 2)))
+         (gone1 (forget-at two "com.example.bank" 1 1000))
+         (first (fill-forgotten gone1 128))
+         (back (after first (bank 2 3)))
+         (gone2 (forget-at back "com.example.bank" 2 1000)))
+    (+ (check "first evict floor kept" (fx= (ap/attest-app-floor first "com.example.bank") 1))
+       (check "second evict floor kept" (fx= (ap/attest-app-floor gone2 "com.example.bank") 2))
+       (check "earlier requests still count" (fx= (ap/atteststep-code (ask gone2 (bank 3 4))) 18))
+       (check "double floors bounded" (fx<= (len (ap/atteststate-floors gone2)) 128))
+       (check "double forgotten bounded" (fx<= (ap/attest-forgotten-count gone2) 128)))))
+
+;; Expired floor history is pruned, so an expired evicted key id is freed and victim order follows pruned history.
+(def- test-floor-keys-expire () -> i64 !io
+  (let* ((old (req "zzz.old.app" (nx 1) 1000))
+         (st-old (forget-at (after (new) old) "zzz.old.app" 1 1000))
+         (churned (fill-wave st-old "org.m1.a" 128 2000))
+         (old-key (key-for "zzz.old.app" "bank.example" 1 (boot-name 0) 1))
+         (reuse-live (upd (req "com.example.bank" (nx 998) 2000) :key old-key))
+         (advanced (after churned (req "app.notes" (nx 997) 65000)))
+         (recycled (forget-at advanced "org.empty.x" 1 65000))
+         (reuse-old (upd (req "com.example.bank" (nx 996) 65000) :key old-key)))
+    (+ (check "old evicted floor kept" (fx= (ap/attest-app-floor churned "zzz.old.app") 1))
+       (check "live evicted key refused" (fx= (ap/atteststep-code (ask churned reuse-live)) 13))
+       (check "expired evicted key freed" (fx= (ap/atteststep-code (ask recycled reuse-old)) 0))
+       (check "expire floors bounded" (fx<= (len (ap/atteststate-floors recycled)) 128)))))
+
+;; Attest and forget one deadlock package of prefix with number n at 1000.
+(def- deadlock-one ((st ap/AttestState) (prefix str) (n i64)) -> ap/AttestState
+  (forget-at (after st (req (cat prefix (str n)) (nx (fx+ n 5000)) 1000)) (cat prefix (str n)) 1 1000))
+
+;; Repeat deadlock-one for n.
+(def- deadlock-fill ((st ap/AttestState) (prefix str) (n i64)) -> ap/AttestState
+  (if (fx= n 0) st (deadlock-fill (deadlock-one st prefix n) prefix (fx- n 1))))
+
+;; Forgetting a never-attested app at a much later reading prunes at that reading, with no accepted request in between
+;; to advance the clock. Pruning at the old last-ms would keep expired history and refuse a freed key id. One case
+;; ages a lone forgotten entry; the other ages a fresh evicted floor. A mutant that prunes either table at last-ms
+;; fails one of them.
+(def- test-forget-prune-reading () -> i64 !io
+  (let* ((st1 (after (new) (op-in "com.example.bank" "bank.example" 1 (boot-name 0) (nx 1) 1000)))
+         (gone (forget-at st1 "com.example.bank" 1 1000)) (kept (forget-at gone "org.never.app" 1 61000))
+         (bank-key (key-for "com.example.bank" "bank.example" 1 (boot-name 0) 1))
+         (reuse (upd (req "org.example.chat" (nx 998) 61000) :key bank-key))
+         (full (fill-forgotten (new) 129))
+         (victim-key (key-for "org.crowd.a1" "bank.example" 1 (boot-name 0) 1))
+         (floor-reuse (upd (req "com.example.bank" (nx 997) 61000) :key victim-key))
+         (recycled (forget-at full "org.empty.x" 1 61000)))
+    (+ (check "prune now: forgotten ages out" (fx= (ap/attest-forgotten-count kept) 0))
+       (check "prune now: floor keeps epoch" (fx= (ap/attest-app-floor kept "com.example.bank") 1))
+       (check "prune now: clock moved" (fx= (ap/atteststate-last-ms kept) 61000))
+       (check "prune now: expired key freed" (fx= (ap/atteststep-code (ask kept reuse)) 0))
+       (check "prune now: fresh floor kept" (fx= (ap/attest-app-floor full "org.crowd.a1") 1))
+       (check "prune now: fresh floor key refused" (fx= (ap/atteststep-code (ask full floor-reuse)) 13))
+       (check "prune now: expired floor key freed" (fx= (ap/atteststep-code (ask recycled floor-reuse)) 0))
+       (check "prune now: floor table bounded" (fx<= (len (ap/atteststate-floors recycled)) 128)))))
+
+;; A full package table recovers by waiting alone: retries carry a fresh validated reading and prune at it, with no
+;; unrelated accepted request. An eviction can hide a stale-prune mutant here, so pruning at the forget reading is
+;; pinned on its own by "forget prunes at its reading" below.
+(def- test-forget-recover () -> i64 !io
+  (let* ((full (deadlock-fill (new) "org.a.p" 256)) (full2 (deadlock-fill full "org.b.p" 128))
+         (refused (forget-at full2 "org.b.p1" 1 1000)) (early (forget-at full2 "org.b.p1" 1 60999))
+         (recovered (forget-at full2 "org.b.p1" 1 61000)) (late (forget-at full2 "org.b.p1" 1 36001000))
+         (brand (op-in "com.brand.new" "bank.example" 1 (boot-name 0) (nx 9000) 1000))
+         (brand-late (op-in "com.brand.new" "bank.example" 1 (boot-name 0) (nx 9000) 61000)))
+    (+ (check "deadlock: full tables" (and (fx= (ap/attest-part-count full (ap/PART-PACKAGE)) 0)
+                                          (fx= (ap/attest-forgotten-count full) 128)
+                                          (fx= (len (ap/atteststate-floors full)) 128)))
+       (check "deadlock: packages full" (and (fx= (ap/attest-part-count full2 (ap/PART-PACKAGE)) 128)
+                                            (fx= (ap/attest-forgotten-count full2) 128)
+                                            (fx= (len (ap/atteststate-floors full2)) 128)))
+       (check "deadlock: refused forget returns input" (eq refused full2))
+       (check "deadlock: refused app kept" (fx= (ap/attest-seen-count refused "org.b.p1") 1))
+       (check "deadlock: new package gets full" (fx= (ap/atteststep-code (ask full2 brand)) 19))
+       (check "deadlock: refused request moves no clock"
+              (fx= (ap/atteststate-last-ms (st-of (ask full2 brand))) 1000))
+       (check "deadlock: retry before window still refused" (eq early full2))
+       (check "deadlock: retry after window recovers" (and (fx= (ap/attest-seen-count recovered "org.b.p1") 0)
+                                                           (fx= (ap/attest-part-count recovered (ap/PART-PACKAGE)) 127)
+                                                           (fx= (ap/atteststate-last-ms recovered) 61000)
+                                                           (fx<= (ap/attest-forgotten-count recovered) 128)
+                                                           (fx<= (len (ap/atteststate-floors recovered)) 128)))
+       (check "deadlock: new package fits after retry" (fx= (ap/atteststep-code (ask recovered brand-late)) 0))
+       (check "deadlock: retry hours later recovers" (fx= (ap/attest-seen-count late "org.b.p1") 0)))))
+
+;; A refused forget returns its input unchanged and preserves the rate limit and the key history. The broker tells it apart
+;; from forgetting a never-attested app by attest-seen-count.
+(def- test-forget-refused () -> i64 !io
+  (let* ((full (deadlock-fill (new) "org.a.p" 256))
+         (victim (lambda ((e i64) (i i64) (now i64)) -> Op
+                   (op-in "com.victim.app" "bank.example" e (boot-name 0) (nx i) now)))
+         (three (after (after (after full (victim 1 1 1000)) (victim 2 2 1000)) (victim 2 3 1000)))
+         (refused (forget-at three "com.victim.app" 2 1000))
+         (victim-key (key-for "com.victim.app" "bank.example" 1 (boot-name 0) 1))
+         (reuse-other (upd (req "org.example.chat" (nx 998) 1000) :key victim-key))
+         (unknown (forget-at three "org.never.app" 1 1000)))
+    (+ (check "refused: returns input unchanged" (eq refused three))
+       (check "refused: part count unchanged" (fx= (ap/attest-part-count refused (ap/PART-PACKAGE)) 1))
+       (check "refused: seen count kept" (fx= (ap/attest-seen-count refused "com.victim.app") 3))
+       (check "refused: rate kept" (fx= (ap/atteststep-code (ask refused (victim 2 4 1000))) 18))
+       (check "refused: key kept" (fx= (ap/atteststep-code (ask refused reuse-other)) 13))
+       (check "refused: stale epoch kept" (fx= (ap/atteststep-code (ask refused (victim 1 5 1000))) 12))
+       (check "refused: clock kept" (fx= (ap/atteststate-last-ms refused) 1000))
+       (check "unknown: seen zero after forget" (fx= (ap/attest-seen-count unknown "org.never.app") 0))
+       (check "unknown: clock moves" (fx= (ap/atteststate-last-ms unknown) 1000))
+       (check "builtin: forget returns input"
+              (eq (forget-at three "app.notes" 1 1000) three)))))
+
+;; A retry overtaken by a reinstall never moves the new history. The new install keeps its epoch, not a 12.
+(def- test-forget-overtaken () -> i64 !io
+  (let* ((full (deadlock-fill (new) "org.a.p" 256))
+         (victim (lambda ((e i64) (i i64) (now i64)) -> Op
+                   (op-in "com.victim.app" "bank.example" e (boot-name 0) (nx i) now)))
+         (three (after (after (after full (victim 1 1 1000)) (victim 1 2 1000)) (victim 1 3 1000)))
+         (refused (forget-at three "com.victim.app" 1 1000))
+         (back (after refused (victim 2 4 61000))) (stale (forget-at back "com.victim.app" 1 61000))
+         (bank (lambda ((e i64) (i i64) (now i64)) -> Op
+                 (op-in "com.example.bank" "bank.example" e (boot-name 0) (nx i) now)))
+         (gone (forget-at (after (new) (bank 1 1 1000)) "com.example.bank" 1 1000))
+         (rebuilt (after gone (bank 2 2 1000))) (overtaken (forget-at rebuilt "com.example.bank" 1 1000)))
+    (+ (check "overtaken: full-table refusal" (eq refused three))
+       (check "overtaken: reinstall attested after window" (fx= (ap/attest-seen-count back "com.victim.app") 4))
+       (check "overtaken: stale retry returns input" (eq stale back))
+       (check "overtaken: new history kept" (fx= (ap/attest-seen-count stale "com.victim.app") 4))
+       (check "overtaken: honest epoch-2 still passes" (fx= (ap/atteststep-code (ask stale (victim 2 5 61000))) 0))
+       (check "overtaken: simple stale retry returns input" (eq overtaken rebuilt))
+       (check "overtaken: simple epoch-2 still passes" (fx= (ap/atteststep-code (ask overtaken (bank 2 3 1000))) 0)))))
+
+;; The forget reading is validated like a request reading, and a successful forget advances the clock.
+(def- test-forget-clock () -> i64 !io
+  (let* ((st (after (new) (req "com.example.bank" (nx 1) 1000))) (top (ap/MAX-CLOCK-MS))
+         (same (forget-at st "com.example.bank" 1 1000)) (moved (forget-at st "com.example.bank" 1 5000))
+         (wrong (forget-reading st "com.example.bank" 1 1 5000 0)) (clamped (forget-reading st "com.example.bank" 1 7 5000 1))
+         (invalid (forget-reading st "com.example.bank" 1 7 5000 2)) (reg (forget-at st "com.example.bank" 1 999))
+         (above (forget-at st "com.example.bank" 1 (fx+ top 1))))
+    (+ (check "clock: same time succeeds" (fx= (ap/attest-seen-count same "com.example.bank") 0))
+       (check "clock: valid reading moves last-ms" (fx= (ap/atteststate-last-ms moved) 5000))
+       (check "clock: wrong clock refused" (eq wrong st)) (check "clock: clamped refused" (eq clamped st))
+       (check "clock: invalid refused" (eq invalid st)) (check "clock: regress refused" (eq reg st))
+       (check "clock: above max refused" (eq above st))
+       (check "clock: refused keeps seen" (fx= (ap/attest-seen-count wrong "com.example.bank") 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Walks and targets
+;; ---------------------------------------------------------------------------
+
+;; Pinned digest of the walk with seed 372.
+(def- DIGEST-A () -> str "b5a20f317b7d60f3ead6c5fe339c44092840ee8b5c34617eb0c38472cda16e59")
+;; Pinned digest of the walk with seed 2029.
+(def- DIGEST-B () -> str "410a037016c9e3993ff171e5e5fbe1f879fb810dbf18a9ed056d12a3ba1f18f0")
+
+;; Check that the walk met every key in keys at least n times.
+(def- met ((seen (map str i64)) (keys (list str)) (n i64)) -> i64 !io
+  (if (null keys) 0
+    (+ (check (cat "walk: '" (car keys) "' came up only " (str (get-or seen (car keys) 0)) " times")
+              (fx>= (get-or seen (car keys) 0) n))
+       (met seen (cdr keys) n))))
+
+;; The counts of keys as text.
+(def- shown ((seen (map str i64)) (keys (list str))) -> str
+  (if (null keys) "" (cat ", " (car keys) " " (str (get-or seen (car keys) 0)) (shown seen (cdr keys)))))
+
+;; One walk against the model and its pinned digest.
+(def- run-walk ((seed i64) (pinned str)) -> i64 !io
+  (let* ((w (walk seed)) (seen (walk-seen w))
+         (often (list "code:0" "code:1" "code:2" "code:3" "code:4" "code:5" "code:6" "code:7" "code:8" "code:9" "code:10"
+                      "code:11" "code:12" "code:13" "code:14" "code:15" "code:16" "code:17" "code:18" "code:19"))
+         (some (list "after ring" "other app" "other audience" "other data epoch" "other boot" "other broker"
+                     "rate over data clears" "key of another app" "uninstall:0" "restart:0" "clear:0" "reboot:0")))
+    (print (cat "[INFO] walk: seed " (str seed) ", 2000 steps" (shown seen often) (shown seen some) ", sha256 "
+             (walk-hex w)))
+    (+ (check (cat "walk: " (str (walk-bad w)) " steps differ from the model; " (walk-first-bad w)) (fx= (walk-bad w) 0))
+       (met seen often 10)
+       (met seen some 1)
+       (check "walk: digest" (equal (walk-hex w) pinned)))))
+
+;; Both walks.
+(def- test-walks () -> i64 !io (+ (run-walk 372 (DIGEST-A)) (run-walk 2029 (DIGEST-B))))
+
+;; The portable part of this file, with the imports it needs and tail at the end.
+(def- portable-source ((tail str)) -> str (!fs-ro !try)
+  (let* ((all (shcmd/read-file-or "tests/security/test_attestation_nonce_policy.aln" ""))
+         (a (string-find all "\n;; BEGIN PORTABLE\n" 0))
+         (z (string-find all "\n;; END PORTABLE\n" 0)))
+    (if (or (fx< a 0) (fx< z a)) ""
+      (cat "(import core.attestation_nonce_policy :as ap)\n(import core.authority :as auth)\n"
+           "(import os.consent_state :as cs)\n" (sub all a z) "\n" tail))))
+
+;; Wasm32 entry: 13 hex digits of the digest per call, because a call returns one number.
+(def- wasm-tail () -> str
+  (cat "(def- num ((x str) (i i64) (acc i64)) -> i64\n"
+       "  (if (fx>= i (len x)) acc\n"
+       "    (num x (fx+ i 1) (fx+ (fx* acc 16) (if (fx>= (byte x i) 97) (fx- (byte x i) 87) (fx- (byte x i) 48))))))\n"
+       "(def- part ((seed i64) (i i64)) -> i64\n"
+       "  (let ((x (walk-hex (walk seed))))\n"
+       "    (if (fx= (len x) 64) (num (sub x (fx* i 13) (if (fx= i 4) 64 (fx* (fx+ i 1) 13))) 0 0) -1)))\n"
+       "(export-c \"part\" part ((seed i64) (i i64)) -> i64)\n"))
+
+;; Node.js script: refuse any import, then print both digests.
+(def- node-script () -> str
+  (cat "const m = new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));\n"
+       "if (WebAssembly.Module.imports(m).length !== 0) process.exit(2);\n"
+       "const w = new WebAssembly.Instance(m, {}).exports;\n"
+       "const num = (s, i) => w.part(s, i).toString(16).padStart(i === 4n ? 12 : 13, '0');\n"
+       "const hex = (s) => [0n, 1n, 2n, 3n, 4n].map((i) => num(s, i));\n"
+       "console.log('imports=0 ' + hex(372n).join('') + ' ' + hex(2029n).join(''));\n"))
+
+;; AArch64 entry: print both digests.
+(def- a64-tail () -> str
+  (cat "(def xa-cli-main () -> i64 !io\n"
+       "  (progn (print (cat (walk-hex (walk 372)) \" \" (walk-hex (walk 2029)))) 0))\n"))
+
+;; Run argv. Returns trimmed output, or the error text after "exit N: ".
+(def- run ((argv (list str))) -> str !exec
+  (let ((x (shcmd/exec-cmd argv nil)))
+    (if (= (at x 0) 0) (s/trim (at x 1)) (cat "exit " (str (at x 0)) ": " (at x 1) (at x 2)))))
+
+;; Run the Alien compiler with the library paths that every target needs.
+(def- alien ((ah str) (args (list str))) -> str !exec
+  (run (append (list (cat ah "/build/alien") "--lib-dir" (cat ah "/lib") "--lib-dir" ".") args)))
+
+;; Compare one line of target output with the wanted line.
+(def- same ((name str) (got str) (want-line str)) -> i64 !io
+  (progn (print (cat "[INFO] " name ": " got)) (check (cat name ": want " want-line) (equal got want-line))))
+
+;; Build and run the portable part for Wasm32 and AArch64 in directory td.
+(def- run-targets ((ah str) (td str)) -> i64 (!io !exec !fs !try)
+  (let* ((ws (cat td "/w.aln")) (as (cat td "/a.aln")) (wo (cat td "/w.wasm")) (ao (cat td "/a.bin"))
+         (both (cat (DIGEST-A) " " (DIGEST-B)))
+         (qemu (shcmd/find-qemu-aarch64))
+         (wrote (and (write-file ws (portable-source (wasm-tail))) (write-file as (portable-source (a64-tail)))))
+         (wc (alien ah (list "--target" "wasm32-unknown-unknown" "--lib" "-O2" "--caps" "none" "--wasm-no-eh"
+                             "--wasm-no-tail-call" "--wasm-strip" "--wasm-min-pages" "64" "--file" ws "--out-obj" wo)))
+         (oc (alien ah (list "--target" "aarch64-alienos" "--lib" "-O2" "--check-only" "--file"
+                             "core/attestation_nonce_policy.aln"))))
+    (+ (check "targets: write sources" wrote)
+       (check (cat "targets: wasm32 --caps none: " wc) (not (s/starts-with wc "exit ")))
+       (check (cat "targets: aarch64-alienos: " oc) (not (s/starts-with oc "exit ")))
+       (same "wasm32" (run (list "node" "-e" (node-script) wo)) (cat "imports=0 " both))
+       (if (null qemu)
+         (progn (print "[SKIP] qemu-aarch64 is not installed: the AArch64 digests were not checked") 0)
+         (let ((ac (alien ah (list "--target" "aarch64-linux" "-O2" "--file" as "--bin" ao))))
+           (+ (check (cat "targets: aarch64-linux: " ac) (not (s/starts-with ac "exit ")))
+              (same "aarch64" (run (list qemu ao)) both)))))))
+
+;; Run the targets in a private directory and remove it again.
+(def- test-targets () -> i64 (!io !exec !fs !try)
+  (let* ((env (shcmd/getenv "ALIEN_HOME"))
+         (ah (if (or (null env) (equal env "")) "../alien" env))
+         (td (shcmd/mktemp-dir "mobileos-attest-nonce")))
+    (if (null td) (check "targets: temporary directory" nil)
+      (let ((x (xa-try (lambda () -> i64 (run-targets ah td)))))
+        (+ (check "targets: remove temporary directory" (shcmd/rm-rf td))
+           (if (eq (at x 0) 'ok) (at x 1) (check (cat "targets: " (str (at x 1))) nil)))))))
+
+;; Run one suite. An error inside it counts as one failure, so a broken module always ends in exit code 1.
+(def- (suite !e) ((name str) (f (fn () i64 !e))) -> i64 (!io !try !e)
+  (let* ((x (xa-try f)) (n (if (eq (at x 0) 'ok) (at x 1) (check (cat name ": " (str (at x 1))) nil))))
+    (progn (print (cat (if (fx= n 0) "[PASS] " "[FAIL] ") name)) n)))
+
+;; Run every suite. Exit code 0 only without any failure.
+(def xa-cli-main () -> i64 (!io !exec !fs !try)
+  (let ((n (+ (suite "claims of an app" test-claims) (suite "attestation grant" test-grant)
+              (suite "broker and phone restarts" test-restart) (suite "signed bytes" test-tbs) (suite "root of trust" test-root)
+              (suite "forbidden claims" test-forbidden) (suite "phone and caller gates" test-gates)
+                (suite "boot state" test-boot)
+              (suite "nonce format" test-nonce) (suite "audience format" test-audience)
+                (suite "replay and the nonce ring" test-replay)
+              (suite "life of a challenge" test-challenge) (suite "rate limit" test-rate) (suite "clocks" test-clock)
+              (suite "clock_base readings" test-clock-base) (suite "system facts" test-facts) (suite "key scope" test-key)
+              (suite "unlinkable scopes" test-unlinkable) (suite "partitions" test-partitions)
+                (suite "uninstall" test-forget) (suite "challenge grant and epochs" test-challenge-epochs)
+                (suite "forgotten floors" test-forget-floors) (suite "forgotten bound" test-forget-bound)
+                (suite "quarantined grant" test-quarantine-grant)
+                (suite "floors aging bound" test-floors-aging) (suite "churn isolation" test-churn-isolation)
+                (suite "eviction keeps rate" test-evict-rate) (suite "victim selection" test-victim)
+                (suite "second evict keeps history" test-second-evict) (suite "floor key history" test-floor-key)
+                (suite "floor victim is aged" test-floor-victim) (suite "double evict merges" test-double-evict)
+                (suite "floor keys expire" test-floor-keys-expire)
+                (suite "forget recovers by waiting" test-forget-recover)
+                (suite "refused forget keeps history" test-forget-refused)
+                (suite "overtaken forget keeps new history" test-forget-overtaken)
+                (suite "forget clock validation" test-forget-clock)
+                (suite "forget prunes at its reading" test-forget-prune-reading)
+              (suite "random walks against the model" test-walks) (suite "Wasm32 and AArch64" test-targets))))
+    (if (fx= n 0) (progn (print "[PASS] test_attestation_nonce_policy") 0)
+      (progn (print (cat "[FAIL] test_attestation_nonce_policy: " (str n) " failures")) 1))))

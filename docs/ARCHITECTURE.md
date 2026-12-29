@@ -8,8 +8,9 @@ prompts, an on-screen keyboard in Notes, and four apps (Clock, Calculator, Notes
 
 Other modules have their own tests but are not connected to the preview: the tabbed Settings app, the notification
 center, Clock and Calendar, Mobile AlienBrowser, Terminal, media, Files, communications, launcher and window manager,
-App Store, gestures, keychain, and power and network policy. The Linux and AArch64 HAL adapters are tested on a host
-with simulated devices. Section 2.1 lists what comes from upstream, and Section 8 gives the gate status.
+App Store, gestures, keychain, attestation policy, and power and network policy. The Linux and AArch64 HAL adapters are
+tested on a host with simulated devices. Section 2.1 lists what comes from upstream, and Section 8 gives the gate
+status.
 
 The sections below describe the target architecture and note current implementation where it differs. **Measured**
 facts were observed on a running system. **Unproven** plans need a named gate to pass before anyone may claim them.
@@ -53,6 +54,14 @@ Most general modules in `core/` are adapters. Each one imports an upstream libra
 - **`core/a11y.aln`** uses `os.a11y`. Local: the prompt layout and the translation from authority state.
 - **`core/app_broker.aln`** reads the ledger state of a consent prompt through `os.consent_state`. The module is
   mobile-specific and builds on `core/amhal.aln`, `core/app_surface.aln`, `core/authority.aln` and `core/pkg_sandbox.aln`.
+- **`core/attestation_nonce_policy.aln`** uses the app id and signer id rules and the package limit of `os.pkg_sandbox`.
+  Local: who may attest the phone, what the signed bytes say, how long a challenge is good, and what two apps or two
+  services could link. An app needs a live `CAP-ATTEST` grant of `core/authority.aln`: the foreground is not a grant.
+  It stays in `mobileos/core/` because its rules are those of this phone: it asks `auth/lock-fenced?`, the foreground
+  app and the grant ledger of `core/authority.aln`, it splits its tables by our `app.*`, `sys.*` and package ids, and it
+  takes its time from `CLOCK_BOOTTIME` through `hal/linux/clock_base.aln`. It makes no key and signs nothing. The
+  keystore, the certificate chain and the signature belong in upstream `lib/os/`. Nothing calls it yet. The header of the
+  file lists what the broker host must do, names the trusted source of every input and says what a verifier must check.
 - **`core/authority.aln`** uses `os.consent_state` and `os.ui_access`. Local: see Section 4.2.
 - **`core/calendar_math.aln`** uses `os.calendar`. Local: alarm, tick and serialization behaviour that differs upstream,
   and some small operations kept for speed.
