@@ -1,0 +1,1507 @@
+;;; core/app_broker.aln -- Host-side broker for isolated app instances (docs/ARCHITECTURE.md 3.3, 3.5 and 4.1).
+;;;
+;;; Status: standalone policy module. Nothing calls it yet, and it starts no process: the host adapter owns workers and
+;;; channels, reports what happened to them here, and ends every worker in broker-endpoints-to-close.
+;;;
+;;; What it decides:
+;;;   - which app may run: six built-in ids, or a package that is installed in core.pkg_sandbox with active signers.
+;;;     A package can never use an `app.` or `sys.` id, whatever the registry says;
+;;;   - which launch is current: every launch gets the next generation of its app, starting at 1, and an Endpoint that
+;;;     names it. The next launch waits until the host confirms that the endpoint before it is closed;
+;;;   - whether one message counts: it must come over the endpoint of the running launch, repeat its generation, name
+;;;     the current mode epoch and focus epoch and the next sequence number, and its app must be in front of an unlocked
+;;;     device. A heartbeat may also come from the background, and its focus epoch is not checked;
+;;;   - when a launch ends: on a missed watchdog deadline, a crash, a fatal frame or repeated bad messages, which also
+;;;     quarantine the app, and when its package was updated, removed or lost a signer;
+;;;   - when watchdogs stop: a lock, a mode change or a revocation fence clears every deadline in the call that starts
+;;;     or first sees it. No call clears the deadline of an app that is already overdue by the latest trusted time: a
+;;;     fence, a lock, an exit, a closed endpoint or a package change quarantines it instead.
+;;;
+;;; What it does not decide: grants. Only core.authority issues, checks and consumes them. This module passes on the
+;;; requests that pass its own checks, remembers which launch asked, and can only refuse more than the authority does.
+;;; The authority admits all six built-in isolated apps to focus and consent, so every one of them may ask, run and
+;;; draw under the same lock, focus, dwell, digest and quarantine rules. Every other app.* or sys.* id is refused.
+;;;
+;;; Requirements on the caller:
+;;;   - Tie the Endpoint of a launch to the channel of the one worker started for it, and pass that Endpoint with every
+;;;     message from the channel. AppCall holds only claims by the app.
+;;;   - There is one current AuthorityState and one current PkgRegistry. Run each call on them, and store its result
+;;;     before the next. Never pass a copy that was kept while something else ran. Older copies are recognized by the
+;;;     counters that both types only ever raise, by a prompt that was already cancelled, and by a signer that was seen
+;;;     revoked and is not any more, and then refused. That is a safety net: two states that differ in none of these
+;;;     cannot be told apart. A refused, older registry leaves nothing behind. The packages of the running launches are
+;;;     looked at again when a counter of the registry moved, in every call at its last consent epoch, and in every
+;;;     broker-on-package-change. Every message also checks the package and signers of its own launch.
+;;;   - Keep the BrokerState of every result, also of a refusal. Keep the AuthorityState too when there is one. It is
+;;;     nil when the given one was superseded, so that such a copy can never replace the current one. Then call again
+;;;     with the current one.
+;;;   - Report locks, focus changes, mode changes and package changes through this module. After any other authority
+;;;     transition that moved an epoch or the revocation barrier, call broker-sync. Until then nothing an app sends is
+;;;     accepted, and no app starts or comes to the front.
+;;;   - Serialize the App Store and every authority-backed revocation with the broker: one owner runs installs, updates,
+;;;     removals, key and capability revocations in the same queue as the calls here. After a registry change it calls
+;;;     broker-on-package-change before anything else. pkg-revoke-cap does not touch the authority ledger, which alone
+;;;     decides what broker-use-cap allows, so revoke there in the same step (auth-revoke-all-grants) and call
+;;;     broker-sync.
+;;;   - now-ms is the fresh trusted time at which the host received the message or the lock, mode or focus event. It is
+;;;     not the stamp of the event. The broker remembers the latest one, also of a refused call. A message or watchdog
+;;;     call with a time before it is refused. A lock, mode or focus change is never refused for its time, and then the
+;;;     latest trusted time counts. Every teardown runs by it, also the cooldown of a prompt that the teardown closes.
+;;;   - Exit, crash, close, launch, sync and package reports take no time and judge deadlines by the latest trusted one,
+;;;     so call broker-on-tick before them when time has passed.
+;;;   - Draw a frame only if broker-frame-current? still accepts it right before drawing, with the fresh trusted time of
+;;;     that moment. It ends nothing and remembers nothing, so call broker-on-tick regularly as well.
+;;;
+;;; Records of stopped apps stay, so that a generation is never issued twice. Their number is bounded by the six
+;;; built-in ids plus the rollback history of the package registry.
+;;;
+;;; 100% pure (--caps none): zero I/O, filesystem, network, exec, or FFI effects.
+
+(module core.app_broker
+  (export
+    APP-TERMINAL APP-BROWSER APP-SETTINGS APP-FILES APP-COMMS APP-STORE
+    BRK-ABUSE-MAX BRK-WATCHDOG-MS BRK-GRANTS-MAX
+    APP-NONE APP-RUNNING APP-STOPPED APP-QUARANTINED
+    CAUSE-NONE CAUSE-TIMEOUT CAUSE-CRASH CAUSE-ABUSE CAUSE-PACKAGE
+    BRK-OK BRK-ERR-EXHAUSTED BRK-ERR-AUTH-STALE BRK-ERR-LOCKED BRK-ERR-AUTH-UNSYNCED
+    BRK-ERR-RESERVED-ID BRK-ERR-UNKNOWN-APP BRK-ERR-NOT-INSTALLED BRK-ERR-SIGNER BRK-ERR-PKG-CHANGED
+    BRK-ERR-NOT-RUNNING BRK-ERR-GEN-OLD BRK-ERR-GEN-UNKNOWN BRK-ERR-TORN-DOWN BRK-ERR-QUARANTINED
+    BRK-ERR-MODE-OLD BRK-ERR-MODE-UNKNOWN BRK-ERR-UNFOCUSED BRK-ERR-FOCUS-OLD BRK-ERR-FOCUS-UNKNOWN
+    BRK-ERR-SEQ-OLD BRK-ERR-SEQ-STEP BRK-ERR-SEQ-EXHAUSTED
+    BRK-ERR-BAD-CAP BRK-ERR-BAD-LIFETIME BRK-ERR-NOT-DECLARED BRK-ERR-PROMPT-OPEN BRK-ERR-HAS-GRANT
+    BRK-ERR-AUTHORITY BRK-ERR-NO-REQUEST BRK-ERR-UNDECIDED BRK-ERR-DENIED
+    BRK-ERR-NO-GRANT BRK-ERR-WRONG-APP BRK-ERR-GRANT-GEN BRK-ERR-WRONG-CAP BRK-ERR-GRANT-USED BRK-ERR-GRANT-ENDED
+    BRK-ERR-FRAME BRK-ERR-CALLER BRK-ERR-NOT-QUARANTINED
+    BRK-ERR-GEN-CLAIM BRK-ERR-ENDPOINT-OPEN BRK-ERR-REG-STALE BRK-ERR-CLOCK BRK-ERR-TIMEOUT BRK-ERR-CLEANUP-OWED
+    AppCall make-appcall appcall-p
+    appcall-generation appcall-seq appcall-mode-epoch appcall-focus-epoch
+    ;; Read-only from here on: these constructors stay private, so callers cannot build a state or result by accident.
+    ;; Only broker-launch and broker-endpoints-to-close give out an Endpoint.
+    Endpoint endpoint-p endpoint-app-id endpoint-generation
+    AppInstance appinstance-p
+    appinstance-app-id appinstance-generation appinstance-status appinstance-cause appinstance-install-gen
+    appinstance-version-code
+    appinstance-last-seq appinstance-frame-seq appinstance-frame-focus appinstance-abuse
+    appinstance-timeouts appinstance-crashes appinstance-deadline-ms appinstance-open
+    PendingCap pendingcap-p
+    pendingcap-req-id pendingcap-app-id pendingcap-generation pendingcap-cap-kind pendingcap-lifetime
+    pendingcap-grant-id
+    BoundGrant boundgrant-p
+    boundgrant-grant-id boundgrant-app-id boundgrant-generation boundgrant-cap-kind boundgrant-lifetime
+    boundgrant-used boundgrant-ended
+    BrokerState brokerstate-p
+    brokerstate-mode-epoch brokerstate-session-epoch brokerstate-focus-epoch brokerstate-barrier-gen
+    brokerstate-auth-marks brokerstate-void-req brokerstate-reg-marks brokerstate-lock-owed
+    brokerstate-owed-services brokerstate-apps brokerstate-pending brokerstate-grants brokerstate-clock-ms
+    brokerstate-revoked-keys
+    BrokerResult brokerresult-p
+    brokerresult-broker brokerresult-auth brokerresult-code brokerresult-detail brokerresult-value brokerresult-frame
+    brokerresult-endpoint
+    broker-builtin-app? broker-app broker-app-status broker-app-generation broker-endpoints-to-close
+    broker-init broker-sync broker-on-lock broker-on-mode-change broker-on-focus-change broker-on-package-change
+    broker-launch broker-on-exit broker-on-crash broker-on-endpoint-closed broker-release-quarantine
+    broker-arm-watchdog broker-on-tick broker-heartbeat
+    broker-submit-frame broker-frame-current?
+    broker-request-cap broker-settle-request broker-use-cap)
+
+  (import os.consent_state :as cs)
+  (import core.amhal :as amhal)
+  (import core.app_surface :as srf)
+  (import core.authority :as auth)
+  (import core.pkg_sandbox :as pkg)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Constants
+  ;; ---------------------------------------------------------------------------
+
+  ;; Built-in isolated app: Terminal.
+  (def APP-TERMINAL () -> str "app.terminal")
+
+  ;; Built-in isolated app: AlienBrowser.
+  (def APP-BROWSER () -> str "app.browser")
+
+  ;; Built-in isolated app: Settings.
+  (def APP-SETTINGS () -> str "app.settings")
+
+  ;; Built-in isolated app: Files.
+  (def APP-FILES () -> str "app.files")
+
+  ;; Built-in isolated app: Comms.
+  (def APP-COMMS () -> str "app.comms")
+
+  ;; Built-in isolated app: App Store.
+  (def APP-STORE () -> str "app.store")
+
+  ;; Bad messages in a row, without an accepted frame between them, that quarantine an app.
+  (def BRK-ABUSE-MAX () -> i64 8)
+
+  ;; Milliseconds an app has to answer after broker-arm-watchdog.
+  (def BRK-WATCHDOG-MS () -> i64 5000)
+
+  ;; Grants that are remembered. An older one is forgotten and then refused as unknown.
+  (def BRK-GRANTS-MAX () -> i64 64)
+
+  ;; App status: never launched.
+  (def APP-NONE () -> i64 0)
+
+  ;; App status: the current generation may send messages.
+  (def APP-RUNNING () -> i64 1)
+
+  ;; App status: ended normally. A launch gives a new generation.
+  (def APP-STOPPED () -> i64 2)
+
+  ;; App status: ended for misbehaving. A launch is refused until broker-release-quarantine.
+  (def APP-QUARANTINED () -> i64 3)
+
+  ;; Cause of the end of a launch: none, or a normal end.
+  (def CAUSE-NONE () -> i64 0)
+
+  ;; Quarantine cause: missed a watchdog deadline.
+  (def CAUSE-TIMEOUT () -> i64 1)
+
+  ;; Quarantine cause: the worker crashed.
+  (def CAUSE-CRASH () -> i64 2)
+
+  ;; Quarantine cause: a fatal frame or too many bad messages in a row.
+  (def CAUSE-ABUSE () -> i64 3)
+
+  ;; Cause of the end of a launch, without quarantine: its package was updated, removed or lost a signer.
+  (def CAUSE-PACKAGE () -> i64 4)
+
+  ;; Accepted.
+  (def BRK-OK () -> i64 0)
+
+  ;; The generation or mode epoch reached its last value, so nothing newer can be told apart from it.
+  (def BRK-ERR-EXHAUSTED () -> i64 1)
+
+  ;; The AuthorityState is older than one this broker already saw. The result holds none, so keep the current one.
+  (def BRK-ERR-AUTH-STALE () -> i64 2)
+
+  ;; auth/lock-fenced? holds: locked, waiting for a revocation, or display not confirmed yet. Also while a lock that
+  ;; was reported with an older AuthorityState still has to reach the current one.
+  (def BRK-ERR-LOCKED () -> i64 3)
+
+  ;; The authority moved on without this broker. Call broker-sync.
+  (def BRK-ERR-AUTH-UNSYNCED () -> i64 4)
+
+  ;; An `app.` or `sys.` id that is not one of the built-in isolated apps.
+  (def BRK-ERR-RESERVED-ID () -> i64 5)
+
+  ;; Not an id that an isolated app can have.
+  (def BRK-ERR-UNKNOWN-APP () -> i64 6)
+
+  ;; No such package is installed.
+  (def BRK-ERR-NOT-INSTALLED () -> i64 7)
+
+  ;; A signer of the installed package is revoked or unknown.
+  (def BRK-ERR-SIGNER () -> i64 8)
+
+  ;; The package was updated, or installed again, after this launch.
+  (def BRK-ERR-PKG-CHANGED () -> i64 9)
+
+  ;; The app was never launched.
+  (def BRK-ERR-NOT-RUNNING () -> i64 10)
+
+  ;; The endpoint is from an earlier launch of the app.
+  (def BRK-ERR-GEN-OLD () -> i64 11)
+
+  ;; The endpoint is from a launch that this broker does not know, so the BrokerState is an older one.
+  (def BRK-ERR-GEN-UNKNOWN () -> i64 12)
+
+  ;; From the latest launch, which has ended.
+  (def BRK-ERR-TORN-DOWN () -> i64 13)
+
+  ;; From the latest launch, which is quarantined, or a launch of an app that is.
+  (def BRK-ERR-QUARANTINED () -> i64 14)
+
+  ;; Built for an earlier mode epoch.
+  (def BRK-ERR-MODE-OLD () -> i64 15)
+
+  ;; Names a mode epoch that was never issued.
+  (def BRK-ERR-MODE-UNKNOWN () -> i64 16)
+
+  ;; The app is not in front.
+  (def BRK-ERR-UNFOCUSED () -> i64 17)
+
+  ;; Built before the app last came to the front.
+  (def BRK-ERR-FOCUS-OLD () -> i64 18)
+
+  ;; Names a focus epoch that was never issued.
+  (def BRK-ERR-FOCUS-UNKNOWN () -> i64 19)
+
+  ;; Repeated or older sequence number.
+  (def BRK-ERR-SEQ-OLD () -> i64 20)
+
+  ;; Sequence number too far ahead.
+  (def BRK-ERR-SEQ-STEP () -> i64 21)
+
+  ;; The generation used its last sequence number. Launch the app again.
+  (def BRK-ERR-SEQ-EXHAUSTED () -> i64 22)
+
+  ;; Not a capability that an app can ask for.
+  (def BRK-ERR-BAD-CAP () -> i64 23)
+
+  ;; Not a grant lifetime.
+  (def BRK-ERR-BAD-LIFETIME () -> i64 24)
+
+  ;; The package manifest does not declare this capability.
+  (def BRK-ERR-NOT-DECLARED () -> i64 25)
+
+  ;; A consent prompt is open, so new requests wait until it closes.
+  (def BRK-ERR-PROMPT-OPEN () -> i64 26)
+
+  ;; The app already holds a live grant for this capability.
+  (def BRK-ERR-HAS-GRANT () -> i64 27)
+
+  ;; core.authority refused. The detail field holds its AUTH-ERR code.
+  (def BRK-ERR-AUTHORITY () -> i64 28)
+
+  ;; The decision does not belong to a request this broker waits for.
+  (def BRK-ERR-NO-REQUEST () -> i64 29)
+
+  ;; The user has not decided yet. Settle again after the next authority result.
+  (def BRK-ERR-UNDECIDED () -> i64 30)
+
+  ;; The request ended without a grant. The detail field holds the AUTH-ERR code.
+  (def BRK-ERR-DENIED () -> i64 31)
+
+  ;; No such grant was given to any app, or it was forgotten.
+  (def BRK-ERR-NO-GRANT () -> i64 32)
+
+  ;; The grant belongs to another app.
+  (def BRK-ERR-WRONG-APP () -> i64 33)
+
+  ;; The grant belongs to an earlier launch of this app.
+  (def BRK-ERR-GRANT-GEN () -> i64 34)
+
+  ;; The grant is for another capability.
+  (def BRK-ERR-WRONG-CAP () -> i64 35)
+
+  ;; The once grant was already used.
+  (def BRK-ERR-GRANT-USED () -> i64 36)
+
+  ;; The grant ended with a lock, a focus change, an exit or a revocation.
+  (def BRK-ERR-GRANT-ENDED () -> i64 37)
+
+  ;; core.app_surface refused the frame. The detail field holds its code.
+  (def BRK-ERR-FRAME () -> i64 38)
+
+  ;; core.app_surface found a mistake of the caller, not of the app. The detail field holds its code.
+  (def BRK-ERR-CALLER () -> i64 39)
+
+  ;; The app is not in quarantine, so there is nothing to release.
+  (def BRK-ERR-NOT-QUARANTINED () -> i64 40)
+
+  ;; The message names another generation than the endpoint it came over.
+  (def BRK-ERR-GEN-CLAIM () -> i64 41)
+
+  ;; The endpoint of the latest launch is not confirmed closed yet, so its worker may still be there.
+  (def BRK-ERR-ENDPOINT-OPEN () -> i64 42)
+
+  ;; The PkgRegistry is older than one this broker already saw.
+  (def BRK-ERR-REG-STALE () -> i64 43)
+
+  ;; The given time is negative or before the latest trusted time.
+  (def BRK-ERR-CLOCK () -> i64 44)
+
+  ;; The watchdog deadline of the app had passed. The app is quarantined.
+  (def BRK-ERR-TIMEOUT () -> i64 45)
+
+  ;; Only from broker-on-package-change: the report was taken and ended what it had to, but the AuthorityState was
+  ;; superseded. The cleanup in the authority is left to the next call with the current one. A refused report, which
+  ;; ends nothing for its registry, has BRK-ERR-REG-STALE.
+  (def BRK-ERR-CLEANUP-OWED () -> i64 46)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Types
+  ;; ---------------------------------------------------------------------------
+
+  ;; The channel of the one worker that was started for launch generation of app-id. The host ties it to that channel,
+  ;; so what comes over it can only be from this launch, whatever the message says.
+  (struct Endpoint
+    (app-id str)
+    (generation i64))
+
+  ;; What one message claims. The app chose all the numbers.
+  (struct AppCall
+    (generation i64)
+    (seq i64)
+    (mode-epoch i64)
+    (focus-epoch i64))
+
+  ;; Latest launch of one app. install-gen and version-code name the package that was launched, and are 0 for a built-in
+  ;; app. deadline-ms is 0 while no answer is due. open holds until the host confirms that the endpoint is closed.
+  ;; last-seq counts all messages of the channel. frame-seq counts accepted frames as core.app_surface defines it, and
+  ;; frame-focus is the focus epoch of the last one. timeouts and crashes count in a row, until a frame is accepted.
+  (struct AppInstance
+    (app-id str)
+    (generation i64)
+    (status i64)
+    (cause i64)
+    (install-gen i64)
+    (version-code i64)
+    (last-seq i64)
+    (frame-seq i64)
+    (frame-focus i64)
+    (abuse i64)
+    (timeouts i64)
+    (crashes i64)
+    (deadline-ms i64)
+    (open bool))
+
+  ;; Consent request that waits for the user, bound to the launch that made it. grant-id is the only id that the
+  ;; authority can give to a grant from this request.
+  (struct PendingCap
+    (req-id i64)
+    (app-id str)
+    (generation i64)
+    (cap-kind i64)
+    (lifetime i64)
+    (grant-id i64))
+
+  ;; Record of an authority grant and the launch it was given to. It never authorizes anything by itself. Used and ended
+  ;; records stay for a while, so that a late use gets an exact refusal.
+  (struct BoundGrant
+    (grant-id i64)
+    (app-id str)
+    (generation i64)
+    (cap-kind i64)
+    (lifetime i64)
+    (used bool)
+    (ended bool))
+
+  ;; Broker state. The session and focus epochs and the barrier generation are the ones this broker follows. auth-marks
+  ;; and reg-marks are the counters of the newest AuthorityState and PkgRegistry it was given, and void-req is the last
+  ;; request it saw closed, by a denial or a cancellation: these three only recognize older copies. lock-owed holds
+  ;; after a lock that came with an older AuthorityState, until the current one is locked. The services that lock named
+  ;; are kept in owed-services until then. clock-ms is the latest trusted time of any state or call. revoked-keys holds
+  ;; every signer key that was seen revoked, which no counter shows at the last consent epoch.
+  (struct BrokerState
+    (mode-epoch i64)
+    (session-epoch i64)
+    (focus-epoch i64)
+    (barrier-gen i64)
+    (auth-marks (vec i64))
+    (void-req i64)
+    (reg-marks (vec i64))
+    (lock-owed bool)
+    (owed-services (list i64))
+    (apps (list AppInstance))
+    (pending (? PendingCap))
+    (grants (list BoundGrant))
+    (clock-ms i64)
+    (revoked-keys (map str bool)))
+
+  ;; Result of every transition. code is BRK-OK or a refusal, and detail the code of the module behind it. value is the
+  ;; generation of a launch, the request id of a request, the grant id of a settled or used grant, the number of
+  ;; launches that a tick or package change ended, and otherwise 0. auth is nil when the given AuthorityState was
+  ;; superseded. frame is there for an accepted frame, and endpoint for a launch.
+  (struct BrokerResult
+    (broker BrokerState)
+    (auth (? auth/AuthorityState))
+    (code i64)
+    (detail i64)
+    (value i64)
+    (frame (? srf/ValidFrame))
+    (endpoint (? Endpoint)))
+
+  ;; The installed packages of a registry by id, and the ids of its signer keys that are not revoked.
+  (struct PkgIndex
+    (installed (map str pkg/InstalledApp))
+    (signers (map str bool)))
+
+  ;; Both states on their way through a transition, with the code, detail and value of the result so far.
+  (struct Flow
+    (bs BrokerState)
+    (ast auth/AuthorityState)
+    (code i64)
+    (detail i64)
+    (value i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Small helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Larger of two integers.
+  (def- max2 ((a i64) (b i64)) -> i64
+    (if (fx> a b) a b))
+
+  ;; Flow with a code and nothing else.
+  (def- flow ((bs BrokerState) (ast auth/AuthorityState) (code i64)) -> Flow
+    (make-Flow bs ast code 0 0))
+
+  ;; Find the record of app-id.
+  (def- find-app ((apps (list AppInstance)) (app-id str)) -> (? AppInstance)
+    (cond
+      ((null apps) nil)
+      ((equal (appinstance-app-id (car apps)) app-id) (car apps))
+      (t (find-app (cdr apps) app-id))))
+
+  ;; Replace the record with the id of x, or add x at the end.
+  (def- put-app ((apps (list AppInstance)) (x AppInstance) (acc (list AppInstance))) -> (list AppInstance)
+    (cond
+      ((null apps) (reverse (cons x acc)))
+      ((equal (appinstance-app-id (car apps)) (appinstance-app-id x)) (append (reverse (cons x acc)) (cdr apps)))
+      (t (put-app (cdr apps) x (cons (car apps) acc)))))
+
+  ;; Copy of bs with record x stored.
+  (def- with-app ((bs BrokerState) (x AppInstance)) -> BrokerState
+    (brokerstate-with-apps bs (put-app (brokerstate-apps bs) x nil)))
+
+  ;; True while x may send messages.
+  (def- running? ((x AppInstance)) -> bool
+    (fx= (appinstance-status x) (APP-RUNNING)))
+
+  ;; Mark every grant as ended.
+  (def- end-all ((gs (list BoundGrant)) (acc (list BoundGrant))) -> (list BoundGrant)
+    (if (null gs)
+      (reverse acc)
+      (end-all (cdr gs) (cons (boundgrant-with-ended (car gs) t) acc))))
+
+  ;; True when x is in xs.
+  (def- member-i64? ((x i64) (xs (list i64))) -> bool
+    (and (not (null xs)) (or (fx= (car xs) x) (member-i64? x (cdr xs)))))
+
+  ;; Services in xs or acc, each once.
+  (def- union-services ((xs (list i64)) (acc (list i64))) -> (list i64)
+    (cond
+      ((null xs) acc)
+      ((member-i64? (car xs) acc) (union-services (cdr xs) acc))
+      (t (union-services (cdr xs) (cons (car xs) acc)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Trusted time and watchdog deadlines
+  ;; ---------------------------------------------------------------------------
+
+  ;; The latest trusted time: of this broker, or of ast when that is later.
+  (def- trusted-now ((bs BrokerState) (ast auth/AuthorityState)) -> i64
+    (max2 (brokerstate-clock-ms bs) (auth/authoritystate-latest-trusted-ms ast)))
+
+  ;; ast, which must not be superseded, at that time. A teardown is done on this, because the authority counts the
+  ;; cooldown of a prompt that it closes from its own clock, which may be behind the one that ends watchdogs.
+  (def- on-time ((bs BrokerState) (ast auth/AuthorityState)) -> auth/AuthorityState
+    (auth/auth-advance-trusted-ms ast (trusted-now bs ast)))
+
+  ;; Copy of bs that remembers trusted time now. An earlier or negative one changes nothing.
+  (def- saw-time ((bs BrokerState) (now i64)) -> BrokerState
+    (brokerstate-with-clock-ms bs (max2 (brokerstate-clock-ms bs) now)))
+
+  ;; True when now cannot be the time of a new event.
+  (def- bad-clock? ((bs BrokerState) (ast auth/AuthorityState) (now-ms i64)) -> bool
+    (or (fx< now-ms 0) (fx< now-ms (trusted-now bs ast))))
+
+  ;; True when the watchdog deadline of x is at or before now.
+  (def- due? ((x AppInstance) (now i64)) -> bool
+    (and (fx> (appinstance-deadline-ms x) 0) (fx<= (appinstance-deadline-ms x) now)))
+
+  ;; Copy of x, ended with status and cause, without a deadline. A launch that would only stop but is overdue at now is
+  ;; quarantined for that instead, so that no way of ending it forgives a missed deadline.
+  (def- end-launch ((x AppInstance) (status i64) (cause i64) (now i64)) -> AppInstance
+    (let* ((late? (and (fx= status (APP-STOPPED)) (due? x now)))
+           (why (if late? (CAUSE-TIMEOUT) cause))
+           (x1 (appinstance-with-deadline-ms
+                 (appinstance-with-cause (appinstance-with-status x (if late? (APP-QUARANTINED) status)) why) 0)))
+      (cond
+        ((fx= why (CAUSE-TIMEOUT)) (appinstance-with-timeouts x1 (fx+ (appinstance-timeouts x1) 1)))
+        ((fx= why (CAUSE-CRASH)) (appinstance-with-crashes x1 (fx+ (appinstance-crashes x1) 1)))
+        (t x1))))
+
+  ;; Number of apps that are due.
+  (def- count-due ((apps (list AppInstance)) (now i64) (n i64)) -> i64
+    (if (null apps) n (count-due (cdr apps) now (if (due? (car apps) now) (fx+ n 1) n))))
+
+  ;; Quarantine every app that is due.
+  (def- end-due ((apps (list AppInstance)) (now i64) (acc (list AppInstance))) -> (list AppInstance)
+    (if (null apps)
+      (reverse acc)
+      (let ((x (car apps)))
+        (end-due (cdr apps) now
+                 (cons (if (due? x now) (end-launch x (APP-QUARANTINED) (CAUSE-TIMEOUT) now) x) acc)))))
+
+  ;; Copy of bs in which every app that missed its deadline by trusted time now is quarantined.
+  (def- quarantine-due ((bs BrokerState) (now i64)) -> BrokerState
+    (brokerstate-with-apps bs (end-due (brokerstate-apps bs) now nil)))
+
+  ;; Clear the watchdog deadline of every app.
+  (def- disarm-all ((apps (list AppInstance)) (acc (list AppInstance))) -> (list AppInstance)
+    (if (null apps)
+      (reverse acc)
+      (disarm-all (cdr apps) (cons (appinstance-with-deadline-ms (car apps) 0) acc))))
+
+  ;; Copy of bs without any watchdog deadline. Apps that are overdue by trusted time now are quarantined first, so that
+  ;; no lock, mode change or fence lets one escape.
+  (def- stop-watchdogs ((bs BrokerState) (now i64)) -> BrokerState
+    (brokerstate-with-apps bs (disarm-all (brokerstate-apps (quarantine-due bs now)) nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Recognizing older states
+  ;; ---------------------------------------------------------------------------
+
+  ;; Counters that core.authority only ever raises. The first three are the epochs and the revocation barrier. A request
+  ;; raises the fourth, a grant the fifth, a tap the sixth, and the end of an open prompt the cooldown. The rest is the
+  ;; trusted clock and the last event of each source.
+  (def- auth-marks-of ((ast auth/AuthorityState)) -> (vec i64)
+    (let* ((wm (auth/authoritystate-watermark ast))
+           (d (amhal/wm-source-mark wm (amhal/SRC-DISPLAY))) (f (amhal/wm-source-mark wm (amhal/SRC-FOCUS)))
+           (m (amhal/wm-source-mark wm (amhal/SRC-MODE))) (i (amhal/wm-source-mark wm (amhal/SRC-INPUT)))
+           (a (amhal/wm-source-mark wm (amhal/SRC-A11Y))))
+      (vec (auth/authoritystate-session-epoch ast) (auth/authoritystate-focus-epoch ast)
+           (auth/authoritystate-barrier-gen ast)
+           (auth/authoritystate-next-req-id ast) (auth/authoritystate-next-grant-id ast)
+           (auth/authoritystate-next-query-id ast) (auth/authoritystate-cooldown-until-ms ast)
+           (auth/authoritystate-latest-trusted-ms ast)
+           (amhal/sourcemark-time-ms d) (amhal/sourcemark-event-seq d)
+           (amhal/sourcemark-time-ms f) (amhal/sourcemark-event-seq f)
+           (amhal/sourcemark-time-ms m) (amhal/sourcemark-event-seq m)
+           (amhal/sourcemark-time-ms i) (amhal/sourcemark-event-seq i)
+           (amhal/sourcemark-time-ms a) (amhal/sourcemark-event-seq a))))
+
+  ;; Sum of the highest version and the key rotations of every package ever installed. Records are never removed and
+  ;; both numbers only grow, so an update in place raises the sum. Nothing else in the registry counts such an update.
+  (def- version-sum ((gs (list pkg/GenRecord)) (acc i64)) -> i64
+    (if (null gs)
+      acc
+      (version-sum (cdr gs)
+                   (fx+ acc (fx+ (pkg/genrecord-max-version-code (car gs)) (pkg/genrecord-rot-seq (car gs)))))))
+
+  ;; Counters that core.pkg_sandbox only ever raises: installs and removals, revocations, and updates.
+  (def- reg-marks-of ((reg pkg/PkgRegistry)) -> (vec i64)
+    (vec (pkg/pkgregistry-global-install-gen reg) (pkg/pkgregistry-consent-epoch reg)
+         (version-sum (pkg/pkgregistry-gen-history reg) 0)))
+
+  ;; True when a counter in marks, from number i on, is lower than in seen.
+  (def- behind? ((marks (vec i64)) (seen (vec i64)) (i i64)) -> bool
+    (and (fx< i (len seen))
+         (or (fx< (at marks i) (at seen i)) (behind? marks seen (fx+ i 1)))))
+
+  ;; seen with every key of ks that is revoked.
+  (def- revoked-in ((ks (list pkg/TrustedKey)) (seen (map str bool))) -> (map str bool)
+    (cond
+      ((null ks) seen)
+      ((pkg/trustedkey-revoked (car ks))
+       (revoked-in (cdr ks) (map-put seen (pkg/trustedkey-key-id (car ks)) t)))
+      (t (revoked-in (cdr ks) seen))))
+
+  ;; Number of keys in ks that are revoked and in seen.
+  (def- count-seen ((ks (list pkg/TrustedKey)) (seen (map str bool)) (n i64)) -> i64
+    (if (null ks)
+      n
+      (count-seen (cdr ks) seen
+                  (if (and (pkg/trustedkey-revoked (car ks)) (map-get seen (pkg/trustedkey-key-id (car ks))))
+                    (fx+ n 1)
+                    n))))
+
+  ;; Remember every key that reg has revoked. A revocation is for good, so this holds for any copy of the registry.
+  (def- note-revoked ((bs BrokerState) (reg pkg/PkgRegistry)) -> BrokerState
+    (brokerstate-with-revoked-keys bs (revoked-in (pkg/pkgregistry-keyring reg) (brokerstate-revoked-keys bs))))
+
+  ;; True when reg may hold something that the last look at the packages did not see: a counter moved, or the consent
+  ;; epoch is the last one, where a revocation or removal can move none.
+  (def- reg-moved? ((bs BrokerState) (reg pkg/PkgRegistry) (marks (vec i64))) -> bool
+    (or (fx>= (pkg/pkgregistry-consent-epoch reg) (pkg/PKG-MAX-EPOCH))
+        (behind? (brokerstate-reg-marks bs) marks 0)))
+
+  ;; True when reg, with the counters marks, is older: a counter went back, or a key that was seen revoked is not.
+  (def- reg-behind? ((bs BrokerState) (reg pkg/PkgRegistry) (marks (vec i64))) -> bool
+    (let ((seen (brokerstate-revoked-keys bs)))
+      (or (behind? marks (brokerstate-reg-marks bs) 0)
+          (and (fx> (map-len seen) 0)
+               (fx< (count-seen (pkg/pkgregistry-keyring reg) seen 0) (map-len seen))))))
+
+  ;; True when pr was denied or cancelled. It stays that way, and no grant comes from it.
+  (def- closed? ((pr (? auth/PromptRequest))) -> bool
+    (and (not (null pr)) (fx= (auth/promptrequest-ledger-state pr) (cs/LEDGER-CLOSED))))
+
+  ;; True when ast is older: a counter went back, or a request that was seen closed is not. The second also finds a
+  ;; decision made on a copy from before the denial or cancellation that raised every counter since.
+  (def- superseded? ((bs BrokerState) (ast auth/AuthorityState)) -> bool
+    (let ((pr (auth/authoritystate-active-prompt ast)))
+      (or (behind? (auth-marks-of ast) (brokerstate-auth-marks bs) 0)
+          (and (not (null pr))
+               (fx= (auth/promptrequest-req-id pr) (brokerstate-void-req bs))
+               (not (closed? pr))))))
+
+  ;; Mark as ended each record whose grant the ledger does not hold active any more. Such a grant never comes back, so
+  ;; an older state that still holds it, with equal counters, cannot use it again.
+  (def- end-gone ((gs (list BoundGrant)) (ledger (list auth/CapGrant)) (acc (list BoundGrant))) -> (list BoundGrant)
+    (if (null gs)
+      (reverse acc)
+      (let* ((g (car gs)) (entry (find-ledger ledger (boundgrant-grant-id g))))
+        (end-gone (cdr gs) ledger
+                  (cons (if (and (not (null entry)) (auth/capgrant-active entry)) g (boundgrant-with-ended g t))
+                        acc)))))
+
+  ;; Remember what ast, which is not superseded, shows: its counters, a closed request and the grants that are gone.
+  (def- note-auth ((bs BrokerState) (ast auth/AuthorityState)) -> BrokerState
+    (let* ((pr (auth/authoritystate-active-prompt ast))
+           (gs (end-gone (brokerstate-grants bs) (auth/authoritystate-grants ast) nil))
+           (bs0 (saw-time bs (auth/authoritystate-latest-trusted-ms ast)))
+           (bs1 (brokerstate-with-grants (brokerstate-with-auth-marks bs0 (auth-marks-of ast)) gs)))
+      (if (and (closed? pr) (not (null pr)))
+        (brokerstate-with-void-req bs1 (auth/promptrequest-req-id pr))
+        bs1)))
+
+  ;; Every result is made here: on a current state it does any owed teardown and stops the watchdogs under a fence. A
+  ;; superseded state is never handed back, and the newest one is always remembered.
+  (def- finish ((f Flow)) -> BrokerResult
+    (let* ((old? (superseded? (flow-bs f) (flow-ast f)))
+           (now (trusted-now (flow-bs f) (flow-ast f)))
+           ;; Before the reap, which then takes what the apps that this quarantines held.
+           (bs0 (if (and (not old?) (auth/lock-fenced? (flow-ast f))) (stop-watchdogs (flow-bs f) now) (flow-bs f)))
+           (r (reap bs0 (flow-ast f)))
+           (ast (flow-ast r))
+           (bs (if (and (not old?) (auth/lock-fenced? ast)) (stop-watchdogs (flow-bs r) now) (flow-bs r))))
+      (make-BrokerResult (if old? bs (note-auth bs ast)) (if old? nil ast)
+                         (flow-code f) (flow-detail f) (flow-value f) nil nil)))
+
+  ;; Result that is accepted unless ast was superseded.
+  (def- finish-current ((f Flow)) -> BrokerResult
+    (finish (if (superseded? (flow-bs f) (flow-ast f)) (flow-with-code f (BRK-ERR-AUTH-STALE)) f)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Following the authority
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when ast, which is not superseded, has an epoch or barrier that this broker does not follow yet.
+  (def- unsynced? ((bs BrokerState) (ast auth/AuthorityState)) -> bool
+    (or (fx> (auth/authoritystate-session-epoch ast) (brokerstate-session-epoch bs))
+        (fx> (auth/authoritystate-focus-epoch ast) (brokerstate-focus-epoch bs))
+        (fx> (auth/authoritystate-barrier-gen ast) (brokerstate-barrier-gen bs))))
+
+  ;; Refusal that follows from the authority state alone, or 0. An older copy comes before the lock, because its lock
+  ;; state proves nothing. The lock comes before an unseen change, so a lock is always reported as a lock.
+  (def- auth-code ((bs BrokerState) (ast auth/AuthorityState)) -> i64
+    (cond
+      ((fx>= (brokerstate-mode-epoch bs) (srf/SEQ-MAX)) (BRK-ERR-EXHAUSTED))
+      ((superseded? bs ast) (BRK-ERR-AUTH-STALE))
+      ((or (brokerstate-lock-owed bs) (auth/lock-fenced? ast)) (BRK-ERR-LOCKED))
+      ((unsynced? bs ast) (BRK-ERR-AUTH-UNSYNCED))
+      (t 0)))
+
+  ;; Start the next mode epoch, or want when that is later. This closes the pending request and clears all deadlines,
+  ;; because an app that answers with the old epoch is refused.
+  (def- new-mode ((bs BrokerState) (want i64) (now i64)) -> BrokerState
+    (let ((m (max2 want (fx+ (brokerstate-mode-epoch bs) 1))))
+      (brokerstate-with-mode-epoch
+        (brokerstate-with-pending (stop-watchdogs bs now) nil)
+        (if (fx> m (srf/SEQ-MAX)) (srf/SEQ-MAX) m))))
+
+  ;; Take over the epochs of ast, which is not superseded: a moved one ends the prompt and grants here too. A new
+  ;; session means a lock and a new mode epoch. A new barrier means a fence, perhaps over already: watchdogs stop.
+  (def- follow ((bs BrokerState) (ast auth/AuthorityState)) -> BrokerState
+    (let* ((locked? (fx> (auth/authoritystate-session-epoch ast) (brokerstate-session-epoch bs)))
+           (revoked? (fx> (auth/authoritystate-barrier-gen ast) (brokerstate-barrier-gen bs)))
+           (bs1 (if (unsynced? bs ast)
+                  (brokerstate-with-pending (brokerstate-with-grants bs (end-all (brokerstate-grants bs) nil)) nil)
+                  bs))
+           (now (trusted-now bs ast))
+           (bs2 (cond (locked? (new-mode bs1 0 now)) (revoked? (stop-watchdogs bs1 now)) (t bs1))))
+      (brokerstate-with-barrier-gen
+        (brokerstate-with-focus-epoch
+          (brokerstate-with-session-epoch bs2 (auth/authoritystate-session-epoch ast))
+          (auth/authoritystate-focus-epoch ast))
+        (auth/authoritystate-barrier-gen ast))))
+
+  ;; Broker without apps that follows ast from now on. Mode epochs and generations start at 1, so call it only when no
+  ;; worker of an earlier broker is left: an Endpoint from then would name a launch of this one.
+  (def broker-init ((ast auth/AuthorityState)) -> BrokerState
+    (note-auth
+      (make-BrokerState 1 (auth/authoritystate-session-epoch ast) (auth/authoritystate-focus-epoch ast)
+                        (auth/authoritystate-barrier-gen ast) (auth-marks-of ast) 0 (vec 0 0 0) nil nil nil nil nil 0
+                        (map))
+      ast))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Identity
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when app-id is one of the six built-in isolated apps.
+  (def broker-builtin-app? ((app-id str)) -> bool
+    (or (equal app-id (APP-TERMINAL)) (equal app-id (APP-BROWSER)) (equal app-id (APP-SETTINGS))
+        (equal app-id (APP-FILES)) (equal app-id (APP-COMMS)) (equal app-id (APP-STORE))))
+
+  ;; True when app-id is in the `app.` or `sys.` namespace. core.pkg_sandbox refuses only `app.` when it installs, so
+  ;; this check is what keeps a signed `sys.` package from running.
+  (def- reserved-id? ((app-id str)) -> bool
+    (or (pkg/pkg-reserved-app-id? app-id) (equal (sub app-id 0 4) "sys.")))
+
+  ;; Refusal for an id that no isolated app can have, or 0. A package id must suit both the package registry and the
+  ;; authority, which asks for three labels and at most 64 bytes.
+  (def- id-code ((app-id str)) -> i64
+    (cond
+      ((broker-builtin-app? app-id) 0)
+      ((reserved-id? app-id) (BRK-ERR-RESERVED-ID))
+      ((and (pkg/pkg-valid-app-id? app-id) (auth/auth-valid-focus-app? app-id)) 0)
+      (t (BRK-ERR-UNKNOWN-APP))))
+
+  ;; True when every key in ids is in the keyring and not revoked.
+  (def- signers-active? ((reg pkg/PkgRegistry) (ids (list str))) -> bool
+    (or (null ids)
+        (let ((k (pkg/pkg-keyring-lookup reg (car ids))))
+          (and (not (null k)) (not (pkg/trustedkey-revoked k)) (signers-active? reg (cdr ids))))))
+
+  ;; True when p is the package that x launched. An upgrade in place keeps the install generation, so the version counts
+  ;; too.
+  (def- same-package? ((x AppInstance) (p pkg/InstalledApp)) -> bool
+    (and (fx= (appinstance-install-gen x) (pkg/installedapp-install-gen p))
+         (fx= (appinstance-version-code x) (pkg/installedapp-version-code p))))
+
+  ;; Refusal for the installed package p, or 0. signed? says that it has signers and all are active. x is the launch
+  ;; that must have started this very package, or nil to accept any.
+  (def- verdict ((p (? pkg/InstalledApp)) (signed? bool) (x (? AppInstance))) -> i64
+    (cond
+      ((null p) (BRK-ERR-NOT-INSTALLED))
+      ((not signed?) (BRK-ERR-SIGNER))
+      ((null x) 0)
+      ((same-package? x p) 0)
+      (t (BRK-ERR-PKG-CHANGED))))
+
+  ;; Refusal for the package behind app-id, or 0. A built-in app has none.
+  (def- package-code ((reg pkg/PkgRegistry) (app-id str) (x (? AppInstance))) -> i64
+    (if (broker-builtin-app? app-id)
+      0
+      (let ((p (pkg/pkg-lookup-installed reg app-id)))
+        (verdict p (and (not (null p))
+                        (not (null (pkg/installedapp-payload-signer-ids p)))
+                        (signers-active? reg (pkg/installedapp-payload-signer-ids p)))
+                 x))))
+
+  ;; m with every package of ps under its id.
+  (def- by-id ((ps (list pkg/InstalledApp)) (m (map str pkg/InstalledApp))) -> (map str pkg/InstalledApp)
+    (if (null ps) m (by-id (cdr ps) (map-put m (pkg/installedapp-app-id (car ps)) (car ps)))))
+
+  ;; m with the id of every key of ks that is not revoked.
+  (def- active-in ((ks (list pkg/TrustedKey)) (m (map str bool))) -> (map str bool)
+    (cond
+      ((null ks) m)
+      ((pkg/trustedkey-revoked (car ks)) (active-in (cdr ks) m))
+      (t (active-in (cdr ks) (map-put m (pkg/trustedkey-key-id (car ks)) t)))))
+
+  ;; True when every id is in m.
+  (def- all-in? ((ids (list str)) (m (map str bool))) -> bool
+    (or (null ids) (and (map-get m (car ids)) (all-in? (cdr ids) m))))
+
+  ;; package-code of launch x from an index, so that looking at every launch reads the registry once.
+  (def- index-code ((ix PkgIndex) (x AppInstance)) -> i64
+    (if (broker-builtin-app? (appinstance-app-id x))
+      0
+      (let ((p (map-get (pkgindex-installed ix) (appinstance-app-id x))))
+        (verdict p (and (not (null p))
+                        (not (null (pkg/installedapp-payload-signer-ids p)))
+                        (all-in? (pkg/installedapp-payload-signer-ids p) (pkgindex-signers ix)))
+                 x))))
+
+  ;; True when app-id may ask for cap-bit: a built-in app for any, a package only for what its manifest declares.
+  (def- declared? ((reg pkg/PkgRegistry) (app-id str) (cap-bit i64)) -> bool
+    (or (broker-builtin-app? app-id)
+        (let ((p (pkg/pkg-lookup-installed reg app-id)))
+          (and (not (null p)) (not (fx= (fxand (pkg/installedapp-requested-caps p) cap-bit) 0))))))
+
+  ;; Record of the latest launch of app-id, or nil.
+  (def broker-app ((bs BrokerState) (app-id str)) -> (? AppInstance)
+    (find-app (brokerstate-apps bs) app-id))
+
+  ;; Status of the latest launch of app-id. The host ends every worker whose app is not APP-RUNNING.
+  (def broker-app-status ((bs BrokerState) (app-id str)) -> i64
+    (let ((x (broker-app bs app-id)))
+      (if (null x) (APP-NONE) (appinstance-status x))))
+
+  ;; Generation of the latest launch of app-id, or 0.
+  (def broker-app-generation ((bs BrokerState) (app-id str)) -> i64
+    (let ((x (broker-app bs app-id)))
+      (if (null x) 0 (appinstance-generation x))))
+
+  ;; Refusal for something that belongs to launch gen of app-id, or 0 when that launch runs.
+  (def- launch-code ((bs BrokerState) (app-id str) (gen i64)) -> i64
+    (let ((x (broker-app bs app-id)))
+      (cond
+        ((null x) (BRK-ERR-NOT-RUNNING))
+        ((fx< gen (appinstance-generation x)) (BRK-ERR-GEN-OLD))
+        ((fx> gen (appinstance-generation x)) (BRK-ERR-GEN-UNKNOWN))
+        ((fx= (appinstance-status x) (APP-QUARANTINED)) (BRK-ERR-QUARANTINED))
+        ((not (running? x)) (BRK-ERR-TORN-DOWN))
+        (t 0))))
+
+  ;; Endpoints in apps whose launch has ended but that are not confirmed closed.
+  (def- to-close ((apps (list AppInstance)) (acc (list Endpoint))) -> (list Endpoint)
+    (if (null apps)
+      (reverse acc)
+      (let ((x (car apps)))
+        (to-close (cdr apps)
+                  (if (and (appinstance-open x) (not (running? x)))
+                    (cons (make-Endpoint (appinstance-app-id x) (appinstance-generation x)) acc)
+                    acc)))))
+
+  ;; Endpoints that the host must close now, with their workers. Report each with broker-on-endpoint-closed. A new
+  ;; launch of the app waits for that, so no worker is ever hidden behind a newer one.
+  (def broker-endpoints-to-close ((bs BrokerState)) -> (list Endpoint)
+    (to-close (brokerstate-apps bs) nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Teardown and quarantine
+  ;; ---------------------------------------------------------------------------
+
+  ;; Take the front app away. The authority then closes its prompt and revokes its grants. This is not an event of the
+  ;; focus source, so that source's mark stays. Neutral focus normally clears the contact overflow latch, but an app
+  ;; must not be able to do that by failing, so the latch is set again.
+  (def- clear-focus ((ast auth/AuthorityState)) -> auth/AuthorityState
+    (let* ((m (amhal/wm-source-mark (auth/authoritystate-watermark ast) (amhal/SRC-FOCUS)))
+           (ast1 (auth/auth-focus-change ast "" (amhal/sourcemark-time-ms m) (amhal/sourcemark-event-seq m))))
+      (if (auth/authoritystate-contacts-overflowed ast)
+        (auth/auth-note-contacts-overflow ast1 (auth/authoritystate-latest-trusted-ms ast1))
+        ast1)))
+
+  ;; Mark the grants of launches that do not run any more as ended.
+  (def- end-orphans ((gs (list BoundGrant)) (bs BrokerState) (acc (list BoundGrant))) -> (list BoundGrant)
+    (if (null gs)
+      (reverse acc)
+      (let ((g (car gs)))
+        (end-orphans
+          (cdr gs) bs
+          (cons (if (or (boundgrant-ended g)
+                        (fx= (launch-code bs (boundgrant-app-id g) (boundgrant-generation g)) 0))
+                  g
+                  (boundgrant-with-ended g t))
+                acc)))))
+
+  ;; Take the front app away, after quarantining the apps that are overdue, because the fence that this may start stops
+  ;; every watchdog. A broker that followed ast follows the result. One that did not stays behind, so that this never
+  ;; admits what only broker-sync may.
+  (def- drop-front ((bs BrokerState) (ast auth/AuthorityState)) -> Flow
+    (let* ((bs1 (quarantine-due bs (trusted-now bs ast)))
+           (ast1 (clear-focus (on-time bs ast))))
+      (flow (if (unsynced? bs ast) bs1 (follow bs1 ast1)) ast1 0)))
+
+  ;; Take everything from launches that have ended: the pending request, the grants, and the place in front, with which
+  ;; the authority revokes its own grants. A superseded ast is left alone. The front is then taken away by the next call
+  ;; that has the current one, since every result ends here.
+  (def- reap ((bs BrokerState) (ast auth/AuthorityState)) -> Flow
+    (let* ((p (brokerstate-pending bs))
+           (bs1 (brokerstate-with-grants bs (end-orphans (brokerstate-grants bs) bs nil)))
+           (bs2 (if (and (not (null p)) (not (fx= (launch-code bs (pendingcap-app-id p) (pendingcap-generation p)) 0)))
+                  (brokerstate-with-pending bs1 nil)
+                  bs1))
+           (x (broker-app bs (auth/authoritystate-foreground-app ast))))
+      (if (or (null x) (running? x) (superseded? bs ast))
+        (flow bs2 ast 0)
+        (drop-front bs2 ast))))
+
+  ;; End the running launch x.
+  (def- retire ((bs BrokerState) (ast auth/AuthorityState) (x AppInstance) (status i64) (cause i64)) -> Flow
+    (reap (with-app bs (end-launch x status cause (trusted-now bs ast))) ast))
+
+  ;; Quarantine every app that missed its deadline by the latest trusted time. The value is how many.
+  (def- expire ((bs BrokerState) (ast auth/AuthorityState)) -> Flow
+    (let ((now (trusted-now bs ast)))
+      (flow-with-value (reap (quarantine-due bs now) ast) (count-due (brokerstate-apps bs) now 0))))
+
+  ;; End every launch whose package is not the installed, trusted one any more. It is not quarantined, so the package
+  ;; that is installed now may start once the endpoint is closed.
+  (def- end-invalid ((apps (list AppInstance)) (ix PkgIndex) (now i64)
+                     (acc (list AppInstance))) -> (list AppInstance)
+    (if (null apps)
+      (reverse acc)
+      (let ((x (car apps)))
+        (end-invalid (cdr apps) ix now
+                     (cons (if (and (running? x) (not (fx= (index-code ix x) 0)))
+                             (end-launch x (APP-STOPPED) (CAUSE-PACKAGE) now)
+                             x)
+                           acc)))))
+
+  ;; Number of running apps.
+  (def- count-running ((apps (list AppInstance)) (n i64)) -> i64
+    (if (null apps) n (count-running (cdr apps) (if (running? (car apps)) (fx+ n 1) n))))
+
+  ;; With look?, end every launch that reg, which is not older than the last one, invalidates. Then reap. The value is
+  ;; how many launches ended.
+  (def- sweep ((bs BrokerState) (ast auth/AuthorityState) (reg pkg/PkgRegistry) (marks (vec i64))
+               (look? bool)) -> Flow
+    (let* ((apps (brokerstate-apps bs))
+           (apps1 (if look?
+                    (end-invalid apps
+                                 (make-PkgIndex (by-id (pkg/pkgregistry-installed reg) (map))
+                                                (active-in (pkg/pkgregistry-keyring reg) (map)))
+                                 (trusted-now bs ast) nil)
+                    apps))
+           (bs1 (brokerstate-with-reg-marks (brokerstate-with-apps bs apps1) marks)))
+      (flow-with-value (reap bs1 ast) (fx- (count-running apps 0) (count-running apps1 0)))))
+
+  ;; Remember the revocations of reg, also when the call is then refused for something else. An older registry is
+  ;; refused for that, and nothing in it is taken over.
+  (def- note-fresh ((bs BrokerState) (reg pkg/PkgRegistry) (marks (vec i64))) -> BrokerState
+    (if (reg-behind? bs reg marks) bs (note-revoked bs reg)))
+
+  ;; enter, after note-fresh. All launches are looked at again only when a counter says that reg may hold something
+  ;; new. Launch, focus, draw and every message check the package they are about in any case.
+  (def- enter-noted ((bs BrokerState) (ast auth/AuthorityState) (reg pkg/PkgRegistry) (marks (vec i64))) -> Flow
+    (let ((acode (auth-code bs ast)))
+      (cond
+        ((not (fx= acode 0)) (flow bs ast acode))
+        ((reg-behind? bs reg marks) (flow bs ast (BRK-ERR-REG-STALE)))
+        (t (let ((f (sweep bs ast reg marks (reg-moved? bs reg marks))))
+             (flow (flow-bs f) (flow-ast f) (auth-code (flow-bs f) (flow-ast f))))))))
+
+  ;; Start of every call that needs both states: refuse older ones, end what reg invalidates, and look at the lock
+  ;; again, since that may have started a revocation.
+  (def- enter ((bs BrokerState) (ast auth/AuthorityState) (reg pkg/PkgRegistry)) -> Flow
+    (let ((marks (reg-marks-of reg)))
+      (enter-noted (note-fresh bs reg marks) ast reg marks)))
+
+  ;; End the launch of ep with status and cause, or refuse when it does not run. Even then the front is taken from a
+  ;; launch that ended while only a superseded state was at hand, as with every result.
+  (def- report-end ((bs BrokerState) (ast auth/AuthorityState) (ep Endpoint) (status i64) (cause i64)) -> BrokerResult
+    (let ((code (launch-code bs (endpoint-app-id ep) (endpoint-generation ep)))
+          (x (broker-app bs (endpoint-app-id ep))))
+      (if (or (null x) (not (fx= code 0)))
+        (finish (flow bs ast code))
+        (finish-current (retire bs ast x status cause)))))
+
+  ;; The user closed the app, or its worker ended normally. The launch ends whatever ast is. An overdue one is
+  ;; quarantined instead of only stopped, and the status of the app shows that.
+  (def broker-on-exit ((bs BrokerState) (ast auth/AuthorityState) (ep Endpoint)) -> BrokerResult
+    (report-end bs ast ep (APP-STOPPED) (CAUSE-NONE)))
+
+  ;; The worker behind ep crashed. The launch ends whatever ast is.
+  (def broker-on-crash ((bs BrokerState) (ast auth/AuthorityState) (ep Endpoint)) -> BrokerResult
+    (report-end bs ast ep (APP-QUARANTINED) (CAUSE-CRASH)))
+
+  ;; The channel of ep is closed and its worker is gone, so the next launch may start. A launch that still runs ends
+  ;; first. Saying it twice changes nothing.
+  (def broker-on-endpoint-closed ((bs BrokerState) (ast auth/AuthorityState) (ep Endpoint)) -> BrokerResult
+    (let ((code (launch-code bs (endpoint-app-id ep) (endpoint-generation ep)))
+          (x (broker-app bs (endpoint-app-id ep))))
+      (if (or (null x) (not (fx= (appinstance-generation x) (endpoint-generation ep))))
+        (finish (flow bs ast code))
+        (let ((x1 (if (running? x) (end-launch x (APP-STOPPED) (CAUSE-NONE) (trusted-now bs ast)) x)))
+          (finish-current (flow (with-app bs (appinstance-with-open x1 nil)) ast 0))))))
+
+  ;; Allow the quarantined app of ep to be launched again, once its endpoint is confirmed closed. The counts of timeouts
+  ;; and crashes stay.
+  (def broker-release-quarantine ((bs BrokerState) (ast auth/AuthorityState) (ep Endpoint)) -> BrokerResult
+    (let ((code (launch-code bs (endpoint-app-id ep) (endpoint-generation ep)))
+          (x (broker-app bs (endpoint-app-id ep))))
+      (finish
+        (cond
+          ((superseded? bs ast) (flow bs ast (BRK-ERR-AUTH-STALE)))
+          ((or (fx= code 0) (fx= code (BRK-ERR-TORN-DOWN))) (flow bs ast (BRK-ERR-NOT-QUARANTINED)))
+          ((or (null x) (not (fx= code (BRK-ERR-QUARANTINED)))) (flow bs ast code))
+          ((appinstance-open x) (flow bs ast (BRK-ERR-ENDPOINT-OPEN)))
+          (t (flow (with-app bs (appinstance-with-cause (appinstance-with-status x (APP-STOPPED)) (CAUSE-NONE)))
+                   ast (BRK-OK)))))))
+
+  ;; Refuse with code, and count it against the running app-id. At BRK-ABUSE-MAX in a row the app is quarantined. The
+  ;; result keeps the exact refusal, and the status of the app shows the quarantine.
+  (def- strike ((bs BrokerState) (ast auth/AuthorityState) (app-id str) (code i64) (detail i64)) -> Flow
+    (let ((x (broker-app bs app-id)))
+      (if (null x)
+        (make-Flow bs ast code detail 0)
+        (let* ((x1 (appinstance-with-abuse x (fx+ (appinstance-abuse x) 1)))
+               (f (if (fx< (appinstance-abuse x1) (BRK-ABUSE-MAX))
+                    (flow (with-app bs x1) ast 0)
+                    (retire bs ast x1 (APP-QUARANTINED) (CAUSE-ABUSE)))))
+          (flow-with-detail (flow-with-code f code) detail)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Lock, mode and package changes
+  ;; ---------------------------------------------------------------------------
+
+  ;; Lock ast, and revoke extra-services together with every service that an earlier lock named or that still has to
+  ;; confirm. A locked state is locked again when there is anything to add: the authority merges the services into its
+  ;; barrier and starts a new generation, so an acknowledgement from before does not count for the new obligation.
+  ;; With a superseded ast the device counts as locked here, and the services are kept until the current one comes.
+  ;; Either way apps that are overdue by the latest trusted time are quarantined before the deadlines are cleared.
+  (def- lock-with ((bs BrokerState) (ast auth/AuthorityState) (extra-services (list i64))) -> Flow
+    (let ((owed (union-services extra-services (brokerstate-owed-services bs))))
+      (if (superseded? bs ast)
+        (let* ((bs0 (brokerstate-with-grants bs (end-all (brokerstate-grants bs) nil)))
+               (bs1 (new-mode bs0 0 (trusted-now bs ast))))
+          (flow (brokerstate-with-lock-owed (brokerstate-with-owed-services bs1 owed) t) ast (BRK-ERR-AUTH-STALE)))
+        (let* ((ast0 (on-time bs ast))
+               (ast1 (if (and (auth/authoritystate-locked ast0) (null owed))
+                       ast0
+                       (auth/auth-lock-immediate ast0 owed (trusted-now bs ast0))))
+               (bs1 (follow (brokerstate-with-lock-owed (brokerstate-with-owed-services bs nil) nil) ast1)))
+          (flow (if (fx= (brokerstate-mode-epoch bs1) (brokerstate-mode-epoch bs))
+                  (new-mode bs1 0 (trusted-now bs1 ast1))
+                  bs1)
+                ast1 (BRK-OK))))))
+
+  ;; Lock the device and revoke extra-services on top of the services with live grants. The mode epoch always advances,
+  ;; so nothing an app sent before the lock can count after it. Even a superseded ast fences this broker, until the lock
+  ;; has reached the current one through this call or broker-sync. now-ms is the receipt time, and no value of it holds
+  ;; up the lock.
+  (def broker-on-lock ((bs BrokerState) (ast auth/AuthorityState) (extra-services (list i64))
+                       (now-ms i64)) -> BrokerResult
+    (finish (lock-with (saw-time bs now-ms) ast extra-services)))
+
+  ;; Follow an authority transition that did not go through this module, and make up for a lock that is still owed. A
+  ;; superseded state is refused.
+  (def broker-sync ((bs BrokerState) (ast auth/AuthorityState)) -> BrokerResult
+    (finish
+      (cond
+        ((superseded? bs ast) (flow bs ast (BRK-ERR-AUTH-STALE)))
+        ((brokerstate-lock-owed bs) (lock-with bs ast nil))
+        (t (flow (follow bs ast) ast 0)))))
+
+  ;; Handle a display or input mode change, stamped (time-ms, event-seq) by its source and received at now-ms. The new
+  ;; epoch is display-epoch, or the next one when that is not newer, and the caller must tell it to the apps. Grants
+  ;; survive, as they do in the authority. A superseded ast still starts the new epoch and is not changed itself.
+  (def broker-on-mode-change ((bs0 BrokerState) (ast auth/AuthorityState) (display-epoch i64)
+                              (time-ms i64) (event-seq i64) (now-ms i64)) -> BrokerResult
+    (let ((bs (saw-time bs0 now-ms)))
+      (finish
+        (if (superseded? bs ast)
+          (flow (new-mode bs display-epoch (trusted-now bs ast)) ast (BRK-ERR-AUTH-STALE))
+          (let* ((ast1 (auth/auth-on-mode-change (on-time bs ast) time-ms event-seq))
+                 (bs1 (follow bs ast1))
+                 (want (max2 display-epoch (fx+ (brokerstate-mode-epoch bs) 1))))
+            ;; follow has started an epoch already when it saw a lock, which may be the one to use.
+            (flow (if (fx>= (brokerstate-mode-epoch bs1) want) bs1 (new-mode bs1 want (trusted-now bs1 ast1)))
+                  ast1 (BRK-OK)))))))
+
+  ;; Handle an install, update, removal or key revocation right away, also on a locked device. Every launch that reg
+  ;; invalidates ends with its request and grants, and the value is how many. The report looks at every package, also
+  ;; when no counter moved. A call that takes the registry and finds a counter moved does the same. The codes tell a
+  ;; report from a cleanup: BRK-OK and BRK-ERR-CLEANUP-OWED say that it was taken, BRK-ERR-REG-STALE that it was not.
+  (def broker-on-package-change ((bs0 BrokerState) (ast auth/AuthorityState) (reg pkg/PkgRegistry)) -> BrokerResult
+    (let ((marks (reg-marks-of reg)))
+      (if (reg-behind? bs0 reg marks)
+        (finish (flow bs0 ast (BRK-ERR-REG-STALE)))
+        (let ((f (sweep (note-revoked bs0 reg) ast reg marks t)))
+          (finish (if (superseded? bs0 ast) (flow-with-code f (BRK-ERR-CLEANUP-OWED)) f))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Launch and focus
+  ;; ---------------------------------------------------------------------------
+
+  ;; Refusal for launching app-id, or 0. A running app has an open endpoint, so it is refused as well.
+  (def- start-code ((bs BrokerState) (reg pkg/PkgRegistry) (app-id str)) -> i64
+    (let ((icode (id-code app-id)) (x (broker-app bs app-id)))
+      (cond
+        ((not (fx= icode 0)) icode)
+        ((null x) (package-code reg app-id nil))
+        ((fx= (appinstance-status x) (APP-QUARANTINED)) (BRK-ERR-QUARANTINED))
+        ((appinstance-open x) (BRK-ERR-ENDPOINT-OPEN))
+        ((fx>= (appinstance-generation x) (srf/SEQ-MAX)) (BRK-ERR-EXHAUSTED))
+        (t (package-code reg app-id nil)))))
+
+  ;; Launch app-id. The value is the new generation, one above the last, and the endpoint is for the channel of the new
+  ;; worker. To start an app again, first end the old launch with broker-on-exit, close its endpoint, and report that
+  ;; with broker-on-endpoint-closed. The app starts in the background with sequence numbers from 1. An authority that
+  ;; already shows app-id in front does not mean this launch, so the front is cleared.
+  (def broker-launch ((bs BrokerState) (ast auth/AuthorityState) (reg pkg/PkgRegistry) (app-id str)) -> BrokerResult
+    (let* ((f (enter bs ast reg))
+           (code (if (fx= (flow-code f) 0) (start-code (flow-bs f) reg app-id) (flow-code f))))
+      (if (not (fx= code 0))
+        (finish (flow-with-code f code))
+        (let* ((front? (equal (auth/authoritystate-foreground-app (flow-ast f)) app-id))
+               (g (if front? (drop-front (flow-bs f) (flow-ast f)) f))
+               (ast1 (flow-ast g))
+               (bs1 (flow-bs g))
+               (x (broker-app bs1 app-id))
+               (p (if (broker-builtin-app? app-id) nil (pkg/pkg-lookup-installed reg app-id)))
+               (gen (fx+ (broker-app-generation bs1 app-id) 1))
+               (x1 (make-AppInstance app-id gen (APP-RUNNING) (CAUSE-NONE)
+                                     (if (null p) 0 (pkg/installedapp-install-gen p))
+                                     (if (null p) 0 (pkg/installedapp-version-code p))
+                                     0 0 0 0
+                                     (if (null x) 0 (appinstance-timeouts x))
+                                     (if (null x) 0 (appinstance-crashes x)) 0 t)))
+          (brokerresult-with-endpoint (finish (make-Flow (with-app bs1 x1) ast1 (BRK-OK) 0 gen))
+                                      (make-Endpoint app-id gen))))))
+
+  ;; True for a front app that runs inside the shell and is not managed here: the launcher and the `app.` ids that the
+  ;; authority admits, other than the isolated ones.
+  (def- in-shell-app? ((app-id str)) -> bool
+    (and (not (broker-builtin-app? app-id))
+         (auth/auth-valid-focus-app? app-id)
+         (or (equal app-id "launcher") (pkg/pkg-reserved-app-id? app-id))))
+
+  ;; Refusal for bringing target to the front at trusted time now, or 0. The empty id and "neutral" mean no app.
+  (def- focus-code ((bs BrokerState) (reg pkg/PkgRegistry) (target str) (now i64)) -> i64
+    (let ((x (broker-app bs target)))
+      (cond
+        ((or (equal target "") (equal target "neutral")) 0)
+        ((not (null x))
+         (let ((lcode (launch-code bs target (appinstance-generation x))) (pcode (package-code reg target x)))
+           (cond
+             ((not (fx= lcode 0)) lcode)
+             ((not (fx= pcode 0)) pcode)
+             ((due? x now) (BRK-ERR-TIMEOUT))
+             (t 0))))
+        ((in-shell-app? target) 0)
+        (t (let ((code (id-code target))) (if (fx= code 0) (BRK-ERR-NOT-RUNNING) code))))))
+
+  ;; Bring target to the front, with the stamp of the trusted focus event and its receipt time now-ms. Apps that are
+  ;; overdue at that time are quarantined before the front changes. A refused target leaves no app in front, so the old
+  ;; one cannot go on. While the device is fenced no app is served: the focus stays, and only an owed teardown and the
+  ;; stop of the watchdogs are done.
+  (def broker-on-focus-change ((bs0 BrokerState) (ast auth/AuthorityState) (reg pkg/PkgRegistry) (target str)
+                               (time-ms i64) (event-seq i64) (now-ms i64)) -> BrokerResult
+    ;; A superseded ast keeps its clock, so that the new time cannot hide that it is old.
+    (let* ((bs (saw-time bs0 now-ms))
+           (f (enter bs (if (superseded? bs ast) ast (on-time bs ast)) reg)))
+      (if (not (fx= (flow-code f) 0))
+        (finish f)
+        (let* ((code (focus-code bs reg target (trusted-now (flow-bs f) (flow-ast f))))
+               (f1 (expire (flow-bs f) (flow-ast f)))
+               (ast1 (if (fx= code 0)
+                       (auth/auth-focus-change (flow-ast f1) target time-ms event-seq)
+                       (clear-focus (flow-ast f1)))))
+          (finish (flow (follow (flow-bs f1) ast1) ast1 code))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Messages from apps
+  ;; ---------------------------------------------------------------------------
+
+  ;; Refusal for the sequence number seq after last, or 0. Numbers may skip, as in core.app_surface, but not far, and
+  ;; never past the last one.
+  (def- seq-code ((last i64) (seq i64)) -> i64
+    (cond
+      ((fx>= last (srf/SEQ-MAX)) (BRK-ERR-SEQ-EXHAUSTED))
+      ((fx<= seq last) (BRK-ERR-SEQ-OLD))
+      ((or (fx> seq (srf/SEQ-MAX)) (fx> (fx- seq last) (srf/SEQ-STEP-MAX))) (BRK-ERR-SEQ-STEP))
+      (t 0)))
+
+  ;; Refusal for a value that names another epoch than the current one, or 0.
+  (def- epoch-code ((claimed i64) (current i64) (old i64) (unknown i64)) -> i64
+    (cond
+      ((fx< claimed current) old)
+      ((fx> claimed current) unknown)
+      (t 0)))
+
+  ;; Refusal for what message c of the running launch x claims, or 0, in this order: generation, mode epoch, focus,
+  ;; sequence number. front? is nil for the one message that an app in the background may send.
+  (def- claim-code ((bs BrokerState) (ast auth/AuthorityState) (x AppInstance) (c AppCall) (front? bool)) -> i64
+    (let ((mcode (epoch-code (appcall-mode-epoch c) (brokerstate-mode-epoch bs)
+                             (BRK-ERR-MODE-OLD) (BRK-ERR-MODE-UNKNOWN)))
+          (fcode (epoch-code (appcall-focus-epoch c) (brokerstate-focus-epoch bs)
+                             (BRK-ERR-FOCUS-OLD) (BRK-ERR-FOCUS-UNKNOWN))))
+      (cond
+        ((not (fx= (appcall-generation c) (appinstance-generation x))) (BRK-ERR-GEN-CLAIM))
+        ((not (fx= mcode 0)) mcode)
+        ((and front? (not (equal (auth/authoritystate-foreground-app ast) (appinstance-app-id x)))) (BRK-ERR-UNFOCUSED))
+        ((and front? (not (fx= fcode 0))) fcode)
+        (t (seq-code (appinstance-last-seq x) (appcall-seq c))))))
+
+  ;; True for a refusal that an honest app cannot cause by being late. Only claims are judged here, and a claim always
+  ;; comes from the launch that is blamed, because the endpoint was checked before.
+  (def- abusive? ((code i64)) -> bool
+    (or (fx= code (BRK-ERR-GEN-CLAIM)) (fx= code (BRK-ERR-MODE-UNKNOWN)) (fx= code (BRK-ERR-FOCUS-UNKNOWN))
+        (fx= code (BRK-ERR-SEQ-OLD)) (fx= code (BRK-ERR-SEQ-STEP))))
+
+  ;; Check at trusted time now-ms everything that does not depend on the message: both states, the clock, that launch
+  ;; gen of app-id runs, its package, and its watchdog. A launch whose package or time has run out ends here, before
+  ;; anything it sent is looked at.
+  (def- admit-launch ((bs0 BrokerState) (ast auth/AuthorityState) (reg pkg/PkgRegistry) (app-id str) (gen i64)
+                      (now-ms i64)) -> Flow
+    (let* ((late? (bad-clock? bs0 ast now-ms))
+           (marks (reg-marks-of reg))
+           (bs (note-fresh (saw-time bs0 now-ms) reg marks))
+           (acode (auth-code bs ast)))
+      (cond
+        ((not (fx= acode 0)) (flow bs ast acode))
+        (late? (flow bs ast (BRK-ERR-CLOCK)))
+        (t
+         (let* ((f (enter-noted bs (auth/auth-advance-trusted-ms ast now-ms) reg marks))
+                (x (broker-app bs app-id))
+                (lcode (launch-code bs app-id gen))
+                (y (broker-app (flow-bs f) app-id))
+                ;; The check of launch, focus and draw, on every message: a registry with the counters of the last one
+                ;; can still hold another package.
+                (pcode (if (fx= lcode 0) (package-code reg app-id x) 0)))
+           (cond
+             ((fx= (flow-code f) (BRK-ERR-REG-STALE)) f)
+             ((or (null x) (not (fx= lcode 0))) (flow-with-code f lcode))
+             ((and (not (fx= pcode 0)) (not (null y)) (running? y))
+              (flow-with-code (retire (flow-bs f) (flow-ast f) y (APP-STOPPED) (CAUSE-PACKAGE)) pcode))
+             ((not (fx= pcode 0)) (flow-with-code f pcode))
+             ((due? x now-ms)
+              (flow-with-code (retire (flow-bs f) (flow-ast f) x (APP-QUARANTINED) (CAUSE-TIMEOUT)) (BRK-ERR-TIMEOUT)))
+             (t f)))))))
+
+  ;; Check message c that came over ep at trusted time now-ms. A refused message uses up no number and never answers the
+  ;; watchdog.
+  (def- admit ((bs BrokerState) (ast auth/AuthorityState) (reg pkg/PkgRegistry) (ep Endpoint) (c AppCall) (front? bool)
+               (now-ms i64)) -> Flow
+    (let* ((app-id (endpoint-app-id ep))
+           (f (admit-launch bs ast reg app-id (endpoint-generation ep) now-ms))
+           (x (broker-app (flow-bs f) app-id)))
+      (if (or (null x) (not (fx= (flow-code f) 0)))
+        f
+        (let ((code (claim-code (flow-bs f) (flow-ast f) x c front?)))
+          (if (abusive? code)
+            (strike (flow-bs f) (flow-ast f) app-id code 0)
+            (flow-with-code f code))))))
+
+  ;; Broker after message c of app-id passed admit: its number is used up, whatever happens to its content.
+  (def- take-call ((bs BrokerState) (app-id str) (c AppCall)) -> BrokerState
+    (let ((x (broker-app bs app-id)))
+      (if (null x) bs (with-app bs (appinstance-with-last-seq x (appcall-seq c))))))
+
+  ;; Broker after a message of app-id was accepted as a whole. Only this answers the watchdog.
+  (def- answered ((bs BrokerState) (app-id str)) -> BrokerState
+    (let ((x (broker-app bs app-id)))
+      (if (null x) bs (with-app bs (appinstance-with-deadline-ms x 0)))))
+
+  ;; Answer to the watchdog. It carries nothing else, so an app in the background may send it, and its focus epoch is
+  ;; not checked. It does not end a count of bad messages.
+  (def broker-heartbeat ((bs BrokerState) (ast auth/AuthorityState) (reg pkg/PkgRegistry) (ep Endpoint) (c AppCall)
+                         (now-ms i64)) -> BrokerResult
+    (let ((f (admit bs ast reg ep c nil now-ms)) (app-id (endpoint-app-id ep)))
+      (finish (if (fx= (flow-code f) 0) (flow-with-bs f (answered (take-call (flow-bs f) app-id c) app-id)) f))))
+
+  ;; Copy of x after an accepted frame, which also ends every count of failures in a row.
+  (def- with-frame ((x AppInstance) (frame-seq i64) (focus i64)) -> AppInstance
+    (let ((x1 (appinstance-with-frame-focus (appinstance-with-frame-seq x frame-seq) focus)))
+      (appinstance-with-abuse (appinstance-with-timeouts (appinstance-with-crashes x1 0) 0) 0)))
+
+  ;; Check one frame of n bytes in msg for a vw x vh viewport. The stamps inside the message must match the launch too,
+  ;; which core.app_surface checks. A fatal frame quarantines at once, and other bad frames count. A mistake of the
+  ;; caller changes nothing for the app. The result of an accepted frame holds the ValidFrame to place and draw.
+  (def broker-submit-frame ((bs BrokerState) (ast auth/AuthorityState) (reg pkg/PkgRegistry) (ep Endpoint) (c AppCall)
+                            (now-ms i64) (msg &u8-vec) (n i64) (profile srf/BudgetProfile) (vw i64)
+                            (vh i64)) -> BrokerResult
+    (let* ((f (admit bs ast reg ep c t now-ms))
+           (app-id (endpoint-app-id ep)) (ast1 (flow-ast f)) (bs1 (take-call (flow-bs f) app-id c))
+           (x (broker-app bs1 app-id)))
+      (if (or (null x) (not (fx= (flow-code f) 0)))
+        (finish f)
+        (let ((expect (srf/make-SurfaceExpect app-id (appinstance-generation x) (appinstance-frame-seq x)
+                                              (brokerstate-mode-epoch bs1))))
+          (match (srf/app-surface-validate msg n expect profile vw vh)
+            ((srf/Accepted fr)
+             (let ((x1 (with-frame x (srf/validframe-seq fr) (brokerstate-focus-epoch bs1))))
+               (brokerresult-with-frame (finish (flow (answered (with-app bs1 x1) app-id) ast1 (BRK-OK))) fr)))
+            ((srf/Refused class fcode)
+             (cond
+               ((fx= class (srf/CLASS-CALLER)) (finish (make-Flow (flow-bs f) ast1 (BRK-ERR-CALLER) fcode 0)))
+               ((fx= class (srf/CLASS-FATAL))
+                (let ((r (retire bs1 ast1 x (APP-QUARANTINED) (CAUSE-ABUSE))))
+                  (finish (make-Flow (flow-bs r) (flow-ast r) (BRK-ERR-FRAME) fcode 0))))
+               (t (finish (strike bs1 ast1 app-id (BRK-ERR-FRAME) fcode))))))))))
+
+  ;; True when frame is the last accepted frame of an app that still runs in front of an unlocked device, in the same
+  ;; mode and focus epoch, with its watchdog not run out at now-ms. Ask right before drawing, with the fresh trusted
+  ;; time of that moment. A time before the latest trusted one is not fresh, and gets nil.
+  (def broker-frame-current? ((bs BrokerState) (ast auth/AuthorityState) (reg pkg/PkgRegistry)
+                              (frame srf/ValidFrame) (now-ms i64)) -> bool
+    (let* ((app-id (srf/validframe-app-id frame))
+           (x (broker-app bs app-id)))
+      (and (not (null x))
+           (fx= (auth-code bs ast) 0)
+           (not (bad-clock? bs ast now-ms))
+           (not (reg-behind? bs reg (reg-marks-of reg)))
+           (fx= (launch-code bs app-id (srf/validframe-generation frame)) 0)
+           (fx= (package-code reg app-id x) 0)
+           (not (due? x now-ms))
+           (fx= (srf/validframe-mode-epoch frame) (brokerstate-mode-epoch bs))
+           (equal (auth/authoritystate-foreground-app ast) app-id)
+           (fx= (appinstance-frame-focus x) (brokerstate-focus-epoch bs))
+           (fx= (srf/validframe-seq frame) (appinstance-frame-seq x)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Watchdog
+  ;; ---------------------------------------------------------------------------
+
+  ;; Deadline for an answer to something sent at now, which never wraps.
+  (def- deadline-after ((now i64)) -> i64
+    (if (fx> now (fx- (amhal/FX-MAX) (BRK-WATCHDOG-MS))) (amhal/FX-MAX) (fx+ now (BRK-WATCHDOG-MS))))
+
+  ;; Expect an answer over ep within BRK-WATCHDOG-MS. Call it when the app is sent something it must answer. A deadline
+  ;; that already runs stays, so asking again never gives an app more time. An owed teardown comes first, because the
+  ;; fence that it starts would drop the deadline again.
+  (def broker-arm-watchdog ((bs0 BrokerState) (ast auth/AuthorityState) (ep Endpoint) (now-ms i64)) -> BrokerResult
+    (let* ((late? (bad-clock? bs0 ast now-ms))
+           (r (reap (saw-time bs0 now-ms) ast))
+           (bs1 (flow-bs r))
+           (ast1 (flow-ast r))
+           (acode (auth-code bs1 ast1))
+           (app-id (endpoint-app-id ep))
+           (lcode (launch-code bs1 app-id (endpoint-generation ep)))
+           (x (broker-app bs1 app-id)))
+      (finish
+        (cond
+          ((not (fx= acode 0)) (flow bs1 ast1 acode))
+          (late? (flow bs1 ast1 (BRK-ERR-CLOCK)))
+          ((or (null x) (not (fx= lcode 0))) (flow bs1 ast1 lcode))
+          (t (flow (if (fx> (appinstance-deadline-ms x) 0)
+                     bs1
+                     (with-app bs1 (appinstance-with-deadline-ms x (deadline-after now-ms))))
+                   (auth/auth-advance-trusted-ms ast1 now-ms) (BRK-OK)))))))
+
+  ;; Advance the trusted clock and quarantine every app that missed its deadline. The value is how many. While the
+  ;; device is fenced no app can answer, so the deadlines that have not passed are cleared, and the caller arms them
+  ;; again later. Before a change that this broker does not follow yet, the tick is refused. Its time is remembered and
+  ;; counts at the next call that clears the deadlines.
+  (def broker-on-tick ((bs0 BrokerState) (ast auth/AuthorityState) (now-ms i64)) -> BrokerResult
+    (let ((ast1 (auth/auth-advance-trusted-ms ast now-ms))
+          (bs (saw-time bs0 now-ms)))
+      (finish
+        (cond
+          ((superseded? bs ast) (flow bs ast (BRK-ERR-AUTH-STALE)))
+          ((bad-clock? bs0 ast now-ms) (flow bs ast (BRK-ERR-CLOCK)))
+          ((and (not (brokerstate-lock-owed bs)) (not (auth/lock-fenced? ast)) (unsynced? bs ast))
+           (flow bs ast (BRK-ERR-AUTH-UNSYNCED)))
+          (t (expire bs ast1))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Capabilities
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when pr still waits for the user.
+  (def- prompt-open? ((pr (? auth/PromptRequest))) -> bool
+    (and (not (null pr)) (not (auth/promptrequest-consumed pr)) (not (auth/promptrequest-invalidated pr))))
+
+  ;; Entry of the authority's ledger with this id, or nil.
+  (def- find-ledger ((gs (list auth/CapGrant)) (grant-id i64)) -> (? auth/CapGrant)
+    (cond
+      ((null gs) nil)
+      ((fx= (auth/capgrant-grant-id (car gs)) grant-id) (car gs))
+      (t (find-ledger (cdr gs) grant-id))))
+
+  ;; Record of the grant with this id, or nil.
+  (def- find-bound ((gs (list BoundGrant)) (grant-id i64)) -> (? BoundGrant)
+    (cond
+      ((null gs) nil)
+      ((fx= (boundgrant-grant-id (car gs)) grant-id) (car gs))
+      (t (find-bound (cdr gs) grant-id))))
+
+  ;; True when the current ledger holds this very grant for app-id and cap-kind, and the authority calls it live. The
+  ;; authority asks callers to authorize through auth-has-grant?, so that has to agree.
+  (def- ledger-live? ((ast auth/AuthorityState) (grant-id i64) (app-id str) (cap-kind i64)) -> bool
+    (let ((g (find-ledger (auth/authoritystate-grants ast) grant-id)))
+      (and (not (null g))
+           (fx= (auth/capgrant-cap-kind g) cap-kind)
+           (auth/auth-grant-live? ast g app-id)
+           (auth/auth-has-grant? ast app-id cap-kind))))
+
+  ;; Drop the oldest used or ended grant. rev is oldest first, and the result newest first. A live one is never dropped:
+  ;; the app could not use it any more, while the authority would refuse a new request for it.
+  (def- drop-oldest-done ((rev (list BoundGrant)) (acc (list BoundGrant))) -> (list BoundGrant)
+    (cond
+      ((null rev) acc)
+      ((or (boundgrant-used (car rev)) (boundgrant-ended (car rev))) (append (reverse (cdr rev)) acc))
+      (t (drop-oldest-done (cdr rev) (cons (car rev) acc)))))
+
+  ;; gs with g in front, and no more than BRK-GRANTS-MAX in all.
+  (def- remember-grant ((gs (list BoundGrant)) (g BoundGrant)) -> (list BoundGrant)
+    (cons g (if (fx< (len gs) (BRK-GRANTS-MAX)) gs (drop-oldest-done (reverse gs) nil))))
+
+  ;; Replace the record with the id of g by g.
+  (def- put-bound ((gs (list BoundGrant)) (g BoundGrant) (acc (list BoundGrant))) -> (list BoundGrant)
+    (cond
+      ((null gs) (reverse acc))
+      ((fx= (boundgrant-grant-id (car gs)) (boundgrant-grant-id g)) (append (reverse (cons g acc)) (cdr gs)))
+      (t (put-bound (cdr gs) g (cons (car gs) acc)))))
+
+  ;; Copy of bs with grant record g stored.
+  (def- with-bound ((bs BrokerState) (g BoundGrant)) -> BrokerState
+    (brokerstate-with-grants bs (put-bound (brokerstate-grants bs) g nil)))
+
+  ;; Refusal for the content of a request, or 0.
+  (def- request-code ((ast auth/AuthorityState) (reg pkg/PkgRegistry) (app-id str) (cap-kind i64)
+                      (lifetime i64)) -> i64
+    (let ((bit (pkg/pkg-auth-kind->cap-bit cap-kind)))
+      (cond
+        ((fx= bit 0) (BRK-ERR-BAD-CAP))
+        ((not (auth/auth-valid-lifetime? lifetime)) (BRK-ERR-BAD-LIFETIME))
+        ((not (declared? reg app-id bit)) (BRK-ERR-NOT-DECLARED))
+        ((prompt-open? (auth/authoritystate-active-prompt ast)) (BRK-ERR-PROMPT-OPEN))
+        ((auth/auth-has-grant? ast app-id cap-kind) (BRK-ERR-HAS-GRANT))
+        (t 0))))
+
+  ;; Ask the user for a capability. The authority decides whether to show a prompt at (gx, gy, gw, gh). On success the
+  ;; value is the request id, and the caller calls broker-settle-request after every later authority transition that can
+  ;; decide it.
+  (def broker-request-cap ((bs BrokerState) (ast auth/AuthorityState) (reg pkg/PkgRegistry) (ep Endpoint) (c AppCall)
+                           (cap-kind i64) (lifetime i64) (reason str) (now-ms i64) (event-seq i64)
+                           (gx i64) (gy i64) (gw i64) (gh i64)) -> BrokerResult
+    (let* ((f (admit bs ast reg ep c t now-ms))
+           (app-id (endpoint-app-id ep)) (ast1 (flow-ast f)) (bs1 (take-call (flow-bs f) app-id c)))
+      (if (not (fx= (flow-code f) 0))
+        (finish f)
+        (let ((rcode (request-code ast1 reg app-id cap-kind lifetime)))
+          (cond
+            ((or (fx= rcode (BRK-ERR-BAD-CAP)) (fx= rcode (BRK-ERR-BAD-LIFETIME)))
+             (finish (strike bs1 ast1 app-id rcode 0)))
+            ((not (fx= rcode 0)) (finish (flow bs1 ast1 rcode)))
+            (t
+             (let* ((r (auth/auth-request-consent ast1 app-id cap-kind lifetime reason now-ms event-seq gx gy gw gh))
+                    (ast2 (auth/authresult-state r))
+                    (pr (auth/authoritystate-active-prompt ast2)))
+               (if (or (null pr) (not (fx= (auth/authresult-code r) (auth/AUTH-OK))))
+                 (finish (make-Flow bs1 ast2 (BRK-ERR-AUTHORITY) (auth/authresult-code r) 0))
+                 (let* ((rid (auth/promptrequest-req-id pr))
+                        (p (make-PendingCap rid app-id (endpoint-generation ep) cap-kind lifetime
+                                            (auth/authoritystate-next-grant-id ast2))))
+                   (finish (make-Flow (brokerstate-with-pending (answered bs1 app-id) p) ast2 (BRK-OK) 0 rid)))))))))))
+
+  ;; Outcome of request p by the states in f, in which its launch passed admit-launch.
+  (def- settle ((f Flow) (p PendingCap)) -> Flow
+    (let* ((bs (flow-bs f)) (ast (flow-ast f))
+           (pr (auth/authoritystate-active-prompt ast))
+           (gid (pendingcap-grant-id p)) (app-id (pendingcap-app-id p)) (cap-kind (pendingcap-cap-kind p))
+           (closed (brokerstate-with-pending bs nil)))
+      (cond
+        ((or (null pr) (not (fx= (auth/promptrequest-req-id pr) (pendingcap-req-id p))))
+         (flow closed ast (BRK-ERR-NO-REQUEST)))
+        ((prompt-open? pr) (flow bs ast (BRK-ERR-UNDECIDED)))
+        ((ledger-live? ast gid app-id cap-kind)
+         (let ((g (make-BoundGrant gid app-id (pendingcap-generation p) cap-kind (pendingcap-lifetime p) nil nil)))
+           (make-Flow (brokerstate-with-grants closed (remember-grant (brokerstate-grants closed) g)) ast (BRK-OK) 0
+                      gid)))
+        (t (make-Flow closed ast (BRK-ERR-DENIED)
+                      (if (auth/promptrequest-consumed pr) (auth/AUTH-ERR-DENIED) (auth/AUTH-ERR-INVALIDATED)) 0)))))
+
+  ;; Look in the current authority state for the outcome of the request that waits, after a tap, an accessible action or
+  ;; a heartbeat. It takes no AuthResult, so a decision counts only once it is part of the state everything else runs
+  ;; on. A grant is recorded only when the launch that asked still runs in time with the same trusted package, and the
+  ;; ledger holds the very grant this request can give. If the launch is over, its end revokes that grant. The value is
+  ;; the grant id.
+  (def broker-settle-request ((bs BrokerState) (ast auth/AuthorityState) (reg pkg/PkgRegistry)
+                              (now-ms i64)) -> BrokerResult
+    (let ((p (brokerstate-pending bs)))
+      (if (null p)
+        (let ((f (enter (saw-time bs now-ms) ast reg)))
+          (finish (if (fx= (flow-code f) 0) (flow-with-code f (BRK-ERR-NO-REQUEST)) f)))
+        (let ((f (admit-launch bs ast reg (pendingcap-app-id p) (pendingcap-generation p) now-ms)))
+          (finish (if (fx= (flow-code f) 0) (settle f p) f))))))
+
+  ;; Refusal for using the grant record g for a message of launch gen of app-id and cap-kind, or 0.
+  (def- grant-code ((g (? BoundGrant)) (app-id str) (gen i64) (cap-kind i64)) -> i64
+    (cond
+      ((null g) (BRK-ERR-NO-GRANT))
+      ((not (equal (boundgrant-app-id g) app-id)) (BRK-ERR-WRONG-APP))
+      ((not (fx= (boundgrant-generation g) gen)) (BRK-ERR-GRANT-GEN))
+      ((not (fx= (boundgrant-cap-kind g) cap-kind)) (BRK-ERR-WRONG-CAP))
+      ((boundgrant-used g) (BRK-ERR-GRANT-USED))
+      ((boundgrant-ended g) (BRK-ERR-GRANT-ENDED))
+      (t 0)))
+
+  ;; Allow one use of grant-id for cap-kind. A once grant is consumed in the authority, and the consumed entry must be
+  ;; the one named. A grant that the ledger does not hold any more has ended for good. An open prompt does not stop
+  ;; this: a grant that exists stays usable (docs/ARCHITECTURE.md 4.2).
+  (def broker-use-cap ((bs BrokerState) (ast auth/AuthorityState) (reg pkg/PkgRegistry) (ep Endpoint) (c AppCall)
+                       (cap-kind i64) (grant-id i64) (now-ms i64)) -> BrokerResult
+    (let* ((f (admit bs ast reg ep c t now-ms))
+           (app-id (endpoint-app-id ep)) (ast1 (flow-ast f)) (bs1 (take-call (flow-bs f) app-id c))
+           (g (find-bound (brokerstate-grants bs1) grant-id))
+           (gcode (grant-code g app-id (endpoint-generation ep) cap-kind)))
+      (finish
+        (cond
+          ((not (fx= (flow-code f) 0)) f)
+          ((or (fx= gcode (BRK-ERR-NO-GRANT)) (fx= gcode (BRK-ERR-WRONG-APP)) (fx= gcode (BRK-ERR-WRONG-CAP)))
+           (strike bs1 ast1 app-id gcode 0))
+          ((or (null g) (not (fx= gcode 0))) (flow bs1 ast1 gcode))
+          ((not (ledger-live? ast1 grant-id app-id cap-kind))
+           (flow (with-bound bs1 (boundgrant-with-ended g t)) ast1 (BRK-ERR-GRANT-ENDED)))
+          ((fx= (boundgrant-lifetime g) (auth/LIFE-WHILE-IN-USE))
+           (make-Flow (answered bs1 app-id) ast1 (BRK-OK) 0 grant-id))
+          (t
+           (let ((r (auth/auth-consume-once ast1 app-id cap-kind)))
+             (if (and (auth/authresult-granted r) (fx= (auth/authresult-grant-id r) grant-id))
+               (make-Flow (answered (with-bound bs1 (boundgrant-with-used g t)) app-id) (auth/authresult-state r)
+                          (BRK-OK) 0
+                          grant-id)
+               (make-Flow bs1 ast1 (BRK-ERR-AUTHORITY) (auth/authresult-code r) 0)))))))))

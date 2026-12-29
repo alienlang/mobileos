@@ -1,0 +1,2213 @@
+#!/usr/bin/env alien-run
+;;; tests/workers/test_app_broker.aln -- Regression and fuzz suite for core/app_broker.aln.
+;;;
+;;; The tables change one thing at a time from a state in which the honest message is accepted, and pin the exact
+;;; refusal code as a number. They use a real signed package registry and the real consent flow of core.authority:
+;;; a prompt, its presentation, a tap, and a heartbeat from every idle source.
+;;; The last table walks FUZZ-STEPS random steps. After every step it compares the broker with a model that is written
+;;; here from the rules alone and shares no code with the broker, and folds what it saw into one digest. The digest is
+;;; pinned, so native x86-64 and qemu-aarch64 must print the same one. Random numbers come from the high bits of the
+;;; generator, and every choice draws its own.
+
+(import result :as res)
+(import crypto :as c)
+(import os.consent_state :as cs)
+(import core.amhal :as amhal)
+(import core.app_broker :as brk)
+(import core.app_surface :as srf)
+(import core.authority :as auth)
+(import core.pkg_sandbox :as pkg)
+(import tests.support.app_surface_test_helpers :as h)
+
+;; Printed seed of the fuzz walk.
+(def- SEED () -> i64 261007)
+
+;; Steps of the fuzz walk.
+(def- FUZZ-STEPS () -> i64 6000)
+
+;; Digest of the whole fuzz walk, equal on every target.
+(def- GOLDEN () -> str "9dee9538e30417170928ee6ac705a40ccda4ec2dcb2cd3292629595b5b7b88f4")
+
+;; Id of the installed third-party package. Its manifest declares storage export and network.
+(def- DEMO () -> str "com.example.demo.app")
+
+;; ---------------------------------------------------------------------------
+;; Signed packages
+;; ---------------------------------------------------------------------------
+
+;; Test-only 32-byte Ed25519 seed of trusted key root-a.
+(def- seed-a () -> str "alienos-test-root-key-a-00000001")
+
+;; Test-only 32-byte Ed25519 seed of trusted key root-b.
+(def- seed-b () -> str "alienos-test-root-key-b-00000002")
+
+;; Public key of a seed.
+(def- pub-of ((seed str)) -> str
+  (let ((r (c/ed25519-public-key seed)))
+    (if (res/ok-p r) (res/ok-val r) "")))
+
+;; Sign and install version ver of app-id.
+(def- install ((reg pkg/PkgRegistry) (seed str) (signer str) (app-id str) (ver i64) (caps i64)) -> pkg/PkgOpResult
+  (let* ((payload (cat app-id "-" (str ver)))
+         (m (pkg/make-pkgmanifest app-id ver (pkg/PKG-ABI-REV) caps 8192 (pkg/pkg-payload-sha256-hex payload) signer))
+         (sig (pkg/pkg-sign-manifest-ed25519 seed m)))
+    (pkg/pkg-install reg (pkg/pkg-manifest-encode m) payload (if (res/ok-p sig) (res/ok-val sig) ""))))
+
+;; Registry after an install.
+(def- installed ((reg pkg/PkgRegistry) (seed str) (signer str) (app-id str) (ver i64) (caps i64)) -> pkg/PkgRegistry
+  (pkg/pkgopresult-registry (install reg seed signer app-id ver caps)))
+
+;; Registry that trusts root-a and root-b, without packages.
+(def- empty-reg () -> pkg/PkgRegistry
+  (let ((r1 (pkg/pkg-keyring-add (pkg/pkg-registry-init) "root-a" (pub-of (seed-a)) "Root A")))
+    (pkg/pkgopresult-registry (pkg/pkg-keyring-add (pkg/pkgopresult-registry r1) "root-b" (pub-of (seed-b)) "Root B"))))
+
+;; Registry of most tests: the demo package, a package by the other signer, and a two-label package. A correctly signed
+;; package with a reserved `sys.` id is refused at install with code 23, so this registry does not hold it.
+(def- test-reg () -> pkg/PkgRegistry
+  (let* ((r1 (installed (empty-reg) (seed-a) "root-a" (DEMO) 1 9))
+         (r2 (installed r1 (seed-b) "root-b" "com.example.bob.app" 1 1)))
+    (installed r2 (seed-a) "root-a" "com.short" 1 1)))
+
+;; ---------------------------------------------------------------------------
+;; World: broker, authority, registry, clock and the last result
+;; ---------------------------------------------------------------------------
+
+;; Everything a test passes along. eps holds the endpoint of every launch, newest first. t is the trusted time, q the
+;; next event number and r the last broker result.
+(struct W
+  (bs brk/BrokerState)
+  (ast auth/AuthorityState)
+  (reg pkg/PkgRegistry)
+  (eps (list brk/Endpoint))
+  (t i64)
+  (q i64)
+  (r brk/BrokerResult))
+
+;; A message: what it claims, and the endpoint it comes over.
+(struct Msg
+  (ep brk/Endpoint)
+  (c brk/AppCall))
+
+;; World after broker result r. The clock moves on, and both states do. A result without an authority state keeps the
+;; one of w.
+(def- took ((w W) (r brk/BrokerResult)) -> W
+  (let ((ast (brk/brokerresult-auth r)) (ep (brk/brokerresult-endpoint r)))
+    (make-W (brk/brokerresult-broker r) (if (null ast) (w-ast w) ast) (w-reg w)
+            (if (null ep) (w-eps w) (cons ep (w-eps w)))
+            (fx+ (w-t w) 10) (fx+ (w-q w) 1) r)))
+
+;; Code, detail and value of the last result.
+(def- code ((w W)) -> i64 (brk/brokerresult-code (w-r w)))
+(def- detail ((w W)) -> i64 (brk/brokerresult-detail (w-r w)))
+(def- value ((w W)) -> i64 (brk/brokerresult-value (w-r w)))
+
+;; Test case: the last result of w has this code.
+(def- is ((label str) (w W) (want i64)) -> h/Row
+  (h/row label (code w) want))
+
+;; Test case: ok holds.
+(def- yes ((label str) (ok bool)) -> h/Row
+  (h/row label (h/b01 ok) 1))
+
+;; Test case: the last result of w handed back no authority state.
+(def- kept ((label str) (w W)) -> h/Row
+  (yes label (null (brk/brokerresult-auth (w-r w)))))
+
+;; Acknowledge the revocation of every service.
+(def- ack-all ((ast auth/AuthorityState)) -> auth/AuthorityState
+  (let ((bg (auth/authoritystate-barrier-gen ast)))
+    (auth/auth-ack-revoke (auth/auth-ack-revoke (auth/auth-ack-revoke ast 1 bg) 2 bg) 3 bg)))
+
+;; Show the lock screen and enter the PIN. The neutral frame is still missing, so the device stays fenced.
+(def- enter-pin ((ast auth/AuthorityState) (t i64) (q i64)) -> auth/AuthorityState
+  (let* ((a0 (auth/auth-advance-trusted-ms (ack-all ast) t))
+         (sa (auth/authoritystate-scanout a0))
+         (a1 (auth/auth-on-lock-frame-presented a0 (cs/scanoutauthority-fence-gen sa)
+                                                (cs/scanoutauthority-scanout-gen sa) t
+                                                q)))
+    (auth/authresult-state (auth/auth-verify-pin a1 "1234" t))))
+
+;; Show the neutral frame after the PIN.
+(def- show-neutral ((ast auth/AuthorityState) (t i64) (q i64)) -> auth/AuthorityState
+  (let ((sa (auth/authoritystate-scanout ast)))
+    (auth/auth-on-neutral-frame-presented ast (cs/scanoutauthority-handoff-token sa)
+                                          (cs/scanoutauthority-scanout-gen sa) t
+                                          q)))
+
+;; Unlock w.
+(def- unlock ((w W)) -> W
+  (let ((ast (show-neutral (enter-pin (w-ast w) (w-t w) (w-q w)) (fx+ (w-t w) 1) (fx+ (w-q w) 1))))
+    (w-with-ast (w-with-t (w-with-q w (fx+ (w-q w) 5)) (fx+ (w-t w) 50)) ast)))
+
+;; Acknowledge every pending revocation in w.
+(def- acked ((w W)) -> W
+  (w-with-ast w (ack-all (w-ast w))))
+
+;; Unlocked world without apps.
+(def- fresh ((reg pkg/PkgRegistry)) -> W
+  (let* ((ast (auth/auth-init "1234")) (bs (brk/broker-init ast)))
+    (unlock (make-W bs ast reg nil 1000 10 (brk/broker-sync bs ast)))))
+
+;; w, d milliseconds later.
+(def- later ((w W) (d i64)) -> W
+  (w-with-t w (fx+ (w-t w) d)))
+
+;; Follow an authority transition that the broker has not seen.
+(def- sync ((w W)) -> W
+  (took w (brk/broker-sync (w-bs w) (w-ast w))))
+
+;; Launch app-id.
+(def- launch ((w W) (app-id str)) -> W
+  (took w (brk/broker-launch (w-bs w) (w-ast w) (w-reg w) app-id)))
+
+;; Bring app-id to the front, with a focus event stamped now and received at time now.
+(def- focus-at ((w W) (app-id str) (now i64)) -> W
+  (took w (brk/broker-on-focus-change (w-bs w) (w-ast w) (w-reg w) app-id (w-t w) (w-q w) now)))
+(def- focus ((w W) (app-id str)) -> W
+  (focus-at w app-id (w-t w)))
+
+;; Lock the device through the broker, and revoke the services in extra.
+(def- lock-more ((w W) (extra (list i64))) -> W
+  (took w (brk/broker-on-lock (w-bs w) (w-ast w) extra (w-t w))))
+(def- lock ((w W)) -> W
+  (lock-more w nil))
+
+;; Change the display mode, with an event stamped now and received at time now.
+(def- mode-at ((w W) (epoch i64) (now i64)) -> W
+  (took w (brk/broker-on-mode-change (w-bs w) (w-ast w) epoch (w-t w) (w-q w) now)))
+(def- mode ((w W) (epoch i64)) -> W
+  (mode-at w epoch (w-t w)))
+
+;; Lock the device with a lock received at time now.
+(def- lock-at ((w W) (now i64)) -> W
+  (took w (brk/broker-on-lock (w-bs w) (w-ast w) nil now)))
+
+;; Tell the broker about registry reg.
+(def- packages ((w W) (reg pkg/PkgRegistry)) -> W
+  (took (w-with-reg w reg) (brk/broker-on-package-change (w-bs w) (w-ast w) reg)))
+
+;; Endpoint of generation gen of app-id in eps, or the newest one for generation 0.
+(def- find-ep ((eps (list brk/Endpoint)) (app-id str) (gen i64)) -> brk/Endpoint
+  (cond
+    ((null eps) (error (cat "no endpoint of " app-id)))
+    ((and (equal (brk/endpoint-app-id (car eps)) app-id)
+          (or (fx= gen 0) (fx= (brk/endpoint-generation (car eps)) gen)))
+     (car eps))
+    (t (find-ep (cdr eps) app-id gen))))
+(def- ep-of ((w W) (app-id str)) -> brk/Endpoint
+  (find-ep (w-eps w) app-id 0))
+
+;; End the launch of ep normally, by a crash, confirm that ep is closed, or release its app from quarantine.
+(def- exit-ep ((w W) (ep brk/Endpoint)) -> W
+  (took w (brk/broker-on-exit (w-bs w) (w-ast w) ep)))
+(def- crash-ep ((w W) (ep brk/Endpoint)) -> W
+  (took w (brk/broker-on-crash (w-bs w) (w-ast w) ep)))
+(def- close-ep ((w W) (ep brk/Endpoint)) -> W
+  (took w (brk/broker-on-endpoint-closed (w-bs w) (w-ast w) ep)))
+(def- release-ep ((w W) (ep brk/Endpoint)) -> W
+  (took w (brk/broker-release-quarantine (w-bs w) (w-ast w) ep)))
+
+;; The same for the latest launch of app-id.
+(def- exit-app ((w W) (app-id str)) -> W (exit-ep w (ep-of w app-id)))
+(def- crash ((w W) (app-id str)) -> W (crash-ep w (ep-of w app-id)))
+(def- close ((w W) (app-id str)) -> W (close-ep w (ep-of w app-id)))
+(def- release ((w W) (app-id str)) -> W (release-ep w (ep-of w app-id)))
+
+;; End app-id, close its endpoint and launch it again.
+(def- restart ((w W) (app-id str)) -> W
+  (launch (close (exit-app w app-id) app-id) app-id))
+
+;; World with app-id launched and in front.
+(def- opened ((reg pkg/PkgRegistry) (app-id str)) -> W
+  (focus (launch (fresh reg) app-id) app-id))
+
+;; Record of app-id. It fails the test run when there is none.
+(def- app ((w W) (app-id str)) -> brk/AppInstance
+  (let ((x (brk/broker-app (w-bs w) app-id)))
+    (if (null x) (error (cat "no record of " app-id)) x)))
+
+;; Status of app-id, why its launch ended, and its watchdog deadline.
+(def- status ((w W) (app-id str)) -> i64
+  (brk/broker-app-status (w-bs w) app-id))
+(def- cause ((w W) (app-id str)) -> i64
+  (brk/appinstance-cause (app w app-id)))
+(def- due ((w W) (app-id str)) -> i64
+  (brk/appinstance-deadline-ms (app w app-id)))
+
+;; App in front, by the authority.
+(def- front ((w W)) -> str
+  (auth/authoritystate-foreground-app (w-ast w)))
+
+;; True when the authority holds a live grant.
+(def- holds? ((w W) (app-id str) (cap i64)) -> bool
+  (auth/auth-has-grant? (w-ast w) app-id cap))
+
+;; Mask of the services that still have to confirm a revocation.
+(def- pending-mask ((w W)) -> i64
+  (auth/services-to-mask (auth/authoritystate-pending-services (w-ast w))))
+
+;; Number of endpoints that the host has to close.
+(def- closing ((w W)) -> i64
+  (len (brk/broker-endpoints-to-close (w-bs w))))
+
+;; The message app-id should send next over its latest endpoint.
+(def- honest ((w W) (app-id str)) -> Msg
+  (let ((x (app w app-id)) (bs (w-bs w)))
+    (make-Msg (ep-of w app-id)
+              (brk/make-AppCall (brk/appinstance-generation x) (fx+ (brk/appinstance-last-seq x) 1)
+                                (brk/brokerstate-mode-epoch bs) (brk/brokerstate-focus-epoch bs)))))
+
+;; Copy of m with d added to the claimed generation, sequence number, mode epoch and focus epoch.
+(def- shift ((m Msg) (dg i64) (ds i64) (dm i64) (df i64)) -> Msg
+  (let ((c (msg-c m)))
+    (make-Msg (msg-ep m)
+              (brk/make-AppCall (fx+ (brk/appcall-generation c) dg) (fx+ (brk/appcall-seq c) ds)
+                                (fx+ (brk/appcall-mode-epoch c) dm) (fx+ (brk/appcall-focus-epoch c) df)))))
+
+;; Copies of m with one claim changed by d.
+(def- gen+ ((m Msg) (d i64)) -> Msg (shift m d 0 0 0))
+(def- seq+ ((m Msg) (d i64)) -> Msg (shift m 0 d 0 0))
+(def- mode+ ((m Msg) (d i64)) -> Msg (shift m 0 0 d 0))
+(def- focus+ ((m Msg) (d i64)) -> Msg (shift m 0 0 0 d))
+
+;; The same claims, sent over the endpoint of an earlier generation.
+(def- over ((w W) (m Msg) (gen i64)) -> Msg
+  (msg-with-ep m (find-ep (w-eps w) (brk/endpoint-app-id (msg-ep m)) gen)))
+
+;; Answer the watchdog with message m.
+(def- beat ((w W) (m Msg)) -> W
+  (took w (brk/broker-heartbeat (w-bs w) (w-ast w) (w-reg w) (msg-ep m) (msg-c m) (w-t w))))
+
+;; Blank frame with these stamps.
+(def- frame-msg ((gen i64) (seq i64) (epoch i64)) -> str
+  (h/bytes-of (srf/app-surface-encode gen seq epoch (h/BG) nil nil)))
+
+;; Submit bytes under message m for a 40 x 30 viewport.
+(def- submit ((w W) (m Msg) (bytes str)) -> W
+  (took w (brk/broker-submit-frame (w-bs w) (w-ast w) (w-reg w) (msg-ep m) (msg-c m) (w-t w)
+                                   (h/buf-of bytes) (len bytes) (srf/budget-default) 40 30)))
+
+;; The frame app-id should send next.
+(def- next-frame ((w W) (app-id str)) -> str
+  (let ((x (app w app-id)))
+    (frame-msg (brk/appinstance-generation x) (fx+ (brk/appinstance-frame-seq x) 1)
+               (brk/brokerstate-mode-epoch (w-bs w)))))
+
+;; Submit the next frame of its app under message m.
+(def- draw-as ((w W) (m Msg)) -> W
+  (submit w m (next-frame w (brk/endpoint-app-id (msg-ep m)))))
+
+;; Submit the next frame of app-id honestly.
+(def- draw ((w W) (app-id str)) -> W
+  (draw-as w (honest w app-id)))
+
+;; Submit a frame with an unknown format version, which is a recoverable mistake.
+(def- draw-bad ((w W) (app-id str)) -> W
+  (submit w (honest w app-id) (h/patch (next-frame w app-id) 0 2 9)))
+
+;; Ask for a capability with message m now, right after a touch.
+(def- ask-now ((w W) (m Msg) (cap i64) (life i64)) -> W
+  (let* ((t (w-t w)) (w1 (w-with-ast w (auth/auth-record-user-gesture (auth/auth-advance-trusted-ms (w-ast w) t) t))))
+    (took w1
+          (brk/broker-request-cap (w-bs w1) (w-ast w1) (w-reg w1) (msg-ep m) (msg-c m) cap life "for a test" t (w-q w1)
+                                     20 200 320 240))))
+
+;; Ask two minutes later, so that no cooldown is left.
+(def- ask-as ((w W) (m Msg) (cap i64) (life i64)) -> W
+  (ask-now (later w 120000) m cap life))
+
+;; Ask for a capability honestly.
+(def- ask ((w W) (app-id str) (cap i64) (life i64)) -> W
+  (ask-as w (honest w app-id) cap life))
+
+;; Heartbeat of source src for the pending decision, up to (t, q).
+(def- source-beat ((r auth/AuthResult) (src i64) (t i64) (q i64)) -> auth/AuthResult
+  (let* ((ast (auth/authresult-state r)) (pd (auth/authoritystate-pending-decision ast)))
+    (if (null pd) r (auth/auth-on-source-heartbeat ast src (auth/pendingdecision-query-id pd) t q (fx+ t 5)))))
+
+;; Tap button btn of the open prompt and return what the authority says once every source has confirmed. Without a
+;; prompt the tap returns an authority refusal.
+(def- decide ((ast auth/AuthorityState) (btn i64) (t i64) (q i64)) -> auth/AuthResult
+  (let* ((pr (auth/authoritystate-active-prompt ast))
+         (a1 (if (null pr) ast
+                 (auth/auth-on-presented (auth/auth-advance-trusted-ms ast t) (auth/promptrequest-present-gen pr)
+                                         (auth/promptrequest-content-digest pr) t q 360 800)))
+         (t2 (fx+ t 620)) (q2 (fx+ q 2))
+         (a2 (auth/authresult-state (auth/auth-touch-down (auth/auth-advance-trusted-ms a1 t2) 1 btn (fx+ t 600)
+                                                          (fx+ q 1))))
+         (r (auth/auth-touch-up a2 1 btn t2 q2)))
+    (source-beat (source-beat (source-beat (source-beat r 0 t2 q2) 1 t2 q2) 2 t2 q2) 4 t2 q2)))
+
+;; Tap button btn of the open prompt of w. The broker has not been told yet.
+(def- tapped ((w W) (btn i64)) -> W
+  (let ((r (decide (w-ast w) btn (w-t w) (w-q w))))
+    (w-with-ast (w-with-t (w-with-q w (fx+ (w-q w) 5)) (fx+ (w-t w) 1000)) (auth/authresult-state r))))
+
+;; Let the broker look for the outcome of the request.
+(def- settle ((w W)) -> W
+  (took w (brk/broker-settle-request (w-bs w) (w-ast w) (w-reg w) (w-t w))))
+
+;; Tap btn on the open prompt and settle.
+(def- answer ((w W) (btn i64)) -> W
+  (settle (tapped w btn)))
+
+;; Ask and allow. The value of the result is the grant id.
+(def- granted ((w W) (app-id str) (cap i64) (life i64)) -> W
+  (answer (ask w app-id cap life) (auth/BTN-ALLOW)))
+
+;; Use grant gid for cap with message m, or honestly.
+(def- use-as ((w W) (m Msg) (cap i64) (gid i64)) -> W
+  (took w (brk/broker-use-cap (w-bs w) (w-ast w) (w-reg w) (msg-ep m) (msg-c m) cap gid (w-t w))))
+(def- use ((w W) (app-id str) (cap i64) (gid i64)) -> W
+  (use-as w (honest w app-id) cap gid))
+
+;; Expect an answer from app-id, and tick after d more milliseconds.
+(def- arm ((w W) (id str)) -> W
+  (took w (brk/broker-arm-watchdog (w-bs w) (w-ast w) (ep-of w id) (w-t w))))
+(def- tick ((w W) (d i64)) -> W
+  (let ((w1 (later w d)))
+    (took w1 (brk/broker-on-tick (w-bs w1) (w-ast w1) (w-t w1)))))
+
+;; ---------------------------------------------------------------------------
+;; Table 1: launches and endpoints
+;; ---------------------------------------------------------------------------
+
+;; Launch app-id, bring it to the front, let it answer and draw, and start it again. extra is its install generation.
+(def- life-rows ((reg pkg/PkgRegistry) (app-id str) (extra bool)) -> (list h/Row)
+  (let* ((w1 (launch (fresh reg) app-id)) (w2 (focus w1 app-id)) (w3 (beat w2 (honest w2 app-id))) (w4 (draw w3 app-id))
+         (f (brk/brokerresult-frame (w-r w4))) (w5 (launch w4 app-id)) (w6 (exit-app w5 app-id))
+         (w7 (restart w4 app-id))
+         (l (lambda ((s str)) -> str (cat app-id " " s))))
+    (list (is (l "launch") w1 0) (h/row (l "generation") (value w1) 1) (h/row (l "status") (status w1 app-id) 1)
+          (yes (l "endpoint names the launch")
+               (and (equal (brk/endpoint-app-id (ep-of w1 app-id)) app-id)
+                    (fx= (brk/endpoint-generation (ep-of w1 app-id)) 1)))
+          (yes (l "install generation") (if extra (fx> (brk/appinstance-install-gen (app w1 app-id)) 0)
+                                            (fx= (brk/appinstance-install-gen (app w1 app-id)) 0)))
+          (is (l "focus") w2 0) (is (l "heartbeat") w3 0) (is (l "frame") w4 0)
+          (yes (l "frame is current")
+               (and (not (null f)) (brk/broker-frame-current? (w-bs w4) (w-ast w4) reg f (w-t w4))))
+          (is (l "launch while running") w5 42) (h/row (l "and the old launch goes on") (code (draw w5 app-id)) 0)
+          (is (l "launch before the endpoint is closed") (launch w6 app-id) 42)
+          (h/row (l "launch after that") (value w7) 2)
+          (h/row (l "first number again") (brk/appinstance-last-seq (app w7 app-id)) 0)
+          (yes (l "restart leaves the front") (equal (front w7) "")))))
+
+;; All six built-in apps and the signed package run. Generations of different apps do not mix.
+(def- launch-rows ((reg pkg/PkgRegistry)) -> (list h/Row)
+  (let* ((w1 (launch (restart (launch (fresh reg) "app.files") "app.files") "app.comms")))
+    (append (life-rows reg "app.terminal" nil) (life-rows reg "app.browser" nil) (life-rows reg "app.settings" nil)
+            (life-rows reg "app.files" nil) (life-rows reg "app.comms" nil) (life-rows reg "app.store" nil)
+            (life-rows reg (DEMO) t)
+            (list (h/row "app.files at 2" (brk/broker-app-generation (w-bs w1) "app.files") 2)
+                  (h/row "app.comms at 1" (brk/broker-app-generation (w-bs w1) "app.comms") 1)
+                  (h/row "app.store never launched" (status w1 "app.store") 0)
+                  (h/row "two records" (len (brk/brokerstate-apps (w-bs w1))) 2)))))
+
+;; A retired endpoint counts for nothing, whatever its messages claim, and cannot harm the launch that replaced it.
+(def- endpoint-rows ((reg pkg/PkgRegistry)) -> (list h/Row)
+  (let* ((id "app.files") (w1 (launch (opened reg id) "app.store")) (e1 (ep-of w1 id)) (w2 (focus (restart w1 id) id))
+         (c (honest w2 id)) (old (over w2 c 1)) (e2 (ep-of w2 id))
+         (gone (exit-app w1 id)) (shut (close-ep gone e1)) (dead (crash w1 id)) (cut (close-ep w1 e1))
+         (none (lambda ((w W)) -> i64 (brk/appinstance-abuse (app w id))))
+         (nine (lambda ((w W)) -> W (beat (beat (beat (beat w old) old) old) old)))
+         (armed (arm w2 id)) (g (granted w2 id 1 2)))
+    (list (is "honest message" (beat w2 c) 0)
+          (is "old endpoint, claims the new generation, heartbeat" (beat w2 old) 11)
+          (is "frame" (draw-as w2 old) 11) (is "request" (ask-as w2 old 1 1) 11)
+          (is "use" (use-as g (over g (honest g id) 1) 1 (value g)) 11)
+          (is "old endpoint, claims its own generation" (beat w2 (gen+ old -1)) 11)
+          (is "old endpoint, claims a later generation" (beat w2 (gen+ old 1)) 11)
+          (h/row "is not held against the new launch" (none (nine (nine (nine w2)))) 0)
+          (h/row "and does not answer its watchdog" (due (beat armed old) id) (due armed id))
+          (is "exit report of the old launch" (exit-ep w2 e1) 11) (is "crash report" (crash-ep w2 e1) 11)
+          (is "close report" (close-ep w2 e1) 11) (is "release" (release-ep w2 e1) 11)
+          (is "watchdog for it" (took w2 (brk/broker-arm-watchdog (w-bs w2) (w-ast w2) e1 (w-t w2))) 11)
+          (h/row "the new launch still runs" (status (crash-ep w2 e1) id) 1)
+          (yes "and its endpoint is still open" (brk/appinstance-open (app (close-ep w2 e1) id)))
+          (is "endpoint of a launch this broker does not know" (beat w1 (make-Msg e2 (msg-c c))) 12)
+          (h/row "is not held against the app" (none (beat w1 (make-Msg e2 (msg-c c)))) 0)
+          (is "endpoint of an app never launched" (beat (fresh reg) (make-Msg e2 (msg-c c))) 10)
+          (is "message after exit" (beat gone (honest gone id)) 13)
+          (is "message after the endpoint is closed" (beat shut (honest shut id)) 13)
+          (h/row "nothing to close" (closing w1) 0) (h/row "one endpoint to close" (closing gone) 1)
+          (h/row "a crashed one too" (closing dead) 1) (h/row "closed" (closing shut) 0)
+          (yes "the one to close is named"
+               (let ((xs (brk/broker-endpoints-to-close (w-bs gone))))
+                 (and (not (null xs)) (equal (brk/endpoint-app-id (car xs)) id)
+                      (fx= (brk/endpoint-generation (car xs)) 1))))
+          (is "closed again" (close-ep shut e1) 0)
+          (is "closed while running" cut 0) (h/row "ends the launch" (status cut id) 2)
+          (yes "and takes the front" (equal (front cut) "")) (is "and allows the next" (launch cut id) 0)
+          (is "release before the endpoint is closed" (release dead id) 42)
+          (is "release after it" (release (close dead id) id) 0)
+          (is "launch in quarantine, endpoint closed" (launch (close dead id) id) 14))))
+
+;; ---------------------------------------------------------------------------
+;; Table 2: identities and packages
+;; ---------------------------------------------------------------------------
+
+;; Ids that must not run, and launches and focus changes that name them. Both layers refuse a `sys.` id: the registry
+;; refuses the install with code 23, and the broker refuses the launch with code 5 because it checks the id before the
+;; registry, so a directly populated registry would still get 5.
+(def- identity-rows ((reg pkg/PkgRegistry)) -> (list h/Row)
+  (let* ((w (fresh reg)) (try (lambda ((id str)) -> W (launch w id)))
+         (evil (install (empty-reg) (seed-a) "root-a" "app.evil.example" 1 1))
+         (sys (install (empty-reg) (seed-a) "root-a" "sys.evil.example" 1 31)) (d (opened reg (DEMO))))
+    (list (h/row "registry refuses app.evil.example" (pkg/pkgopresult-code evil) (pkg/PKG-ERR-RESERVED-ID))
+          (h/row "registry refuses sys.evil.example" (pkg/pkgopresult-code sys) (pkg/PKG-ERR-RESERVED-ID))
+          (yes "and does not hold it" (null (pkg/pkg-lookup-installed reg "sys.evil.example")))
+          (is "app.evil.example" (try "app.evil.example") 5)
+          (is "sys.evil.example, even if present" (try "sys.evil.example") 5)
+          (is "app.notes runs in the shell" (try "app.notes") 5) (is "sys.kernel" (try "sys.kernel") 5)
+          (is "not installed" (try "com.example.missing.app") 7) (is "two labels" (try "com.short") 6)
+          (is "launcher" (try "launcher") 6) (is "empty id" (try "") 6) (is "upper case" (try "App.files") 6)
+          (is "trailing dot" (try "app.files.") 5) (is "lock screen" (try "lockscreen") 6)
+          (h/row "a refused id leaves no record" (len (brk/brokerstate-apps (w-bs (try "app.evil.example")))) 0)
+          (yes "and gets no endpoint" (null (brk/brokerresult-endpoint (w-r (try "app.evil.example")))))
+          (is "focus sys.evil.example" (focus w "sys.evil.example") 5)
+          (is "focus before launch" (focus w "app.files") 10)
+          (is "focus com.example.missing.app" (focus w "com.example.missing.app") 10)
+          (is "focus an app of the shell" (focus w "app.notes") 0) (is "focus the launcher" (focus w "launcher") 0)
+          (is "focus nothing" (focus w "") 0) (is "focus an unknown shell app" (focus w "app.weird") 5)
+          (yes "a refused focus clears the front" (equal (front (focus d "app.files")) ""))
+          (yes "an app that was in front before its launch starts behind"
+               (let ((x (launch (sync (w-with-ast w (auth/auth-focus-change (w-ast w) "app.files" (w-t w) (w-q w))))
+                                "app.files")))
+                 (and (fx= (code x) 0) (equal (front x) "")))))))
+
+;; Registries that follow reg: the demo package removed, updated, updated twice, removed and installed again, and the
+;; signers of the demo and bob packages revoked.
+(def- gone-reg ((reg pkg/PkgRegistry)) -> pkg/PkgRegistry (pkg/pkgopresult-registry (pkg/pkg-uninstall reg (DEMO))))
+(def- newer-reg ((reg pkg/PkgRegistry)) -> pkg/PkgRegistry (installed reg (seed-a) "root-a" (DEMO) 2 9))
+(def- again-reg ((reg pkg/PkgRegistry)) -> pkg/PkgRegistry (installed (gone-reg reg) (seed-a) "root-a" (DEMO) 1 9))
+(def- revoked-reg ((reg pkg/PkgRegistry) (key str)) -> pkg/PkgRegistry
+  (pkg/pkgopresult-registry (pkg/pkg-keyring-revoke reg key)))
+
+;; A running package with a live grant sees registry new for the first time, in a message, in a report on a locked
+;; device, and in a call about another app. Its launch, request and grant end each time, with code want for the message.
+(def- invalid-rows ((name str) (reg pkg/PkgRegistry) (new pkg/PkgRegistry) (want i64)) -> (list h/Row)
+  (let* ((id (DEMO)) (w0 (launch (opened reg id) "app.files")) (w (granted w0 id 4 2)) (gid (value w))
+         (shown (draw w id))
+         (f (brk/brokerresult-frame (w-r shown))) (on (lambda ((x W)) -> W (w-with-reg x new)))
+         (l (lambda ((s str)) -> str (cat name ", " s)))
+         (hit (beat (on w) (honest w id))) (told (packages w new)) (other (beat (on w) (honest w "app.files")))
+         (locked (packages (lock w) new)) (asking (packages (ask w0 id 1 1) new)))
+    (append
+      (list (is (l "heartbeat") hit want) (is (l "frame") (draw (on w) id) want)
+            (is (l "use") (use (on w) id 4 gid) want)
+            (is (l "request") (ask (on w) id 1 1) want) (is (l "focus") (focus (on w0) id) want)
+            (yes (l "drawn frame is not current")
+                 (and (not (null f)) (brk/broker-frame-current? (w-bs shown) (w-ast shown) reg f (w-t shown))
+                      (not (brk/broker-frame-current? (w-bs shown) (w-ast shown) new f (w-t shown))))))
+      (gone-rows (l "message") hit id) (gone-rows (l "report") told id)
+      (gone-rows (l "message of another app") other id)
+      (list (is (l "report result") told 0) (h/row (l "one launch ended") (value told) 1)
+            (h/row (l "nothing to end twice") (value (packages told new)) 0)
+            (is (l "grant is not usable later") (use (acked told) id 4 gid) 13)
+            (h/row (l "other app goes on") (status told "app.files") 1)
+            (is (l "report while locked") locked 0) (h/row (l "ends it as well") (status locked id) 2)
+            (h/row (l "and keeps the services that must confirm") (pending-mask locked) 2)
+            (yes (l "request is closed") (null (brk/brokerstate-pending (w-bs asking))))
+            (yes (l "prompt too") (let ((pr (auth/authoritystate-active-prompt (w-ast asking))))
+                                    (and (not (null pr)) (auth/promptrequest-invalidated pr))))
+            (is (l "older registry afterwards") (beat (w-with-reg told reg) (honest told "app.files")) 3)
+            (is (l "and once acknowledged") (let ((a (acked told))) (beat (w-with-reg a reg) (honest a "app.files")))
+                43)))))
+
+;; What must hold once the launch of app-id in front has ended because of its package.
+(def- gone-rows ((name str) (w W) (app-id str)) -> (list h/Row)
+  (list (h/row (cat name ", stopped") (status w app-id) 2) (h/row (cat name ", cause") (cause w app-id) 4)
+        (h/row (cat name ", endpoint to close") (closing w) 1) (yes (cat name ", front cleared") (equal (front w) ""))
+        (yes (cat name ", revocation started") (auth/authoritystate-revocation-pending (w-ast w)))
+        (yes (cat name ", grant gone") (not (holds? (acked w) app-id 4)))))
+
+;; Packages that change under a running app, and what may start afterwards.
+(def- package-rows ((reg pkg/PkgRegistry)) -> (list h/Row)
+  (let* ((new (newer-reg reg)) (no-b (revoked-reg reg "root-b")) (w (fresh reg)) (d (opened reg (DEMO)))
+         (up (packages d new)) (next (launch (close up (DEMO)) (DEMO))) (bob (opened reg "com.example.bob.app"))
+         (saw (packages (launch w "app.files") new)))
+    (append
+      (invalid-rows "updated" reg new 9) (invalid-rows "removed" reg (gone-reg reg) 7)
+      (invalid-rows "installed again" reg (again-reg reg) 9)
+      (invalid-rows "signer revoked" reg (revoked-reg reg "root-a") 8)
+      (list (is "launch of the update before the old endpoint is closed" (launch up (DEMO)) 42)
+            (h/row "launch of the update" (value next) 2) (is "and its message" (beat next (honest next (DEMO))) 0)
+            (is "other signer revoked" (beat (w-with-reg d no-b) (honest d (DEMO))) 0)
+            (is "package of the revoked signer" (beat (w-with-reg bob no-b) (honest bob "com.example.bob.app")) 8)
+            (is "launch with a revoked signer" (launch (w-with-reg w no-b) "com.example.bob.app") 8)
+            (is "launch with the older registry" (launch (w-with-reg saw reg) (DEMO)) 43)
+            (is "focus with it" (focus (w-with-reg saw reg) "app.files") 43)
+            (is "report of it" (packages saw reg) 43)
+            (is "the newer one still works" (launch saw (DEMO)) 0)
+            (is "a superseded authority state still ends the launch, and the report says so"
+                (took d (brk/broker-on-package-change (w-bs (focus d "")) (w-ast d) new)) 46)
+            (kept "without handing it back" (took d (brk/broker-on-package-change (w-bs (focus d "")) (w-ast d) new)))
+            (is "while an older registry is not taken"
+                (took d (brk/broker-on-package-change (w-bs (focus saw "")) (w-ast d) reg)) 43)
+            (h/row "stopped"
+                   (status (took d (brk/broker-on-package-change (w-bs (focus d "")) (w-ast d) new)) (DEMO)) 2)))))
+
+;; ---------------------------------------------------------------------------
+;; Table 3: messages
+;; ---------------------------------------------------------------------------
+
+;; One wrong claim: heartbeat, frame, request and use all refuse it with want, and leave everything but the count of bad
+;; messages as it was, so the honest message still works.
+(def- wrong-claim ((name str) (w W) (m Msg) (want i64) (bad i64)) -> (list h/Row)
+  (let* ((id (brk/endpoint-app-id (msg-ep m))) (b (beat w m)) (d (draw-as w m)) (a (ask-as w m 1 1))
+         (u (use-as w m 1 1)) (x0 (app w id)) (x1 (app d id)))
+    (list (is (cat name ", heartbeat") b want) (is (cat name ", frame") d want) (is (cat name ", request") a want)
+          (is (cat name ", use") u want) (yes (cat name ", no frame") (null (brk/brokerresult-frame (w-r d))))
+          (yes (cat name ", no prompt") (null (auth/authoritystate-active-prompt (w-ast a))))
+          (h/row (cat name ", number not used up") (brk/appinstance-last-seq x1) (brk/appinstance-last-seq x0))
+          (h/row (cat name ", bad count") (fx- (brk/appinstance-abuse x1) (brk/appinstance-abuse x0)) bad)
+          (is (cat name ", honest frame after it") (draw d "app.files") 0))))
+
+;; World with app.files in front for the second time, at generation 2 and mode epoch 3, and app.browser behind it.
+(def- busy ((reg pkg/PkgRegistry)) -> W
+  (let* ((w1 (restart (launch (launch (fresh reg) "app.browser") "app.files") "app.files"))
+         (w2 (focus (mode (mode w1 0) 0) "app.files")) (w3 (focus (focus w2 "app.browser") "app.files")))
+    (draw (draw w3 "app.files") "app.files")))
+
+;; Every claim of a message, wrong in both directions, and the edges of the sequence rule.
+(def- message-rows ((reg pkg/PkgRegistry)) -> (list h/Row)
+  (let* ((w (busy reg)) (c (honest w "app.files")) (b (honest w "app.browser")) (new (opened reg "app.files"))
+         (n (honest new "app.files")))
+    (append
+      (wrong-claim "generation before" w (gen+ c -1) 41 1) (wrong-claim "generation 0" w (gen+ c -2) 41 1)
+      (wrong-claim "generation after" w (gen+ c 1) 41 1)
+      (wrong-claim "old mode epoch" w (mode+ c -1) 15 0) (wrong-claim "unknown mode epoch" w (mode+ c 1) 16 1)
+      (wrong-claim "repeated number" w (seq+ c -1) 20 1) (wrong-claim "older number" w (seq+ c -2) 20 1)
+      (wrong-claim "number 1025 ahead" w (seq+ c 1024) 21 1)
+      (list (is "honest" (draw w "app.files") 0) (is "number 1024 ahead" (beat w (seq+ c 1023)) 0)
+            (is "first number 0" (beat new (seq+ n -1)) 20) (is "first number negative" (beat new (seq+ n -9)) 20)
+            (is "first number 1024" (beat new (seq+ n 1023)) 0) (is "first number 1025" (beat new (seq+ n 1024)) 21)
+            (is "old focus epoch, frame" (draw-as w (focus+ c -1)) 18)
+            (is "unknown focus epoch, frame" (draw-as w (focus+ c 1)) 19)
+            (is "old focus epoch, request" (ask-as w (focus+ c -1) 1 1) 18)
+            (is "old focus epoch from before another app was in front" (draw-as w (focus+ c -2)) 18)
+            (is "a heartbeat needs no focus epoch" (beat w (focus+ c -1)) 0)
+            (is "background frame" (draw-as w b) 17) (is "background request" (ask-as w b 1 1) 17)
+            (is "background use" (use w "app.browser" 1 1) 17) (is "background heartbeat" (beat w b) 0)
+            (h/row "background is not abuse" (brk/appinstance-abuse (app (draw-as w b) "app.browser")) 0)
+            (is "the same message twice" (let ((w1 (beat w c))) (beat w1 c)) 20)))))
+
+;; ---------------------------------------------------------------------------
+;; Table 4: capabilities
+;; ---------------------------------------------------------------------------
+
+;; Requests that end without a grant, and what a request may name.
+(def- request-rows ((reg pkg/PkgRegistry)) -> (list h/Row)
+  (let* ((br "app.browser") (w (opened reg br)) (open (ask w br 4 1)) (d (opened reg (DEMO))) (no (answer open 1))
+         (yes-w (answer open 2)) (moved (mode open 0)) (none (lambda ((id str)) -> W (ask (opened reg id) id 1 1)))
+         (held (granted w br 4 2)) (gid (value held)) (more (ask held br 2 1))
+         (gone (w-with-ast (tapped open 2)
+                           (auth/authresult-state (auth/auth-consume-once (w-ast (tapped open 2)) br 4)))))
+    (list (is "request" open 0) (h/row "request id" (value open) 1) (is "allow" yes-w 0)
+          (h/row "grant id" (value yes-w) 1)
+          (is "deny" no 31) (h/row "deny, authority code" (detail no) 14)
+          (yes "deny closes the request" (null (brk/brokerstate-pending (w-bs no))))
+          (is "not decided yet" (settle open) 30)
+          (yes "and still waits" (not (null (brk/brokerstate-pending (w-bs (settle open))))))
+          (is "nothing asked" (settle w) 29) (is "same decision twice" (settle yes-w) 29)
+          (is "grant used up before the broker saw it" (settle gone) 31)
+          (is "prompt cancelled by the authority"
+              (settle (w-with-ast open (auth/auth-fail-open-prompt (w-ast open) (w-t open)))) 31)
+          (h/row "with its code"
+                 (detail (settle (w-with-ast open (auth/auth-fail-open-prompt (w-ast open) (w-t open))))) 11)
+          (is "capability 0" (ask w br 0 1) 23) (is "capability 6" (ask w br 6 1) 23)
+          (is "widget capability" (ask w br 101 1) 23) (is "lifetime 0" (ask w br 1 0) 24)
+          (is "lifetime 3" (ask w br 1 3) 24) (is "package, declared" (granted d (DEMO) 4 1) 0)
+          (is "package, not declared" (ask d (DEMO) 2 1) 25) (is "while a prompt is open" (ask open br 1 1) 26)
+          (is "already granted" (ask held br 4 1) 27) (is "another capability" more 0)
+          (is "an open prompt does not stop a grant" (use more br 4 gid) 0)
+          (is "app.terminal" (none "app.terminal") 0)
+          (h/row "app.terminal, request id" (value (none "app.terminal")) 1)
+          (is "app.comms" (none "app.comms") 0) (is "app.store" (none "app.store") 0)
+          (is "app.settings" (none "app.settings") 0)
+          (is "no touch before the request"
+              (let ((x (later w 60000)) (m (honest w br)))
+                (took x (brk/broker-request-cap (w-bs x) (w-ast x) reg (msg-ep m) (msg-c m) 1 1 "x" (w-t x) (w-q x)
+                                                20 200 320 240))) 28)
+          (h/row "no touch, authority code"
+                 (detail
+                  (let ((x (later w 60000)) (m (honest w br)))
+                    (took x (brk/broker-request-cap (w-bs x) (w-ast x) reg (msg-ep m) (msg-c m) 1 1 "x" (w-t x) (w-q x)
+                                                    20 200 320 240)))) 17)
+          (is "refused request used its number" (let ((c (honest w br))) (ask-as (ask-as w c 0 1) c 1 1)) 20)
+          (is "mode change closes the request" (settle moved) 29)
+          (is "and the authority refuses the tap" (answer moved 2) 29)
+          (yes "focus change closes the request" (null (brk/brokerstate-pending (w-bs (focus open "")))))
+          (yes "crash closes the request" (null (brk/brokerstate-pending (w-bs (crash open br))))))))
+
+;; w with n once grants of app-id for cap, one after the other. Each one is used.
+(def- spend-many ((w W) (app-id str) (cap i64) (n i64)) -> W
+  (if (fx<= n 0) w
+      (let ((g (granted w app-id cap 1)))
+        (spend-many (use g app-id cap (value g)) app-id cap (fx- n 1)))))
+
+;; Grants used by the wrong app, launch or capability, twice, or too late.
+(def- grant-rows ((reg pkg/PkgRegistry)) -> (list h/Row)
+  (let* ((br "app.browser") (fi "app.files") (w (launch (opened reg br) fi))
+         (once (granted w br 4 1)) (gid (value once)) (used (use once br 4 gid)) (while (granted w br 4 2))
+         (gw (value while)) (away (focus while fi)) (other (focus (acked away) fi)) (back (focus other br))
+         (relaunched (focus (acked (launch (close (acked (exit-app while br)) br) br)) br)) (more (granted used br 4 1))
+         (cut (w-with-ast while (auth/auth-revoke-all-grants (w-ast while)))) (synced (sync (acked cut)))
+         (direct (w-with-ast once (auth/authresult-state (auth/auth-consume-once (w-ast once) br 4))))
+         (many (spend-many while br 1 65)))
+    (list (is "once grant" used 0) (h/row "used grant id" (value used) gid)
+          (yes "consumed in the authority" (not (holds? used br 4))) (is "second use" (use used br 4 gid) 36)
+          (is "second use with the authority state from before" (use (w-with-ast used (w-ast once)) br 4 gid) 2)
+          (is "used behind the back of the broker" (use direct br 4 gid) 37)
+          (is "and never again"
+              (let ((x (use direct br 4 gid)))
+                   (use (w-with-ast x (auth/auth-advance-trusted-ms (w-ast once) (w-t x))) br 4 gid)) 37)
+          (is "while-in-use grant" (use while br 4 gw) 0)
+          (is "while-in-use grant again" (use (use while br 4 gw) br 4 gw) 0)
+          (is "wrong capability" (use while br 1 gw) 35) (is "unknown grant" (use while br 4 99) 32)
+          (is "grant 0" (use while br 4 0) 32)
+          (is "revocation pending after focus loss" away 0)
+          (yes "and the device is fenced" (auth/lock-fenced? (w-ast away)))
+          (is "so nothing works yet" (beat away (honest away fi)) 3) (is "wrong app" (use other fi 4 gw) 33)
+          (is "back in front, the grant has ended" (use back br 4 gw) 37)
+          (is "grant of the last launch" (use relaunched br 4 gw) 34)
+          (is "new once grant" more 0) (h/row "new grant id" (value more) (fx+ gid 1))
+          (is "new grant works" (use more br 4 (value more)) 0) (is "old one still used" (use more br 4 gid) 36)
+          (is "revoked by the shell, waiting" (use cut br 4 gw) 3)
+          (is "revoked, acknowledged, not synced" (use (acked cut) br 4 gw) 4)
+          (is "revoked and synced" (use synced br 4 gw) 37)
+          (h/row "wrong app is abuse" (brk/appinstance-abuse (app (use other fi 4 gw) fi)) 1)
+          (h/row "a late use is not" (brk/appinstance-abuse (app (use back br 4 gw) br)) 0)
+          (is "mode change keeps the grant" (use (mode while 0) br 4 gw) 0)
+          (h/row "65 later grants" (value many) (fx+ gw 65))
+          (h/row "64 are remembered" (len (brk/brokerstate-grants (w-bs many))) 64)
+          (is "the live one is never forgotten" (use many br 4 gw) 0)
+          (is "the oldest used one is" (use many br 1 (fx+ gw 1)) 32)
+          (is "a later used one is not" (use many br 1 (fx+ gw 3)) 36))))
+
+;; ---------------------------------------------------------------------------
+;; Table 5: consent against superseded states
+;; ---------------------------------------------------------------------------
+
+;; The user allowed a request of the demo package, but the package is not the one that asked any more.
+(def- consent-package ((name str) (open W) (new pkg/PkgRegistry) (want i64)) -> (list h/Row)
+  (let* ((id (DEMO)) (tap (w-with-reg (tapped open 2) new)) (s (settle tap))
+         (l (lambda ((x str)) -> str (cat name ", " x))))
+    (append
+      (list (yes (l "authority granted it") (holds? tap id 4)) (is (l "settle") s want)
+            (h/row (l "no grant id") (value s) 0)
+            (h/row (l "nothing recorded") (len (brk/brokerstate-grants (w-bs s))) 0)
+            (yes (l "request closed") (null (brk/brokerstate-pending (w-bs s)))))
+      (gone-rows (l "settle") s id))))
+
+;; A decision only counts in the current states. A copy with the same epochs from before a cancellation, a removal or a
+;; revocation is refused, and is never handed back.
+(def- consent-rows ((reg pkg/PkgRegistry)) -> (list h/Row)
+  (let* ((br "app.browser") (w (launch (opened reg br) (DEMO))) (open (ask w br 4 1)) (late (tapped open 2))
+         (moved (mode open 0))
+         (bad (settle (w-with-ast (later moved 1000) (w-ast late)))) (good (settle late))
+         (voided (settle (w-with-ast open (auth/auth-fail-open-prompt (w-ast open) (w-t open)))))
+         (re (settle (w-with-ast (later voided 1000) (w-ast late))))
+         (cut (w-with-ast late (auth/auth-revoke-all-grants (w-ast late))))
+         (dopen (ask (opened reg (DEMO)) (DEMO) 4 1)) (saw (packages open (newer-reg reg)))
+         (slow (tapped (later (arm open br) 4000) 2)) (dead (settle slow)) (early (w-with-t late 5)))
+    (append
+      (list (h/row "same epochs, same barrier: session" (auth/authoritystate-session-epoch (w-ast late))
+                   (auth/authoritystate-session-epoch (w-ast moved)))
+            (h/row "focus" (auth/authoritystate-focus-epoch (w-ast late))
+                   (auth/authoritystate-focus-epoch (w-ast moved)))
+            (h/row "barrier" (auth/authoritystate-barrier-gen (w-ast late))
+                   (auth/authoritystate-barrier-gen (w-ast moved)))
+            (is "decision from before a mode change" bad 2) (kept "is not handed back" bad)
+            (is "decision from before a cancelled prompt" re 2) (kept "is not handed back either" re)
+            (h/row "no grant recorded" (len (brk/brokerstate-grants (w-bs bad))) 0)
+            (is "nor does any other call take it" (beat (w-with-ast (later moved 1000) (w-ast late)) (honest moved br))
+                2)
+            (is "the current state goes on" (beat (later moved 1000) (honest moved br)) 0)
+            (is "decision from before a focus change" (settle (w-with-ast (later (focus open "") 1000) (w-ast late))) 2)
+            (is "decision from before a crash" (settle (w-with-ast (later (crash open br) 1000) (w-ast late))) 2)
+            (is "state from before the decision, afterwards" (settle (w-with-ast good (w-ast open))) 2)
+            (is "clock went back"
+                (let ((b (beat good (honest good br)))) (settle (w-with-ast b (w-ast good)))) 2)
+            (is "revoked before the broker saw it" (settle cut) 3)
+            (is "acknowledged" (settle (acked cut)) 4) (is "and synced" (settle (sync (acked cut))) 29)
+            (is "time before the decision" (settle early) 44) (is "negative time" (settle (w-with-t late -1)) 44)
+            (yes "keeps the request" (not (null (brk/brokerstate-pending (w-bs (settle early))))))
+            (is "older registry" (settle (w-with-reg (tapped saw 2) reg)) 43) (is "newer one" (settle (tapped saw 2)) 0)
+            (is "the app missed its deadline" dead 45) (h/row "quarantined" (status dead br) 3)
+            (yes "and its grant is revoked" (and (holds? slow br 4) (not (holds? (acked dead) br 4)))))
+      (consent-package "updated before the decision counts" dopen (newer-reg reg) 9)
+      (consent-package "removed" dopen (gone-reg reg) 7) (consent-package "installed again" dopen (again-reg reg) 9)
+      (consent-package "signer revoked" dopen (revoked-reg reg "root-a") 8))))
+
+;; ---------------------------------------------------------------------------
+;; Table 6: lock, teardown, mode epochs and authority snapshots
+;; ---------------------------------------------------------------------------
+
+;; Every message of app-id in w gives want, and so do launch, focus, settlement and the watchdog.
+(def- all-fenced ((name str) (w W) (id str) (want i64)) -> (list h/Row)
+  (list (is (cat name ", heartbeat") (beat w (honest w id)) want) (is (cat name ", frame") (draw w id) want)
+        (is (cat name ", request") (ask w id 1 1) want) (is (cat name ", use") (use w id 4 1) want)
+        (is (cat name ", launch") (launch w "app.store") want) (is (cat name ", focus") (focus w id) want)
+        (is (cat name ", settle") (settle w) want) (is (cat name ", watchdog") (arm w id) want)))
+
+;; Locks and stale authority states.
+(def- lock-rows ((reg pkg/PkgRegistry)) -> (list h/Row)
+  (let* ((id "app.browser") (w (granted (opened reg id) id 4 2)) (gid (value w)) (shown (draw w id))
+         (f (brk/brokerresult-frame (w-r shown)))
+         (l (lock w)) (twice (lock l)) (pin (w-with-ast l (enter-pin (w-ast l) (w-t l) (w-q l)))) (u (unlock l))
+         (front (focus u id))
+         (m0 (brk/brokerstate-mode-epoch (w-bs w))) (before (w-with-ast front (w-ast w)))
+         (silent (w-with-ast w (auth/auth-lock-immediate (w-ast w) nil (w-t w)))) (woken (unlock silent))
+         (resync (sync woken)) (asking (ask w id 1 1)))
+    (append
+      (all-fenced "locked" l id 3) (all-fenced "PIN accepted, no neutral frame" pin id 3)
+      (all-fenced "locked behind the back of the broker" silent id 3) (all-fenced "stale authority state" before id 2)
+      (all-fenced "not synced" woken id 4)
+      (list (is "lock" l 0) (yes "authority locked" (auth/authoritystate-locked (w-ast l)))
+            (h/row "lock advances the mode epoch" (brk/brokerstate-mode-epoch (w-bs l)) (fx+ m0 1))
+            (h/row "second lock keeps the session" (auth/authoritystate-session-epoch (w-ast twice))
+                   (auth/authoritystate-session-epoch (w-ast l)))
+            (h/row "and the barrier, so confirmations on their way count"
+                   (auth/authoritystate-barrier-gen (w-ast twice))
+                   (auth/authoritystate-barrier-gen (w-ast l)))
+            (h/row "second lock advances again" (brk/brokerstate-mode-epoch (w-bs twice)) (fx+ m0 2))
+            (yes "lock closes the request" (null (brk/brokerstate-pending (w-bs (lock asking)))))
+            (h/row "lock keeps the launch" (status l id) 1)
+            (is "unlocked, not in front" (draw u id) 17) (is "in front again" (draw front id) 0)
+            (is "message from before the lock" (draw-as front (mode+ (honest front id) -1)) 15)
+            (is "grant from before the lock" (use front id 4 gid) 37)
+            (yes "frame current before the lock"
+                 (and (not (null f)) (brk/broker-frame-current? (w-bs shown) (w-ast shown) reg f (w-t shown))))
+            (yes "frame not current after it"
+                 (and (not (null f))
+                      (not (brk/broker-frame-current? (w-bs (lock shown)) (w-ast (lock shown)) reg f
+                                                      (w-t (lock shown))))))
+            (is "sync after a silent lock" resync 0)
+            (h/row "sync advances the mode epoch" (brk/brokerstate-mode-epoch (w-bs resync)) (fx+ m0 1))
+            (is "sync with a stale state" (sync before) 2) (kept "which is not handed back" (sync before))
+            (is "a state from before the unseen lock, once that was seen"
+                (let ((x (beat woken (honest woken id)))) (beat (w-with-ast x (w-ast w)) (honest x id))) 2)
+            (is "a refused sight is no sync" (let ((x (beat woken (honest woken id)))) (beat x (honest x id))) 4)))))
+
+;; Locks that come with an older authority state, or on top of a revocation that is still going on.
+(def- teardown-rows ((reg pkg/PkgRegistry)) -> (list h/Row)
+  (let* ((id "app.browser") (w (granted (opened reg id) id 4 2))
+         (bg (lambda ((x W)) -> i64 (auth/authoritystate-barrier-gen (w-ast x))))
+         (ack (lambda ((x W) (s i64) (g i64)) -> W (w-with-ast x (auth/auth-ack-revoke (w-ast x) s g))))
+         (l1 (lock-more w (list 1))) (l2 (lock-more l1 (list 3))) (acks (ack (ack l2 3 (bg l2)) 1 (bg l2)))
+         (late (w-with-ast l1 (auth/authresult-state (auth/auth-quarantine-service (w-ast l1) 2 (bg l1)))))
+         (l3 (lock-more late (list 3)))
+         (free (lock (opened reg id))) (l4 (lock-more free (list 2)))
+         (now (focus w id)) (old (w-with-ast now (w-ast w))) (s1 (lock-more old (list 1)))
+         (s2 (lock-more s1 (list 3 1)))
+         (cur (lambda ((x W)) -> W (w-with-ast x (w-ast (acked now))))) (paid (sync (cur s2)))
+         (paid2 (lock-more (cur s1) (list 3))))
+    (append
+      (all-fenced "lock with an older state, then the current one" (cur s1) id 3)
+      (list (h/row "lock, live grant and named service" (pending-mask l1) 3)
+            (is "second lock" l2 0) (h/row "adds a service and keeps the others" (pending-mask l2) 7)
+            (h/row "in a new barrier" (bg l2) (fx+ (bg l1) 1))
+            (h/row "a confirmation for the old one does not count" (pending-mask (ack l2 1 (bg l1))) 7)
+            (h/row "two of three are not enough" (pending-mask acks) 2)
+            (is "still fenced" (beat acks (honest acks id)) 3)
+            (h/row "all three are" (pending-mask (ack acks 2 (bg acks))) 0)
+            (h/row "naming a confirmed service again asks it again" (pending-mask (lock-more acks (list 1))) 3)
+            (h/row "a late service still owes its teardown"
+                   (auth/services-to-mask (auth/authoritystate-teardown-owed (w-ast l3))) 2)
+            (h/row "next to the new one" (pending-mask l3) 7)
+            (h/row "and cannot just confirm" (pending-mask (ack l3 2 (bg l3))) 7)
+            (h/row "locked without any" (pending-mask free) 0) (h/row "then one is added" (pending-mask l4) 2)
+            (yes "and the PIN waits for it"
+                 (fx= (auth/authresult-code (auth/auth-verify-pin (w-ast l4) "1234" (w-t l4))) 3))
+            (yes "and unlocks once it has confirmed"
+                 (not (auth/lock-fenced? (w-ast (unlock (w-with-ast l4 (ack-all (w-ast l4))))))))
+            (is "lock with an older state" s1 2) (kept "which is not handed back" s1)
+            (yes "the lock is owed" (brk/brokerstate-lock-owed (w-bs s1)))
+            (h/row "mode epoch advances" (brk/brokerstate-mode-epoch (w-bs s1))
+                   (fx+ (brk/brokerstate-mode-epoch (w-bs now)) 1))
+            (h/row "no counter of the older state is taken" (brk/brokerstate-session-epoch (w-bs s1))
+                   (brk/brokerstate-session-epoch (w-bs now)))
+            (h/row "its service is remembered" (auth/services-to-mask (brk/brokerstate-owed-services (w-bs s1))) 1)
+            (h/row "and the next ones, each once" (len (brk/brokerstate-owed-services (w-bs s2))) 2)
+            (is "sync with the current state" paid 0) (yes "locks it" (auth/authoritystate-locked (w-ast paid)))
+            (h/row "with both services" (pending-mask paid) 5)
+            (yes "and nothing is owed"
+                 (and (not (brk/brokerstate-lock-owed (w-bs paid))) (null (brk/brokerstate-owed-services (w-bs paid)))))
+            (h/row "a lock with it does the same" (pending-mask paid2) 5)
+            (yes "locked"
+                 (and (auth/authoritystate-locked (w-ast paid2)) (not (brk/brokerstate-lock-owed (w-bs paid2)))))
+            (is "sync with the older state" (sync s1) 2)
+            (yes "still owed" (brk/brokerstate-lock-owed (w-bs (sync s1))))))))
+
+;; A launch that ends while only an older authority state is at hand leaves the front with the next current one.
+(def- owed-front-rows ((reg pkg/PkgRegistry)) -> (list h/Row)
+  (let* ((id "app.browser") (w (granted (launch (opened reg id) "app.files") id 4 2)) (next (beat w (honest w id)))
+         (dead (crash (w-with-ast next (w-ast w)) id)) (cur (w-with-ast dead (w-ast next)))
+         (row (lambda ((s str) (x W)) -> h/Row
+                (yes s
+                     (and (equal (front x) "") (auth/authoritystate-revocation-pending (w-ast x))
+                          (not (holds? (acked x) id 4)))))))
+    (list (is "crash with an older state" dead 2) (kept "which is not handed back" dead)
+          (h/row "ends the launch" (status dead id) 3)
+          (yes "ends its grant record"
+               (let ((gs (brk/brokerstate-grants (w-bs dead)))) (and (not (null gs)) (brk/boundgrant-ended (car gs)))))
+          (h/row "takes no epoch from it" (brk/brokerstate-focus-epoch (w-bs dead))
+                 (brk/brokerstate-focus-epoch (w-bs next)))
+          (yes "the authority still has it in front" (and (equal (front cur) id) (holds? cur id 4)))
+          (row "a repeated report takes the front away" (crash cur id)) (is "with its own code" (crash cur id) 14)
+          (row "so does a tick" (tick cur 10)) (row "a sync" (sync cur)) (row "a closed endpoint" (close cur id))
+          (row "a message of another app" (beat cur (honest cur "app.files")))
+          (is "which waits for the revocation" (beat cur (honest cur "app.files")) 3)
+          (row "a launch" (launch cur "app.store")) (row "a settlement" (settle cur)))))
+
+;; Mode changes.
+(def- mode-rows ((reg pkg/PkgRegistry)) -> (list h/Row)
+  (let* ((id "app.files") (w (draw (opened reg id) id)) (f (brk/brokerresult-frame (w-r w))) (m1 (mode w 0))
+         (m9 (mode m1 9))
+         (m10 (mode m9 4)) (asking (ask w id 1 1)) (old (w-with-ast (beat asking (honest asking id)) (w-ast asking)))
+         (sm (mode old 0))
+         (end (mode w (srf/SEQ-MAX))) (ep (lambda ((x W)) -> i64 (brk/brokerstate-mode-epoch (w-bs x)))))
+    (append
+      (all-fenced "last mode epoch" end id 1)
+      (list (h/row "next epoch" (ep m1) 2) (h/row "display is ahead" (ep m9) 9) (h/row "display is behind" (ep m10) 10)
+            (is "message for the old mode" (draw-as m1 (honest w id)) 15) (is "message for the new mode" (draw m1 id) 0)
+            (h/row "never above the last epoch" (ep (mode end 0)) (srf/SEQ-MAX))
+            (yes "frame of the old mode is not current"
+                 (and (not (null f)) (not (brk/broker-frame-current? (w-bs m1) (w-ast m1) reg f (w-t m1)))))
+            (h/row "after an unseen lock the display epoch still counts"
+                   (ep (mode (w-with-ast w (auth/auth-lock-immediate (w-ast w) nil (w-t w))) 2)) 2)
+            (is "mode change with a stale state" sm 2) (kept "which is not handed back" sm)
+            (h/row "still starts an epoch" (ep sm) 2)
+            (yes "and closes the request" (null (brk/brokerstate-pending (w-bs sm))))))))
+
+;; ---------------------------------------------------------------------------
+;; Table 7: watchdog, crash and quarantine
+;; ---------------------------------------------------------------------------
+
+;; Ticks are given relative to the time of arming, which is 10 ms before the time of the next step.
+(def- watchdog-rows ((reg pkg/PkgRegistry)) -> (list h/Row)
+  (let* ((id "app.terminal") (w (launch (opened reg id) "app.files")) (a (arm w id)) (dead (tick a 4990))
+         (alive (tick a 4989))
+         (again (arm (later a 3000) id)) (locked (tick (unlock (lock a)) 9000)) (both (tick (arm a "app.files") 9000))
+         (rel (release (close dead id) id)) (w2 (focus (launch rel id) id)) (dead2 (tick (arm w2 id) 9000))
+         (well (draw w2 id))
+         (silent (unlock (w-with-ast a (auth/auth-lock-immediate (w-ast a) nil (w-t a))))) (unseen (tick silent 9000))
+         (top (fx- (amhal/FX-MAX) 100)) (edge (arm (w-with-t w top) id)))
+    (list (is "armed" a 0) (h/row "one ms early" (value alive) 0) (h/row "still running" (status alive id) 1)
+          (h/row "at the deadline" (value dead) 1) (h/row "quarantined" (status dead id) 3)
+          (h/row "cause" (cause dead id) 1)
+          (h/row "timeouts" (brk/appinstance-timeouts (app dead id)) 1)
+          (h/row "other app unaffected" (status dead "app.files") 1) (yes "front cleared" (equal (front dead) ""))
+          (is "message" (beat dead (honest dead id)) 14) (is "frame" (draw dead id) 14)
+          (is "launch" (launch dead id) 14)
+          (is "focus" (focus dead id) 14) (is "arm" (arm dead id) 14)
+          (h/row "an answer stops the clock" (value (tick (beat a (honest a id)) 9000)) 0)
+          (h/row "a frame does" (value (tick (draw a id) 9000)) 0)
+          (h/row "arming again gives no more time" (value (tick again 1980)) 1)
+          (h/row "a lock stops the clock" (value locked) 0)
+          (h/row "a mode change stops the clock" (value (tick (mode a 0) 9000)) 0)
+          (h/row "a tick while locked stops it too"
+                 (due (tick (w-with-ast a (auth/auth-lock-immediate (w-ast a) nil (w-t a))) 9000) id) 0)
+          (is "a tick before the broker follows a lock and unlock" unseen 4) (h/row "ends no app" (status unseen id) 1)
+          (h/row "and none after it does" (value (tick (sync unseen) 9000)) 0)
+          (h/row "two apps at once" (value both) 2) (is "a clock that goes back" (tick a -900) 44)
+          (h/row "changes nothing" (due (tick a -900) id) (due a id))
+          (is "a negative clock" (tick (w-with-t a -5) 0) 44)
+          (is "arm with a clock that goes back" (arm (later w -900) id) 44)
+          (h/row "a deadline never wraps" (due edge id) (amhal/FX-MAX))
+          (is "tick with a stale state" (took a (brk/broker-on-tick (w-bs (focus a "")) (w-ast a) (w-t a))) 2)
+          (is "release" rel 0) (h/row "released, not running" (status rel id) 2)
+          (is "message after release" (beat rel (honest rel id)) 13)
+          (is "release twice" (release rel id) 40) (is "release a running app" (release w id) 40)
+          (is "release with a stale state"
+              (took dead (brk/broker-release-quarantine (w-bs dead) (w-ast w) (ep-of dead id))) 2)
+          (h/row "clean launch, next generation" (brk/broker-app-generation (w-bs w2) id) 2)
+          (is "quarantined endpoint" (beat w2 (over w2 (honest w2 id) 1)) 11)
+          (h/row "timeouts in a row" (brk/appinstance-timeouts (app dead2 id)) 2)
+          (h/row "a good frame ends the row" (brk/appinstance-timeouts (app well id)) 0))))
+
+;; At the deadline of app-id in a, messages of every kind are refused, and none of them answers the watchdog.
+(def- expiry-rows ((reg pkg/PkgRegistry)) -> (list h/Row)
+  (let* ((id "app.browser") (g (granted (launch (opened reg id) "app.files") id 4 2)) (gid (value g)) (a (arm g id))
+         (d (due a id))
+         (at-d (w-with-t a d)) (m (honest a id)) (hit (beat at-d m)) (shown (arm (draw g id) id))
+         (f (brk/brokerresult-frame (w-r (draw g id))))
+         (over? (lambda ((s str) (w W)) -> h/Row
+                        (yes s (and (fx= (code w) 45) (fx= (status w id) 3) (fx= (cause w id) 1)))))
+         (still (lambda ((s str) (w W) (want i64)) -> h/Row (yes s (and (fx= (code w) want) (fx= (due w id) d)))))
+         (seen (w-with-ast a (auth/auth-advance-trusted-ms (w-ast a) d))))
+    (list (is "one ms early" (beat (w-with-t a (fx- d 1)) m) 0)
+          (h/row "answers the watchdog" (due (beat (w-with-t a (fx- d 1)) m) id) 0)
+          (over? "heartbeat at the deadline" hit) (over? "frame" (draw at-d id)) (over? "request" (ask-now at-d m 1 1))
+          (over? "use" (use at-d id 4 gid)) (over? "far too late" (beat (later at-d 999999) m))
+          (over? "even with a wrong claim" (beat at-d (seq+ m -1)))
+          (over? "focus change to it" (focus (w-with-t seen d) id))
+          (h/row "counted as a timeout" (brk/appinstance-timeouts (app hit id)) 1)
+          (h/row "not as abuse" (brk/appinstance-abuse (app hit id)) 0)
+          (h/row "number not used up" (brk/appinstance-last-seq (app hit id)) (brk/appinstance-last-seq (app a id)))
+          (yes "front cleared" (equal (front hit) "")) (yes "grant revoked" (not (holds? (acked hit) id 4)))
+          (is "message of another app at that time" (beat at-d (honest a "app.files")) 0)
+          (still "does not end or answer it" (beat at-d (honest a "app.files")) 0)
+          (still "time that goes back" (beat (later a -900) m) 44) (still "negative time" (beat (w-with-t a -1) m) 44)
+          (still "frame then" (draw (later a -900) id) 44) (still "use then" (use (later a -900) id 4 gid) 44)
+          (still "wrong generation" (beat a (gen+ m 1)) 41) (still "old mode epoch" (beat a (mode+ m -1)) 15)
+          (still "repeated number" (beat a (seq+ m -1)) 20) (still "bad frame" (draw-bad a id) 38)
+          (still "bad capability" (ask-now a m 0 1) 23) (still "refused request" (ask-now a m 4 1) 27)
+          (still "request in the cooldown" (ask-now a m 1 1) 28)
+          (still "unknown grant" (use a id 4 99) 32) (still "wrong capability of a grant" (use a id 1 gid) 35)
+          (h/row "so the tick still finds it" (value (tick (draw-bad a id) 9000)) 1)
+          (h/row "a good request answers" (due (ask-now (arm (later g 120000) id) (honest g id) 1 1) id) 0)
+          (h/row "a good use answers" (due (use a id 4 gid) id) 0)
+          (yes "frame current before the deadline"
+               (and (not (null f)) (brk/broker-frame-current? (w-bs shown) (w-ast shown) reg f (w-t shown))))
+          (yes "not at it"
+               (and (not (null f))
+                    (not (brk/broker-frame-current? (w-bs shown) (w-ast shown) reg f (due shown id)))))
+          (h/row "a lock does not save an app that is too late" (status (lock seen) id) 3)
+          (yes "and still locks" (auth/authoritystate-locked (w-ast (lock seen))))
+          (h/row "nor does a mode change" (status (mode seen 0) id) 3) (h/row "in time it does" (status (lock a) id) 1)
+          (h/row "a tick once more changes nothing" (value (tick hit 10)) 0))))
+
+;; Submit n bad frames in a row, or n repeated numbers, and other repetitions.
+(def- bad-frames ((w W) (id str) (n i64)) -> W
+  (if (fx<= n 0) w (bad-frames (draw-bad w id) id (fx- n 1))))
+(def- replays ((w W) (id str) (n i64)) -> W
+  (if (fx<= n 0) w (replays (beat w (seq+ (honest w id) -1)) id (fx- n 1))))
+(def- old-calls ((w W) (id str) (n i64)) -> W
+  (if (fx<= n 0) w (old-calls (beat w (over w (honest w id) 1)) id (fx- n 1))))
+
+;; Press down n contacts, numbered from n.
+(def- press ((ast auth/AuthorityState) (n i64) (w W)) -> auth/AuthorityState
+  (if (fx<= n 0) ast (press (auth/auth-note-contact-down ast n (w-t w) (w-q w)) (fx- n 1) w)))
+
+;; Crashes, exits and repeated bad messages.
+(def- quarantine-rows ((reg pkg/PkgRegistry)) -> (list h/Row)
+  (let* ((id "app.browser") (w0 (launch (opened reg id) "app.files")) (w (granted w0 id 4 2)) (gid (value w))
+         (dead (crash w id))
+         (bg (crash (ask w0 id 1 1) "app.files")) (seven (bad-frames w0 id 7)) (eight (bad-frames w0 id 8))
+         (gone (exit-app w id)) (two (restart w0 id))
+         (sub1 (lambda ((msg str)) -> W (submit w0 (honest w0 id) msg))) (fatal (sub1 "x"))
+         (jam (w-with-ast w0 (press (w-ast w0) 65 w0)))
+         (full (srf/app-surface-encode 1 1 1 (h/BG) nil (h/copies (h/rrect 0 0 40 30 15) 2048 nil)))
+         (m0 (honest w0 id))
+         (small (took w0
+                      (brk/broker-submit-frame (w-bs w0) (w-ast w0) reg (msg-ep m0) (msg-c m0) (w-t w0) (h/buf-of "x") 2
+                                               (srf/budget-default) 40 30))))
+    (list (is "crash" dead 0) (h/row "quarantined" (status dead id) 3) (h/row "cause" (cause dead id) 2)
+          (h/row "crashes" (brk/appinstance-crashes (app dead id)) 1)
+          (yes "grants revoked" (not (holds? (acked dead) id 4)))
+          (yes "revocation started" (auth/authoritystate-revocation-pending (w-ast dead)))
+          (is "message, once acknowledged" (beat (acked dead) (honest dead id)) 14)
+          (is "use, once acknowledged" (use (acked dead) id 4 gid) 14) (is "crash again" (crash dead id) 14)
+          (is "crash in the background" bg 0)
+          (yes "keeps the request in front" (not (null (brk/brokerstate-pending (w-bs bg)))))
+          (is "which can still be allowed" (answer bg 2) 0) (is "crash while locked" (crash (lock w0) id) 0)
+          (is "exit" gone 0) (h/row "stopped" (status gone id) 2)
+          (is "message after exit" (beat (acked gone) (honest gone id)) 13)
+          (is "use after exit" (use (acked gone) id 4 gid) 13) (is "focus after exit" (focus (acked gone) id) 13)
+          (is "exit twice" (exit-app gone id) 13)
+          (h/row "seven bad frames" (status seven id) 1) (h/row "eight bad frames" (status eight id) 3)
+          (h/row "abuse cause" (cause eight id) 3)
+          (is "eighth refusal keeps its code" eight 38) (h/row "and its detail" (detail eight) (srf/ERR-VERSION))
+          (h/row "a good frame ends the row" (status (bad-frames (draw seven id) id 7) id) 1)
+          (h/row "a heartbeat does not" (status (bad-frames (beat seven (honest seven id)) id 1) id) 3)
+          (h/row "eight repeated numbers" (status (replays w0 id 8) id) 3)
+          (h/row "twenty messages of an old launch" (status (old-calls two id 20) id) 1)
+          (is "fatal frame" fatal 38) (h/row "fatal detail" (detail fatal) (srf/ERR-TRUNCATED))
+          (h/row "quarantines at once" (status fatal id) 3)
+          (h/row "frame for generation 2" (detail (sub1 (frame-msg 2 1 1))) (srf/ERR-GEN-UNKNOWN))
+          (h/row "is fatal" (status (sub1 (frame-msg 2 1 1)) id) 3)
+          (h/row "frame for mode epoch 2" (detail (sub1 (frame-msg 1 1 2))) (srf/ERR-EPOCH-UNKNOWN))
+          (h/row "frame over budget" (detail (sub1 (h/bytes-of full))) (srf/ERR-BUDGET))
+          (h/row "is counted" (brk/appinstance-abuse (app (sub1 (h/bytes-of full)) id)) 1)
+          (is "mistake of the caller" small 39) (h/row "is not counted" (brk/appinstance-abuse (app small id)) 0)
+          (h/row "and changes nothing" (brk/appinstance-last-seq (app small id)) 0)
+          (yes "65 contacts overflow" (auth/authoritystate-contacts-overflowed (w-ast jam)))
+          (yes "a crash does not clear that" (auth/authoritystate-contacts-overflowed (w-ast (crash jam id)))))))
+
+;; Frame numbers and the check right before drawing.
+(def- frame-rows ((reg pkg/PkgRegistry)) -> (list h/Row)
+  (let* ((id "app.files") (w0 (launch (opened reg id) "app.store")) (w1 (draw (beat w0 (honest w0 id)) id))
+         (w2 (draw w1 id))
+         (f1 (brk/brokerresult-frame (w-r w1))) (f2 (brk/brokerresult-frame (w-r w2)))
+         (cur (lambda ((w W) (f (? srf/ValidFrame))) -> i64
+                      (if (null f) -1 (h/b01 (brk/broker-frame-current? (w-bs w) (w-ast w) (w-reg w) f (w-t w))))))
+         (old (submit w2 (honest w2 id) (frame-msg 1 2 1))) (new (newer-reg reg)))
+    (list (h/row "channel number" (brk/appinstance-last-seq (app w2 id)) 3)
+          (h/row "frame number" (brk/appinstance-frame-seq (app w2 id)) 2)
+          (is "repeated frame number" old 38) (h/row "its detail" (detail old) (srf/ERR-SEQ-OLD))
+          (h/row "last frame stays current" (cur old f2) 1)
+          (h/row "newest frame" (cur w2 f2) 1) (h/row "frame before it" (cur w2 f1) 0)
+          (h/row "another app in front" (cur (focus w2 "app.store") f2) 0)
+          (h/row "in front again" (cur (focus (focus w2 "app.store") id) f2) 0)
+          (h/row "after exit" (cur (exit-app w2 id) f2) 0)
+          (h/row "after a crash" (cur (crash w2 id) f2) 0)
+          (h/row "after a restart" (cur (focus (restart w2 id) id) f2) 0)
+          (h/row "with a newer registry" (cur (packages w2 new) f2) 1)
+          (h/row "with the older one after that" (cur (w-with-reg (packages w2 new) reg) f2) 0)
+          (h/row "with a stale authority state" (cur (w-with-ast (focus w2 "") (w-ast w2)) f2) 0))))
+
+;; ---------------------------------------------------------------------------
+;; Table 8: watchdogs stop when a revocation fence starts
+;; ---------------------------------------------------------------------------
+
+;; app.browser in front with a grant, app.files behind it, and both watchdogs running.
+(def- two-armed ((reg pkg/PkgRegistry)) -> W
+  (let ((g (granted (launch (opened reg "app.browser") "app.files") "app.browser" 4 2)))
+    (arm (arm g "app.browser") "app.files")))
+
+;; The call that gave w has started or seen a fence: app.files has no deadline left and still runs.
+(def- suspended ((name str) (w W)) -> h/Row
+  (yes name (and (fx= (due w "app.files") 0) (fx= (status w "app.files") 1))))
+
+;; Every way in which a fence starts, or is first seen, stops the watchdogs in that very call. No tick is needed.
+(def- fence-rows ((reg pkg/PkgRegistry)) -> (list h/Row)
+  (let* ((br "app.browser") (fi "app.files") (w (two-armed reg)) (d (due w fi))
+         (away (focus w fi))
+         (cut (w-with-ast w (auth/auth-revoke-all-grants (w-ast w))))
+         (over (acked cut)) (unseen (beat over (honest over fi)))
+         (pk (let ((g (granted (launch (opened reg (DEMO)) fi) (DEMO) 4 2))) (arm g fi)))
+         (bare (arm (arm (launch (opened reg br) fi) br) fi))
+         (moved (focus bare fi)))
+    (list (yes "armed" (and (fx> d 0) (fx> (due w br) 0)))
+          (suspended "focus away from the app with the grant" away)
+          (h/row "its own deadline too" (due away br) 0)
+          (yes "and the fence is up" (auth/lock-fenced? (w-ast away)))
+          (suspended "focus on nothing" (focus w ""))
+          (suspended "a refused focus" (focus w "app.weird"))
+          (suspended "crash of the front app" (crash w br))
+          (suspended "exit of the front app" (exit-app w br))
+          (suspended "closed endpoint of the front app" (close w br))
+          (suspended "eighth bad frame" (bad-frames w br 8))
+          (suspended "fatal frame" (submit w (honest w br) "x"))
+          (suspended "package removed" (packages pk (gone-reg reg)))
+          (suspended "revocation by the shell, seen by a heartbeat" (beat cut (honest cut br)))
+          (is "which is refused" (beat cut (honest cut br)) 3)
+          (suspended "seen by a refused watchdog call" (arm cut br))
+          (suspended "seen by a refused focus change" (focus cut fi))
+          (suspended "a fence that was over before the broker looked, at the sync" (sync over))
+          (is "until then nothing is accepted" unseen 4)
+          (h/row "and the deadline is still there" (due unseen fi) d)
+          (suspended "then the sync stops it" (sync unseen))
+          (is "no watchdog can be armed while fenced" (arm away fi) 3)
+          (h/row "no late end after the fence" (value (tick (sync (acked away)) 9000)) 0)
+          (h/row "a focus change without grants has no fence" (due moved fi) (due bare fi))
+          (h/row "and keeps the other deadline" (due moved br) (due bare br))
+          (h/row "as does the exit of an app behind" (due (exit-app w fi) br) (due w br)))))
+
+;; app.browser in front with a grant and a heartbeat that moved the trusted clock past the deadline of app.files, which
+;; only a tick or a fence has looked at since.
+(def- overdue-behind ((reg pkg/PkgRegistry)) -> W
+  (let* ((br "app.browser") (g (granted (launch (opened reg br) "app.files") br 4 2))
+         (a (later (arm g "app.files") 9000)))
+    (beat a (honest a br))))
+
+;; An app that is overdue when a fence starts is quarantined, not forgiven.
+(def- overdue-rows ((reg pkg/PkgRegistry)) -> (list h/Row)
+  (let* ((br "app.browser") (fi "app.files") (w (overdue-behind reg))
+         (gone (lambda ((s str) (x W)) -> h/Row
+                       (yes s (and (fx= (status x fi) 3) (fx= (cause x fi) 1)))))
+         (cut (w-with-ast w (auth/auth-revoke-all-grants (w-ast w)))))
+    (list (yes "still running until someone looks" (and (fx= (status w fi) 1) (fx> (due w fi) 0)))
+          (gone "before a crash of the front app" (crash w br))
+          (gone "before its exit" (exit-app w br))
+          (gone "before its closed endpoint" (close w br))
+          (gone "before its eighth bad frame" (bad-frames w br 8))
+          (gone "before its fatal frame" (submit w (honest w br) "x"))
+          (gone "before a lock" (lock w))
+          (gone "before a mode change" (mode w 0))
+          (gone "before a focus change" (focus w fi))
+          (gone "before an exit behind a fence that the broker had not seen" (exit-app cut br))
+          (gone "before a tick behind one" (tick cut 0))
+          (gone "before a refused message behind one" (beat cut (honest cut br))))))
+
+;; ---------------------------------------------------------------------------
+;; Table 9: receipt time of locks, mode changes and focus changes
+;; ---------------------------------------------------------------------------
+
+;; app.files in front and app.terminal behind it, which has to answer by the deadline of the result.
+(def- behind-armed ((reg pkg/PkgRegistry)) -> W
+  (arm (launch (opened reg "app.files") "app.terminal") "app.terminal"))
+
+;; The terminal was quarantined for its missed deadline, or it runs with deadline want.
+(def- timed-out ((name str) (w W)) -> h/Row
+  (let ((id "app.terminal"))
+    (yes name (and (fx= (status w id) 3) (fx= (cause w id) 1) (fx= (brk/appinstance-timeouts (app w id)) 1)))))
+(def- in-time ((name str) (w W) (want i64)) -> h/Row
+  (yes name (and (fx= (status w "app.terminal") 1) (fx= (due w "app.terminal") want))))
+
+;; The receipt time decides who was late, not the stamp of the event and not the last time the broker saw.
+(def- receipt-rows ((reg pkg/PkgRegistry)) -> (list h/Row)
+  (let* ((fi "app.files") (w (behind-armed reg)) (d (due w "app.terminal")) (e (fx- d 1))
+         (old (w-with-ast w (w-ast (launch (opened reg fi) "app.terminal"))))
+         (seen (beat w (honest w fi)))
+         (stale (w-with-ast seen (w-ast w))))
+    (list (yes "the events are stamped before the deadline" (fx< (w-t w) e))
+          (timed-out "lock at the deadline" (lock-at w d))
+          (is "which still locks" (lock-at w d) 0)
+          (yes "the authority too" (auth/authoritystate-locked (w-ast (lock-at w d))))
+          (in-time "lock one ms early" (lock-at w e) 0)
+          (timed-out "mode change at the deadline" (mode-at w 0 d))
+          (is "which is done" (mode-at w 0 d) 0)
+          (in-time "mode change one ms early" (mode-at w 0 e) 0)
+          (timed-out "focus change at the deadline" (focus-at w fi d))
+          (is "which is done as well" (focus-at w fi d) 0)
+          (timed-out "focus on nothing" (focus-at w "" d))
+          (timed-out "a refused focus change" (focus-at w "app.weird" d))
+          (in-time "focus change one ms early" (focus-at w fi e) d)
+          (h/row "the authority keeps the receipt time"
+                 (auth/authoritystate-latest-trusted-ms (w-ast (focus-at w fi e))) e)
+          (is "focus on an app that is too late" (focus-at w "app.terminal" d) 45)
+          (timed-out "ends it" (focus-at w "app.terminal" d))
+          (is "a lock is not held up by a negative time" (lock-at w -1) 0)
+          (is "nor by one that went back" (lock-at seen 0) 0)
+          (yes "and locks" (auth/authoritystate-locked (w-ast (lock-at seen 0))))
+          (is "nor is a mode change" (mode-at w 0 -1) 0)
+          (is "nor a focus change" (focus-at w fi -1) 0)
+          (yes "the older state is older" (not (null (brk/broker-app (w-bs old) fi))))
+          (timed-out "lock with an older state at the deadline" (lock-at old d))
+          (is "which is owed to the current state" (lock-at old d) 2)
+          (in-time "lock with an older state one ms early" (lock-at old e) 0)
+          (timed-out "mode change with an older state at the deadline" (mode-at old 0 d))
+          (in-time "mode change with an older state one ms early" (mode-at old 0 e) 0)
+          (is "a new time does not make an old state current, focus" (focus-at stale fi (fx+ d 9000)) 2)
+          (is "mode" (mode-at stale 0 (fx+ d 9000)) 2)
+          (is "lock" (lock-at stale (fx+ d 9000)) 2))))
+
+;; ---------------------------------------------------------------------------
+;; Table 10: a revoked signer at the last consent epoch
+;; ---------------------------------------------------------------------------
+
+;; The demo package in front with a grant, and app.files behind it. The registry then records that grant at
+;; PKG-MAX-EPOCH, so no counter of it can move when a key is revoked.
+(def- at-epoch ((reg pkg/PkgRegistry) (epoch i64)) -> W
+  (let* ((g (granted (launch (opened reg (DEMO)) "app.files") (DEMO) 4 2))
+         (res (pkg/pkg-grant-cap (w-reg g) (w-ast g) (DEMO) 8 (value g) epoch)))
+    (w-with-reg g (pkg/pkgopresult-registry res))))
+(def- at-last-epoch ((reg pkg/PkgRegistry)) -> W
+  (at-epoch reg (pkg/PKG-MAX-EPOCH)))
+
+;; An explicit package change, and every other call with the registry, looks at the signers even then.
+(def- saturation-rows ((reg pkg/PkgRegistry)) -> (list h/Row)
+  (let* ((id (DEMO)) (w (packages (at-last-epoch reg) (w-reg (at-last-epoch reg)))) (sat (w-reg w))
+         (bad (revoked-reg sat "root-a"))
+         (told (packages w bad)) (on (w-with-reg w bad))
+         (hit (beat on (honest w id))) (other (beat on (honest w "app.files")))
+         (ended (lambda ((s str) (x W)) -> (list h/Row)
+                        (list (h/row (cat s ", stopped") (status x id) 2) (h/row (cat s ", cause") (cause x id) 4)
+                              (h/row (cat s ", endpoint to close") (closing x) 1)
+                              (yes (cat s ", front cleared") (equal (front x) ""))
+                              (yes (cat s ", grant gone") (not (holds? (acked x) id 4))))))
+         (shown (draw w id))
+         (f (brk/brokerresult-frame (w-r shown))))
+    (append
+      (list (h/row "consent epoch is the last one" (pkg/pkgregistry-consent-epoch sat) (pkg/PKG-MAX-EPOCH))
+            (h/row "a revocation cannot move it" (pkg/pkgregistry-consent-epoch bad) (pkg/PKG-MAX-EPOCH))
+            (h/row "nor the install generation" (pkg/pkgregistry-global-install-gen bad)
+                   (pkg/pkgregistry-global-install-gen sat))
+            (h/row "it runs before" (status w id) 1)
+            (is "report" told 0) (h/row "one launch ended" (value told) 1)
+            (h/row "nothing to end twice" (value (packages told bad)) 0)
+            (is "message of the package" hit 8) (h/row "no value with the refusal" (value hit) 0)
+            (yes "drawn frame is not current"
+                 (and (not (null f)) (not (brk/broker-frame-current? (w-bs shown) (w-ast shown) bad f (w-t shown)))))
+            (is "launch" (launch (acked (close told id)) id) 8)
+            (h/row "a locked device ends it too" (status (packages (lock w) bad) id) 2)
+            (h/row "and a superseded authority state"
+                   (status (took w (brk/broker-on-package-change (w-bs (focus w "")) (w-ast w) bad)) id) 2))
+      (ended "report" told) (ended "message" hit) (ended "message of another app" other)
+      (ended "focus change" (focus on "app.files")))))
+
+;; ---------------------------------------------------------------------------
+;; Table 11: earlier snapshots, and owed teardowns on every call
+;; ---------------------------------------------------------------------------
+
+;; The shell asks for cap for app-id itself, two minutes later, and the user allows it. The broker is not told.
+(def- shell-grant ((w W) (app-id str) (cap i64)) -> W
+  (let* ((x (later w 120000)) (t (w-t x))
+         (a (auth/auth-record-user-gesture (auth/auth-advance-trusted-ms (w-ast x) t) t))
+         (r (auth/auth-request-consent a app-id cap 1 "shell" t (w-q x) 20 200 320 240)))
+    (tapped (w-with-ast x (auth/authresult-state r)) 2)))
+
+;; A consent of the shell is not the broker's: its prompt settles no request, and its grant stands for no other one.
+(def- shell-rows ((reg pkg/PkgRegistry)) -> (list h/Row)
+  (let* ((br "app.browser") (open (ask (opened reg br) br 4 1))
+         (other (shell-grant (tapped open 1) br 4)) (s (settle other))
+         (once (granted (opened reg br) br 4 1)) (gid (value once))
+         (two (shell-grant once br 4)) (first (use two br 4 gid)))
+    (list (yes "the shell's grant is live" (holds? other br 4))
+          (is "a denied request, then a prompt of the shell that was allowed" s 29)
+          (h/row "no grant recorded" (len (brk/brokerstate-grants (w-bs s))) 0)
+          (is "the authority would consume the shell's grant instead" first 28)
+          (yes "so the named one is not used" (not (brk/boundgrant-used (car (brk/brokerstate-grants (w-bs first)))))))))
+
+;; A denial that the broker has seen, and a grant that it has seen consumed, cannot be taken back with an older state.
+(def- freshness-rows ((reg pkg/PkgRegistry)) -> (list h/Row)
+  (let* ((br "app.browser") (open (ask (opened reg br) br 4 1)) (denied (tapped open 1))
+         (saw (beat denied (honest denied br)))
+         (fork (tapped (w-with-ast (later saw 60000) (w-ast open)) 2))
+         (s (settle fork))
+         (once (granted (opened reg br) br 4 1)) (gid (value once))
+         (direct (auth/authresult-state (auth/auth-consume-once (w-ast once) br 4)))
+         (told (sync (w-with-ast once direct)))
+         (replay (use (w-with-ast told (w-ast once)) br 4 gid))
+         (cut (beat (w-with-ast once (auth/auth-revoke-all-grants (w-ast once))) (honest once br))))
+    (list (is "heartbeat after a denial" saw 0)
+          (yes "the fork was allowed" (holds? fork br 4))
+          (is "a decision made on a copy from before the denial" s 2) (kept "is not handed back" s)
+          (h/row "no grant recorded" (len (brk/brokerstate-grants (w-bs s))) 0)
+          (is "the open prompt from before it" (settle (w-with-ast (later saw 60000) (w-ast open))) 2)
+          (is "the denial itself still settles" (settle saw) 31)
+          (is "a sync with the state after the consumption" told 0)
+          (yes "ends the record" (brk/boundgrant-ended (car (brk/brokerstate-grants (w-bs told)))))
+          (yes "the older state still holds the grant" (holds? once br 4))
+          (is "and cannot use it again" replay 37)
+          (h/row "a once grant that was used is used, not only ended"
+                 (code (use (use once br 4 gid) br 4 gid)) 36)
+          (is "a call while a revocation is pending" cut 3)
+          (yes "ends the record of the revoked grant"
+               (brk/boundgrant-ended (car (brk/brokerstate-grants (w-bs cut))))))))
+
+;; app.browser in front with a grant, and app.files behind it in its second launch.
+(def- holding ((reg pkg/PkgRegistry)) -> W
+  (let ((id "app.browser"))
+    (granted (restart (launch (opened reg id) "app.files") "app.files") id 4 2)))
+
+;; A crash of the front app of w is reported with an older authority state, so the authority still has it in front with
+;; its grant. The result holds the current state again.
+(def- owed ((w W)) -> W
+  (let* ((id "app.browser") (next (beat w (honest w id))))
+    (w-with-ast (crash (w-with-ast next (w-ast w)) id) (w-ast next))))
+
+;; The call that gave x has done the teardown that was owed.
+(def- torn ((name str) (x W)) -> h/Row
+  (yes name (and (not (equal (front x) "app.browser")) (not (holds? (acked x) "app.browser" 4)))))
+
+;; Every call that takes an authority state does an owed teardown, also when it refuses what was asked.
+(def- reap-rows ((reg pkg/PkgRegistry)) -> (list h/Row)
+  (let* ((br "app.browser") (fi "app.files") (w (owed (holding reg))) (m (honest w fi)) (mb (honest w br))
+         (cut (w-with-ast w (auth/auth-revoke-all-grants (w-ast w))))
+         (moved (acked cut))
+         (old1 (find-ep (w-eps w) fi 1))
+         (older (w-with-reg (owed (packages (holding reg) (newer-reg reg))) reg))
+         (locked (lock w))
+         (refront (w-with-ast locked (auth/auth-focus-change (w-ast locked) br (w-t locked) (w-q locked)))))
+    (append
+      (list (yes "owed" (and (equal (front w) br) (holds? w br 4) (fx= (status w br) 3)))
+            (yes "still owed when the shell revokes" (equal (front cut) br))
+            (yes "and after it is over" (equal (front moved) br))
+            (torn "sync" (sync w)) (torn "lock" (lock w)) (torn "mode change" (mode w 0))
+            (torn "focus change" (focus w fi)) (torn "package change" (packages w reg))
+            (torn "launch" (launch w "app.store")) (torn "heartbeat" (beat w m))
+            (torn "frame" (draw w fi)) (torn "request" (ask w fi 1 1)) (torn "use" (use w fi 4 1))
+            (torn "settlement" (settle w)) (torn "tick" (tick w 10)) (torn "crash of another app" (crash w fi))
+            (torn "exit of the dead app" (exit-app w br)) (torn "closed endpoint" (close w br))
+            (torn "closed endpoint of an earlier launch" (close-ep w old1))
+            (torn "release" (release w br))
+            (is "watchdog call, after the teardown that fences" (arm w fi) 3)
+            (torn "watchdog call" (arm w fi))
+            (h/row "which sets no deadline" (due (arm w fi) fi) 0)
+            (torn "a lock on a locked device" (lock refront))
+            (yes "the shell had put it in front again" (equal (front refront) br)))
+      (refused-rows "fenced" cut 3) (refused-rows "not synced" moved 4)
+      (list (torn "fenced, mode change" (mode cut 0))
+            (torn "fenced, package change" (packages cut reg))
+            (torn "fenced, tick" (tick cut 10))
+            (torn "fenced, exit of another app" (exit-app cut fi))
+            (torn "fenced, closed endpoint of an earlier launch" (close-ep cut old1))
+            (torn "fenced, release" (release cut br))
+            (torn "not synced, tick" (tick moved 10))
+            (torn "not synced, closed endpoint of an earlier launch" (close-ep moved old1))
+            (torn "not synced, watchdog call" (arm moved fi))
+            (is "report of an older registry" (packages older reg) 43)
+            (torn "which does the teardown" (packages older reg))
+            (torn "a message with an older registry" (beat older m))
+            (is "a clock that goes back" (beat (w-with-t w -1) mb) 44)
+            (torn "a message with a bad time" (beat (w-with-t w -1) mb))
+            (torn "a tick with a bad time" (tick (w-with-t w -1) 0))
+            (torn "a watchdog call with a bad time" (arm (w-with-t w -1) fi))))))
+
+;; Calls that refuse with code want on w, and still do the owed teardown.
+(def- refused-rows ((name str) (w W) (want i64)) -> (list h/Row)
+  (let* ((fi "app.files") (m (honest w fi)) (l (lambda ((s str)) -> str (cat name ", " s))))
+    (list (is (l "heartbeat code") (beat w m) want) (torn (l "heartbeat") (beat w m))
+          (torn (l "frame") (draw w fi)) (torn (l "request") (ask w fi 1 1)) (torn (l "use") (use w fi 4 1))
+          (torn (l "settlement") (settle w)) (torn (l "launch") (launch w "app.store"))
+          (torn (l "focus change") (focus w fi)))))
+
+;; ---------------------------------------------------------------------------
+;; Table 12: no teardown forgives a missed deadline, and a teardown admits nothing
+;; ---------------------------------------------------------------------------
+
+;; behind-armed, with a heartbeat of app.files that moved the trusted clock past the deadline of app.terminal.
+(def- overran ((a W)) -> W
+  (beat (later a 9000) (honest a "app.files")))
+
+;; The ways in which a launch ends, or a deadline is cleared, long after it was missed.
+(def- forgiven-rows ((reg pkg/PkgRegistry)) -> (list h/Row)
+  (let* ((te "app.terminal") (fi "app.files") (a (behind-armed reg)) (d (due a te)) (late (overran a))
+         (old (w-ast (launch (opened reg fi) te)))
+         (refused (beat (w-with-ast (later a 9000) old) (honest a fi)))
+         (known (w-with-ast refused (w-ast a)))
+         (gone (close late te))
+         (woken (unlock (w-with-ast a (auth/auth-lock-immediate (w-ast a) nil (w-t a)))))
+         (blind (tick woken 9000))
+         (dark (w-with-ast a (auth/auth-lock-immediate (w-ast a) nil (w-t a))))
+         (pk (arm (launch (opened reg fi) (DEMO)) (DEMO)))
+         (slow (beat (later pk 9000) (honest pk fi)))
+         (cut (packages slow (gone-reg reg)))
+         (unarmed (arm (w-with-ast (later a 9000) old) te))
+         (shown (sync (w-with-ast a (auth/auth-advance-trusted-ms (w-ast a) (fx+ d 10)))))
+         (br "app.browser") (held (arm (granted (launch (opened reg br) fi) br 4 2) br))
+         (heard (beat (later held 9000) (honest held fi)))
+         (seen (beat (w-with-ast heard (auth/auth-revoke-all-grants (w-ast heard))) (honest heard fi))))
+    (list (yes "the clock is past the deadline, the app not yet ended"
+               (and (fx= (status late te) 1) (fx= (due late te) d)))
+          (timed-out "exit of the late app" (exit-app late te))
+          (timed-out "its closed endpoint" gone)
+          (yes "which is closed" (fx= (closing gone) 0))
+          (is "and needs a release" (launch gone te) 14)
+          (h/row "an exit in time only stops" (status (exit-app a te) te) 2)
+          (h/row "as does a closed endpoint" (status (close a te) te) 2)
+          (yes "package removed from a late app"
+               (and (fx= (status cut (DEMO)) 3) (fx= (cause cut (DEMO)) 1) (fx= (value cut) 1)))
+          (is "a call with an older state" refused 2)
+          (h/row "still brings its time" (brk/brokerstate-clock-ms (w-bs refused)) (w-t (later a 9000)))
+          (timed-out "so an exit after it" (exit-app known te))
+          (is "a refused watchdog call" unarmed 2)
+          (timed-out "brings its time too" (exit-app (w-with-ast unarmed (w-ast a)) te))
+          (timed-out "a time that only an authority state showed counts too"
+                     (lock-at (w-with-ast shown (w-ast a)) -1))
+          (yes "a late app in front, still running" (and (equal (front heard) br) (fx= (status heard br) 1)))
+          (is "a refused message behind a fence" seen 3)
+          (yes "quarantines it" (and (fx= (status seen br) 3) (fx= (cause seen br) 1)))
+          (yes "and takes it out of the front in the same call" (equal (front seen) ""))
+          (timed-out "a lock with an older state and no time of its own" (lock-at (w-with-ast late old) -1))
+          (timed-out "a mode change like that" (mode-at (w-with-ast late old) 0 -1))
+          (is "a tick before the broker follows" blind 4)
+          (h/row "leaves the deadline" (due blind te) d)
+          (timed-out "until the sync" (sync blind))
+          (is "no message from before that tick counts" (beat (w-with-t (sync blind) (fx+ d 1)) (honest a fi)) 44)
+          (timed-out "a lock with a late time before the sync" (lock-at woken d))
+          (in-time "a lock in time before the sync" (lock-at woken (fx- d 1)) 0)
+          (timed-out "a tick behind an unseen lock" (tick dark 9000))
+          (h/row "counts it" (value (tick dark 9000)) 1)
+          (yes "a tick in time only stops the watchdog"
+               (and (fx= (status (tick dark 10) te) 1) (fx= (due (tick dark 10) te) 0)))
+          (h/row "a settlement without a request brings its time too"
+                 (brk/brokerstate-clock-ms (w-bs (settle (later a 9000)))) (w-t (later a 9000))))))
+
+;; A frame is drawn only with the fresh trusted time of the drawing, and a teardown is no sync.
+(def- admission-rows ((reg pkg/PkgRegistry)) -> (list h/Row)
+  (let* ((fi "app.files") (shown (draw (opened reg fi) fi)) (f (brk/brokerresult-frame (w-r shown)))
+         (a (arm shown fi)) (d (due a fi)) (now (auth/authoritystate-latest-trusted-ms (w-ast a)))
+         (cur (lambda ((x W) (t i64)) -> bool
+                      (and (not (null f)) (brk/broker-frame-current? (w-bs x) (w-ast x) (w-reg x) f t))))
+         (later-seen (beat (w-with-ast (later a 1000) (w-ast (fresh reg))) (honest a fi)))
+         (w (owed (holding reg))) (moved (acked (w-with-ast w (auth/auth-revoke-all-grants (w-ast w)))))
+         (m (honest moved fi)) (seen (beat moved m)))
+    (list (yes "current one ms before the deadline" (cur a (fx- d 1)))
+          (yes "not at it, with no other call" (not (cur a d)))
+          (yes "current at the latest trusted time" (cur a now))
+          (yes "not with a time before it" (not (cur a (fx- now 1))))
+          (yes "not with a negative time" (not (cur a -1)))
+          (yes "not with a time before one that a refused call brought"
+               (not (cur (w-with-ast later-seen (w-ast a)) (fx+ now 1))))
+          (is "a refused message does the teardown" seen 4) (torn "of the owed front" seen)
+          (is "and is no sync" (beat seen m) 4)
+          (is "which only the sync is" (sync seen) 0)
+          (is "then the message counts" (beat (sync seen) m) 0))))
+
+;; ---------------------------------------------------------------------------
+;; Table 13: revocations that were seen, and which packages are looked at
+;; ---------------------------------------------------------------------------
+
+;; At the last consent epoch, a registry from before a revocation that the broker has seen is older.
+(def- revoked-rows ((reg pkg/PkgRegistry)) -> (list h/Row)
+  (let* ((id (DEMO)) (fi "app.files") (w (packages (at-last-epoch reg) (w-reg (at-last-epoch reg)))) (sat (w-reg w))
+         (bad (revoked-reg sat "root-a"))
+         (told (packages w bad)) (quiet (acked told)) (old (w-with-reg quiet sat)) (closed (acked (close told id)))
+         (drawn (draw (focus quiet fi) fi)) (f (brk/brokerresult-frame (w-r drawn)))
+         (cur (lambda ((r pkg/PkgRegistry)) -> bool
+                      (and (not (null f))
+                           (brk/broker-frame-current? (w-bs drawn) (w-ast drawn) r f (w-t drawn)))))
+         (again (launch (w-with-reg closed sat) id))
+         (locked (beat (w-with-reg (lock w) bad) (honest w id)))
+         (back (focus (sync (unlock (w-with-reg locked sat))) fi))
+         (mistimed (w-with-t (beat (w-with-t (w-with-reg w bad) -1) (honest w id)) (w-t w)))
+         (hit (beat (w-with-reg w bad) (honest w id)))
+         (known (lambda ((x W)) -> i64 (map-len (brk/brokerstate-revoked-keys (w-bs x))))))
+    (list (h/row "none known at first" (known w) 0) (h/row "one after the report" (known told) 1)
+          (is "report of the older registry" (packages told sat) 43)
+          (is "launch with it" again 43)
+          (yes "the app is not admitted again"
+               (and (fx= (status again id) 2) (fx= (brk/appinstance-generation (app again id)) 1)))
+          (is "launch with the newer one" (launch closed id) 8)
+          (is "message with the older one" (beat old (honest quiet fi)) 43)
+          (is "frame with it" (draw old fi) 43) (is "focus change with it" (focus old fi) 43)
+          (yes "frame current with the newer registry" (cur bad))
+          (yes "not with the older one" (not (cur sat)))
+          (yes "nor with one that revokes only another key" (not (cur (revoked-reg sat "root-b"))))
+          (is "another key revoked, but not this one" (packages told (revoked-reg sat "root-b")) 43)
+          (is "both revoked" (packages told (revoked-reg bad "root-b")) 0)
+          (h/row "then two are known" (known (packages told (revoked-reg bad "root-b"))) 2)
+          (is "seen by a refused message on a locked device" locked 3)
+          (h/row "which ends nothing yet" (status locked id) 1)
+          (is "and remembered" back 43)
+          (is "seen by a message with a bad time" mistimed 44)
+          (is "and remembered too" (beat (w-with-reg mistimed sat) (honest w id)) 43)
+          (is "seen by a message" hit 8)
+          (is "and remembered as well" (beat (w-with-reg (acked hit) sat) (honest w fi)) 43))))
+
+;; A report looks at every package, also when the counters are those of the last look.
+(def- looked-rows ((reg pkg/PkgRegistry)) -> (list h/Row)
+  (let* ((id (DEMO)) (w (opened reg id)) (mine (gone-reg reg))
+         (theirs (pkg/pkgopresult-registry (pkg/pkg-uninstall reg "com.example.bob.app")))
+         (seen (packages w theirs))
+         (same (lambda ((i (fn (pkg/PkgRegistry) i64))) -> bool (fx= (i mine) (i theirs)))))
+    (list (yes "two registries with the same counters"
+               (and (same (lambda ((r pkg/PkgRegistry)) -> i64 (pkg/pkgregistry-global-install-gen r)))
+                    (same (lambda ((r pkg/PkgRegistry)) -> i64 (pkg/pkgregistry-consent-epoch r)))))
+          (h/row "the launch goes on after the one" (status seen id) 1)
+          (h/row "a report of the other ends it" (status (packages seen mine) id) 2)
+          (h/row "and counts it" (value (packages seen mine)) 1))))
+
+;; ---------------------------------------------------------------------------
+;; The model that the fuzz walk is compared with
+;; ---------------------------------------------------------------------------
+
+;; Ids of the walk by number: 0 to 5 are built in, 6 is the installed package, 7 and 8 are reserved, 9 is not installed.
+(def- IDS () -> (vec str)
+  (vec "app.terminal" "app.browser" "app.settings" "app.files" "app.comms" "app.store" (DEMO) "app.evil.example"
+       "sys.evil.example" "com.example.missing.app"))
+
+;; A grant in the model: app number, generation, capability, whether it is good once, and 0 live, 1 used, 2 ended or
+;; 3 unknown to the broker, because it was forgotten or never recorded.
+(struct G
+  (gid i64)
+  (who i64)
+  (gen i64)
+  (cap i64)
+  (once bool)
+  (st i64))
+
+;; The model. front and asker are app numbers, or -1. stat is 0 never launched, 1 running, 2 stopped, 3 quarantined, and
+;; open is 1 until the endpoint of the last launch is confirmed closed.
+;; Refusal codes are written as numbers, so a renumbered constant in the broker is also found.
+(struct M
+  (mode i64)
+  (focus i64)
+  (front i64)
+  (locked bool)
+  (waiting bool)
+  (asker i64)
+  (ask-cap i64)
+  (ask-once bool)
+  (asked i64)
+  (gs (list G))
+  (gen (vec i64))
+  (stat (vec i64))
+  (open (vec i64))
+  (last (vec i64))
+  (shown (vec i64))
+  (bad (vec i64))
+  (due (vec i64))
+  (clock i64))
+
+;; What the model expects of a step: the model after it, and code, detail and value of the result.
+(struct P
+  (m M)
+  (code i64)
+  (detail i64)
+  (value i64))
+
+;; Outcome of one step: the world after it, what the model expects, and the version of the demo package.
+(struct Step
+  (w W)
+  (p P)
+  (ver i64))
+
+;; Ten zeros.
+(def- zeros () -> (vec i64) (vec 0 0 0 0 0 0 0 0 0 0))
+
+;; Model of a fresh unlocked world whose focus epoch is ep.
+(def- model0 ((ep i64)) -> M
+  (make-M 1 ep -1 nil nil -1 0 nil 0 nil (zeros) (zeros) (zeros) (zeros) (zeros) (zeros) (zeros) 0))
+
+;; First number of a condition/number list whose condition holds, or 0.
+(def- first-of ((xs (list (pair bool i64)))) -> i64
+  (cond ((null xs) 0) ((car (car xs)) (cdr (car xs))) (t (first-of (cdr xs)))))
+
+;; True when some grant is live.
+(def- any-live? ((gs (list G))) -> bool
+  (and (not (null gs)) (or (fx= (g-st (car gs)) 0) (any-live? (cdr gs)))))
+
+;; End every live grant.
+(def- end-live ((gs (list G))) -> (list G)
+  (if (null gs) nil (cons (if (fx= (g-st (car gs)) 0) (g-with-st (car gs) 2) (car gs)) (end-live (cdr gs)))))
+
+;; The front changes to i: a new focus epoch, no prompt, no live grant, and a wait when a live grant had to end. A wait
+;; stops every watchdog at once.
+(def- to-front ((m M) (i i64)) -> M
+  (let* ((w? (or (m-waiting m) (any-live? (m-gs m))))
+         (m1 (m-with-due (m-with-waiting m w?) (if w? (zeros) (m-due m)))))
+    (m-with-asker (m-with-gs (m-with-front (m-with-focus m1 (fx+ (m-focus m) 1)) i) (end-live (m-gs m))) -1)))
+
+;; 3 while the device is fenced.
+(def- m-gate ((m M)) -> i64 (if (or (m-locked m) (m-waiting m)) 3 0))
+
+;; True when i had to answer by now.
+(def- m-late? ((m M) (i i64) (now i64)) -> bool
+  (and (fx> (at (m-due m) i) 0) (fx<= (at (m-due m) i) now)))
+
+;; m after a call that brought trusted time t.
+(def- m-saw ((m M) (t i64)) -> M
+  (if (fx> t (m-clock m)) (m-with-clock m t) m))
+
+;; Every app from i on that had to answer by now ends, and the front stays as it is.
+(def- m-quarantine ((m M) (now i64) (i i64)) -> M
+  (cond
+    ((fx>= i 10) m)
+    ((m-late? m i now)
+     (m-quarantine (m-with-due (m-with-stat m (vec-set (m-stat m) i 3)) (vec-set (m-due m) i 0)) now (fx+ i 1)))
+    (t (m-quarantine m now (fx+ i 1)))))
+
+;; Every app that had to answer by now ends, and then the front is cleared when its app was one of them.
+(def- m-expire ((m M) (now i64)) -> M
+  (let ((m1 (m-quarantine m now 0)))
+    (if (and (fx>= (m-front m) 0) (m-late? m (m-front m) now)) (to-front m1 -1) m1)))
+
+;; Launch i ends with status st, and is quarantined when it would only stop but is late by the trusted clock. When it
+;; was in front, apps that are late end before the front is cleared.
+(def- m-end ((m M) (i i64) (st i64)) -> M
+  (let* ((why (if (and (fx= st 2) (m-late? m i (m-clock m))) 3 st))
+         (m1 (m-with-due (m-with-stat m (vec-set (m-stat m) i why)) (vec-set (m-due m) i 0))))
+    (if (fx= (m-front m) i) (to-front (m-quarantine m1 (m-clock m) 0) -1) m1)))
+
+;; One more bad message of i, if it runs. The eighth in a row ends it.
+(def- m-strike ((m M) (i i64)) -> M
+  (if (not (fx= (at (m-stat m) i) 1)) m
+      (let* ((n (fx+ (at (m-bad m) i) 1)) (m1 (m-with-bad m (vec-set (m-bad m) i n))))
+        (if (fx>= n 8) (m-end m1 i 3) m1))))
+
+;; Rule for something that comes from launch g of app i.
+(def- m-named ((m M) (i i64) (g i64)) -> i64
+  (let ((cur (at (m-gen m) i)) (st (at (m-stat m) i)))
+    (first-of (list (cons (fx= cur 0) 10) (cons (fx< g cur) 11) (cons (fx> g cur) 12) (cons (fx= st 3) 14)
+                    (cons (fx= st 2) 13)))))
+
+;; Rule for all claims of one message that comes from launch g of app i at time now.
+(def- m-claims ((m M) (i i64) (g i64) (cl brk/AppCall) (front? bool) (now i64)) -> i64
+  (let ((named (m-named m i g)) (me (brk/appcall-mode-epoch cl)) (fe (brk/appcall-focus-epoch cl))
+        (ahead (fx- (brk/appcall-seq cl) (at (m-last m) i))))
+    (first-of (list (cons (fx= (m-gate m) 3) 3) (cons (fx> named 0) named) (cons (m-late? m i now) 45)
+                    (cons (not (fx= (brk/appcall-generation cl) g)) 41) (cons (fx< me (m-mode m)) 15)
+                    (cons (fx> me (m-mode m)) 16)
+                    (cons (and front? (not (fx= (m-front m) i))) 17) (cons (and front? (fx< fe (m-focus m))) 18)
+                    (cons (and front? (fx> fe (m-focus m))) 19) (cons (fx< ahead 1) 20) (cons (fx> ahead 1024) 21)))))
+
+;; Expected result of a message with refused claims: 45 ends the app, and 16, 19 to 21 and 41 count as bad messages.
+(def- m-refused ((m M) (i i64) (code i64)) -> P
+  (make-P (cond ((fx= code 45) (m-end m i 3)) ((or (fx= code 16) (fx>= code 19)) (m-strike m i)) (t m)) code 0 0))
+
+;; A message of i with accepted claims uses up its number. Only when all of it is accepted, it answers the watchdog.
+(def- m-take ((m M) (i i64) (cl brk/AppCall)) -> M
+  (m-with-last m (vec-set (m-last m) i (brk/appcall-seq cl))))
+(def- m-answer ((m M) (i i64)) -> M
+  (m-with-due m (vec-set (m-due m) i 0)))
+
+;; Expected result of launching i.
+(def- p-launch ((m M) (i i64)) -> P
+  (let ((code (first-of (list (cons (fx= (m-gate m) 3) 3) (cons (or (fx= i 7) (fx= i 8)) 5)
+                              (cons (fx= (at (m-stat m) i) 3) 14) (cons (fx= (at (m-open m) i) 1) 42)
+                              (cons (fx= i 9) 7)))))
+    (if (fx> code 0) (make-P m code 0 0)
+        (let* ((g (fx+ (at (m-gen m) i) 1)) (set (lambda ((v (vec i64)) (x i64)) -> (vec i64) (vec-set v i x)))
+               (m1 (m-with-open (m-with-stat (m-with-gen m (set (m-gen m) g)) (set (m-stat m) 1)) (set (m-open m) 1))))
+          (make-P (m-with-bad (m-with-shown (m-with-last m1 (set (m-last m) 0)) (set (m-shown m) 0)) (set (m-bad m) 0))
+                  0 0 g)))))
+
+;; Expected result of bringing i, or nothing for -1, to the front, when the trusted clock shows now.
+(def- p-focus ((m M) (i i64) (now i64)) -> P
+  (let ((code (cond ((fx< i 0) 0) ((or (fx= i 7) (fx= i 8)) 5)
+                    ((fx> (m-named m i (at (m-gen m) i)) 0) (m-named m i (at (m-gen m) i)))
+                    ((m-late? m i now) 45) (t 0)))
+        (m0 (m-saw m now)))
+    (if (fx= (m-gate m) 3) (make-P m0 3 0 0)
+        (make-P (to-front (m-expire m0 now) (if (fx= code 0) i -1)) code 0 0))))
+
+;; Expected result of a lock that names services or not, when the trusted clock shows now. A second lock only advances
+;; the mode epoch, unless it names services. Apps that are late end first, and the lock itself takes the front away, so
+;; an app that was late in front changes the front only once.
+(def- p-lock ((m M) (more? bool) (now i64)) -> P
+  (let* ((m0 (m-quarantine (m-saw m now) now 0))
+         (m1 (m-with-mode (m-with-due (m-with-asker m0 -1) (zeros)) (fx+ (m-mode m) 1)))
+         (m2 (if (and (m-locked m) (not more?)) m1 (m-with-locked (to-front m1 -1) t))))
+    (make-P (if more? (m-with-waiting m2 t) m2) 0 0 0)))
+
+;; Expected result of a mode change to display epoch d.
+(def- p-mode ((m M) (d i64) (now i64)) -> P
+  (let ((m0 (m-expire (m-saw m now) now)) (next (fx+ (m-mode m) 1)))
+    (make-P (m-with-mode (m-with-due (m-with-asker m0 -1) (zeros)) (if (fx> d next) d next)) 0 0 0)))
+
+;; Expected result of a frame. kind is 0 good, 1 unknown version, 2 cut off, 3 repeated number, 4 next generation.
+(def- p-frame ((m M) (i i64) (g i64) (cl brk/AppCall) (kind i64) (now i64)) -> P
+  (let ((code (m-claims m i g cl t now)) (tk (m-take m i cl)) (det (at (vec 0 204 201 225 222) kind)))
+    (cond
+      ((fx> code 0) (m-refused m i code))
+      ((fx= kind 0)
+       (make-P (m-answer (m-with-bad (m-with-shown tk (vec-set (m-shown tk) i (fx+ (at (m-shown tk) i) 1)))
+                                     (vec-set (m-bad tk) i 0)) i)
+               0 0 0))
+      ((or (fx= kind 1) (fx= kind 3)) (make-P (m-strike tk i) 38 det 0))
+      (t (make-P (m-end tk i 3) 38 det 0)))))
+
+;; True when app i has a live grant for cap.
+(def- has-live? ((gs (list G)) (i i64) (cap i64)) -> bool
+  (and (not (null gs))
+       (or (and (fx= (g-st (car gs)) 0) (fx= (g-who (car gs)) i) (fx= (g-cap (car gs)) cap))
+           (has-live? (cdr gs) i cap))))
+
+;; Expected result of a request. The authority admits all six built-in apps to focus and consent.
+(def- p-ask ((m M) (i i64) (g i64) (cl brk/AppCall) (cap i64) (life i64) (now i64)) -> P
+  (let ((code (m-claims m i g cl t now)) (tk (m-take m i cl)))
+    (if (fx> code 0) (m-refused m i code)
+        (let ((why (first-of (list (cons (or (fx< cap 1) (fx> cap 5)) 23) (cons (fx= life 3) 24)
+                                   (cons (and (fx= i 6) (not (fx= cap 1)) (not (fx= cap 4))) 25)
+                                   (cons (fx>= (m-asker m) 0) 26)
+                                   (cons (has-live? (m-gs m) i cap) 27)))))
+          (cond
+            ((or (fx= why 23) (fx= why 24)) (make-P (m-strike tk i) why 0 0))
+            ((fx> why 0) (make-P tk why 0 0))
+            (t (let ((n (fx+ (m-asked m) 1)))
+                 (make-P (m-with-asked (m-with-ask-once (m-with-ask-cap (m-with-asker (m-answer tk i) i) cap)
+                                                        (fx= life 1)) n) 0 0
+                         n))))))))
+
+;; Number of grants the broker knows, and gs with the oldest known one that is not live made unknown.
+(def- count-known ((gs (list G)) (n i64)) -> i64
+  (if (null gs) n (count-known (cdr gs) (if (fx< (g-st (car gs)) 3) (fx+ n 1) n))))
+(def- done-known? ((gs (list G))) -> bool
+  (and (not (null gs)) (or (fx= (g-st (car gs)) 1) (fx= (g-st (car gs)) 2) (done-known? (cdr gs)))))
+(def- forget-one ((gs (list G))) -> (list G)
+  (cond ((null gs) nil) ((done-known? (cdr gs)) (cons (car gs) (forget-one (cdr gs))))
+        ((done-known? gs) (cons (g-with-st (car gs) 3) (cdr gs))) (t gs)))
+
+;; Expected result of answering the open prompt, at time now. The authority grants before the broker looks, so a grant
+;; for an app that is too late exists, ends with the app, and is never recorded.
+(def- p-answer ((m M) (allow? bool) (now i64)) -> P
+  (let* ((i (m-asker m)) (gid (if (null (m-gs m)) 1 (fx+ (g-gid (car (m-gs m))) 1))) (late? (m-late? m i now))
+         (m1 (m-saw (m-with-asker m -1) now)) (g (make-G gid i (at (m-gen m) i) (m-ask-cap m) (m-ask-once m) 0)))
+    (cond
+      ((and allow? late?) (let ((m2 (m-end (m-with-gs m1 (cons g (m-gs m))) i 3)))
+                            (make-P (m-with-gs m2 (cons (g-with-st (car (m-gs m2)) 3) (cdr (m-gs m2)))) 45 0 0)))
+      (late? (make-P (m-end m1 i 3) 45 0 0))
+      (allow? (make-P (m-with-gs m1 (cons g (if (fx< (count-known (m-gs m) 0) 64) (m-gs m) (forget-one (m-gs m))))) 0 0
+                      gid))
+      (t (make-P m1 31 14 0)))))
+
+;; The grant with this id, or nil when there is none.
+(def- m-grant ((gs (list G)) (gid i64)) -> (? G)
+  (cond ((null gs) nil) ((fx= (g-gid (car gs)) gid) (car gs)) (t (m-grant (cdr gs) gid))))
+
+;; Mark grant gid used.
+(def- m-spend ((gs (list G)) (gid i64)) -> (list G)
+  (if (null gs) nil (cons (if (fx= (g-gid (car gs)) gid) (g-with-st (car gs) 1) (car gs)) (m-spend (cdr gs) gid))))
+
+;; Expected result of using grant gid for cap.
+(def- p-use ((m M) (i i64) (src i64) (cl brk/AppCall) (cap i64) (gid i64) (now i64)) -> P
+  (let ((code (m-claims m i src cl t now)) (tk (m-take m i cl)) (g (m-grant (m-gs m) gid)))
+    (cond
+      ((fx> code 0) (m-refused m i code))
+      ((or (null g) (fx= (g-st g) 3)) (make-P (m-strike tk i) 32 0 0))
+      (t (let ((why (first-of (list (cons (not (fx= (g-who g) i)) 33) (cons (not (fx= (g-gen g) src)) 34)
+                                    (cons (not (fx= (g-cap g) cap)) 35) (cons (fx= (g-st g) 1) 36)
+                                    (cons (fx= (g-st g) 2) 37)))))
+           (cond
+             ((or (fx= why 33) (fx= why 35)) (make-P (m-strike tk i) why 0 0))
+             ((fx> why 0) (make-P tk why 0 0))
+             (t (make-P (m-answer (if (g-once g) (m-with-gs tk (m-spend (m-gs tk) gid)) tk) i) 0 0 gid))))))))
+
+;; Expected result of a crash (st 3) or exit (st 2) report, of a closed endpoint, and of a release from quarantine.
+(def- p-end ((m M) (i i64) (g i64) (st i64)) -> P
+  (let ((code (m-named m i g))) (if (fx> code 0) (make-P m code 0 0) (make-P (m-end m i st) 0 0 0))))
+(def- p-close ((m M) (i i64) (g i64)) -> P
+  (let ((code (m-named m i g)) (m1 (m-with-open m (vec-set (m-open m) i 0))))
+    (cond ((fx= code 0) (make-P (m-end m1 i 2) 0 0 0)) ((fx>= code 13) (make-P m1 0 0 0)) (t (make-P m code 0 0)))))
+(def- p-release ((m M) (i i64) (g i64)) -> P
+  (let ((code (m-named m i g)))
+    (cond ((and (fx= code 14) (fx= (at (m-open m) i) 1)) (make-P m 42 0 0))
+          ((fx= code 14) (make-P (m-with-stat m (vec-set (m-stat m) i 2)) 0 0 0))
+          ((or (fx= code 0) (fx= code 13)) (make-P m 40 0 0)) (t (make-P m code 0 0)))))
+
+;; Expected result of expecting an answer from generation g of i at time now.
+(def- p-arm ((m0 M) (i i64) (g i64) (now i64)) -> P
+  (let* ((m (m-saw m0 now)) (code (if (fx= (m-gate m) 3) 3 (m-named m i g))))
+    (cond ((fx> code 0) (make-P m code 0 0)) ((fx> (at (m-due m) i) 0) (make-P m 0 0 0))
+          (t (make-P (m-with-due m (vec-set (m-due m) i (fx+ now 5000))) 0 0 0)))))
+
+;; Number of apps from i on that had to answer by now, and the expected result of a tick at time now.
+(def- m-count-late ((m M) (now i64) (i i64)) -> i64
+  (if (fx>= i 10) 0 (fx+ (if (m-late? m i now) 1 0) (m-count-late m now (fx+ i 1)))))
+(def- p-tick ((m M) (now i64)) -> P
+  (let ((m1 (m-expire (m-saw m now) now)))
+    (make-P (if (fx= (m-gate m) 3) (m-with-due m1 (zeros)) m1) 0 0 (m-count-late m now 0))))
+
+;; ---------------------------------------------------------------------------
+;; Table 14: the model at an overdue front
+;; ---------------------------------------------------------------------------
+
+;; A world and the model of it: app.browser in front with a grant and an armed watchdog, and app.files behind it.
+(def- paired ((reg pkg/PkgRegistry)) -> Step
+  (let* ((br "app.browser") (w0 (fresh reg)) (m0 (model0 (brk/brokerstate-focus-epoch (w-bs w0))))
+         (w1 (launch w0 br)) (p1 (p-launch m0 1))
+         (w2 (launch w1 "app.files")) (p2 (p-launch (p-m p1) 3))
+         (w3 (focus w2 br)) (p3 (p-focus (p-m p2) 1 (w-t w2)))
+         (w4 (ask w3 br 4 2)) (p4 (p-ask (p-m p3) 1 1 (msg-c (honest w3 br)) 4 2 (fx+ (w-t w3) 120000)))
+         (w5 (answer w4 (auth/BTN-ALLOW))) (p5 (p-answer (p-m p4) t (fx+ (w-t w4) 1000))))
+    (make-Step (arm w5 br) (p-arm (p-m p5) 1 1 (w-t w5)) 0)))
+
+;; Test case: the broker and the model agree on everything the walk compares.
+(def- agree ((name str) (w W) (p P)) -> h/Row
+  (let ((got (seen w)) (want (wanted p)))
+    (h/row (if (equal got want) name (cat name "\n  got  " got "\n  want " want)) (h/b01 (equal got want)) 1)))
+
+;; A lock, mode change, focus change or tick that finds the front app overdue gives what the model says.
+(def- model-rows ((reg pkg/PkgRegistry)) -> (list h/Row)
+  (let* ((br "app.browser") (k (paired reg)) (a (step-w k)) (m (p-m (step-p k))) (d (due a br))
+         (late (w-with-t a (fx+ d 5))) (now (w-t late)))
+    (list (agree "the same before" a (step-p k))
+          (yes "with a grant and a deadline" (and (holds? a br 4) (equal (front a) br) (fx> d 0)))
+          (agree "lock" (lock late) (p-lock m nil now))
+          (agree "lock that names a service" (lock-more late (list 1)) (p-lock m t now))
+          (agree "mode change" (mode late 0) (p-mode m 0 now))
+          (agree "focus on another app" (focus late "app.files") (p-focus m 3 now))
+          (agree "focus on the late app" (focus late br) (p-focus m 1 now))
+          (agree "focus on no app" (focus late "") (p-focus m -1 now))
+          (agree "tick" (tick a 9000) (p-tick m (fx+ (w-t a) 9000))))))
+
+;; ---------------------------------------------------------------------------
+;; Table 15: a refused registry changes nothing
+;; ---------------------------------------------------------------------------
+
+;; True when both brokers remember the same. str shows every field but the keys of a map.
+(def- same-broker? ((a brk/BrokerState) (b brk/BrokerState)) -> bool
+  (let* ((ka (brk/brokerstate-revoked-keys a)) (kb (brk/brokerstate-revoked-keys b))
+         (same (lambda ((k str)) -> bool (eq (not (map-get ka k)) (not (map-get kb k))))))
+    (and (equal (str a) (str b)) (fx= (map-len ka) (map-len kb)) (same "root-a") (same "root-b"))))
+
+;; True when reg has the key and revoked it.
+(def- revoked? ((reg pkg/PkgRegistry) (key str)) -> bool
+  (let ((k (pkg/pkg-keyring-lookup reg key)))
+    (and (not (null k)) (pkg/trustedkey-revoked k))))
+
+;; A call with the older registry is refused and leaves the broker as x had it.
+(def- untouched ((name str) (x W) (r W)) -> (list h/Row)
+  (list (is name r 43) (yes (cat name ", nothing changed") (same-broker? (w-bs x) (w-bs r)))))
+
+;; The broker has seen root-b revoked and a newer version of the demo package. stale is from before that version, so it
+;; is older, and it revokes root-a, which is news.
+(def- refused-reg-rows ((reg pkg/PkgRegistry)) -> (list h/Row)
+  (let* ((fi "app.files") (rb (revoked-reg reg "root-b")) (new (newer-reg rb)) (stale (revoked-reg rb "root-a"))
+         (w (packages (packages (opened reg fi) rb) new)) (settled (beat w (honest w fi)))
+         (x (w-with-t settled (brk/brokerstate-clock-ms (w-bs settled)))) (old (w-with-reg x stale))
+         (m (honest x fi)) (ok (beat (w-with-reg x new) m))
+         (news? (lambda ((r W)) -> bool (map-get (brk/brokerstate-revoked-keys (w-bs r)) "root-a")))
+         (locked (beat (w-with-reg (lock x) stale) m)) (mistimed (beat (w-with-t old -1) m)))
+    (append
+      (list (yes "one key known" (and (fx= (map-len (brk/brokerstate-revoked-keys (w-bs x))) 1) (not (news? x))))
+            (yes "the stale registry knows that key and one more"
+                 (and (revoked? stale "root-a") (revoked? stale "root-b")))
+            (is "the newer registry is taken" ok 0)
+            (yes "a change would be seen" (not (same-broker? (w-bs x) (w-bs ok)))))
+      (untouched "stale report" x (packages x stale))
+      (untouched "stale launch" x (launch old "app.store"))
+      (untouched "stale focus change" x (focus old fi))
+      (untouched "stale heartbeat" x (beat old m))
+      (untouched "stale frame" x (draw old fi))
+      (untouched "stale request" x (ask-now old m 1 1))
+      (untouched "stale use" x (use old fi 4 1))
+      (untouched "stale settlement" x (settle old))
+      (list (is "stale message on a locked device" locked 3)
+            (yes "takes no revocation from it" (not (news? locked)))
+            (is "stale message with a bad time" mistimed 44)
+            (yes "takes no revocation from it either" (not (news? mistimed)))
+            (is "so the newer registry still counts" (beat (w-with-reg (beat old m) new) m) 0)))))
+
+;; ---------------------------------------------------------------------------
+;; Table 16: every message checks its package, as launch, focus and draw do
+;; ---------------------------------------------------------------------------
+
+;; The broker last saw theirs, and a call brings mine, which has the same counters and another demo package or signer.
+;; Every message is refused with want, as a focus change is, and ends the launch. A fresh launch gets start.
+(def- parity-rows ((name str) (reg pkg/PkgRegistry) (theirs pkg/PkgRegistry) (mine pkg/PkgRegistry) (want i64)
+                   (start i64)) -> (list h/Row)
+  (let* ((id (DEMO)) (fi "app.files")
+         (g (granted (focus (launch (launch (fresh reg) fi) id) id) id 4 2)) (gid (value g)) (shown (draw g id))
+         (f (brk/brokerresult-frame (w-r shown))) (x (packages shown theirs)) (on (w-with-reg x mine))
+         (cur (lambda ((r pkg/PkgRegistry)) -> bool
+                      (and (not (null f)) (brk/broker-frame-current? (w-bs x) (w-ast x) r f (w-t x)))))
+         (l (lambda ((s str)) -> str (cat name ", " s)))
+         (hit (beat on (honest x id))) (behind (beat (w-with-reg (acked (focus x fi)) mine) (honest x id)))
+         (asked (ask x id 1 1)) (decided (settle (w-with-reg asked mine)))
+         (armed (arm x id)) (late (beat (w-with-reg (later armed 9000) mine) (honest armed id))))
+    (append
+      (list (yes (l "same counters")
+                 (and (fx= (pkg/pkgregistry-global-install-gen mine) (pkg/pkgregistry-global-install-gen theirs))
+                      (fx= (pkg/pkgregistry-consent-epoch mine) (pkg/pkgregistry-consent-epoch theirs))))
+            (h/row (l "the launch runs with theirs") (status x id) 1)
+            (yes (l "frame current with theirs") (cur theirs))
+            (yes (l "not with mine") (not (cur mine)))
+            (is (l "focus change") (focus on id) want)
+            (is (l "launch") (launch (w-with-reg (acked (close (exit-app x id) id)) mine) id) start)
+            (is (l "heartbeat") hit want)
+            (is (l "frame") (draw on id) want)
+            (is (l "request") (ask on id 1 1) want)
+            (is (l "use") (use on id 4 gid) want)
+            (is (l "heartbeat from the background") behind want)
+            (h/row (l "which ends it") (status behind id) 2)
+            (is (l "settlement") decided want)
+            (yes (l "which closes the request") (null (brk/brokerstate-pending (w-bs decided))))
+            (h/row (l "and records no other grant") (len (brk/brokerstate-grants (w-bs decided))) 1)
+            (is (l "an overdue one") late want)
+            (yes (l "which is quarantined") (and (fx= (status late id) 3) (fx= (cause late id) 1)))
+            (is (l "nothing more from the ended launch") (beat (acked hit) (honest hit id)) 13))
+      (gone-rows (l "message") hit id))))
+
+;; A package that is gone, updated, or signed by a revoked key, in a registry that no counter tells apart.
+(def- message-package-rows ((reg pkg/PkgRegistry)) -> (list h/Row)
+  (let* ((id (DEMO)) (bob "com.example.bob.app")
+         (without (pkg/pkgopresult-registry (pkg/pkg-uninstall reg bob)))
+         (other (installed reg (seed-b) "root-b" bob 2 1))
+         (bumped (w-reg (at-epoch reg (fx+ (pkg/pkgregistry-consent-epoch reg) 1))))
+         (bad (revoked-reg reg "root-a"))
+         (w (packages (opened reg id) bumped)) (hit (beat (w-with-reg w bad) (honest w id))))
+    (append
+      (parity-rows "removed" reg without (gone-reg reg) 7 7)
+      (parity-rows "updated" reg other (newer-reg reg) 9 0)
+      (parity-rows "revoked signer" reg bumped bad 8 8)
+      (list (is "a revocation that only a message showed" hit 8)
+            (is "is remembered" (beat (w-with-reg (acked hit) bumped) (honest hit id)) 43)))))
+
+;; ---------------------------------------------------------------------------
+;; Table 17: a teardown counts a cooldown from the trusted clock
+;; ---------------------------------------------------------------------------
+
+;; The prompt that r closed starts its cooldown at the trusted time high or later.
+(def- cooled ((name str) (r W) (high i64)) -> (list h/Row)
+  (let ((ast (w-ast r)))
+    (list (yes (cat name ", closes the prompt")
+               (let ((pr (auth/authoritystate-active-prompt ast)))
+                 (and (not (null pr)) (auth/promptrequest-invalidated pr))))
+          (yes (cat name ", cooldown from the trusted clock")
+               (fx>= (auth/authoritystate-cooldown-until-ms ast) (fx+ high 1000))))))
+
+;; A refused call moves the clock of the broker a minute past the authority's. Then every teardown is asked for with a
+;; time from before that, or with none.
+(def- cooldown-rows ((reg pkg/PkgRegistry)) -> (list h/Row)
+  (let* ((br "app.browser") (fi "app.files") (open (ask (focus (launch (launch (fresh reg) fi) br) br) br 4 1))
+         (before (w-ast (opened reg br)))
+         (refused (took open (brk/broker-on-tick (w-bs open) before (fx+ (w-t open) 60000))))
+         (x (w-with-ast refused (w-ast open))) (high (brk/brokerstate-clock-ms (w-bs x)))
+         (now (w-with-t x high)) (left (exit-app x br))
+         (next (focus (w-with-t (acked left) high) fi))
+         (asked (ask-now next (honest next fi) 1 1)))
+    (append
+      (list (is "the refused call" refused 2)
+            (yes "the authority is behind" (fx< (auth/authoritystate-latest-trusted-ms (w-ast x)) (fx- high 50000))))
+      (cooled "lock" (lock-at x -1) high)
+      (cooled "mode change" (mode-at x 0 -1) high)
+      (cooled "focus change" (focus-at x fi -1) high)
+      (cooled "refused focus change" (focus-at x "app.store" -1) high)
+      (cooled "exit of the front app" left high)
+      (cooled "crash of the front app" (crash x br) high)
+      (cooled "lock at the trusted time" (lock now) high)
+      (list (is "a request right after" asked 28)
+            (h/row "is refused for the cooldown" (detail asked) 16)))))
+
+;; ---------------------------------------------------------------------------
+;; The fuzz walk
+;; ---------------------------------------------------------------------------
+
+;; Next generator state, below 2^40.
+(def- next-rnd ((s i64)) -> i64
+  (fxand (fx+ (fx* s 69069) 12345) 1099511627775))
+
+;; Draw k after state s: a number in 0..n-1 from the high 24 bits of the k-th next state.
+(def- draw-k ((s i64) (k i64) (n i64)) -> i64
+  (if (fx<= k 0) (mod (fxshr s 16) n) (draw-k (next-rnd s) (fx- k 1) n)))
+
+;; Walk state: world, endpoints of another broker for apps never launched here, version of the demo package, model, last
+;; drawn frame with the app number, generation, mode, focus and number it had, an older authority state with its focus
+;; epoch, digest, set of codes seen, frames found current, and the first difference.
+(struct Walk
+  (w W)
+  (spare (list brk/Endpoint))
+  (ver i64)
+  (m M)
+  (frame (? srf/ValidFrame))
+  (fkey (vec i64))
+  (old auth/AuthorityState)
+  (old-focus i64)
+  (dig str)
+  (codes (vec i64))
+  (current i64)
+  (diff str))
+
+;; One claim changed by kind, or none for kinds 9 and up.
+(def- twist ((m Msg) (kind i64)) -> Msg
+  (cond ((fx= kind 0) (gen+ m -1)) ((fx= kind 1) (gen+ m 1)) ((fx= kind 2) (seq+ m -1)) ((fx= kind 3) (seq+ m 1024))
+        ((fx= kind 4) (mode+ m -1))
+        ((fx= kind 5) (mode+ m 1)) ((fx= kind 6) (focus+ m -1)) ((fx= kind 7) (focus+ m 1)) ((fx= kind 8) (seq+ m 1023))
+        (t m)))
+
+;; Endpoint of launch g of app i, or of another broker when app i was never launched here.
+(def- walk-ep ((k Walk) (i i64) (g i64)) -> brk/Endpoint
+  (find-ep (if (fx= g 0) (walk-spare k) (w-eps (walk-w k))) (at (IDS) i) g))
+
+;; The honest message of app i, from the model alone, over the endpoint of launch g.
+(def- walk-msg ((k Walk) (i i64) (g i64)) -> Msg
+  (let ((m (walk-m k)))
+    (make-Msg (walk-ep k i g) (brk/make-AppCall (at (m-gen m) i) (fx+ (at (m-last m) i) 1) (m-mode m) (m-focus m)))))
+
+;; Bytes of a frame of kind k, as p-frame describes it, from generation gen after frame number shown.
+(def- fuzz-frame ((k i64) (gen i64) (shown i64) (mode i64)) -> str
+  (cond
+    ((fx= k 1) (h/patch (frame-msg gen (fx+ shown 1) mode) 0 2 7))
+    ((fx= k 2) "?")
+    ((fx= k 3) (frame-msg gen shown mode))
+    ((fx= k 4) (frame-msg (fx+ gen 1) (fx+ shown 1) mode))
+    (t (frame-msg gen (fx+ shown 1) mode))))
+
+;; A step in which launch g of app i sends a message.
+(def- send-step ((k Walk) (op i64) (i i64) (g i64) (msg Msg) (d1 i64) (d2 i64)) -> Step
+  (let* ((w (walk-w k)) (now (w-t w)) (seen-at (if (and (fx>= op 14) (fx< op 21)) (fx+ now 120000) now))
+         (m (m-saw (walk-m k) seen-at))
+         (cl (msg-c msg)) (gen (at (m-gen m) i)) (shown (at (m-shown m) i))
+         (step (lambda ((w1 W) (p P)) -> Step (make-Step w1 p (walk-ver k)))))
+    (cond
+      ((fx< op 4) (let ((code (m-claims m i g cl nil now)))
+                    (step (beat w msg)
+                          (if (fx> code 0) (m-refused m i code) (make-P (m-answer (m-take m i cl) i) 0 0 0)))))
+      ((fx< op 14)
+       (let* ((k0 (if (fx< d1 11) 0 (fx+ 1 (mod d2 4))))
+              (kind (cond ((fx= gen 0) 2) ((and (fx= k0 3) (fx= shown 0)) 1) (t k0))))
+         (step (submit w msg (fuzz-frame kind gen shown (m-mode m))) (p-frame m i g cl kind now))))
+      ((fx< op 21)
+       (let ((cap (if (fx< d1 8) (fx+ 1 (mod d1 5)) (mod d2 7))) (life (if (fx= d1 11) 3 (fx+ 1 (mod d2 2)))))
+                     (step (ask-as w msg cap life) (p-ask m i g cl cap life (fx+ now 120000)))))
+      (t (let* ((newest (if (null (m-gs m)) 0 (g-gid (car (m-gs m)))))
+                (gid (if (fx< d1 8) newest (fx- (fx+ newest 1) (mod (fx* d2 7) 80))))
+                (x (m-grant (m-gs m) gid)) (cap (if (or (null x) (fx= d2 0)) (fx+ 1 (mod d1 5)) (g-cap x))))
+           (step (use-as w msg cap gid) (p-use m i g cl cap gid now)))))))
+
+;; A lock with an older authority state that names service s, and then the sync that makes up for it.
+(def- owed-lock ((w W) (old auth/AuthorityState) (s i64)) -> W
+  (let ((w1 (lock-more (w-with-ast w old) (list s))))
+    (if (and (fx= (code w1) 2) (null (brk/brokerresult-auth (w-r w1))))
+      (sync (w-with-ast w1 (w-ast w)))
+      w1)))
+
+;; A step in which the host or the user acts. g is a launch of app i, or 0 when there is none.
+(def- host-step ((k Walk) (op i64) (i i64) (g i64) (d1 i64) (d2 i64)) -> Step
+  (let* ((w (walk-w k)) (m (m-saw (walk-m k) (auth/authoritystate-latest-trusted-ms (w-ast w))))
+         (id (at (IDS) i)) (i7 (mod i 7)) (e (lambda () -> brk/Endpoint (walk-ep k i7 g)))
+         (now (w-t w)) (old? (fx< (walk-old-focus k) (m-focus m)))
+         (step (lambda ((w1 W) (p P)) -> Step (make-Step w1 p (walk-ver k)))))
+    (cond
+      ((fx< op 34) (step (launch w id) (p-launch m i)))
+      ((fx< op 41) (let ((j (if (fx= d1 0) -1 i))) (step (focus w (if (fx< j 0) "" id)) (p-focus m j now))))
+      ((fx= op 41)
+       (if (fx< d1 4) (step (lock-more w (list (fx+ 1 (mod d2 3)))) (p-lock m t now))
+           (step (lock w) (p-lock m nil now))))
+      ((fx< op 44) (let ((d (if (fx< d1 6) 0 (fx+ (m-mode m) 3)))) (step (mode w d) (p-mode m d now))))
+      ((fx= op 44) (step (crash-ep w (e)) (p-end m i7 g 3)))
+      ((fx= op 45) (step (exit-ep w (e)) (p-end m i7 g 2)))
+      ((fx< op 50) (step (release-ep w (e)) (p-release m i7 g)))
+      ((fx< op 53) (step (took w (brk/broker-arm-watchdog (w-bs w) (w-ast w) (e) (w-t w))) (p-arm m i7 g (w-t w))))
+      ((fx= op 53) (step (tick w (fx* d2 900)) (p-tick m (fx+ (w-t w) (fx* d2 900)))))
+      ;; The state from before the last change of focus must not work, even for an honest message.
+      ((and (fx= op 54) old?)
+       (step (w-with-ast (beat (w-with-ast w (walk-old k)) (walk-msg k i7 (at (m-gen m) i7))) (w-ast w))
+             (make-P (m-saw m now) 2 0 0)))
+      ((fx< op 56) (step (sync w) (make-P m 0 0 0)))
+      ((fx< op 59) (step (close-ep w (e)) (p-close m i7 g)))
+      ;; Sixty in a walk at most, because every update is signed.
+      ((and (fx< d1 4) (fx< (walk-ver k) 60))
+       (let ((run? (fx= (at (m-stat m) 6) 1)))
+         (make-Step (packages w (installed (w-reg w) (seed-a) "root-a" (DEMO) (fx+ (walk-ver k) 1) 9))
+                    (make-P (if run? (m-end m 6 2) m) 0 0 (if run? 1 0)) (fx+ (walk-ver k) 1))))
+      ;; The older lock takes no counter over. It ends the apps that are late when it arrives and starts a mode epoch.
+      (old? (step (owed-lock w (walk-old k) (fx+ 1 (mod d2 3)))
+                  (p-lock (m-with-due (m-with-mode (m-quarantine (m-saw m now) now 0) (fx+ (m-mode m) 1)) (zeros))
+                          t now)))
+      (t (step (sync w) (make-P m 0 0 0))))))
+
+;; What gets app i going again: release, launch or focus it, or close its endpoint first.
+(def- revive-op ((m M) (i i64)) -> i64
+  (let ((st (at (m-stat m) i)))
+    (cond ((fx= st 1) 34) ((and (fx> st 1) (fx= (at (m-open m) i) 1)) 56) ((fx= st 3) 46) (t 28))))
+
+;; Choose and run one step with generator state s. Half of the time the walk does what gets it going again: it lifts a
+;; fence, answers the prompt, or, with nothing in front, revives an app.
+(def- one-step ((k Walk) (s i64)) -> Step
+  (let* ((w (walk-w k)) (m (m-saw (walk-m k) (auth/authoritystate-latest-trusted-ms (w-ast (walk-w k)))))
+         (op (draw-k s 1 60)) (front (m-front m)) (d1 (draw-k s 2 12))
+         (d2 (draw-k s 3 11))
+         (any (draw-k s 4 10)) (i (if (and (fx>= front 0) (fx< (draw-k s 5 10) 8)) front (mod any 7)))
+         (back (lambda ((j i64) (n i64)) -> i64
+                       (let ((cur (at (m-gen m) j))) (if (and (fx= n 0) (fx> cur 1)) (fx- cur 1) cur))))
+         (g (back i (draw-k s 9 12))) (now? (fx< (draw-k s 8 10) 5))
+         (step (lambda ((w1 W) (p P)) -> Step (make-Step w1 p (walk-ver k)))))
+    (cond
+      ((and (m-locked m) now?) (step (sync (unlock w)) (make-P (m-with-locked (m-with-waiting m nil) nil) 0 0 0)))
+      ((and (m-waiting m) (not (m-locked m)) now?) (step (sync (acked w)) (make-P (m-with-waiting m nil) 0 0 0)))
+      ((and (fx>= (m-asker m) 0) now?) (step (answer w (if (fx< d1 9) 2 1)) (p-answer m (fx< d1 9) (fx+ (w-t w) 1000))))
+      ((and (fx< front 0) now?) (host-step k (revive-op m (mod any 7)) (mod any 7) (at (m-gen m) (mod any 7)) 1 d2))
+      ((fx< op 28) (send-step k op i g (twist (walk-msg k i g) (draw-k s 6 40)) d1 d2))
+      (t (host-step k op any (back (mod any 7) (draw-k s 7 6)) d1 d2)))))
+
+;; The visible state of app i in the broker, and in the model.
+(def- seen-app ((bs brk/BrokerState) (i i64)) -> str
+  (let ((x (brk/broker-app bs (at (IDS) i))))
+    (if (null x) "-;"
+        (cat (str (brk/appinstance-generation x)) "," (str (brk/appinstance-status x)) ","
+             (str (h/b01 (brk/appinstance-open x))) ","
+             (str (brk/appinstance-last-seq x)) "," (str (brk/appinstance-frame-seq x)) ","
+             (str (brk/appinstance-abuse x)) ","
+             (str (brk/appinstance-deadline-ms x)) ";"))))
+(def- want-app ((m M) (i i64)) -> str
+  (if (fx= (at (m-gen m) i) 0) "-;"
+      (cat (str (at (m-gen m) i)) "," (str (at (m-stat m) i)) "," (str (at (m-open m) i)) "," (str (at (m-last m) i))
+           ","
+           (str (at (m-shown m) i)) "," (str (at (m-bad m) i)) "," (str (at (m-due m) i)) ";")))
+
+;; Join f(0) to f(9).
+(def- join-apps ((f (fn (i64) str)) (i i64) (acc str)) -> str
+  (if (fx>= i 10) acc (join-apps f (fx+ i 1) (cat acc (f i)))))
+
+;; Live grants in the model.
+(def- count-live ((gs (list G)) (n i64)) -> i64
+  (if (null gs) n (count-live (cdr gs) (if (fx= (g-st (car gs)) 0) (fx+ n 1) n))))
+
+;; Everything about the world, and about the model, that must be equal after a step. A result has an authority state
+;; exactly when its code is not 2.
+(def- seen ((w W)) -> str
+  (let ((bs (w-bs w)) (ast (w-ast w)))
+    (cat (str (code w)) "/" (str (detail w)) "/" (str (value w)) " kept "
+         (str (h/b01 (null (brk/brokerresult-auth (w-r w)))))
+         " mode " (str (brk/brokerstate-mode-epoch bs)) " focus "
+         (str (brk/brokerstate-focus-epoch bs)) "=" (str (auth/authoritystate-focus-epoch ast)) " fenced "
+         (str (h/b01 (auth/lock-fenced? ast)))
+         " asks " (str (h/b01 (not (null (brk/brokerstate-pending bs))))) " live "
+         (str (auth/auth-active-grant-count ast))
+         " known " (str (len (brk/brokerstate-grants bs))) " "
+         (join-apps (lambda ((i i64)) -> str (seen-app bs i)) 0 ""))))
+(def- wanted ((p P)) -> str
+  (let ((m (p-m p)))
+    (cat (str (p-code p)) "/" (str (p-detail p)) "/" (str (p-value p)) " kept " (str (h/b01 (fx= (p-code p) 2)))
+         " mode " (str (m-mode m)) " focus " (str (m-focus m)) "=" (str (m-focus m)) " fenced "
+         (str (h/b01 (fx= (m-gate m) 3))) " asks " (str (h/b01 (fx>= (m-asker m) 0))) " live "
+         (str (if (fx= (m-gate m) 3) 0 (count-live (m-gs m) 0))) " known " (str (count-known (m-gs m) 0)) " "
+         (join-apps (lambda ((i i64)) -> str (want-app m i)) 0 ""))))
+
+;; True when the model says that the frame with this key is still the one to draw.
+(def- m-current? ((m M) (f (vec i64)) (now i64)) -> bool
+  (let ((i (at f 0)))
+    (and (fx= (m-gate m) 0) (not (m-late? m i now)) (fx= (m-front m) i) (fx= (at (m-stat m) i) 1)
+         (fx= (at (m-gen m) i) (at f 1))
+         (fx= (m-mode m) (at f 2))
+         (fx= (m-focus m) (at f 3)) (fx= (at (m-shown m) i) (at f 4)))))
+
+;; Number of the app in front, for a frame that was just accepted.
+(def- key-of ((m M)) -> (vec i64)
+  (let ((i (m-front m))) (vec i (at (m-gen m) i) (m-mode m) (m-focus m) (at (m-shown m) i))))
+
+;; Walk n more steps from generator state s, stopping at the first difference.
+(def- walk ((k Walk) (s i64) (n i64)) -> Walk
+  (if (or (fx<= n 0) (not (equal (walk-diff k) "")))
+    k
+    (let* ((st (one-step k s)) (w (step-w st)) (p (step-p st)) (m (p-m p)) (got (seen w)) (want (wanted p))
+           (new (brk/brokerresult-frame (w-r w))) (f (if (null new) (walk-frame k) new))
+           (key (if (null new) (walk-fkey k) (key-of m)))
+           (cur? (and (not (null f)) (brk/broker-frame-current? (w-bs w) (w-ast w) (w-reg w) f (w-t w))))
+           (cur-want? (and (not (null f)) (m-current? m key (w-t w))))
+           (moved? (fx> (m-focus m) (m-focus (walk-m k)))) (c (code w)))
+      (walk (make-Walk (w-with-q w (fx+ (w-q w) 5)) (walk-spare k) (step-ver st) m f key
+                       (if moved? (w-ast (walk-w k)) (walk-old k)) (if moved? (m-focus (walk-m k)) (walk-old-focus k))
+                       (amhal/sha256-hex (cat (walk-dig k) "|" got "|" (str (h/b01 cur?))))
+                       (vec-set (walk-codes k) c (fx+ (at (walk-codes k) c) 1)) (fx+ (walk-current k) (h/b01 cur?))
+                       (cond ((not (equal got want)) (cat "step -" (str n) "\n  got  " got "\n  want " want))
+                             ((not (eq cur? cur-want?))
+                              (cat "step -" (str n) ": frame current " (str (h/b01 cur?)) " after " got))
+                             (t "")))
+            (next-rnd (draw-k-state s 10)) (fx- n 1)))))
+
+;; Generator state k steps after s.
+(def- draw-k-state ((s i64) (k i64)) -> i64
+  (if (fx<= k 0) s (draw-k-state (next-rnd s) (fx- k 1))))
+
+;; A row for each result code that the walk must have seen at least once.
+(def- code-rows ((codes (vec i64)) (want (list i64)) (acc (list h/Row))) -> (list h/Row)
+  (if (null want) acc
+      (code-rows codes (cdr want)
+                 (cons (yes (cat "walk saw code " (str (car want))) (fx> (at codes (car want)) 0)) acc))))
+
+;; Run the walk.
+(def- fuzz-rows ((k Walk)) -> (list h/Row)
+  (append (list (h/row (cat "walk agrees with the model " (walk-diff k)) (h/b01 (equal (walk-diff k) "")) 1)
+                (yes "frames were current" (fx> (walk-current k) 100))
+                (yes "the package was updated" (fx> (walk-ver k) 5))
+                (yes (cat "digest " (walk-dig k)) (equal (walk-dig k) (GOLDEN))))
+          (code-rows (walk-codes k)
+                     '(0 2 3 5 7 10 11 13 14 15 16 17 18 19 20 21 23 24 25 26 27 31 32 33 34 35 36 37 38 40 41 42 45)
+                     nil)))
+
+;; Sum of a list.
+(def- sum ((xs (list i64))) -> i64
+  (if (null xs) 0 (fx+ (car xs) (sum (cdr xs)))))
+
+;; Endpoints of all seven apps that can run, from a broker of its own.
+(def- spare-eps ((w W) (i i64)) -> (list brk/Endpoint)
+  (if (fx>= i 7) (w-eps w) (spare-eps (launch w (at (IDS) i)) (fx+ i 1))))
+
+;; Run every table.
+(def xa-cli-main () -> i64 !io
+  (let* ((reg (test-reg)) (w (fresh reg)) (m (model0 (brk/brokerstate-focus-epoch (w-bs w))))
+         (k (walk (make-Walk w (spare-eps w 0) 1 m nil (vec 0 0 0 0 0) (w-ast w) (m-focus m) "" (vec-make 46 0) 0 "")
+                  (SEED) (FUZZ-STEPS)))
+         (bad (list (h/check "launches" (launch-rows reg)) (h/check "endpoints" (endpoint-rows reg))
+                    (h/check "identities" (identity-rows reg)) (h/check "package changes" (package-rows reg))
+                    (h/check "messages" (message-rows reg))
+                    (h/check "requests" (request-rows reg)) (h/check "grants" (grant-rows reg))
+                    (h/check "consent against superseded states" (consent-rows reg))
+                    (h/check "locks and authority states" (lock-rows reg))
+                    (h/check "teardown on lock" (teardown-rows reg))
+                    (h/check "front of an ended launch" (owed-front-rows reg))
+                    (h/check "mode epochs" (mode-rows reg)) (h/check "watchdog and release" (watchdog-rows reg))
+                    (h/check "expiry before dispatch" (expiry-rows reg))
+                    (h/check "crash, exit and abuse" (quarantine-rows reg)) (h/check "frames" (frame-rows reg))
+                    (h/check "watchdogs at a fence" (fence-rows reg))
+                    (h/check "overdue before a fence" (overdue-rows reg))
+                    (h/check "receipt time" (receipt-rows reg))
+                    (h/check "last consent epoch" (saturation-rows reg))
+                    (h/check "earlier snapshots" (freshness-rows reg))
+                    (h/check "consent of the shell" (shell-rows reg))
+                    (h/check "owed teardown on every call" (reap-rows reg))
+                    (h/check "no deadline forgiven" (forgiven-rows reg))
+                    (h/check "fresh time and admission" (admission-rows reg))
+                    (h/check "revocations seen" (revoked-rows reg))
+                    (h/check "packages looked at" (looked-rows reg))
+                    (h/check "model at an overdue front" (model-rows reg))
+                    (h/check "a refused registry" (refused-reg-rows reg))
+                    (h/check "package of every message" (message-package-rows reg))
+                    (h/check "cooldown after a teardown" (cooldown-rows reg))
+                    (h/check (cat "fuzz walk, seed " (str (SEED)) ", " (str (FUZZ-STEPS)) " steps") (fuzz-rows k))))
+         (failed (sum bad)))
+    (progn
+      (print (cat "digest: " (walk-dig k)))
+      (print (if (fx= failed 0) "[PASS] test_app_broker" (cat "[FAIL] test_app_broker: " (str failed) " tables")))
+      (if (fx= failed 0) 0 1))))

@@ -51,6 +51,8 @@ and other form factors reuse it without duplicating code. `alienlang/mobileos` h
 Most general modules in `core/` are adapters. Each one imports an upstream library and keeps the parts listed here:
 
 - **`core/a11y.aln`** uses `os.a11y`. Local: the prompt layout and the translation from authority state.
+- **`core/app_broker.aln`** reads the ledger state of a consent prompt through `os.consent_state`. The module is
+  mobile-specific and builds on `core/amhal.aln`, `core/app_surface.aln`, `core/authority.aln` and `core/pkg_sandbox.aln`.
 - **`core/authority.aln`** uses `os.consent_state` and `os.ui_access`. Local: see Section 4.2.
 - **`core/calendar_math.aln`** uses `os.calendar`. Local: alarm, tick and serialization behaviour that differs upstream,
   and some small operations kept for speed.
@@ -297,6 +299,50 @@ are planned.
 - An app crash returns to the launcher. A compositor crash restarts it in the locked state.
 
 Backend W runs its bundled apps as reducers in the shell's Wasm instance. The per-app process model above is planned.
+
+`core/app_broker.aln` is the host-side policy for it, tested on its own and not used by the shell yet. Its rules:
+
+- **Launches:** it decides which app may run and numbers every launch. The host ties the endpoint of a launch to the
+  channel of its one worker. The next launch of the app waits until the host confirms that this endpoint is closed.
+- **Messages:** a message counts only from the endpoint of the running launch. It is refused when it names another
+  launch or an older mode epoch or focus epoch, repeats a sequence number, comes from the background, or arrives while
+  the shared lock rule of Section 4.1 holds. Only the answer to the watchdog may come from the background, in any focus
+  epoch.
+- **End of a launch:** a missed deadline, a crash, a fatal frame or repeated bad messages quarantine the app. An app
+  that missed its deadline is ended before its next message is looked at. An update, a removal or a revoked signer ends
+  the launch of the package, also when the registry is at its last epoch and no counter moves. In all cases its request
+  and grants end too.
+- **Watchdogs:** a lock, a mode change or a revocation fence clears every deadline in the call that starts or first sees
+  it. An app that is already overdue by the latest trusted time is quarantined instead, also when it exits, its endpoint
+  closes or its package changes. Locks, mode changes and focus changes carry the trusted receipt time, apart from the
+  stamp of the event, and are never refused for it. The broker remembers that time, also from a refused call, and every
+  teardown runs by the latest one, also the cooldown of a consent prompt that it closes.
+- **Drawing:** the host asks right before it draws a frame, with the fresh trusted time of that moment. The answer is no
+  when the app is overdue by then, or when that time is before the latest trusted one.
+- **Packages:** the packages of the running launches are looked at again when a counter of the registry moved, on every
+  call at its last consent epoch and on every package report. Every message also checks the package and signers of its
+  own launch, as launch, focus and drawing do. A signer that was seen revoked stays revoked: a registry that shows it as
+  active is older, also when its counters are the same. An older registry is refused before anything in it is
+  remembered. A report says whether it was taken, and whether the cleanup in the authority still has to happen.
+- **Capabilities:** a request that the broker finds valid goes to `core/authority.aln`, which admits all six
+  built-in isolated apps to focus and consent. The broker can only refuse more. A decision counts only in the
+  current authority state and with the current package registry. Older copies of either are refused when a counter,
+  a denied or cancelled prompt or a revocation that was seen gives them away. A grant that was seen gone stays gone.
+- **Settling a request:** settling takes the receipt time too. The launch that asked is checked at that time: an overdue
+  one is quarantined and gets no grant, and a time before the latest trusted one is refused while the request waits.
+  With no request waiting, only the time is remembered.
+- **Owed teardown:** when a launch ends while only an older authority state is at hand, the next call with the current
+  one takes the app out of the front, whether or not it accepts what was asked. This admits nothing by itself: a broker
+  that had yet to follow a change of the authority still has to be synced.
+- **Lock:** services named in a second lock are added to the ones that still have to confirm. A lock that comes with an
+  older authority state fences the broker until the current state is locked with the same services.
+
+Before the shell uses it, one owner must serialize the App Store and authority-backed capability revocation with the
+broker: installs, updates, removals, and key and capability revocations run in the same queue as the broker calls, and a
+registry change is reported to the broker before anything else. `pkg-revoke-cap` changes only the registry, so the same
+step must revoke in `core/authority.aln` and call `broker-sync`.
+
+Starting, stopping and confining the workers is left to the host adapters, and none does it yet.
 
 ### 3.6 Text input
 

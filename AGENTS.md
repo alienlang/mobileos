@@ -83,7 +83,8 @@ name reviewers, authors' affiliations, or models and providers at all.
   file, host, sensor or other app without a grant, change what a consent prompt says or who answers it, or show or
   accept something it should not while the phone is locked. `core/raster.aln` is listed because it draws the prompt and
   dims what is behind it. A file that only draws its own screen, calculates or stores, and leaves every such decision
-  to another file, does not belong.
+  to another file, does not belong. `core/app_broker.aln` is in both lists: it decides access, and it checks the signer
+  keys of packages against the keyring.
 - **Keep the lists current:** when you add, rename or split such a file, or an unlisted file starts to do this, add its
   path to the list in `tools/scripts/check_pre_push.aln` in the same change. The self-test reads both lists
   directly, so there's no second copy to keep in step. If unsure, list it.
