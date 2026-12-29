@@ -21,7 +21,7 @@ const stHashEl = document.getElementById("st-hash");
 const statusEl = document.getElementById("status");
 
 let wasm = null, digBuf = 0, seq = 0n, t0 = performance.now(), lastAttested = "", neutralKey = "";
-let handoffHostGen = 0, rafId1 = 0, rafId2 = 0, promptTimer = 0, stopped = false;
+let handoffHostGen = 0, rafId1 = 0, rafId2 = 0, animRafId = 0, promptTimer = 0, stopped = false;
 const activePtrs = new Set();
 const nowMs = () => BigInt(Math.max(1, Math.floor(performance.now() - t0)));
 const nextSeq = () => (seq += 1n);
@@ -38,9 +38,22 @@ function cancelNeutralHandoff() {
 // Drop what belongs to the current session: frames and the prompt timer still to run, and fingers still down.
 function endSession() {
   cancelNeutralHandoff();
+  if (animRafId) { cancelAnimationFrame(animRafId); animRafId = 0; }
   clearTimeout(promptTimer);
   promptTimer = 0;
   activePtrs.clear();
+}
+
+// Schedule a 60 fps animation tick ONLY while the module reports an active transition, gesture, dwell bar, or game.
+function scheduleAnim() {
+  if (!wasm || animRafId || wasm.anim_active() === 0) return;
+  animRafId = requestAnimationFrame(guarded(() => {
+    animRafId = 0;
+    if (!wasm) return;
+    const t = nowMs();
+    wasm.step_host_tick(t, nextSeq());
+    blitAndAttest();
+  }));
 }
 
 // Stop after an error. A module that trapped or gave an impossible answer may be half updated, so drop it, clear
@@ -189,6 +202,7 @@ function blitAndAttest() {
     drainCommands(more);
     blitCanvas();
   }
+  scheduleAnim();
 }
 
 // Advance the module clock and draw.
@@ -204,8 +218,10 @@ function pointerPos(e) {
 
 function sendTouch(id, xfp, yfp, phase) {
   const t = nowMs();
-  wasm.step_host_tick(t, nextSeq());
+  const promptWasOpen = wasm.prompt_gen() !== 0n;
+  if (promptWasOpen) wasm.step_host_tick(t, nextSeq());
   wasm.step_event(EV_TOUCH, BigInt(id & 65535), xfp, yfp, phase, t, nextSeq(), MODE_EPOCH);
+  if (!promptWasOpen) wasm.step_host_tick(t, nextSeq());
   blitAndAttest();
 }
 

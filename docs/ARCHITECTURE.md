@@ -630,6 +630,8 @@ single-userspace goal and needs a new design review.
 
 Subsystem guides with animated `360 x 800` RGBA captures cover every UI-bearing area of MobileOS:
 
+- [Alien Design System, Transitions and Interactive Gestures](design-and-motion.md)
+- [Alien Arcade: 2D HDR and 3D Mobile Games](arcade-and-games.md)
 - [Shell, Multi-Window Launcher, IME and Gestures](launcher-wm-and-shell.md) (plus the live
   [Wasm32 GitHub Pages preview](https://alienlang.github.io/mobileos/))
 - [Browser, Comms and Media Apps](apps-browser-comms-media.md)

@@ -1,0 +1,275 @@
+;;; core/motion.aln -- Deterministic fixed-point motion and gesture engine.
+;;; Pure --caps none: integer 0..1024 fixed-point easing over trusted monotonic
+;;; millisecond timestamps. Bit-identical on native x86-64 and Wasm32.
+;;; Non-ticking HAL hosts (where tick-ms <= start-ms) render settled frames at
+;;; zero offset so cross-HAL frame parity holds identically.
+
+(module core.motion
+  (export
+    FP-ONE ANIM-NONE ANIM-UNLOCK ANIM-APP-OPEN ANIM-APP-CLOSE ANIM-PIN-SHAKE
+    DUR-UNLOCK-MS DUR-APP-OPEN-MS DUR-APP-CLOSE-MS DUR-PIN-SHAKE-MS
+    MotionState make-motionstate motionstate-p
+    motionstate-view-kind motionstate-view-start-ms motionstate-view-dur-ms
+    motionstate-shake-start-ms motionstate-shake-dur-ms
+    motionstate-home-drag-dy motionstate-home-drag-active?
+    motionstate-edge-dx motionstate-edge-y motionstate-edge-active?
+    motionstate-shade-dy motionstate-shade-active? motionstate-tick-ms
+    motion-init clamp-i64 lerp-fp1024 progress-fp1024 ease-out-cubic ease-in-out-cubic
+    motion-start-view motion-start-pin-shake motion-mark-ticked
+    motion-set-home-drag motion-set-edge-back motion-set-shade motion-clear-gestures
+    motion-active? motion-view-dy motion-shake-dx motion-shake-active? motion-edge-peek-dx
+    dl-shift-ops motion-canon dl-motion-overlays)
+
+  (import core.raster :as r)
+  (import core.theme :as th)
+
+  ;; Fixed-point unity scale (1.0 == 1024).
+  (def FP-ONE () -> i64 1024)
+
+  ;; Animation kind tags.
+  (def ANIM-NONE () -> i64 0)
+  (def ANIM-UNLOCK () -> i64 1)
+  (def ANIM-APP-OPEN () -> i64 2)
+  (def ANIM-APP-CLOSE () -> i64 3)
+  (def ANIM-PIN-SHAKE () -> i64 4)
+
+  ;; Standard transition durations in trusted monotonic milliseconds.
+  (def DUR-UNLOCK-MS () -> i64 160)
+  (def DUR-APP-OPEN-MS () -> i64 220)
+  (def DUR-APP-CLOSE-MS () -> i64 220)
+  (def DUR-PIN-SHAKE-MS () -> i64 320)
+
+  ;; Deterministic transient motion and live gesture state.
+  ;; anim-ticks counts consecutive frame-paced ticks (<= 50 ms spacing); timed
+  ;; transitions only offset visuals once anim-ticks >= 2 so a single 1 Hz clock
+  ;; tick landing inside the transition window on hal/linux never freezes mid-slide.
+  (struct MotionState
+    (view-kind i64)
+    (view-start-ms i64)
+    (view-dur-ms i64)
+    (shake-start-ms i64)
+    (shake-dur-ms i64)
+    (home-drag-dy i64)
+    (home-drag-active? bool)
+    (edge-dx i64)
+    (edge-y i64)
+    (edge-active? bool)
+    (shade-dy i64)
+    (shade-active? bool)
+    (tick-ms i64)
+    (anim-ticks i64))
+
+  ;; Construct an idle MotionState with no active transitions or gestures.
+  (def motion-init () -> MotionState
+    (make-MotionState 0 0 0 0 0 0 nil 0 400 nil 0 nil 0 0))
+
+  ;; Clamp integer x into [lo, hi].
+  (def clamp-i64 ((x i64) (lo i64) (hi i64)) -> i64
+    (cond ((fx< x lo) lo) ((fx> x hi) hi) (t x)))
+
+  ;; Fixed-point linear interpolation between a and b at t in [0..1024].
+  (def lerp-fp1024 ((a i64) (b i64) (t-fp i64)) -> i64
+    (let ((c (clamp-i64 t-fp 0 1024)))
+      (fx+ a (/ (fx* (fx- b a) c) 1024))))
+
+  ;; Normalized fixed-point progress [0..1024] for elapsed dt over dur-ms.
+  ;; dt <= 0 returns 1024 (settled) so static initial renders stay unshifted.
+  (def progress-fp1024 ((dt i64) (dur-ms i64)) -> i64
+    (cond
+      ((fx<= dur-ms 0) 1024)
+      ((fx<= dt 0) 1024)
+      ((fx>= dt dur-ms) 1024)
+      (t (/ (fx* dt 1024) dur-ms))))
+
+  ;; Cubic ease-out: 1 - (1 - t)^3 in 0..1024 fixed-point.
+  (def ease-out-cubic ((t-fp i64)) -> i64
+    (let* ((c (clamp-i64 t-fp 0 1024))
+           (inv (fx- 1024 c))
+           (inv2 (/ (fx* inv inv) 1024))
+           (inv3 (/ (fx* inv2 inv) 1024)))
+      (fx- 1024 inv3)))
+
+  ;; Smoothstep cubic in-out: t^2 * (3 - 2*t) in 0..1024 fixed-point.
+  (def ease-in-out-cubic ((t-fp i64)) -> i64
+    (let* ((c (clamp-i64 t-fp 0 1024))
+           (c2 (/ (fx* c c) 1024)))
+      (/ (fx* c2 (fx- 3072 (fx* 2 c))) 1024)))
+
+  ;; Start a view transition (ANIM-UNLOCK, ANIM-APP-OPEN, ANIM-APP-CLOSE).
+  (def motion-start-view ((m MotionState) (kind i64) (now-ms i64) (dur-ms i64)) -> MotionState
+    (make-MotionState kind now-ms dur-ms
+      (motionstate-shake-start-ms m) (motionstate-shake-dur-ms m)
+      0 nil 0 (motionstate-edge-y m) nil 0 nil
+      now-ms 0))
+
+  ;; Start a wrong-PIN damped horizontal shake animation.
+  (def motion-start-pin-shake ((m MotionState) (now-ms i64)) -> MotionState
+    (make-MotionState
+      (motionstate-view-kind m) (motionstate-view-start-ms m) (motionstate-view-dur-ms m)
+      now-ms (DUR-PIN-SHAKE-MS)
+      (motionstate-home-drag-dy m) (motionstate-home-drag-active? m)
+      (motionstate-edge-dx m) (motionstate-edge-y m) (motionstate-edge-active? m)
+      (motionstate-shade-dy m) (motionstate-shade-active? m)
+      now-ms 0))
+
+  ;; Record a host animation tick timestamp. Requires two consecutive frame-paced ticks
+  ;; (1..50 ms spacing) before timed view/shake transitions offset visuals, so a single
+  ;; 1 Hz clock tick landing within 50 ms of a view switch never leaves a host mid-slide.
+  (def motion-mark-ticked ((m MotionState) (now-ms i64)) -> MotionState
+    (let* ((prev (motionstate-tick-ms m))
+           (gap (fx- now-ms prev))
+           (cnt (cond
+                  ((and (fx> gap 0) (fx<= gap 50)) (clamp-i64 (fx+ (motionstate-anim-ticks m) 1) 0 8))
+                  ((fx= gap 0) (motionstate-anim-ticks m))
+                  (t 0))))
+      (make-MotionState
+        (motionstate-view-kind m) (motionstate-view-start-ms m) (motionstate-view-dur-ms m)
+        (motionstate-shake-start-ms m) (motionstate-shake-dur-ms m)
+        (motionstate-home-drag-dy m) (motionstate-home-drag-active? m)
+        (motionstate-edge-dx m) (motionstate-edge-y m) (motionstate-edge-active? m)
+        (motionstate-shade-dy m) (motionstate-shade-active? m)
+        now-ms cnt)))
+
+  ;; Update live bottom home-pill swipe-up gesture drag delta.
+  (def motion-set-home-drag ((m MotionState) (active? bool) (dy i64)) -> MotionState
+    (make-MotionState
+      (motionstate-view-kind m) (motionstate-view-start-ms m) (motionstate-view-dur-ms m)
+      (motionstate-shake-start-ms m) (motionstate-shake-dur-ms m)
+      (if active? (clamp-i64 dy -220 0) 0) active?
+      (motionstate-edge-dx m) (motionstate-edge-y m) (motionstate-edge-active? m)
+      (motionstate-shade-dy m) (motionstate-shade-active? m)
+      (motionstate-tick-ms m) (motionstate-anim-ticks m)))
+
+  ;; Update live left-edge swipe-back gesture drag delta.
+  (def motion-set-edge-back ((m MotionState) (active? bool) (dx i64) (y i64)) -> MotionState
+    (make-MotionState
+      (motionstate-view-kind m) (motionstate-view-start-ms m) (motionstate-view-dur-ms m)
+      (motionstate-shake-start-ms m) (motionstate-shake-dur-ms m)
+      (motionstate-home-drag-dy m) (motionstate-home-drag-active? m)
+      (if active? (clamp-i64 dx 0 180) 0) (clamp-i64 y 96 680) active?
+      (motionstate-shade-dy m) (motionstate-shade-active? m)
+      (motionstate-tick-ms m) (motionstate-anim-ticks m)))
+
+  ;; Update top quick-settings shade pull-down delta.
+  (def motion-set-shade ((m MotionState) (active? bool) (dy i64)) -> MotionState
+    (make-MotionState
+      (motionstate-view-kind m) (motionstate-view-start-ms m) (motionstate-view-dur-ms m)
+      (motionstate-shake-start-ms m) (motionstate-shake-dur-ms m)
+      (motionstate-home-drag-dy m) (motionstate-home-drag-active? m)
+      (motionstate-edge-dx m) (motionstate-edge-y m) (motionstate-edge-active? m)
+      (if active? (clamp-i64 dy 0 220) 0) active?
+      (motionstate-tick-ms m) (motionstate-anim-ticks m)))
+
+  ;; Clear all live interactive gestures while preserving timed transitions.
+  (def motion-clear-gestures ((m MotionState)) -> MotionState
+    (make-MotionState
+      (motionstate-view-kind m) (motionstate-view-start-ms m) (motionstate-view-dur-ms m)
+      (motionstate-shake-start-ms m) (motionstate-shake-dur-ms m)
+      0 nil 0 (motionstate-edge-y m) nil 0 nil
+      (motionstate-tick-ms m) (motionstate-anim-ticks m)))
+
+  ;; True while a timed window [start, start + dur) still needs host animation frames.
+  (def- win-active? ((start-ms i64) (dur-ms i64) (now-ms i64)) -> bool
+    (and (fx> dur-ms 0)
+         (fx>= now-ms start-ms)
+         (fx< (fx- now-ms start-ms) dur-ms)))
+
+  ;; True whenever any timed transition or interactive gesture is active at now-ms.
+  (def motion-active? ((m MotionState) (now-ms i64)) -> bool
+    (or (motionstate-home-drag-active? m)
+        (motionstate-edge-active? m)
+        (motionstate-shade-active? m)
+        (and (not (fx= (motionstate-view-kind m) 0))
+             (win-active? (motionstate-view-start-ms m) (motionstate-view-dur-ms m) now-ms))
+        (win-active? (motionstate-shake-start-ms m) (motionstate-shake-dur-ms m) now-ms)))
+
+  ;; Compute vertical offset (in pixels) for the active view transition or swipe-up.
+  ;; Timed transitions only offset once 2+ consecutive frame-paced ticks have arrived.
+  (def motion-view-dy ((m MotionState) (now-ms i64)) -> i64
+    (let* ((k (motionstate-view-kind m))
+           (st (motionstate-view-start-ms m))
+           (dur (motionstate-view-dur-ms m))
+           (ticked? (fx>= (motionstate-anim-ticks m) 2))
+           (trans-dy
+             (if (or (fx= k 0) (not ticked?) (fx<= dur 0)) 0
+               (let* ((dt (fx- now-ms st))
+                      (p (ease-out-cubic (progress-fp1024 dt dur)))
+                      (rem (fx- 1024 p)))
+                 (cond
+                   ((fx= k (ANIM-UNLOCK)) (/ (fx* 32 rem) 1024))
+                   ((fx= k (ANIM-APP-OPEN)) (/ (fx* 48 rem) 1024))
+                   ((fx= k (ANIM-APP-CLOSE)) (fx- 0 (/ (fx* 24 rem) 1024)))
+                   (t 0)))))
+           (drag-dy (if (motionstate-home-drag-active? m) (/ (motionstate-home-drag-dy m) 3) 0)))
+      (fx+ trans-dy drag-dy)))
+
+  ;; Compute damped horizontal shake offset (+/- 10 px) for wrong-PIN feedback.
+  (def motion-shake-dx ((m MotionState) (now-ms i64)) -> i64
+    (let* ((st (motionstate-shake-start-ms m))
+           (dur (motionstate-shake-dur-ms m))
+           (dt (fx- now-ms st)))
+      (if (or (fx<= dur 0) (fx< (motionstate-anim-ticks m) 2) (fx<= dt 0) (fx>= dt dur)) 0
+        (let* ((p (progress-fp1024 dt dur))
+               (amp (/ (fx* 10 (fx- 1024 p)) 1024))
+               (seg (/ (fx* dt 6) dur)))
+          (cond
+            ((fx= (mod seg 2) 0) amp)
+            (t (fx- 0 amp)))))))
+
+  ;; True when wrong-PIN shake is actively running at now-ms.
+  (def motion-shake-active? ((m MotionState) (now-ms i64)) -> bool
+    (let ((dt (fx- now-ms (motionstate-shake-start-ms m))))
+      (and (fx> (motionstate-shake-dur-ms m) 0)
+           (fx>= (motionstate-anim-ticks m) 2)
+           (fx> dt 0)
+           (fx< dt (motionstate-shake-dur-ms m)))))
+
+  ;; Compute subtle horizontal peek offset during a left-edge swipe-back gesture.
+  (def motion-edge-peek-dx ((m MotionState)) -> i64
+    (if (motionstate-edge-active? m) (/ (motionstate-edge-dx m) 4) 0))
+
+  ;; Shift one DrawOp by (dx, dy) for smooth transition or gesture motion (DL-CLEAR=1 stays unshifted).
+  (def- shift-op ((op r/DrawOp) (dx i64) (dy i64)) -> r/DrawOp
+    (let ((k (r/drawop-kind op)))
+      (if (fx= k 1)
+        op
+        (r/make-drawop k
+          (fx+ (r/drawop-a op) dx)
+          (fx+ (r/drawop-b op) dy)
+          (r/drawop-c op) (r/drawop-d op)
+          (r/drawop-e op) (r/drawop-f op)
+          (r/drawop-text op)))))
+
+  ;; Reverse accumulator list helper.
+  (def- rev-ops ((xs (list r/DrawOp)) (acc (list r/DrawOp))) -> (list r/DrawOp)
+    (if (null xs) acc (rev-ops (cdr xs) (cons (car xs) acc))))
+
+  ;; Map shift-op across a list of DrawOps.
+  (def- shift-loop ((ops (list r/DrawOp)) (dx i64) (dy i64) (acc (list r/DrawOp))) -> (list r/DrawOp)
+    (if (null ops) (rev-ops acc nil)
+      (shift-loop (cdr ops) dx dy (cons (shift-op (car ops) dx dy) acc))))
+
+  ;; Shift every DrawOp in ops by (dx, dy). No-op when dx == 0 and dy == 0.
+  (def dl-shift-ops ((ops (list r/DrawOp)) (dx i64) (dy i64)) -> (list r/DrawOp)
+    (if (and (fx= dx 0) (fx= dy 0)) ops (shift-loop ops dx dy nil)))
+
+  ;; Canonical serialization of all render-affecting MotionState fields for shell-state-hash.
+  (def motion-canon ((m MotionState)) -> str
+    (cat (str (motionstate-view-kind m)) ":" (str (motionstate-view-start-ms m)) ":"
+         (str (motionstate-view-dur-ms m)) ":" (str (motionstate-shake-start-ms m)) ":"
+         (str (motionstate-shake-dur-ms m)) ":" (str (motionstate-home-drag-dy m)) ":"
+         (if (motionstate-home-drag-active? m) "1" "0") ":" (str (motionstate-edge-dx m)) ":"
+         (str (motionstate-edge-y m)) ":" (if (motionstate-edge-active? m) "1" "0") ":"
+         (str (motionstate-shade-dy m)) ":" (if (motionstate-shade-active? m) "1" "0") ":"
+         (str (motionstate-tick-ms m)) ":" (str (motionstate-anim-ticks m))))
+
+  ;; Emit interactive motion overlays (edge-back chevron, quick status shade)
+  ;; above active app content. Never emits on Lock or Neutral views.
+  (def dl-motion-overlays ((acc (list r/DrawOp)) (m MotionState) (w i64) (h i64) (locked? bool) (epoch i64) (grants i64)) -> (list r/DrawOp)
+    (if locked? acc
+      (let* ((a1 (if (motionstate-edge-active? m)
+                     (th/dl-edge-back-chevron acc (motionstate-edge-y m) (motionstate-edge-dx m))
+                     acc)))
+        (if (motionstate-shade-active? m)
+            (th/dl-quick-shade a1 w h (motionstate-shade-dy m) epoch grants)
+            a1)))))

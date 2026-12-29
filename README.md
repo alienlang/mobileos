@@ -13,9 +13,10 @@ A mobile operating system designed around capabilities, written in [Alien](https
 > **Try the Live Wasm32 Preview:** **[https://alienlang.github.io/mobileos/](https://alienlang.github.io/mobileos/)** (demo PIN: `1234`, zero server, compiled to `wasm32-unknown-unknown` with zero host imports).
 
 **Status: Milestone 1a foundation preview, in progress.** The mobile core is pure Alien (`--caps none`, no host
-capabilities) and runs as a browser preview compiled to Wasm32. The preview has a lock screen with PIN entry, a
-launcher, permission prompts, and four apps: Clock, Calculator, Notes (with an on-screen keyboard) and a basic
-Settings view.
+capabilities) and runs as a browser preview compiled to Wasm32. The preview features the Alien Obsidian visual theme,
+fixed-point 60 Hz transition animations and interactive swipe gestures, a lock screen with PIN entry, a launcher,
+dwell-animated permission prompts, Clock, Calculator, Notes (with an on-screen keyboard), a basic Settings view, and
+**Alien Arcade** with playable **Plasma Rift 2D HDR** and **Hyperion 3D**.
 
 The standalone multi-window launcher, Mobile AlienBrowser, Comms, Media and Camera, VT100 Terminal, Files, Clock and
 Calendar, App Store, and full tabbed Settings modules each render full `360 x 800` RGBA surfaces and have their own
@@ -37,12 +38,35 @@ guides below.
 ### Interactive Wasm32 Browser Preview ([Launch Live Demo](https://alienlang.github.io/mobileos/))
 
 Recorded directly from `hal/web/index.html` running `mobileos.wasm` (`wasm32-unknown-unknown`, zero imports, raw
-`putImageData` blitting): unlocking with PIN `1234`, running Calculator (`42 * 7 = 294`), editing Notes with the
-pure-Alien on-screen IME keyboard, approving a 500 ms dwell-gated capability prompt (`GRANTS 0 -> GRANTS 1`), viewing
-Settings, and triggering Immediate Lock.
+`putImageData` blitting): unlocking with PIN `1234`, Calculator (`42 * 7 = 294`), left-edge swipe-back gesture,
+dwell-gated capability prompt (`GRANTS 0 -> GRANTS 1`), launching **Alien Arcade** (`Plasma Rift 2D` and
+`Hyperion 3D`), bottom pill swipe-up return, and Immediate Lock.
 
 <p>
-  <img alt="AlienMobile OS live Wasm32 browser preview recording" src="docs/assets/mobileos-wasm-preview.gif" width="640">
+  <img alt="AlienMobile OS live Wasm32 browser preview recording" src="docs/assets/mobileos-wasm-preview.gif" width="600">
+</p>
+
+### Playable Mobile Games on AlienMobile OS (Plasma Rift 2D HDR + Hyperion 3D)
+
+Pure `--caps none` mobile games built directly on upstream `alienlang/alien` `game.core`, `game.draw`, and `game.math3d`
+and rasterized at 60 Hz into the MobileOS `360 x 800` RGBA compositor: **Plasma Rift 2D** (multi-layer aurora waves,
+rotating crystal drones with additive HDR halos, plasma bolts) and **Hyperion 3D** (3D perspective megastructure canyon
+pillars, glowing octagonal warp gates, twin-ion starfighter, turbo boost). See
+[docs/arcade-and-games.md](docs/arcade-and-games.md).
+
+<p>
+  <img alt="AlienMobile OS Arcade playing Plasma Rift 2D HDR and Hyperion 3D live in the phone bezel" src="docs/assets/mobileos-games-showcase.gif" width="360">
+</p>
+
+### Alien Theme, Transitions and Interactive Gestures
+
+Deterministic fixed-point (`0..1024`) transitions and live touch gestures running in pure Alien (`core/theme.aln` +
+`core/motion.aln`): wrong-PIN damped shake, Lock-to-Home unlock slide, left-edge swipe-back `<` chevron, top Quick
+Status shade pull-down, 500 ms dwell countdown bar below the static attested consent card, and bottom gesture pill
+swipe-up. See [docs/design-and-motion.md](docs/design-and-motion.md).
+
+<p>
+  <img alt="AlienMobile OS transitions, gestures, Quick Status shade and dwell animation" src="docs/assets/mobileos-gestures-transitions.gif" width="360">
 </p>
 
 ### Full OS App and Compositor Tour (Pure-Alien `360 x 800` RGBA)
@@ -60,6 +84,11 @@ Manager, Clock and Calendar, Signed Sandbox App Store, and Tabbed Settings.
 
 - [Architecture, Gates and Upstream Boundaries](docs/ARCHITECTURE.md): system layers, AMHAL-1 protocol, capability
   prompts, HAL backends, verification gates, and upstream `alienlang/alien` delegation map.
+- [Alien Design System, Transitions and Gestures](docs/design-and-motion.md): Alien Obsidian + Bioluminescent Teal
+  theme tokens (`core/theme.aln`), deterministic fixed-point easing (`core/motion.aln`), and live interactive swipe
+  gestures (with focused showcase GIF).
+- [Alien Arcade: 2D HDR and 3D Mobile Games](docs/arcade-and-games.md): playable **Plasma Rift 2D** and **Hyperion 3D**
+  built on upstream `game.core`, `game.draw`, and `game.math3d` (with focused gameplay GIF).
 - [Shell, Multi-Window Launcher, IME and Gestures](docs/launcher-wm-and-shell.md): lock screen PIN isolation,
   permission prompt dwell enforcement, window manager split-screen and trusted system overlays, software rasterizer,
   and on-screen keyboard (with focused showcase GIF).
