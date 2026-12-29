@@ -1,0 +1,490 @@
+#!/usr/bin/env alien-run
+;;; Backend B foundation tests. Kernel operations are injected; no live socket or scanout is claimed.
+
+(import apps.clock :as clock)
+(import core.amhal :as am)
+(import core.app_surface :as surf)
+(import core.raster :as r)
+(import core.shell :as sh)
+(import hal.linux.evdev_input :as ev)
+(import hal.linux.hal_linux :as hal)
+(import hal.linux.ipc_seqpacket :as ipc)
+(import hal.linux.shm_surface :as shm)
+(import result :as res)
+
+;; Report each group and accumulate a process failure for any false assertion.
+(def- check ((label str) (ok bool)) -> i64 !io
+  (print (cat (if ok "[PASS] " "[FAIL] ") label))
+  (if ok 0 1))
+
+;; Unwrap fixture construction so a failed setup cannot pass a rejection test.
+(def- (must a) ((v (res/Result a str))) -> a
+  (match v ((res/Ok x) x) ((res/Err why) (error why))))
+
+;; Require the expected refusal, not just any error.
+(def- (refused? a) ((v (res/Result a str)) (why str)) -> bool
+  (match v ((res/Err got) (equal got why)) (_ nil)))
+
+;; Replace an aligned wire field without depending on the encoder under test.
+(def- patch32 ((raw str) (off i64) (value i64)) -> str
+  (cat (sub raw 0 off) (bytes-u32 value) (sub raw (fx+ off 4) (len raw))))
+
+;; Compare signed LP64 values as integers, including values that cannot be represented as fixnums.
+(def- lp64-case? ((sec int) (usec int) (hex str)) -> bool
+  (let* ((raw (ev/evdev-encode-event (ev/make-evdevevent sec usec 3 57 -1)))
+         (read (ev/evdev-decode-event-lp64 (cat "X" raw) 1)))
+    (and (equal (am/bytes-hex-str raw) hex) (not (null read))
+         (= (ev/evdevevent-tv-sec read) sec) (= (ev/evdevevent-tv-usec read) usec)
+         (= (ev/evdevevent-type read) 3) (= (ev/evdevevent-code read) 57) (= (ev/evdevevent-value read) -1)
+         (equal raw (ev/evdev-encode-event read)))))
+
+;; Keep full-width wire decoding separate from normalized input and u32 time arithmetic.
+(def- test-evdev () -> i64 !io
+  (let* ((raw (cat (bytes-u32 0) (bytes-u32 16777216) (bytes-u32 999999) (bytes-u32 0)
+                   (bytes-u32 3735555) (bytes-u32 4294967295)))
+         (event (ev/evdev-decode-event raw 0)))
+    (fx+ (check "evdev LP64 preserves byte 7, signed extremes and both timestamp words"
+           (and (lp64-case? 72057594037927936 999999 "00000000000000013f420f000000000003003900ffffffff")
+                (lp64-case? 9223372036854775807 -9223372036854775808 "ffffffffffffff7f000000000000008003003900ffffffff")
+                (lp64-case? -9223372036854775808 9223372036854775807 "0000000000000080ffffffffffffff7f03003900ffffffff")
+                (lp64-case? -1 -1 "ffffffffffffffffffffffffffffffff03003900ffffffff")
+                (not (null event)) (= (ev/evdevevent-tv-sec event) 72057594037927936)
+                (equal raw (ev/evdev-encode-event event))))
+         (check "evdev input policy rejects bad microseconds and refuses time overflow"
+           (and (null (ev/evdev-decode-event-lp64 raw (am/FX-MAX)))
+                (null (ev/evdev-decode-event-lp64 (sub raw 0 23) 0))
+                (null (ev/evdev-decode-event (patch32 raw 12 16777216) 0))
+                (null (ev/evdev-decode-event (patch32 raw 4 2147483648) 0))
+                (fx= (ev/evdev-event-time-ms 9223372036854775807 0 0) -1)
+                (fx= (ev/evdev-event-time-ms 0 9223372036854775807 0) -1)
+                (fx= (ev/evdev-event-time-ms 4294967 295000 0) 4294967295)
+                (fx= (ev/evdev-event-time-ms 4294967 296000 0) -1))))))
+
+;; Check the actual mock-scanout pixels and carry the seeded clock across a monotonic tick and midnight.
+(def- test-clock () -> i64 !io
+  (let* ((epoch 1767225599) (mono 93000) (w 360) (h 800)
+         (boot (hal/hal-linux-set-time-base (hal/hal-linux-init) mono))
+         (seed (hal/hal-linux-set-clock-base-sec boot epoch))
+         (seed-shell (hal/hallinuxstate-shell seed))
+         (direct (sh/shell-set-clock-base-sec (hal/hallinuxstate-shell boot) epoch))
+         (direct-hash (am/rgba-fnv1a-56 (r/surface-pixels (sh/shell-render direct w h))))
+         (ticked (hal/hal-linux-tick-clock seed (fx+ mono 2000)))
+         (now (sh/shellstate-clock (hal/hallinuxstate-shell ticked))))
+    (check "HAL boot clock matches direct shell scanout and retains the monotonic base across midnight"
+      (and (equal (clock/clock-format-hhmmss (sh/shellstate-clock seed-shell)) "23:59:59")
+           (fx= (hal/hallinuxstate-last-rgba-hash seed) direct-hash)
+           (not (fx= direct-hash (hal/hallinuxstate-last-rgba-hash boot)))
+           (fx= (hal/hallinuxstate-time-base-ms seed) mono)
+           (fx= (hal/hallinuxstate-clock-ms ticked) 2000)
+           (fx= (clock/clockstate-base-sec now) epoch) (equal (clock/clock-format-hhmmss now) "00:00:01")
+           (equal seed (hal/hal-linux-set-clock-base-sec seed -1))
+           (equal seed (hal/hal-linux-set-clock-base-sec seed 1000000000000001))))))
+
+;; Use the same trusted epochs for both transport fixtures.
+(def- epochs () -> ipc/PeerEpochs (ipc/make-peerepochs 7 9 11 13))
+
+;; Build a trusted getsockopt mock that checks fd, level, option and buffer capacity.
+(def- authenticate ((table ipc/PeerTable) (protocol i64) (raw (? str))) -> (res/Result ipc/PeerTable str)
+  (ipc/ipc-register-peercred table 10 4 "app.notes" protocol (epochs) (ipc/make-peercred 42 1001 1002)
+    (lambda ((fd i64) (level i64) (option i64) (capacity i64)) -> (? str)
+      (if (and (fx= fd 10) (fx= level 1) (fx= option 17) (fx= capacity 12)) raw
+        (error "wrong SO_PEERCRED query")))))
+
+;; Independent kernel ucred fixture with distinct PID, UID and GID.
+(def- credentials () -> str (cat (bytes-u32 42) (bytes-u32 1001) (bytes-u32 1002)))
+
+;; Bind the app only after an exact kernel credential match and leave an old fd binding intact on error.
+(def- test-peercred () -> i64 !io
+  (let* ((empty (ipc/ipc-new)) (raw (credentials)) (proto (ipc/IPC-AMHAL))
+         (p (must (authenticate empty proto raw))) (peer (ipc/ipc-peer p 10)))
+    (check "SO_PEERCRED requires an exact trusted PID, UID and GID and refuses missing or malformed results"
+      (and (not (null peer)) (fx= (ipc/peerchannel-role-id peer) 4) (equal (ipc/peerchannel-app-id peer) "app.notes")
+           (refused? (authenticate empty proto (patch32 raw 0 43)) "peercred-mismatch")
+           (refused? (authenticate empty proto (patch32 raw 4 1002)) "peercred-mismatch")
+           (refused? (authenticate empty proto (patch32 raw 8 1001)) "peercred-mismatch")
+           (refused? (authenticate empty proto (patch32 raw 0 0)) "invalid-peercred")
+           (refused? (authenticate empty proto (patch32 raw 4 4294967295)) "invalid-peercred")
+           (refused? (authenticate empty proto (sub raw 0 11)) "wrong-peercred-size")
+           (refused? (authenticate empty proto (cat raw "x")) "wrong-peercred-size")
+           (refused? (authenticate empty proto nil) "peercred-query-failed")
+           (refused? (authenticate p proto nil) "socket already registered")
+           (null (ipc/ipc-peer empty 10))))))
+
+;; Test native LP64 header fields and SCM_RIGHTS alignment without touching any real descriptor.
+(def- test-ancillary () -> i64 !io
+  (let* ((word (cons 67305985 2282161669)) (zero (cons 0 0))
+         (hdr (ipc/make-msghdr word 2 zero (cons 1 0) word (cons 24 0) 32))
+         (raw (must (ipc/msghdr-encode hdr))) (ctl (must (ipc/scm-rights-encode (list 40))))
+         (four (must (ipc/scm-rights-encode (list 40 41 42 43)))))
+    (check "LP64 msghdr and SCM_RIGHTS preserve high words and enforce length and alignment"
+      (and (fx= (len raw) 56) (equal (am/bytes-hex-str (sub raw 0 16)) "01020304050607880200000000000000")
+           (equal hdr (must (ipc/msghdr-decode raw)))
+           (refused? (ipc/msghdr-decode (sub raw 0 55)) "wrong msghdr size")
+           (equal (am/bytes-hex-str ctl) "140000000000000001000000010000002800000000000000")
+           (equal (must (ipc/scm-rights-decode four)) (list 40 41 42 43))
+           (null (must (ipc/scm-rights-decode "")))
+           (res/err-p (ipc/scm-rights-encode (list 40 41 42 43 44)))
+           (res/err-p (ipc/scm-rights-decode (patch32 ctl 4 1)))
+           (res/err-p (ipc/scm-rights-decode (patch32 ctl 16 4294967295)))
+           (res/err-p (ipc/scm-rights-decode (sub ctl 0 20)))
+           (equal (ipc/ipc-received-rights (sub ctl 0 20)) (list 40))))))
+
+;; Independent kernel-style fixture: cmsg_len is 36, with 4 unused alignment bytes.
+(def- five-rights () -> str
+  (cat (bytes-u32 36) (bytes-u32 0) (bytes-u32 1) (bytes-u32 1)
+       (bytes-u32 40) (bytes-u32 41) (bytes-u32 42) (bytes-u32 43) (bytes-u32 44) (bytes-u32 0)))
+
+;; Clean up complete rights records beyond the admission limit, even after unrelated cmsgs and negative slots.
+(def- test-rights-cleanup () -> i64 !io
+  (let* ((five (five-rights))
+         (cred (cat (bytes-u32 28) (bytes-u32 0) (bytes-u32 1) (bytes-u32 2) (credentials) (bytes-u32 0)))
+         (last (must (ipc/scm-rights-encode (list 45))))
+         (multi (cat cred (patch32 five 20 4294967295) (sub last 0 20))))
+    (check "Rights cleanup scans oversized and mixed cmsgs, skips negative slots and accepts omitted final padding"
+      (and (fx= (len five) 40) (res/err-p (ipc/scm-rights-decode five))
+           (equal (ipc/ipc-received-rights five) (list 40 41 42 43 44))
+           (res/err-p (ipc/scm-rights-decode multi))
+           (equal (ipc/ipc-received-rights multi) (list 40 42 43 44 45))
+           (equal (ipc/ipc-received-rights (cat five (patch32 last 4 1))) (list 40 41 42 43 44))))))
+
+;; Snapshot the incarnation and barrier at scheduling time, never after completion.
+(def- stamp ((p ipc/PeerTable) (fd i64)) -> ipc/IpcStamp
+  (let ((s (ipc/ipc-current-stamp p fd))) (if (null s) (error "no test channel") s)))
+
+;; One valid AMHAL-1 record at a chosen session and object generation.
+(def- packet ((session i64) (generation i64)) -> str
+  (am/amhal-encode-frame (am/PORT-CLOCK) (am/OP-CLOCK-TICK) 1 session generation
+    (am/amhal-encode-clock-tick (am/make-amhalclocktick 1 100))))
+
+;; Use the flags adapter for positive complete AF_UNIX seqpackets.
+(def- recv ((p ipc/PeerTable) (s ipc/IpcStamp) (raw str) (ctl str)) -> ipc/IpcStep
+  (ipc/ipc-receive p 10 s (len raw) (ipc/ipc-linux-record-flags (len raw) 0) raw ctl))
+
+;; Check fatal failures removed the socket and return exactly the expected descriptors to close.
+(def- retired? ((step ipc/IpcStep) (why str) (fds (list i64))) -> bool
+  (and (equal (ipc/ipcstep-status step) why) (equal (ipc/ipcstep-close-fds step) fds)
+       (null (ipc/ipc-peer (ipc/ipcstep-table step) 10)) (not (null (ipc/ipcstep-retired step)))))
+
+;; Check complete packet admission and close newly installed and queued rights on fatal framing/truncation.
+(def- test-packets () -> i64 !io
+  (let* ((p (must (authenticate (ipc/ipc-new) (ipc/IPC-AMHAL) (credentials)))) (s (stamp p 10))
+         (raw (packet 7 9)) (n (len raw)) (ctl (must (ipc/scm-rights-encode (list 40))))
+         (more (must (ipc/scm-rights-encode (list 41)))) (q (recv p s raw ctl)) (queued (ipc/ipcstep-table q))
+         (next (ipc/ipc-dequeue queued 10)) (m (cdr next)))
+    (fx+ (check "seqpacket queues complete AMHAL frames only and dispatches the bound identity and rights"
+           (and (equal (ipc/ipcstep-status q) "queued") (not (null m)) (ipc/ipc-message-current? (car next) m)
+                (equal (ipc/ipcmessage-app-id m) "app.notes") (fx= (ipc/ipcmessage-role-id m) 4)
+                (equal (ipc/ipcmessage-bytes m) raw) (equal (ipc/ipcmessage-rights m) (list 40))
+                (equal (ipc/ipcstep-status (recv p s (packet 6 9) "")) "stale")
+                (retired? (recv p s (packet 7 10) "") "framing" (list 10))))
+         (check "seqpacket rejects split or concatenated frames and truncation drains installed and queued rights"
+           (and (retired? (recv p s (sub raw 0 (fx- n 1)) ctl) "framing" (list 40 10))
+                (retired? (recv p s (cat raw raw) "") "framing" (list 10))
+                (retired? (ipc/ipc-receive p 10 s n 0 raw "") "missing-eor" (list 10))
+                (retired? (ipc/ipc-receive queued 10 s n (ipc/MSG-TRUNC) raw more) "truncated" (list 41 40 10))
+                (retired? (ipc/ipc-receive queued 10 s n (ipc/MSG-CTRUNC) raw (sub more 0 20))
+                          "truncated" (list 41 40 10))
+                (retired? (recv p s raw (five-rights)) "bad-control" (list 40 41 42 43 44 10)))))))
+
+;; Stale or recoverably refused frames return their installed rights without queuing or retiring the peer.
+(def- test-ipc-refusals () -> i64 !io
+  (let* ((p (must (authenticate (ipc/ipc-new) (ipc/IPC-AMHAL) (credentials)))) (s (stamp p 10))
+         (raw (packet 7 9)) (ctl (must (ipc/scm-rights-encode (list 40))))
+         (stale (recv p s (packet 6 9) ctl)) (refused (recv p s (patch32 raw 0 0) ctl))
+         (fenced (ipc/ipcstep-table (ipc/ipc-fence p 10 s (epochs))))
+         (late (recv fenced s raw (five-rights))))
+    (check "Wire-stale, refused and pre-fence receive completions release rights without changing the queue"
+      (and (equal (ipc/ipcstep-status stale) "stale") (equal (ipc/ipcstep-close-fds stale) (list 40))
+           (equal (ipc/ipcstep-table stale) p) (null (ipc/ipcstep-retired stale))
+           (equal (ipc/ipcstep-status refused) "refused") (equal (ipc/ipcstep-close-fds refused) (list 40))
+           (equal (ipc/ipcstep-table refused) p) (null (ipc/ipcstep-retired refused))
+           (equal (ipc/ipcstep-status late) "stale") (equal (ipc/ipcstep-close-fds late) (list 40 41 42 43 44))
+           (equal (ipc/ipcstep-table late) fenced) (null (ipc/ipcstep-retired late))))))
+
+;; Check hangup precedence and queue cleanup for both Linux hangup bits even with readable data.
+(def- test-poll-results () -> i64 !io
+  (let* ((p (must (authenticate (ipc/ipc-new) (ipc/IPC-AMHAL) (credentials)))) (s (stamp p 10))
+         (q (ipc/ipcstep-table (recv p s (packet 7 9) (must (ipc/scm-rights-encode (list 40))))))
+         (in (ipc/POLL-IN)))
+    (check "Poll retires and closes owned rights on POLLIN with either POLLHUP or POLLRDHUP"
+      (and (equal (ipc/ipcstep-status (ipc/ipc-poll-result q 10 s 1 in)) "readable")
+           (equal (ipc/ipcstep-status (ipc/ipc-poll-result q 10 s 0 0)) "idle")
+           (retired? (ipc/ipc-poll-result q 10 s 1 (fxor in (ipc/POLL-HUP))) "peer-hup" (list 40 10))
+           (retired? (ipc/ipc-poll-result q 10 s 1 (fxor in 8192)) "peer-hup" (list 40 10))))))
+
+;; Pass the tagged ARM64 address and fixed syscall arguments through injected bindings without dereferencing it.
+(def- test-syscall-wrappers () -> i64 !io
+  (let* ((ptr 12970367407863369728) ; 0xb400007000001000
+         (send (ipc/ipc-sendmsg (lambda ((fd i64) (msg int) (flags i64)) -> i64
+                                  (if (and (fx= fd 10) (= msg ptr) (fx= flags 16448)) 44 -1)) 10 ptr))
+         (recv (ipc/ipc-recvmsg (lambda ((fd i64) (msg int) (flags i64)) -> i64
+                                  (if (and (fx= fd 10) (= msg ptr) (fx= flags 1073741888)) -11 -1)) 10 ptr))
+         (poll (ipc/ipc-poll (lambda ((fds int) (nfds i64) (timeout i64)) -> i64
+                               (if (and (= fds ptr) (fx= nfds 2) (fx= timeout -1)) -4 -1)) ptr 2 -1)))
+    (fx+ (check "sendmsg, recvmsg and poll preserve ARM64 TBI pointers, flags and syscall results"
+           (and (fx= send 44) (fx= recv -11) (fx= poll -4)))
+         (check "Send status distinguishes full, short, retryable, failed and out-of-bounds sends"
+           (and (equal (ipc/ipc-send-status send 44) "sent")
+                (equal (ipc/ipc-send-status 43 44) "send-error")
+                (equal (ipc/ipc-send-status -32 44) "send-error")
+                (equal (ipc/ipc-send-status -11 44) "would-block")
+                (equal (ipc/ipc-send-status -4 44) "interrupted")
+                (equal (ipc/ipc-send-status 0 0) "framing")
+                (equal (ipc/ipc-send-status 65536 65536) "sent")
+                (equal (ipc/ipc-send-status 65537 65537) "framing"))))))
+
+;; Fill the bounded FIFO to its frame-count limit.
+(def- fill ((p ipc/PeerTable) (s ipc/IpcStamp) (raw str) (left i64)) -> ipc/PeerTable
+  (if (fx= left 0) p
+    (let ((step (recv p s raw "")))
+      (if (equal (ipc/ipcstep-status step) "queued") (fill (ipc/ipcstep-table step) s raw (fx- left 1))
+        (error "queue filled early")))))
+
+;; Keep delayed completions away from the replacement socket and retire a peer that repeatedly overruns its queue.
+(def- test-ipc-lifetime () -> i64 !io
+  (let* ((proto (ipc/IPC-AMHAL)) (p (must (authenticate (ipc/ipc-new) proto (credentials)))) (s (stamp p 10))
+         (raw (packet 7 9)) (rights (must (ipc/scm-rights-encode (list 40))))
+         (queued (ipc/ipcstep-table (recv p s raw rights))) (m (cdr (ipc/ipc-dequeue queued 10)))
+         (fence (ipc/ipc-fence queued 10 s (epochs))) (fenced (ipc/ipcstep-table fence))
+         (drop (ipc/ipc-disconnect fenced 10 (stamp fenced 10)))
+         (fresh (must (authenticate (ipc/ipcstep-table drop) proto (credentials)))) (late (recv fresh s raw rights))
+         (full (fill p s raw 16)) (a (recv full s raw rights)) (b (recv (ipc/ipcstep-table a) s raw rights))
+         (c (recv (ipc/ipcstep-table b) s raw rights)))
+    (check "seqpacket fences queued work, survives fd reuse and retires repeated queue overflow"
+      (and (not (null m)) (equal (ipc/ipcstep-status fence) "fenced") (equal (ipc/ipcstep-close-fds fence) (list 40))
+           (not (ipc/ipc-message-current? fenced m)) (not (ipc/ipc-message-current? fresh m))
+           (equal (ipc/ipcstep-status late) "unbound") (equal (ipc/ipcstep-close-fds late) (list 40))
+           (not (null (ipc/ipc-peer (ipc/ipcstep-table late) 10)))
+           (equal (ipc/ipcstep-status a) "backpressure") (equal (ipc/ipcstep-status b) "backpressure")
+           (equal (ipc/ipcstep-close-fds a) (list 40)) (equal (ipc/ipcstep-close-fds b) (list 40))
+           (retired? c "queue-overflow" (list 40 10))))))
+
+;; Build a valid v1 frame with no draw operations and independently authenticate its channel.
+(def- frame () -> str
+  (match (surf/app-surface-encode 9 1 13 270545151 nil nil)
+    ((surf/Accepted bytes) bytes) (_ (error "failed to encode test surface"))))
+
+;; Surface sockets accept inline frames without rights and distinguish stale and future wire stamps.
+(def- test-surface-packets () -> i64 !io
+  (let* ((p (must (authenticate (ipc/ipc-new) (ipc/IPC-SURFACE) (credentials)))) (s (stamp p 10))
+         (raw (frame)) (ok (recv p s raw "")) (m (cdr (ipc/ipc-dequeue (ipc/ipcstep-table ok) 10)))
+         (stale (recv p s (patch32 raw 4 8) "")) (ctl (must (ipc/scm-rights-encode (list 40)))))
+    (check "IPC-SURFACE admits current inline frames, drops stale frames and retires on future stamps or rights"
+      (and (equal (ipc/ipcstep-status ok) "queued") (not (null m))
+           (fx= (ipc/ipcmessage-protocol m) (ipc/IPC-SURFACE)) (equal (ipc/ipcmessage-bytes m) raw)
+           (equal (ipc/ipcstep-status stale) "stale") (equal (ipc/ipcstep-table stale) p)
+           (retired? (recv p s (patch32 raw 12 14) "") "framing" (list 10))
+           (retired? (recv p s raw ctl) "unexpected-rights" (list 40 10))))))
+
+;; Build fixed-size valid surface operations for a frame large enough to hit the byte cap before the depth cap.
+(def- rectangles ((left i64) (acc (list r/DrawOp))) -> (list r/DrawOp)
+  (if (fx= left 0) acc (rectangles (fx- left 1) (r/dl-fill-rect acc 0 0 4 4 270545151))))
+
+;; Fill two slots with exactly 65,536 bytes, verify backpressure, then dequeue and use the reclaimed capacity.
+(def- test-queue-bytes () -> i64 !io
+  (let* ((p (must (authenticate (ipc/ipc-new) (ipc/IPC-SURFACE) (credentials)))) (s (stamp p 10))
+         (ops (rectangles 1636 (r/dl-stroke-rrect nil 0 0 4 4 1 1 270545151)))
+         (raw (match (surf/app-surface-encode 9 1 13 270545151 nil ops)
+                ((surf/Accepted bytes) bytes) (_ (error "could not build 32 KiB surface"))))
+         (full (fill p s raw 2)) (peer (ipc/ipc-peer full 10)) (overflow (recv full s (frame) ""))
+         (drained (car (ipc/ipc-dequeue (ipc/ipcstep-table overflow) 10)))
+         (restored (recv drained s (patch32 raw 8 2) "")))
+    (check "The 65,536-byte queue cap applies independently of depth; dequeue frees bytes for the next frame"
+      (and (fx= (len raw) 32768) (not (null peer))
+           (fx= (ipc/ipc-queue-depth peer) 2) (fx= (ipc/peerchannel-queued-bytes peer) 65536)
+           (equal (ipc/ipcstep-status overflow) "backpressure") (null (ipc/ipcstep-retired overflow))
+           (equal (ipc/ipcstep-status restored) "queued")
+           (let ((live (ipc/ipc-peer (ipc/ipcstep-table restored) 10)))
+             (and (not (null live)) (fx= (ipc/peerchannel-queued-bytes live) 65536)))))))
+
+;; Create a descriptor independent of the eventual SCM_RIGHTS fd number.
+(def- descriptor ((id str) (payload str)) -> str
+  (shm/shm-header-encode (must (shm/shm-describe id 7 9 13 payload))))
+
+;; Reserve only after extracting installed rights from the control record.
+(def- lease ((b shm/ShmBudget) (p ipc/PeerTable) (fd i64) (raw str)) -> (res/Result (pair shm/ShmBudget shm/ShmLease) str)
+  (let* ((ctl (must (ipc/scm-rights-encode (list fd)))) (rights (must (ipc/scm-rights-decode ctl))))
+    (shm/shm-reserve b p 10 (stamp p 10) (len raw) (ipc/MSG-EOR) rights raw)))
+
+;; Supply controlled fcntl and full-width fstat values; fail on unexpected file accesses or narrowing.
+(def- read-file ((owned (pair shm/ShmBudget shm/ShmLease)) (p ipc/PeerTable) (mask i64) (copy bool)
+                 (size int) (bytes str)) -> (res/Result shm/ShmRead str)
+  (let ((mapped (or (fx= mask 15) (fx= mask 31) (fx= mask 47) (fx= mask 63))))
+    (shm/shm-read (car owned) p (cdr owned) copy
+      (lambda ((fd i64) (cmd i64) (arg i64)) -> i64
+        (if (and (fx= fd 40) (fx= cmd 1034) (fx= arg 0)) mask (error "wrong F_GET_SEALS arguments")))
+      (lambda ((fd i64)) -> int
+        (if (and (fx= fd 40) (fx>= mask 0) (or copy mapped)) size (error "unexpected fstat")))
+      (lambda ((fd i64) (n i64)) -> (? str)
+        (if (and (fx= fd 40) copy (not mapped) (= n (+ size 1))) bytes (error "unexpected pread")))
+      (lambda ((fd i64) (n i64)) -> (? ext-bytes)
+        (if (and (fx= fd 40) mapped (= n size)) (ext-bytes-from-str bytes) (error "unexpected mmap"))))))
+
+;; Verify a returned view contains only the expected payload and records the path that admitted it.
+(def- payload? ((read shm/ShmRead) (bytes str) (mapped bool)) -> bool
+  (let ((view (shm/shmread-payload read)))
+    (and (equal (shm/shmread-zero-copy read) mapped) (fx= (ext-bytes-len view) (len bytes))
+         (ext-bytes-eq-str-at view 0 bytes))))
+
+;; Arm ADD_SEALS only on the created fd; the fixture also checks flags and readback failure.
+(def- test-sender () -> i64 !io
+  (let ((fd (must (shm/shm-create (lambda ((name str) (flags i64)) -> i64
+                                    (if (and (equal name "mobileos-surface") (fx= flags 3)) 40 -1))))))
+    (check "memfd sender requests CLOEXEC and mandatory seals, then accepts kernel-added F_SEAL_EXEC"
+      (and (fx= (must (shm/shm-seal fd (lambda ((f i64) (cmd i64) (arg i64)) -> i64
+                        (cond ((and (fx= f 40) (fx= cmd 1033) (fx= arg 15)) 0)
+                              ((and (fx= f 40) (fx= cmd 1034) (fx= arg 0)) 47)
+                              (t (error "unexpected fcntl")))))) 40)
+           (refused? (shm/shm-create (lambda ((_name str) (_flags i64)) -> i64 -38)) "memfd-create-failed")
+           (refused? (shm/shm-seal fd (lambda ((_f i64) (cmd i64) (_arg i64)) -> i64
+                        (if (fx= cmd 1033) -16 (error "read back after a failed seal")))) "add-seals-failed")
+           (refused? (shm/shm-seal fd (lambda ((_f i64) (cmd i64) (_arg i64)) -> i64
+                        (if (fx= cmd 1033) 0 7))) "seal-verification-failed")))))
+
+;; Every proper subset of the v1 seal bits must fail closed without fstat or mmap.
+(def- rejects-subsets? ((owned (pair shm/ShmBudget shm/ShmLease)) (p ipc/PeerTable) (file str) (bits i64)) -> bool
+  (or (fx= bits 15)
+      (and (refused? (read-file owned p bits nil (len file) file) "unsealed")
+           (rejects-subsets? owned p file (fx+ bits 1)))))
+
+;; Validate the sealed mapping, and reject inconsistent lengths, headers, payloads and kernel seal results.
+(def- test-seals () -> i64 !io
+  (let* ((p (must (authenticate (ipc/ipc-new) (ipc/IPC-SURFACE) (credentials))))
+         (bytes (frame)) (raw (descriptor "app.notes" bytes)) (file (cat raw bytes)) (n (len file))
+         (owned (must (lease (shm/shm-budget-new) p 40 raw))))
+    (fx+ (check "Mapping requires mandatory seals and permits only known extra seals; file header and CRC must match"
+           (and (payload? (must (read-file owned p 15 nil n file)) bytes t) (rejects-subsets? owned p file 0)
+                (payload? (must (read-file owned p 31 nil n file)) bytes t)
+                (payload? (must (read-file owned p 47 nil n file)) bytes t)
+                (payload? (must (read-file owned p 63 nil n file)) bytes t)
+                (refused? (read-file owned p 55 nil n file) "unsealed")
+                (refused? (read-file owned p 79 nil n file) "unsealed")
+                (refused? (read-file owned p -22 t n file) "seal-query-failed")
+                (refused? (read-file owned p 15 nil n (patch32 file 8 8)) "file-header-mismatch")
+                (refused? (read-file owned p 15 nil n (patch32 file (fx+ (len raw) 4) 8)) "bad-payload-crc")))
+         (check "Wrong extents, including 2^60, 2^60+1, OFF_T_MAX and negative off_t, are rejected before file access"
+           (and (refused? (read-file owned p 15 nil (fx+ n 1) file) "wrong-file-size")
+                (refused? (read-file owned p 15 nil 1152921504606846976 file) "wrong-file-size")
+                (refused? (read-file owned p 15 nil 1152921504606846977 file) "wrong-file-size")
+                (refused? (read-file owned p 15 nil 9223372036854775807 file) "wrong-file-size")
+                (refused? (read-file owned p 0 t -1 file) "wrong-file-size")
+                (refused? (read-file owned p 0 t n (cat file "x")) "wrong-file-size")
+                (refused? (read-file owned p 0 t n (sub file 0 (fx- n 1))) "wrong-file-size"))))))
+
+;; A stale lease cannot be read, charged twice or revived after a replacement receives the same numeric fd.
+(def- test-leases () -> i64 !io
+  (let* ((proto (ipc/IPC-SURFACE)) (p (must (authenticate (ipc/ipc-new) proto (credentials))))
+         (raw (descriptor "app.notes" (frame))) (b (shm/shm-budget-new)) (a (must (lease b p 40 raw)))
+         (owned (car a)) (old (cdr a)) (s (stamp p 10)) (bye (ipc/ipc-disconnect p 10 s))
+         (new (must (authenticate (ipc/ipcstep-table bye) proto (credentials))))
+         (fresh (must (lease (shm/shm-release owned old) new 40 raw)))
+         (kept (shm/shm-release (car fresh) old)))
+    (check "Surface leases bind the socket incarnation, app, epochs, complete record and one unique installed fd"
+      (and (shm/shm-current? owned p old) (not (shm/shm-current? owned new old))
+           (refused? (read-file a new 15 nil 0 "") "stale-lease")
+           (refused? (lease owned p 40 raw) "wrong-fd")
+           (refused? (lease b p 41 (descriptor "app.calc" (frame))) "wrong-surface-stamp")
+           (refused? (lease b p 41 (patch32 raw 16 14)) "wrong-surface-stamp")
+           (refused? (shm/shm-reserve b p 10 s (len raw) (ipc/MSG-CTRUNC) (list 41) raw) "bad-record")
+           (refused? (shm/shm-reserve b p 10 s (len raw) (ipc/MSG-EOR) (list 41 42) raw) "wrong-rights-count")
+           (shm/shm-current? kept new (cdr fresh)) (not (shm/shm-current? kept new old))
+           (fx= (shm/shm-active-fds kept "app.notes") 1)))))
+
+;; Fence one live channel and distinguish old wire epochs from fatal identity, launch or future-epoch mismatches.
+(def- test-lease-fence () -> i64 !io
+  (let* ((p (must (authenticate (ipc/ipc-new) (ipc/IPC-SURFACE) (credentials)))) (s (stamp p 10))
+         (b (shm/shm-budget-new)) (raw (descriptor "app.notes" (frame))) (owned (must (lease b p 40 raw)))
+         (fence (ipc/ipc-fence p 10 s (ipc/make-peerepochs 7 10 11 14))) (fresh (ipc/ipcstep-table fence))
+         (gen (patch32 raw 12 10)) (mode (patch32 raw 16 14)) (current (patch32 gen 16 14)))
+    (check "SHM fence distinguishes stale wire epochs from fatal identity, launch and unissued future epochs"
+      (and (equal (ipc/ipcstep-status fence) "fenced") (not (shm/shm-current? (car owned) fresh (cdr owned)))
+           (refused? (shm/shm-reserve b fresh 10 s (len raw) (ipc/MSG-EOR) (list 41) raw) "wrong-peer")
+           (refused? (lease b fresh 41 raw) "stale-surface-stamp")
+           (refused? (lease b fresh 41 gen) "stale-surface-stamp")
+           (refused? (lease b fresh 41 mode) "stale-surface-stamp")
+           (refused? (lease b fresh 41 (patch32 raw 12 11)) "wrong-surface-stamp")
+           (refused? (lease b fresh 41 (patch32 raw 16 15)) "wrong-surface-stamp")
+           (refused? (lease b fresh 41 (patch32 raw 8 6)) "wrong-surface-stamp")
+           (refused? (lease b fresh 41 (patch32 raw 8 8)) "wrong-surface-stamp")
+           (refused? (lease b fresh 41 (descriptor "app.calc" (frame))) "wrong-surface-stamp")
+           (res/ok-p (lease (car owned) fresh 41 current))))))
+
+;; Keep the fd cap charged across disconnect, and share it between all channels of the same app.
+(def- test-fd-budget () -> i64 !io
+  (let* ((proto (ipc/IPC-SURFACE)) (p (must (authenticate (ipc/ipc-new) proto (credentials))))
+         (peers (must (ipc/ipc-register p 11 4 "app.notes" proto (epochs))))
+         (raw (descriptor "app.notes" (frame))) (b (shm/shm-budget-new))
+         (a (must (lease b peers 40 raw))) (b2 (must (lease (car a) peers 41 raw)))
+         (c (must (lease (car b2) peers 42 raw))) (d (must (lease (car c) peers 43 raw)))
+         (gone (ipc/ipcstep-table (ipc/ipc-disconnect peers 10 (stamp peers 10))))
+         (full (car d)) (s (stamp gone 11)) (left (shm/shm-release full (cdr a))))
+    (check "Surface fd budget is per app across sockets and remains charged until explicit release"
+      (and (fx= (shm/shm-active-fds full "app.notes") 4) (fx= (shm/shm-active-fds left "app.notes") 3)
+           (refused? (shm/shm-reserve full gone 11 s (len raw) (ipc/MSG-EOR) (list 44) raw) "fd-budget")
+           (res/ok-p (shm/shm-reserve left gone 11 s (len raw) (ipc/MSG-EOR) (list 44) raw))))))
+
+;; Model a mutable backing store with real writes around the private snapshot, never mapping the unsealed file.
+(def- race-read ((p ipc/PeerTable) (owned (pair shm/ShmBudget shm/ShmLease)) (file str) (before bool))
+  -> (res/Result shm/ShmRead str) !ffi
+  (let* ((n (len file)) (mem (ffi-alloc-buf n)))
+    (if (ffi-ptr-null? mem) (error "test storage allocation failed")
+      (unwind-protect
+        (progn
+          (ffi-write-bytes mem n file)
+          (shm/shm-read (car owned) p (cdr owned) t
+            (lambda ((_fd i64) (cmd i64) (_arg i64)) -> i64
+              (if (fx= cmd 1034) (progn (ffi-write-u8 mem 5 1) 0) (error "unexpected fcntl")))
+            (lambda ((_fd i64)) -> int
+              (if (fx= (ffi-read-u8 mem 5) 1) (progn (ffi-write-u8 mem 5 0) n) (error "fstat before F_GET_SEALS")))
+            (lambda ((_fd i64) (count i64)) -> (? str)
+              (if (not (and (fx= count (fx+ n 1)) (fx= (ffi-read-u8 mem 5) 0))) (error "copy before fstat")
+                (if before
+                  (progn (ffi-write-u8 mem (fx- n 1) 1) (ffi-read-str mem n))
+                  (let ((snapshot (ffi-read-str mem n)))
+                    (ffi-write-u8 mem 0 0)
+                    (ffi-write-u8 mem (fx- n 1) 1)
+                    snapshot))))
+            (lambda ((_fd i64) (_n i64)) -> (? ext-bytes) (error "mapped writable backing"))))
+        (ffi-free-buf mem n)))))
+
+;; Check mutations before the snapshot are detected and mutations after it never change the accepted view.
+(def- test-toctou () -> i64 (!ffi !io)
+  (let* ((p (must (authenticate (ipc/ipc-new) (ipc/IPC-SURFACE) (credentials))))
+         (bytes (frame)) (raw (descriptor "app.notes" bytes)) (file (cat raw bytes))
+         (owned (must (lease (shm/shm-budget-new) p 40 raw))))
+    (check "Surface copy fallback validates only the private snapshot after seals and size were queried"
+      (and (refused? (race-read p owned file t) "bad-payload-crc")
+           (payload? (must (race-read p owned file nil)) bytes nil)))))
+
+;; Feed the authenticated view to the actual app-frame validator with a trusted viewport.
+(def- validate ((read shm/ShmRead) (w i64) (h i64)) -> (surf/Outcome surf/ValidFrame)
+  (let* ((view (shm/shmread-payload read)) (n (ext-bytes-len view))
+         (msg (u8-vec-copy-str (u8-vec-make n 0) 0 (ext-bytes-to-str view 0 n))))
+    (surf/app-surface-validate msg n (surf/make-surfaceexpect "app.notes" 9 0 13) (surf/budget-default) w h)))
+
+;; Distinguish a dimension refusal from rejection by an earlier transport or app-frame check.
+(def- bad-dimensions? ((read shm/ShmRead) (w i64) (h i64)) -> bool
+  (and (fx= (surf/app-surface-layer-size w h) 0)
+       (match (validate read w h)
+         ((surf/Refused class code) (and (fx= class (surf/CLASS-CALLER)) (fx= code (surf/ERR-VIEWPORT))))
+         (_ nil))))
+
+;; A correctly sealed packet cannot authorize overflow-sized viewports or a wrapped backing extent.
+(def- test-dimensions () -> i64 !io
+  (let* ((p (must (authenticate (ipc/ipc-new) (ipc/IPC-SURFACE) (credentials))))
+         (bytes (frame)) (raw (descriptor "app.notes" bytes)) (file (cat raw bytes))
+         (read (must (read-file (must (lease (shm/shm-budget-new) p 40 raw)) p 15 nil (len file) file))))
+    (check "Validated sealed payload still rejects viewport and backing-size overflow before allocation"
+      (and (match (validate read 360 800) ((surf/Accepted _frame) t) (_ nil))
+           (bad-dimensions? read (am/FX-MAX) (am/FX-MAX)) (bad-dimensions? read 1 (am/FX-MAX))
+           (bad-dimensions? read 4096 4096) (bad-dimensions? read -1 800)
+           (refused? (shm/shm-header-decode (patch32 raw 20 4294967295)) "bad-header-fields")
+           (refused? (shm/shm-header-decode (patch32 raw 24 7)) "bad-required-seals")))))
+
+;; Run all groups and keep alien-run's exit status nonzero on any failed assertion.
+(def xa-cli-main () -> i64 (!ffi !io)
+  (let ((failures (+ (test-evdev) (test-clock) (test-peercred) (test-ancillary) (test-rights-cleanup)
+                     (test-packets) (test-ipc-refusals) (test-poll-results) (test-syscall-wrappers) (test-ipc-lifetime)
+                     (test-surface-packets) (test-queue-bytes) (test-sender) (test-seals) (test-leases)
+                     (test-lease-fence) (test-fd-budget) (test-toctou) (test-dimensions))))
+    (if (fx= failures 0) (progn (print "[PASS] test_linux_hal_wave2_foundation") 0) 1)))

@@ -1,0 +1,224 @@
+;;; Backend B shared-memory app surfaces, version 1. No ambient I/O.
+;;; One seqpacket carries the descriptor below and exactly one SCM_RIGHTS fd. The file contains an identical
+;;; descriptor followed by one core.app_surface frame. All integers are little-endian; there is no padding.
+;;;   0 u32 magic (SHMS)        4 u16 version        6 u16 app-id byte count
+;;;   8 u32 launch generation  12 u32 surface gen   16 u32 mode epoch
+;;;  20 u32 payload length     24 u32 required seals 28 u32 payload CRC32C
+;;;  32 app-id bytes (opaque, matched byte-for-byte to the registered app)
+;;; The checksum detects damage, not identity or authenticity. The packet never names a local fd number.
+;;;
+;;; Integration: use a dedicated, authenticated seqpacket surface channel. Hand off exact recvmsg results and
+;;; strictly decoded SCM_RIGHTS before the existing inline surface parser (which intentionally forbids rights).
+;;; Receive with CLOEXEC. IPC-CONTROL-BYTES bounds strict admission, not cleanup: on rejection or truncation use
+;;; ipc-received-rights on the full kernel-written control slice and close all collected fds. No live role is switched
+;;; to this wire format here. The channel's session, generation and mode carry its launch generation, surface
+;;; generation and mode epoch respectively.
+;;;
+;;; One serialized receiver owns the current IPC table and one budget table for all these channels. Admit or close
+;;; each packet before reading another; do not queue uncharged fds. Keep a reservation until the host has stopped all
+;;; users, unmapped any view and closed the fd, even on validation failure, fence or disconnect. Commit only once,
+;;; with shm-current? rechecked against live state just before use. This checks the transport, not app frame syntax,
+;;; sequence, viewport budget, or scanout authorization. The compositor must still use app-surface-validate.
+
+(module hal.linux.shm_surface
+  (export
+    SHM-SURF-MAGIC SHM-SURF-VERSION SHM-HEADER-SIZE SHM-REQUIRED-SEALS SHM-MAX-FDS SHM-GET-SEALS
+    shm-create shm-seal
+    ShmHeader shmheader-app-id shmheader-launch-gen shmheader-surface-gen shmheader-mode-epoch
+    shmheader-payload-len shmheader-crc
+    shm-describe shm-header-encode shm-header-decode
+    ShmBudget shm-budget-new shm-active-fds
+    ShmLease shmlease-fd shmlease-header shm-reserve shm-current? shm-release
+    ShmRead shmread-payload shmread-zero-copy shm-read)
+
+  (import core.amhal :as am)
+  (import core.app_surface :as surf)
+  (import hal.linux.ipc_seqpacket :as ipc)
+  (import result :as res)
+
+  ;; Little-endian ASCII SHMS identifies the descriptor before any stamp is read.
+  (def SHM-SURF-MAGIC () -> i64 1397573715)
+
+  ;; Only this wire version is supported; the version field stays at offset 4.
+  (def SHM-SURF-VERSION () -> i64 1)
+
+  ;; Fixed prefix size, excluding the bounded app-id.
+  (def SHM-HEADER-SIZE () -> i64 32)
+
+  ;; Mandatory wire mask: F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE.
+  (def SHM-REQUIRED-SEALS () -> i64 15)
+
+  ;; Bound total live reservations for an app, including across socket replacements or overlapping launches.
+  (def SHM-MAX-FDS () -> i64 4)
+
+  ;; Linux fcntl command for reading the actual seal mask from the kernel.
+  (def SHM-GET-SEALS () -> i64 1034)
+
+  ;; Allocate a new memfd with MFD_CLOEXEC | MFD_ALLOW_SEALING. The caller owns it and writes the complete file
+  ;; before sealing, without retaining writable mappings. No fd from receive is ever passed to this sender path.
+  (def (shm-create !e) ((create (fn (str i64) i64 !e))) -> (res/Result i64 str) !e
+    (let ((fd (funcall create "mobileos-surface" 3)))
+      (if (and (fx>= fd 0) (fx<= fd (am/I32-MAX))) (res/Ok fd) (res/Err "memfd-create-failed"))))
+
+  ;; Kernel readback must have all mandatory seals and may add only F_SEAL_FUTURE_WRITE (0x10) or F_SEAL_EXEC (0x20).
+  (def- safe-seals? ((seals i64)) -> bool
+    (and (fx= (fxand seals (SHM-REQUIRED-SEALS)) (SHM-REQUIRED-SEALS)) (fx= (fxand seals -64) 0)))
+
+  ;; Seal the fully written sender-owned fd and verify the installed mask before sharing it.
+  ;; The caller closes the fd on failure; the receiver independently verifies seals on its own installed fd.
+  (def (shm-seal !e) ((fd i64) (fcntl (fn (i64 i64 i64) i64 !e))) -> (res/Result i64 str) !e
+    (cond
+      ((or (fx< fd 0) (fx> fd (am/I32-MAX))) (res/Err "wrong-fd"))
+      ((not (fx= (funcall fcntl fd 1033 (SHM-REQUIRED-SEALS)) 0)) (res/Err "add-seals-failed"))
+      ((not (safe-seals? (funcall fcntl fd (SHM-GET-SEALS) 0))) (res/Err "seal-verification-failed"))
+      (t (res/Ok fd))))
+
+  ;; A checked descriptor prefix with its exact app-id bytes. The seal field is always SHM-REQUIRED-SEALS.
+  (struct ShmHeader (app-id str) (launch-gen i64) (surface-gen i64) (mode-epoch i64) (payload-len i64) (crc i64))
+
+  ;; All three stamps must be issued, nonzero u32s; bounds are checked before encoding or reading a file.
+  (def- stamp? ((n i64)) -> bool (and (fx> n 0) (fx<= n (am/U32-MAX))))
+
+  ;; The file must contain at least an app frame header and cannot exceed the existing surface protocol limit.
+  (def- payload-len? ((n i64)) -> bool (and (fx>= n (surf/HEADER-SIZE)) (fx<= n (surf/MSG-MAX))))
+
+  ;; Share the metadata rules between the encoder and decoder so there is one canonical representation.
+  (def- fields? ((id-len i64) (launch i64) (surface i64) (mode i64) (n i64)) -> bool
+    (and (fx> id-len 0) (fx<= id-len (surf/ID-MAX)) (stamp? launch) (stamp? surface) (stamp? mode) (payload-len? n)))
+
+  ;; Build the send-side descriptor from an already encoded app frame without scanning an oversized payload.
+  (def shm-describe ((app-id str) (launch i64) (surface i64) (mode i64) (payload str)) -> (res/Result ShmHeader str)
+    (let ((n (len payload)))
+      (if (not (fields? (len app-id) launch surface mode n)) (res/Err "bad-header-fields")
+        (res/Ok (make-shmheader app-id launch surface mode n (crc32c-str 0 payload 0 n))))))
+
+  ;; Encode only the descriptor, so the sender can write it and the payload separately into the memfd.
+  (def shm-header-encode ((h ShmHeader)) -> str
+    (let ((id (shmheader-app-id h)))
+      (cat (bytes-u32 (SHM-SURF-MAGIC)) (bytes-u32 (fxor (SHM-SURF-VERSION) (fxshl (len id) 16)))
+           (bytes-u32 (shmheader-launch-gen h)) (bytes-u32 (shmheader-surface-gen h))
+           (bytes-u32 (shmheader-mode-epoch h)) (bytes-u32 (shmheader-payload-len h))
+           (bytes-u32 (SHM-REQUIRED-SEALS)) (bytes-u32 (shmheader-crc h)) id)))
+
+  ;; Decode one complete seqpacket descriptor. Short prefixes, trailing bytes and noncanonical masks are refused.
+  (def shm-header-decode ((raw str)) -> (res/Result ShmHeader str)
+    (let ((base (SHM-HEADER-SIZE)))
+      (cond
+        ((or (fx< (len raw) base) (fx> (len raw) (fx+ base (surf/ID-MAX)))) (res/Err "bad-header-size"))
+        ((not (fx= (am/le-read-u32 raw 0) (SHM-SURF-MAGIC))) (res/Err "bad-magic"))
+        ((not (fx= (am/le-read-u16 raw 4) (SHM-SURF-VERSION))) (res/Err "bad-version"))
+        ((not (fx= (am/le-read-u32 raw 24) (SHM-REQUIRED-SEALS))) (res/Err "bad-required-seals"))
+        (t
+         (let ((k (am/le-read-u16 raw 6)) (launch (am/le-read-u32 raw 8)) (surface (am/le-read-u32 raw 12))
+               (mode (am/le-read-u32 raw 16)) (n (am/le-read-u32 raw 20)))
+           (if (not (and (fx= (len raw) (fx+ base k)) (fields? k launch surface mode n))) (res/Err "bad-header-fields")
+             (res/Ok (make-shmheader (sub raw base (len raw)) launch surface mode n (am/le-read-u32 raw 28)))))))))
+
+  ;; Binds one installed fd to its authenticated channel stamp and descriptor, never to a wire fd number.
+  (struct ShmLease (fd i64) (serial i64) (socket i64) (stamp ipc/IpcStamp) (header ShmHeader) (raw str))
+
+  ;; The fd index prevents duplicate ownership; the app index prevents evading the cap with a second channel.
+  (struct ShmBudget (fds (map i64 i64)) (counts (map str i64)) (next-serial i64))
+
+  ;; Start without reservations. Keep the serial counter across teardown to distinguish fd reuse.
+  (def shm-budget-new () -> ShmBudget (make-shmbudget (map) (map) 1))
+
+  ;; Expose the actual reservation count, not a count claimed by a sender.
+  (def shm-active-fds ((b ShmBudget) (app-id str)) -> i64 (get-or (shmbudget-counts b) app-id 0))
+
+  ;; Require the exact socket incarnation and barrier, not just matching app name or wire epochs.
+  (def- live-peer? ((p (? ipc/PeerChannel)) (s ipc/IpcStamp)) -> bool
+    (and (not (null p)) (fx= (ipc/peerchannel-protocol p) (ipc/IPC-SURFACE)) (equal (ipc/peerchannel-stamp p) s)))
+
+  ;; Drop old surface/mode epochs on the same launch without retiring the peer. An identity or launch mismatch,
+  ;; or either epoch ahead of the live stamp, is fatal even when the other epoch is old.
+  (def- header-stamp-error ((p ipc/PeerChannel) (h ShmHeader)) -> (? str)
+    (let* ((e (ipc/ipcstamp-epochs (ipc/peerchannel-stamp p)))
+           (surface (shmheader-surface-gen h)) (mode (shmheader-mode-epoch h))
+           (live-surface (ipc/peerepochs-generation e)) (live-mode (ipc/peerepochs-mode e)))
+      (cond
+        ((or (not (equal (shmheader-app-id h) (ipc/peerchannel-app-id p)))
+             (not (fx= (shmheader-launch-gen h) (ipc/peerepochs-session e)))
+             (fx> surface live-surface) (fx> mode live-mode)) "wrong-surface-stamp")
+        ((or (fx< surface live-surface) (fx< mode live-mode)) "stale-surface-stamp")
+        (t nil))))
+
+  ;; Charge one installed fd from a complete recvmsg before backing-file I/O. On refusal the caller closes rights.
+  ;; Stale wire epochs are recoverable; wrong stamps require teardown. Use ipc-linux-record-flags on known sockets.
+  (def shm-reserve ((b ShmBudget) (peers ipc/PeerTable) (socket i64) (stamp ipc/IpcStamp) (rc i64) (flags i64)
+                    (rights (list i64)) (raw str)) -> (res/Result (pair ShmBudget ShmLease) str)
+    (let ((p (ipc/ipc-peer peers socket)) (serial (shmbudget-next-serial b)))
+      (cond
+        ((or (null p) (not (live-peer? p stamp))) (res/Err "wrong-peer"))
+        ((or (fx<= rc 0) (not (fx= rc (len raw))) (fx< flags 0) (fx> flags (am/U32-MAX))
+             (fx= (fxand flags (ipc/MSG-EOR)) 0)
+             (not (fx= (fxand flags (fxor (ipc/MSG-TRUNC) (ipc/MSG-CTRUNC))) 0))) (res/Err "bad-record"))
+        ((or (null rights) (not (null (cdr rights)))) (res/Err "wrong-rights-count"))
+        (t
+         (let* ((fd (car rights)) (id (ipc/peerchannel-app-id p)) (n (shm-active-fds b id)))
+           (if (or (fx< fd 0) (fx> fd (am/I32-MAX)) (not (null (ipc/ipc-peer peers fd)))
+                   (has (shmbudget-fds b) fd)) (res/Err "wrong-fd")
+             (match (shm-header-decode raw)
+               ((res/Err why) (res/Err why))
+               ((res/Ok h)
+                (let ((why (header-stamp-error p h)))
+                  (cond
+                    ((not (null why)) (res/Err why))
+                    ((fx>= n (SHM-MAX-FDS)) (res/Err "fd-budget"))
+                    ((fx>= serial (am/FX-MAX)) (res/Err "fd-serial-exhausted"))
+                    (t (res/Ok (cons (make-shmbudget (put (shmbudget-fds b) fd serial)
+                                       (put (shmbudget-counts b) id (fx+ n 1)) (fx+ serial 1))
+                                     (make-shmlease fd serial socket stamp h raw))))))))))))))
+
+  ;; A retired reservation can never match again if Linux assigns its fd number to a new file.
+  (def- owns? ((b ShmBudget) (lease ShmLease)) -> bool
+    (fx= (get-or (shmbudget-fds b) (shmlease-fd lease) 0) (shmlease-serial lease)))
+
+  ;; Recheck ownership and the live IPC fence before any read and immediately before consuming the accepted view.
+  (def shm-current? ((b ShmBudget) (peers ipc/PeerTable) (lease ShmLease)) -> bool
+    (let ((p (ipc/ipc-peer peers (shmlease-socket lease))))
+      (and (not (null p)) (owns? b lease) (live-peer? p (shmlease-stamp lease))
+           (null (header-stamp-error p (shmlease-header lease))))))
+
+  ;; Drop one charge after unmap and close, even after disconnect; ignore an already-released token.
+  (def shm-release ((b ShmBudget) (lease ShmLease)) -> ShmBudget
+    (if (not (owns? b lease)) b
+      (let* ((id (shmheader-app-id (shmlease-header lease))) (n (shm-active-fds b id)) (counts (shmbudget-counts b)))
+        (make-shmbudget (del (shmbudget-fds b) (shmlease-fd lease))
+          (if (fx= n 1) (del counts id) (put counts id (fx- n 1))) (shmbudget-next-serial b)))))
+
+  ;; Immutable payload view: either a slice of the sealed mapping or a slice of the private heap snapshot.
+  (struct ShmRead (payload ext-bytes) (zero-copy bool))
+
+  ;; Because the view is now stable, compare its full header and checksum without materializing the payload.
+  (def- check-view ((lease ShmLease) (view ext-bytes) (zero-copy bool)) -> (res/Result ShmRead str)
+    (let* ((raw (shmlease-raw lease)) (off (len raw)) (h (shmlease-header lease)) (n (shmheader-payload-len h)))
+      (cond
+        ((not (fx= (ext-bytes-len view) (fx+ off n))) (res/Err "wrong-file-size"))
+        ((not (ext-bytes-eq-str-at view 0 raw)) (res/Err "file-header-mismatch"))
+        ((not (fx= (ext-bytes-crc32c 0 view off n) (shmheader-crc h))) (res/Err "bad-payload-crc"))
+        (t (res/Ok (make-shmread (ext-bytes-slice view off n) zero-copy))))))
+
+  ;; The trusted callbacks must use the same open fd: fcntl, full-width fstat off_t (negative on failure), offset-zero
+  ;; pread into private heap bytes, and a read-only map of the exact range, live and unaliased by host writes until
+  ;; all users are done. Query seals before stat. Seal query errors are fatal; an unsafe mask permits only an
+  ;; explicitly enabled copy, never a mapping.
+  (def (shm-read !e) ((b ShmBudget) (peers ipc/PeerTable) (lease ShmLease) (allow-copy bool)
+                      (fcntl (fn (i64 i64 i64) i64 !e)) (size (fn (i64) int !e))
+                      (pread (fn (i64 i64) (? str) !e)) (map-ro (fn (i64 i64) (? ext-bytes) !e)))
+    -> (res/Result ShmRead str) !e
+    (if (not (shm-current? b peers lease)) (res/Err "stale-lease")
+      (let* ((fd (shmlease-fd lease)) (seals (funcall fcntl fd (SHM-GET-SEALS) 0))
+             (sealed (safe-seals? seals))
+             (want (fx+ (len (shmlease-raw lease)) (shmheader-payload-len (shmlease-header lease)))))
+        (cond
+          ((fx< seals 0) (res/Err "seal-query-failed"))
+          ((not (or sealed allow-copy)) (res/Err "unsealed"))
+          ((not (= (funcall size fd) want)) (res/Err "wrong-file-size"))
+          (sealed
+           (let ((view (funcall map-ro fd want)))
+             (if (null view) (res/Err "map-failed") (check-view lease view t))))
+          (t
+           ;; Read one extra byte to catch growth after fstat, and validate only the returned private snapshot.
+           (let ((snapshot (funcall pread fd (fx+ want 1))))
+             (if (null snapshot) (res/Err "copy-failed") (check-view lease (ext-bytes-from-str snapshot) nil)))))))))

@@ -1,0 +1,447 @@
+;;; Backend B AMHAL-1 transport for connected Linux AF_UNIX SOCK_SEQPACKET sockets.
+;;; Use SO_PEERCRED on a newly accepted, exclusively owned socket and compare with the live, trusted launch record.
+;;; The supervisor must fence PID reuse and prevent handoff of that endpoint to another process. SO_PEERCRED is a
+;;; connection-time snapshot, not a per-record check or the identity of a child handed an inherited socketpair.
+;;; Direct registration is only for endpoints already authenticated by a trusted init/authority handoff. Do not infer
+;;; identity from an fd, packet, ancillary data, or credentials the peer claims for itself.
+;;; Serialize transitions and final effect checks against the current table. Consume each result once: adopt its
+;;; table, revoke grants and retire scanout for any retired peer, and close its close-fds before reusing fd numbers.
+;;; Retirement is a request to fence scanout and release/quarantine buffers, not proof that scanout has stopped.
+;;; Dispatch must still authorize each opcode and each attached descriptor against the bound identity and live grants.
+
+(module hal.linux.ipc_seqpacket
+  (export
+    MSGHDR-SIZE SOL-SOCKET SO-PEERCRED UCRED-SIZE SCM-RIGHTS IPC-MAX-FDS IPC-CONTROL-BYTES
+    MSG-EOR MSG-TRUNC MSG-CTRUNC POLL-IN POLL-HUP
+    IPC-MAX-QUEUE IPC-MAX-MSG-BYTES IPC-OVERFLOW-LIMIT
+    IPC-AMHAL IPC-SURFACE
+    MsgHdr make-msghdr msghdr-name msghdr-namelen msghdr-iov msghdr-iovlen
+    msghdr-control msghdr-controllen msghdr-flags msghdr-encode msghdr-decode
+    scm-rights-encode scm-rights-decode ipc-received-rights
+    PeerCred make-peercred peercred-pid peercred-uid peercred-gid ipc-decode-peercred
+    PeerEpochs make-peerepochs peerepochs-session peerepochs-generation peerepochs-focus peerepochs-mode
+    IpcStamp ipcstamp-incarnation ipcstamp-barrier ipcstamp-epochs
+    PeerChannel peerchannel-fd peerchannel-role-id peerchannel-app-id peerchannel-protocol peerchannel-stamp
+    peerchannel-queued-bytes peerchannel-overflows ipc-queue-depth
+    PeerTable ipc-new ipc-peer ipc-register ipc-register-peercred ipc-current-stamp
+    IpcMessage ipcmessage-fd ipcmessage-role-id ipcmessage-app-id ipcmessage-protocol ipcmessage-stamp
+    ipcmessage-bytes ipcmessage-rights ipc-message-current?
+    IpcStep ipcstep-table ipcstep-status ipcstep-close-fds ipcstep-retired
+    ipc-receive ipc-poll-result ipc-fence ipc-disconnect ipc-dequeue
+    ipc-linux-record-flags ipc-sendmsg ipc-recvmsg ipc-poll ipc-send-status)
+
+  (import core.amhal :as am)
+  (import core.app_surface :as surface)
+  (import result :as res)
+
+  ;; Size of the native Linux LP64 message header on both supported architectures.
+  (def MSGHDR-SIZE () -> i64 56)
+
+  ;; Linux ancillary level for socket-level messages.
+  (def SOL-SOCKET () -> i64 1)
+
+  ;; Read the credentials set by Linux at connection time, not a control message supplied by the peer.
+  (def SO-PEERCRED () -> i64 17)
+
+  ;; Linux struct ucred has a signed 32-bit pid and unsigned 32-bit uid and gid.
+  (def UCRED-SIZE () -> i64 12)
+
+  ;; Linux ancillary type for passed descriptors at SOL_SOCKET.
+  (def SCM-RIGHTS () -> i64 1)
+
+  ;; Bound descriptor ownership independently of the number of bytes in a record.
+  (def IPC-MAX-FDS () -> i64 4)
+
+  ;; CMSG_SPACE(4 * 4): the protocol's strict control limit and the recommended receive buffer size.
+  (def IPC-CONTROL-BYTES () -> i64 32)
+
+  ;; Logical end-of-record flag required by the pure receiver.
+  (def MSG-EOR () -> i64 128)
+
+  ;; Kernel reports that the data record did not fit the iovec.
+  (def MSG-TRUNC () -> i64 32)
+
+  ;; Kernel reports that some ancillary data did not fit the control buffer.
+  (def MSG-CTRUNC () -> i64 8)
+
+  ;; Poll readiness for an incoming packet.
+  (def POLL-IN () -> i64 1)
+
+  ;; Poll hangup closes the channel even when a packet is also ready.
+  (def POLL-HUP () -> i64 16)
+
+  ;; Per-peer FIFO depth ceiling. A tiny bounded queue avoids one peer monopolizing dispatch.
+  (def IPC-MAX-QUEUE () -> i64 16)
+
+  ;; Both the per-record limit and the aggregate payload bytes allowed in one peer FIFO.
+  (def IPC-MAX-MSG-BYTES () -> i64 65536)
+
+  ;; The third overflow without an intervening enqueue retires the peer.
+  (def IPC-OVERFLOW-LIMIT () -> i64 3)
+
+  ;; Standard AMHAL-1 record (one header and its entire payload).
+  (def IPC-AMHAL () -> i64 1)
+
+  ;; Raw app_surface v1 record on its dedicated socket until AMHAL has a surface opcode.
+  (def IPC-SURFACE () -> i64 2)
+
+  ;; LP64 fields are (low-u32 . high-u32) to preserve all bits without fixnum narrowing.
+  ;; Namelen and flags are raw u32; alignment holes at 12..15 and 52..55 are not fields.
+  (struct MsgHdr
+    (name (pair i64 i64)) (namelen i64) (iov (pair i64 i64)) (iovlen (pair i64 i64))
+    (control (pair i64 i64)) (controllen (pair i64 i64)) (flags i64))
+
+  ;; Check that v fits a native unsigned 32-bit field without truncation.
+  (def- u32? ((v i64)) -> bool (and (fx>= v 0) (fx<= v (am/U32-MAX))))
+
+  ;; Check that fd fits a non-negative Linux signed int.
+  (def- fd? ((fd i64)) -> bool (and (fx>= fd 0) (fx<= fd (am/I32-MAX))))
+
+  ;; Check both halves before serializing native pointer and size fields.
+  (def- word? ((v (pair i64 i64))) -> bool (and (u32? (car v)) (u32? (cdr v))))
+
+  ;; Serialize a previously checked native word without combining its halves.
+  (def- word-bytes ((v (pair i64 i64))) -> str (cat (bytes-u32 (car v)) (bytes-u32 (cdr v))))
+
+  ;; Read one native word at a fixed offset in an already size-checked header.
+  (def- word-at ((s str) (i i64)) -> (pair i64 i64)
+    (cons (am/le-read-u32 s i) (am/le-read-u32 s (fx+ i 4))))
+
+  ;; Encode the full 56-byte ABI layout with zero-filled alignment holes, or reject out-of-range fields.
+  (def msghdr-encode ((h MsgHdr)) -> (res/Result str str)
+    (if (and (word? (msghdr-name h)) (word? (msghdr-iov h)) (word? (msghdr-iovlen h))
+             (word? (msghdr-control h)) (word? (msghdr-controllen h)) (u32? (msghdr-namelen h)) (u32? (msghdr-flags h)))
+      (res/Ok (cat (word-bytes (msghdr-name h)) (bytes-u32 (msghdr-namelen h)) (bytes-u32 0)
+                   (word-bytes (msghdr-iov h)) (word-bytes (msghdr-iovlen h))
+                   (word-bytes (msghdr-control h)) (word-bytes (msghdr-controllen h))
+                   (bytes-u32 (msghdr-flags h)) (bytes-u32 0)))
+      (res/Err "msghdr field out of range")))
+
+  ;; Decode one exact native header. Padding is unspecified on receive and is never treated as data.
+  (def msghdr-decode ((s str)) -> (res/Result MsgHdr str)
+    (if (not (fx= (len s) (MSGHDR-SIZE))) (res/Err "wrong msghdr size")
+      (res/Ok (make-msghdr (word-at s 0) (am/le-read-u32 s 8) (word-at s 16) (word-at s 24)
+                           (word-at s 32) (word-at s 40) (am/le-read-u32 s 48)))))
+
+  ;; Round a checked, bounded cmsg length up to the next native 8-byte boundary.
+  (def- cmsg-space ((n i64)) -> i64 (fxand (fx+ n 7) -8))
+
+  ;; Encode at most four FDs; stop at the fifth without walking an arbitrarily long list.
+  (def- rights-payload ((fds (list i64)) (left i64) (acc str)) -> (res/Result str str)
+    (cond ((null fds) (res/Ok acc))
+          ((or (fx= left 0) (not (fd? (car fds)))) (res/Err "invalid SCM_RIGHTS descriptor list"))
+          (t (rights-payload (cdr fds) (fx- left 1) (cat acc (bytes-u32 (car fds)))))))
+
+  ;; Encode no cmsg for zero FDs; otherwise cmsg_len excludes padding and the control buffer includes it.
+  (def scm-rights-encode ((fds (list i64))) -> (res/Result str str)
+    (if (null fds) (res/Ok "")
+      (let ((r (rights-payload fds (IPC-MAX-FDS) "")))
+        (if (res/err-p r) r
+          (let* ((payload (res/ok-val r)) (n (fx+ 16 (len payload))))
+            (res/Ok (cat (bytes-u32 n) (bytes-u32 0) (bytes-u32 (SOL-SOCKET)) (bytes-u32 (SCM-RIGHTS))
+                         payload (if (fx= n (cmsg-space n)) "" (bytes-u32 0)))))))))
+
+  ;; Return the used length of one complete SCM_RIGHTS record, independent of trailing alignment padding.
+  (def- rights-length ((ctl str)) -> i64
+    (if (or (fx< (len ctl) 20) (fx> (len ctl) (IPC-CONTROL-BYTES))) 0
+      (let ((n (am/le-read-u32 ctl 0)))
+        (if (and (fx>= n 20) (fx<= n (len ctl)) (fx= (fxand n 3) 0) (fx= (am/le-read-u32 ctl 4) 0)
+                 (fx= (am/le-read-u32 ctl 8) (SOL-SOCKET)) (fx= (am/le-read-u32 ctl 12) (SCM-RIGHTS))) n 0))))
+
+  ;; Read only the checked descriptor slots, and never count bytes from alignment padding as descriptors.
+  (def- read-rights ((ctl str) (i i64) (end i64) (acc (list i64))) -> (res/Result (list i64) str)
+    (if (fx= i end) (res/Ok (reverse acc))
+      (let ((fd (am/le-read-i32 ctl i)))
+        (if (fd? fd) (read-rights ctl (fx+ i 4) end (cons fd acc)) (res/Err "negative SCM_RIGHTS descriptor")))))
+
+  ;; Decode a single aligned control record, or the empty control buffer. No unknown or appended cmsgs are accepted.
+  (def scm-rights-decode ((ctl str)) -> (res/Result (list i64) str)
+    (if (fx= (len ctl) 0) (res/Ok nil)
+      (let ((n (rights-length ctl)))
+        (if (and (fx> n 0) (fx= (len ctl) (cmsg-space n))) (read-rights ctl 16 n nil)
+          (res/Err "malformed SCM_RIGHTS control record")))))
+
+  ;; Collect complete non-negative fd slots for cleanup, ignoring negative slots and partial words.
+  (def- collect-rights ((ctl str) (i i64) (end i64) (acc (list i64))) -> (list i64)
+    (if (fx> i (fx- end 4)) acc
+      (let ((fd (am/le-read-i32 ctl i)))
+        (collect-rights ctl (fx+ i 4) end (if (fd? fd) (cons fd acc) acc)))))
+
+  ;; Walk kernel cmsgs in 8-byte-aligned CMSG_SPACE steps. Stop when no complete, bounded header/record remains.
+  (def- collect-cmsgs ((ctl str) (off i64) (acc (list i64))) -> (list i64)
+    (let ((left (fx- (len ctl) off)))
+      (if (fx< left 16) acc
+        (match (bytes-i64-at ctl off)
+          ((: n i64)
+           (if (or (fx< n 16) (fx> n left)) acc
+             (let* ((end (fx+ off n)) (pad (fxand (fx- 0 n) 7))
+                    (rights (if (and (fx= (am/le-read-u32 ctl (fx+ off 8)) (SOL-SOCKET))
+                                     (fx= (am/le-read-u32 ctl (fx+ off 12)) (SCM-RIGHTS)))
+                              (collect-rights ctl (fx+ off 16) end acc) acc)))
+               (if (fx> pad (fx- left n)) rights (collect-cmsgs ctl (fx+ end pad) rights)))))
+          (_ acc)))))
+
+  ;; IPC-CONTROL-BYTES limits admission, not cleanup. Scan the full returned slice even on MSG_CTRUNC or without
+  ;; final padding. Use only kernel-written control bytes, never peer payload. Linux closes rights not copied out.
+  (def ipc-received-rights ((ctl str)) -> (list i64)
+    (reverse (collect-cmsgs ctl 0 nil)))
+
+  ;; An expected or observed credential triple in the receiver's PID and user namespaces.
+  (struct PeerCred (pid i64) (uid i64) (gid i64))
+
+  ;; Reject unavailable identities, including PIDs invisible to the receiver and UINT32_MAX uid/gid sentinels.
+  (def- peercred-valid? ((p PeerCred)) -> bool
+    (and (fx> (peercred-pid p) 0) (fx<= (peercred-pid p) (am/I32-MAX))
+         (u32? (peercred-uid p)) (fx< (peercred-uid p) (am/U32-MAX))
+         (u32? (peercred-gid p)) (fx< (peercred-gid p) (am/U32-MAX))))
+
+  ;; Decode the exact returned socklen; do not admit a short result zero-padded by the caller.
+  (def ipc-decode-peercred ((raw str)) -> (res/Result PeerCred str)
+    (if (not (fx= (len raw) (UCRED-SIZE))) (res/Err "wrong-peercred-size")
+      (let ((p (make-peercred (am/le-read-i32 raw 0) (am/le-read-u32 raw 4) (am/le-read-u32 raw 8))))
+        (if (peercred-valid? p) (res/Ok p) (res/Err "invalid-peercred")))))
+
+  ;; Trusted expectations for the channel, not fields asserted by an incoming packet.
+  (struct PeerEpochs (session i64) (generation i64) (focus i64) (mode i64))
+
+  ;; An fd incarnation defeats fd reuse; a barrier invalidates work within one open incarnation.
+  (struct IpcStamp (incarnation i64) (barrier i64) (epochs PeerEpochs))
+
+  ;; A record labelled from the accepted socket and stamped before reading, never from a claimed sender in bytes.
+  (struct IpcMessage (fd i64) (role-id i64) (app-id str) (protocol i64) (stamp IpcStamp) (bytes str) (rights (list i64)))
+
+  ;; The only source of peer identity and framing selection during receive. This queue owns its queued rights.
+  (struct PeerChannel
+    (fd i64) (role-id i64) (app-id str) (protocol i64) (stamp IpcStamp)
+    (queue (list IpcMessage)) (queued-bytes i64) (overflows i64))
+
+  ;; Registry of live endpoints; removed fd keys do not reset the incarnation counter.
+  (struct PeerTable (peers (map i64 PeerChannel)) (next-id i64))
+
+  ;; Commit the new table even on refusal. A non-nil retired value is a one-shot revoke and surface-retire request.
+  (struct IpcStep (table PeerTable) (status str) (close-fds (list i64)) (retired (? PeerChannel)))
+
+  ;; Start without trusting any socket, and never reset the counter while old work can still exist.
+  (def ipc-new () -> PeerTable (make-peertable (map) 1))
+
+  ;; Find the live peer for a kernel socket descriptor, or nil after teardown or before registration.
+  (def ipc-peer ((table PeerTable) (fd i64)) -> (? PeerChannel) (get-or (peertable-peers table) fd nil))
+
+  ;; Get a snapshot before scheduling recvmsg or poll; never restamp a delayed completion to make it current.
+  (def ipc-current-stamp ((table PeerTable) (fd i64)) -> (? IpcStamp)
+    (let ((p (ipc-peer table fd))) (if (null p) nil (peerchannel-stamp p))))
+
+  ;; Observe FIFO depth without exposing or transferring ownership of its entries.
+  (def ipc-queue-depth ((p PeerChannel)) -> i64 (len (peerchannel-queue p)))
+
+  ;; Check trusted epoch values before assigning them to a new or live endpoint.
+  (def- epochs? ((e PeerEpochs) (surface? bool)) -> bool
+    (and (u32? (peerepochs-session e)) (u32? (peerepochs-generation e)) (u32? (peerepochs-mode e))
+         (fx>= (peerepochs-focus e) 0)
+         (or (not surface?) (and (fx> (peerepochs-generation e) 0) (fx> (peerepochs-mode e) 0)))))
+
+  ;; Admit a previously authenticated, exclusively owned live socket. Never replace a live fd binding.
+  (def ipc-register ((table PeerTable) (fd i64) (role-id i64) (app-id str) (protocol i64) (e PeerEpochs))
+    -> (res/Result PeerTable str)
+    (let* ((surface? (fx= protocol (IPC-SURFACE))) (id (peertable-next-id table)))
+      (cond
+        ((or (not (fd? fd)) (not (fx> role-id 0)) (fx> (len app-id) (surface/ID-MAX))
+             (not (or surface? (fx= protocol (IPC-AMHAL)))) (and surface? (fx= (len app-id) 0))
+             (not (epochs? e surface?))) (res/Err "invalid peer binding"))
+        ((not (null (ipc-peer table fd))) (res/Err "socket already registered"))
+        ((fx>= id (am/FX-MAX)) (res/Err "IPC incarnation counter exhausted"))
+        (t (res/Ok (make-peertable (put (peertable-peers table) fd
+                                   (make-peerchannel fd role-id app-id protocol (make-ipcstamp id 0 e) nil 0 0))
+                                  (fx+ id 1)))))))
+
+  ;; Authenticate an accepted SOCK_SEQPACKET endpoint before binding the trusted role and app. The adapter returns
+  ;; only bytes written by successful getsockopt on this fd (or nil on error). The caller closes a refused socket.
+  (def (ipc-register-peercred !e) ((table PeerTable) (fd i64) (role-id i64) (app-id str) (protocol i64) (e PeerEpochs)
+                                    (expected PeerCred) (query (fn (i64 i64 i64 i64) (? str) !e)))
+    -> (res/Result PeerTable str) !e
+    (cond
+      ((or (not (fd? fd)) (not (peercred-valid? expected))) (res/Err "invalid-peer-binding"))
+      ((not (null (ipc-peer table fd))) (res/Err "socket already registered"))
+      (t
+       (let ((raw (funcall query fd (SOL-SOCKET) (SO-PEERCRED) (UCRED-SIZE))))
+         (if (null raw) (res/Err "peercred-query-failed")
+           (match (ipc-decode-peercred raw)
+             ((res/Err why) (res/Err why))
+             ((res/Ok actual)
+              (if (not (equal actual expected)) (res/Err "peercred-mismatch")
+                (ipc-register table fd role-id app-id protocol e)))))))))
+
+  ;; Update only the entry whose live binding was just checked.
+  (def- keep-peer ((table PeerTable) (p PeerChannel)) -> PeerTable
+    (peertable-with-peers table (put (peertable-peers table) (peerchannel-fd p) p)))
+
+  ;; Match the socket lifetime before applying even a fatal kernel notification.
+  (def- same-socket? ((a IpcStamp) (b IpcStamp)) -> bool
+    (fx= (ipcstamp-incarnation a) (ipcstamp-incarnation b)))
+
+  ;; Compare the lifetime, revocation barrier, and trusted epochs before committing work.
+  (def- same-stamp? ((a IpcStamp) (b IpcStamp)) -> bool
+    (and (same-socket? a b) (fx= (ipcstamp-barrier a) (ipcstamp-barrier b))
+         (equal (ipcstamp-epochs a) (ipcstamp-epochs b))))
+
+  ;; Recheck a dequeued record immediately before effect commit, including across socket replacement.
+  (def ipc-message-current? ((table PeerTable) (m IpcMessage)) -> bool
+    (let ((s (ipc-current-stamp table (ipcmessage-fd m)))) (and (not (null s)) (same-stamp? s (ipcmessage-stamp m)))))
+
+  ;; Clear FIFO state without retaining any retired packet or descriptor ownership.
+  (def- clear-queue ((p PeerChannel)) -> PeerChannel
+    (peerchannel-with-overflows (peerchannel-with-queued-bytes (peerchannel-with-queue p nil) 0) 0))
+
+  ;; Collect rights owned by all queued records, bounded by the queue and descriptor caps.
+  (def- queued-rights ((q (list IpcMessage))) -> (list i64)
+    (if (null q) nil (append (ipcmessage-rights (car q)) (queued-rights (cdr q)))))
+
+  ;; Advance the barrier without wrapping. Terminal exhaustion still removes the binding permanently.
+  (def- next-barrier ((s IpcStamp)) -> i64
+    (let ((b (ipcstamp-barrier s))) (if (fx= b (am/FX-MAX)) b (fx+ b 1))))
+
+  ;; Atomically drop the binding and queued work, return every owned fd, and signal lifecycle teardown once.
+  (def- retire ((table PeerTable) (p PeerChannel) (why str) (rights (list i64))) -> IpcStep
+    (let* ((fd (peerchannel-fd p)) (s (peerchannel-stamp p))
+           (closed (peerchannel-with-stamp (clear-queue p) (ipcstamp-with-barrier s (next-barrier s)))))
+      (make-ipcstep (peertable-with-peers table (del (peertable-peers table) fd)) why
+        (append rights (queued-rights (peerchannel-queue p)) (list fd)) closed)))
+
+  ;; Trusted epoch updates can advance any field, but must never restore older values.
+  (def- advances? ((old PeerEpochs) (new PeerEpochs)) -> bool
+    (and (fx>= (peerepochs-session new) (peerepochs-session old))
+         (fx>= (peerepochs-generation new) (peerepochs-generation old))
+         (fx>= (peerepochs-focus new) (peerepochs-focus old)) (fx>= (peerepochs-mode new) (peerepochs-mode old))))
+
+  ;; Propagate a local revocation barrier and discard queued rights. Even equal epochs advance the barrier.
+  ;; Invalidate kernel-backlogged bytes by advancing the wire generation/session, or replacing the socket when needed.
+  (def ipc-fence ((table PeerTable) (fd i64) (s IpcStamp) (e PeerEpochs)) -> IpcStep
+    (let ((p (ipc-peer table fd)))
+      (cond
+        ((or (null p) (not (same-stamp? s (peerchannel-stamp p)))) (make-ipcstep table "stale" nil nil))
+        ((or (not (epochs? e (fx= (peerchannel-protocol p) (IPC-SURFACE)))) (not (advances? (ipcstamp-epochs s) e))
+             (fx= (ipcstamp-barrier s) (am/FX-MAX))) (retire table p "invalid-fence" nil))
+        (t (let* ((next (make-ipcstamp (ipcstamp-incarnation s) (next-barrier s) e))
+                  (fresh (peerchannel-with-stamp (clear-queue p) next)))
+             (make-ipcstep (keep-peer table fresh) "fenced" (queued-rights (peerchannel-queue p)) nil))))))
+
+  ;; Close on trusted revocation when even kernel-backlogged data must be discarded before reconnecting.
+  (def ipc-disconnect ((table PeerTable) (fd i64) (s IpcStamp)) -> IpcStep
+    (let ((p (ipc-peer table fd)))
+      (if (or (null p) (not (same-stamp? s (peerchannel-stamp p)))) (make-ipcstep table "stale" nil nil)
+        (retire table p "disconnected" nil))))
+
+  ;; Decode one AMHAL-1 frame; its session and object generation must equal, not merely exceed, the binding.
+  (def- amhal-frame-status ((raw str) (e PeerEpochs)) -> str
+    (let ((r (am/amhal-decode-frame raw 0 0)))
+      (cond
+        ((or (fx< (len raw) (am/AMHAL-HDR-SIZE))
+             (not (fx= (am/le-read-u32 raw 8) (fx- (len raw) (am/AMHAL-HDR-SIZE))))) "framing")
+        ((not (am/decoderesult-ok r)) "refused")
+        (t (let* ((h (am/amhalframe-header (am/decoderesult-val r)))
+                  (s (am/amhalheader-session-gen h)) (g (am/amhalheader-obj-gen h)))
+             (cond ((or (fx> s (peerepochs-session e)) (fx> g (peerepochs-generation e))) "framing")
+                   ((or (fx< s (peerepochs-session e)) (fx< g (peerepochs-generation e))) "stale")
+                   (t "valid")))))))
+
+  ;; Validate the dedicated surface record and check its wire stamp. Viewport, cost and sequence are consumer policy.
+  (def- surface-frame-status ((raw str) (e PeerEpochs)) -> str
+    (let ((r (surface/app-surface-decode (u8-vec-copy-str (u8-vec-make (len raw) 0) 0 raw) (len raw))))
+      (match r
+        ((surface/Refused class _code) (if (fx= class (surface/CLASS-FATAL)) "framing" "refused"))
+        ((surface/Accepted frame)
+         (let ((g (surface/appframe-generation frame)) (m (surface/appframe-mode-epoch frame)))
+           (cond ((or (fx> g (peerepochs-generation e)) (fx> m (peerepochs-mode e))) "framing")
+                 ((or (fx< g (peerepochs-generation e)) (fx< m (peerepochs-mode e))) "stale")
+                 (t "valid")))))))
+
+  ;; Refuse the first two overflows without growing the queue. Repeated overflow retires rather than dropping forever.
+  (def- overflow ((table PeerTable) (p PeerChannel) (rights (list i64))) -> IpcStep
+    (let ((n (fx+ (peerchannel-overflows p) 1)))
+      (if (fx>= n (IPC-OVERFLOW-LIMIT)) (retire table p "queue-overflow" rights)
+        (make-ipcstep (keep-peer table (peerchannel-with-overflows p n)) "backpressure" rights nil))))
+
+  ;; Enqueue with the registered identity. Check limits before decoding so a full queue bounds parser work as well.
+  (def- enqueue ((table PeerTable) (p PeerChannel) (raw str) (rights (list i64))) -> IpcStep
+    (let* ((n (fx+ (peerchannel-queued-bytes p) (len raw))) (s (peerchannel-stamp p))
+           (surf? (fx= (peerchannel-protocol p) (IPC-SURFACE))))
+      (cond
+        ((and surf? (not (null rights))) (retire table p "unexpected-rights" rights))
+        ((or (fx> n (IPC-MAX-MSG-BYTES)) (fx>= (ipc-queue-depth p) (IPC-MAX-QUEUE))) (overflow table p rights))
+        (t
+         (let ((status (if surf? (surface-frame-status raw (ipcstamp-epochs s)) (amhal-frame-status raw (ipcstamp-epochs s)))))
+           (cond
+             ((equal status "framing") (retire table p status rights))
+             ((not (equal status "valid")) (make-ipcstep table status rights nil))
+             (t (let* ((m (make-ipcmessage (peerchannel-fd p) (peerchannel-role-id p) (peerchannel-app-id p)
+                                          (peerchannel-protocol p) s raw rights))
+                       (next (peerchannel-with-queue p (append (peerchannel-queue p) (list m)))))
+                  (make-ipcstep (keep-peer table (peerchannel-with-overflows (peerchannel-with-queued-bytes next n) 0))
+                                "queued" nil nil)))))))))
+
+  ;; True for the two kernel truncation flags; they take precedence over logical record completion.
+  (def- truncated? ((flags i64)) -> bool (not (fx= (fxand flags (fxor (MSG-TRUNC) (MSG-CTRUNC))) 0)))
+
+  ;; Apply a recvmsg completion. raw and ctl are exact copied slices, not the full iovec/control capacities.
+  ;; Supply only kernel-written ctl from a CLOEXEC receive; strict admission allows one SCM_RIGHTS cmsg at most.
+  (def ipc-receive ((table PeerTable) (fd i64) (s IpcStamp) (rc i64) (flags i64) (raw str) (ctl str)) -> IpcStep
+    (let ((p (ipc-peer table fd)) (rights (if (fx< rc 0) nil (ipc-received-rights ctl))))
+      (cond
+        ((or (null p) (not (same-socket? s (peerchannel-stamp p)))) (make-ipcstep table "unbound" rights nil))
+        ((fx= rc -11) (make-ipcstep table "would-block" nil nil))
+        ((fx= rc -4) (make-ipcstep table "interrupted" nil nil))
+        ((fx< rc 0) (retire table p "recv-error" nil))
+        ((truncated? flags) (retire table p "truncated" rights))
+        ((fx= rc 0) (retire table p "peer-eof" rights))
+        ((or (not (u32? flags)) (fx= (fxand flags (MSG-EOR)) 0)) (retire table p "missing-eor" rights))
+        ((or (not (fx= rc (len raw))) (fx> rc (IPC-MAX-MSG-BYTES))) (retire table p "framing" rights))
+        ((not (same-stamp? s (peerchannel-stamp p))) (make-ipcstep table "stale" rights nil))
+        (t (let ((r (scm-rights-decode ctl)))
+             (if (res/err-p r) (retire table p "bad-control" rights) (enqueue table p raw (res/ok-val r))))))))
+
+  ;; Apply one poll completion for a registered socket. Do not let readable work win a race with a hangup.
+  (def ipc-poll-result ((table PeerTable) (fd i64) (s IpcStamp) (rc i64) (revents i64)) -> IpcStep
+    (let ((p (ipc-peer table fd)))
+      (cond
+        ((or (null p) (not (same-socket? s (peerchannel-stamp p)))) (make-ipcstep table "unbound" nil nil))
+        ((fx= rc -11) (make-ipcstep table "would-block" nil nil))
+        ((fx= rc -4) (make-ipcstep table "interrupted" nil nil))
+        ((fx< rc 0) (retire table p "poll-error" nil))
+        ((fx= rc 0) (make-ipcstep table "idle" nil nil))
+        ((not (fx= (fxand revents (fxor (POLL-HUP) 8192)) 0)) (retire table p "peer-hup" nil)) ; POLLRDHUP
+        ((not (fx= (fxand revents 40) 0)) (retire table p "poll-error" nil)) ; POLLERR | POLLNVAL
+        ((not (same-stamp? s (peerchannel-stamp p))) (make-ipcstep table "stale" nil nil))
+        ((not (fx= (fxand revents (POLL-IN)) 0)) (make-ipcstep table "readable" nil nil))
+        (t (make-ipcstep table "idle" nil nil)))))
+
+  ;; Transfer the oldest entry and its rights to dispatch. If it becomes stale, dispatch owns closing those rights.
+  (def ipc-dequeue ((table PeerTable) (fd i64)) -> (pair PeerTable (? IpcMessage))
+    (let ((p (ipc-peer table fd)))
+      (if (or (null p) (null (peerchannel-queue p))) (cons table nil)
+        (let* ((q (peerchannel-queue p)) (m (car q)) (left (fx- (peerchannel-queued-bytes p) (len (ipcmessage-bytes m)))))
+          (cons (keep-peer table (peerchannel-with-queued-bytes (peerchannel-with-queue p (cdr q)) left)) m)))))
+
+  ;; Linux AF_UNIX SOCK_SEQPACKET gives one record per positive, untruncated recvmsg, but does not report MSG_EOR.
+  ;; Call only with output from a known socket of that type, never from a stream, datagram, or peer-supplied flags.
+  (def ipc-linux-record-flags ((rc i64) (flags i64)) -> i64
+    (if (and (fx> rc 0) (u32? flags) (not (truncated? flags)) (fx= (fxand flags (MSG-EOR)) 0))
+      (fx+ flags (MSG-EOR)) flags))
+
+  ;; The host caller provides the runtime sendmsg FFI binding; none is bundled here. Pass the pinned native msghdr
+  ;; address intact with MSG_DONTWAIT | MSG_NOSIGNAL.
+  (def (ipc-sendmsg !e) ((call (fn (i64 int i64) i64 !e)) (fd i64) (msg-ptr int)) -> i64 !e
+    (funcall call fd msg-ptr 16448))
+
+  ;; The host caller provides the runtime recvmsg FFI binding. Pass the pinned native msghdr address intact with
+  ;; MSG_DONTWAIT | MSG_CMSG_CLOEXEC.
+  (def (ipc-recvmsg !e) ((call (fn (i64 int i64) i64 !e)) (fd i64) (msg-ptr int)) -> i64 !e
+    (funcall call fd msg-ptr 1073741888))
+
+  ;; The host caller provides the runtime poll FFI binding and pins the native pollfd array. Pass through raw results.
+  (def (ipc-poll !e) ((call (fn (int i64 i64) i64 !e)) (fds-ptr int) (nfds i64) (timeout-ms i64)) -> i64 !e
+    (funcall call fds-ptr nfds timeout-ms))
+
+  ;; Classify a single sendmsg result. Never send the remainder of a short send as a second record.
+  (def ipc-send-status ((rc i64) (size i64)) -> str
+    (cond ((or (fx<= size 0) (fx> size (IPC-MAX-MSG-BYTES))) "framing")
+          ((fx= rc -11) "would-block") ((fx= rc -4) "interrupted") ((fx= rc size) "sent") (t "send-error"))))
