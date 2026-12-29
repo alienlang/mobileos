@@ -1,0 +1,591 @@
+#!/usr/bin/env alien-run
+;;; tests/linux/test_linux_init_host.aln -- Host-only diagnostics for the provisional adapter (hal.linux.init_host):
+;;;   - the /proc/self guard first (refusal text plus spies), then the missing-call table over every opcode 0..20
+;;;   - device scans over synthetic /tmp trees, including a decisive block data volume, plus absent and file roots
+;;;   - linux-sys: harmless OP-PAIR and OP-WAIT run live and must return exactly -38, while privileged missing
+;;;     calls stay in the dispatch table only; safe calls run with real effects
+;;;   - SCAN timestamps and devices, OPEN O_NOFOLLOW, TELL bytes, and OOM on this process itself
+;;;   - init-linux-run with spies: refusal issues zero requests, a boot makes several steps and keeps its clock
+;;;   - init-linux-main only after the guard and spy checks pass, in-process and in a subprocess
+;;;   - init_linux checks clean under --caps none (regression gate)
+;;; Nothing here mounts, forks, signals or reboots. linux-sys never receives MOUNT, KILL, SYNC, UMOUNT or REBOOT,
+;;; so tests cannot trigger those syscalls when a real adapter connects them. Skips are counted in the summary.
+
+(import hal.linux.init_host :as lh)
+(import hal.linux.init_linux :as li)
+(import sh :as sh)
+(import str :as s)
+
+;; Print one test result line and return 0 on pass or 1 on failure.
+(def- check ((name str) (ok bool)) -> i64 !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") name))
+    (if ok 0 1)))
+
+;; A tally of (failures . skips) with no skips.
+(def- tally ((bad i64)) -> (pair i64 i64) (cons bad 0))
+
+;; Print one skip line and tally it, so the final summary cannot hide it.
+(def- skip-check ((name str)) -> (pair i64 i64) !io
+  (progn (print (cat "[SKIP] " name)) (cons 0 1)))
+
+;; Every opcode names its missing kernel call exactly, or "" when Alien implements it.
+(def- test-missing-call () -> i64 !io
+  (+ (check "MOUNT needs mount" (equal (lh/init-missing-call (li/OP-MOUNT)) "mount"))
+     (check "PAIR needs socketpair" (equal (lh/init-missing-call (li/OP-PAIR)) "socketpair"))
+     (check "SPAWN needs clone and execve"
+       (equal (lh/init-missing-call (li/OP-SPAWN)) "clone, dup3, close_range, setgroups, setresgid, setresuid, capset, prctl, execve"))
+     (check "PASS needs SCM_RIGHTS" (equal (lh/init-missing-call (li/OP-PASS)) "sendmsg with SCM_RIGHTS"))
+     (check "KILL needs kill" (equal (lh/init-missing-call (li/OP-KILL)) "kill"))
+     (check "WAIT needs wait4" (equal (lh/init-missing-call (li/OP-WAIT)) "wait4, poll, recv, signalfd"))
+     (check "SYNC needs sync" (equal (lh/init-missing-call (li/OP-SYNC)) "sync"))
+     (check "UMOUNT needs umount2" (equal (lh/init-missing-call (li/OP-UMOUNT)) "umount2"))
+     (check "REBOOT needs reboot" (equal (lh/init-missing-call (li/OP-REBOOT)) "reboot"))
+     (check "implemented calls name nothing"
+       (and (equal (lh/init-missing-call (li/OP-LOG)) "") (equal (lh/init-missing-call (li/OP-SCAN)) "")
+            (equal (lh/init-missing-call (li/OP-OPEN)) "") (equal (lh/init-missing-call (li/OP-CLOSE)) "")
+            (equal (lh/init-missing-call (li/OP-TELL)) "") (equal (lh/init-missing-call (li/OP-OOM)) "")))
+     (check "unknown ops 0 and 16..20 name nothing"
+       (and (equal (lh/init-missing-call 0) "") (equal (lh/init-missing-call 16) "") (equal (lh/init-missing-call 17) "")
+            (equal (lh/init-missing-call 18) "") (equal (lh/init-missing-call 19) "") (equal (lh/init-missing-call 20) "")))))
+
+;; The guard reads /proc/self only. Nil proves neither a boot nor PID 1, and PID 1 with /proc mounted is refused.
+(def- test-boot-refusal () -> i64 !io
+  (+ (check "nil self means only that /proc/self is not readable" (equal (lh/init-boot-refusal nil) ""))
+     (check "PID 1 with /proc readable is refused, with no PID 1 claim"
+       (equal (lh/init-boot-refusal "1") "init: refused: /proc/self is readable (process 1); it does not check PID 1"))
+     (check "PID 1234 is refused with its number"
+       (equal (lh/init-boot-refusal "1234")
+              "init: refused: /proc/self is readable (process 1234); it does not check PID 1"))
+     (check "a readable /proc/self refuses for PID 1 and for other processes"
+       (and (lh/init-host-refuse? "1") (lh/init-host-refuse? "1234")))
+     (check "an unreadable /proc/self does not refuse" (not (lh/init-host-refuse? nil)))))
+
+;; Render devices as "kind:path" in sorted order.
+(def- dev-strs ((ds (list li/DevNode)) (acc (list str))) -> (list str)
+  (if (null ds) (s/sort-strings acc)
+    (dev-strs (cdr ds) (cons (cat (str (li/devnode-kind (car ds))) ":" (li/devnode-path (car ds))) acc))))
+
+;; True when every device path in ds is well-formed.
+(def- all-paths-ok? ((ds (list li/DevNode))) -> bool
+  (or (null ds) (and (li/device-path-ok? (car ds)) (all-paths-ok? (cdr ds)))))
+
+;; True when ds holds a device of kind k.
+(def- has-kind? ((ds (list li/DevNode)) (k i64)) -> bool
+  (and (not (null ds)) (or (fx= (li/devnode-kind (car ds)) k) (has-kind? (cdr ds) k))))
+
+;; First scan directory error under root other than -2 (absent), or 0. This probes the directories directly and in
+;; scan order, so a scanner that invents an error, or reports the wrong one, cannot pass as a container denial.
+(def- probe-dirs ((root str) (dirs (list str))) -> i64 !fs-ro
+  (if (null dirs) 0
+    (let ((x (sys-readdir-result (cat root (car dirs)))))
+      (if (and (fixnump x) (not (fx= x -2))) x (probe-dirs root (cdr dirs))))))
+
+;; The independent directory probe for every directory scan-devices reads.
+(def- probe-scan-error ((root str)) -> i64 !fs-ro
+  (probe-dirs root (list "/dev" "/dev/dri" "/dev/input" "/dev/snd" "/sys/class/block" "/sys/class/net")))
+
+;; Shell script that builds a device tree in $1 of kind $2 (valid, malformed or oversized). Character devices with
+;; number 0:0 stand in for real ones: the kernel lets any user make those, and nothing opens through them.
+;; Distractors (a render node, a capture PCM, a timer, mice, a regular card1) are refused by name or type in every tree.
+;; The oversized tree is bound-decisive: event0 key hides its KEYS bitmap past byte 4096 (a cap of 8192 would find
+;; it), while event1 abs hides its TOUCH bitmap past byte 64 but inside 4096 (a cap of 64 would miss it).
+(def- tree-script () -> str
+  (cat "set -e; cd \"$1\"; kind=\"$2\"; mkdir -p dev/dri dev/input dev/snd sys/class/net/lo sys/class/net/eth0/device "
+       "sys/class/block/vda2 sys/class/input/event0/device/capabilities sys/class/input/event1/device/capabilities; "
+       "for n in null kmsg dri/card0 dri/renderD128 input/event0 input/event1 input/mice snd/pcmC0D0p snd/pcmC0D0c "
+       "snd/controlC0 snd/timer; do mknod dev/$n c 0 0; done; : > dev/dri/card1; "
+       "echo 0 > sys/class/input/event0/device/capabilities/abs; "
+       "echo '10000000000000 0' > sys/class/input/event0/device/capabilities/key; "
+       "if [ \"$kind\" = malformed ]; then echo zz > sys/class/input/event1/device/capabilities/abs; "
+       ": > sys/class/input/event1/device/capabilities/key; echo PARTNAME=mobileos-data2 > sys/class/block/vda2/uevent; "
+       "mknod dev/input/event01 c 0 0; mkdir -p sys/class/input/event01/device/capabilities; "
+       "echo 260800000000003 > sys/class/input/event01/device/capabilities/abs; "
+       "echo '400 0 0 0 0 0' > sys/class/input/event01/device/capabilities/key; "
+       "elif [ \"$kind\" = oversized ]; then "
+       "i=0; while [ $i -lt 2100 ]; do printf '0 '; i=$((i + 1)); done > sys/class/input/event0/device/capabilities/key; "
+       "echo '10000000000000 0' >> sys/class/input/event0/device/capabilities/key; "
+       "i=0; while [ $i -lt 50 ]; do printf '0 '; i=$((i + 1)); done > sys/class/input/event1/device/capabilities/abs; "
+       "echo 260800000000003 >> sys/class/input/event1/device/capabilities/abs; "
+       "echo '400 0 0 0 0 0' > sys/class/input/event1/device/capabilities/key; "
+       "head -c 5000 /dev/zero | tr '\\000' 'A' > sys/class/block/vda2/uevent; "
+       "else echo 260800000000003 > sys/class/input/event1/device/capabilities/abs; "
+       "echo '400 0 0 0 0 0' > sys/class/input/event1/device/capabilities/key; "
+       "echo PARTNAME=mobileos-data > sys/class/block/vda2/uevent; fi"))
+
+;; Shell script that builds a dev-only tree in $1: device nodes and no sysfs at all.
+(def- dev-only-script () -> str
+  (cat "set -e; cd \"$1\"; mkdir -p dev/dri dev/input dev/snd; "
+       "for n in null kmsg dri/card0 input/event1 snd/pcmC0D0p snd/controlC0; do mknod dev/$n c 0 0; done"))
+
+;; True only when mknod of kind "c" or "b" with number 0:0 fails with a recognised denial: EPERM, EACCES or ENOSYS,
+;; spelled as a name or as the usual libc text. Any other build failure stays a failure, not a skip.
+(def- mknod-denied? ((kind str)) -> bool (!io !exec !fs)
+  (let ((mk (sh/exec-cmd (list "mktemp" "-d") nil)))
+    (if (not (= (at mk 0) 0)) nil
+      (let* ((td (s/trim (at mk 1)))
+             (r (sh/exec-cmd (list "sh" "-c" "mknod \"$1/n\" \"$2\" 0 0" "sh" td kind) nil))
+             (err (at r 2))
+             (_ (sh/exec-cmd (list "rm" "-rf" td) nil)))
+        (and (not (= (at r 0) 0))
+             (or (s/contains err "Operation not permitted") (s/contains err "EPERM")
+                 (s/contains err "Permission denied") (s/contains err "EACCES")
+                 (s/contains err "Function not implemented") (s/contains err "ENOSYS")))))))
+
+;; Build a device tree of the given kind, scan it, and remove it: script exit code and scan result.
+;; Nil when no directory could be made.
+(def- scan-kind ((kind str)) -> (? (pair i64 (pair i64 (list li/DevNode)))) (!io !exec !fs)
+  (let ((mk (sh/exec-cmd (list "mktemp" "-d") nil)))
+    (if (not (= (at mk 0) 0)) nil
+      (let* ((td (s/trim (at mk 1)))
+             (rc (at (sh/exec-cmd (list "sh" "-c" (tree-script) "sh" td kind) nil) 0))
+             (x (lh/scan-devices td))
+             (_ (sh/exec-cmd (list "rm" "-rf" td) nil)))
+        (cons rc x)))))
+
+;; Build a dev-only tree, scan it, then remove it. Nil when no directory could be made.
+(def- scan-dev-only () -> (? (pair i64 (pair i64 (list li/DevNode)))) (!io !exec !fs)
+  (let ((mk (sh/exec-cmd (list "mktemp" "-d") nil)))
+    (if (not (= (at mk 0) 0)) nil
+      (let* ((td (s/trim (at mk 1)))
+             (rc (at (sh/exec-cmd (list "sh" "-c" (dev-only-script) "sh" td) nil) 0))
+             (x (lh/scan-devices td))
+             (_ (sh/exec-cmd (list "rm" "-rf" td) nil)))
+        (cons rc x)))))
+
+;; The scanner finds exactly the usable devices of a valid tree, so dropping every device fails.
+(def- test-scan-valid () -> (pair i64 i64) (!io !exec !fs)
+  (let ((a (scan-kind "valid")))
+    (cond
+      ((null a) (tally (check "valid tree scans" nil)))
+      ((not (= (car a) 0))
+       (if (mknod-denied? "c") (skip-check "valid tree (char mknod denied: EPERM, EACCES or ENOSYS)")
+         (tally (check "valid tree builds" nil))))
+      (t
+       (let ((x (cdr a)))
+         (tally (+ (check "valid tree builds" (= (car a) 0))
+                   (check "valid tree yields a non-empty list of exactly the usable devices"
+                     (and (= (car x) 0) (not (null (cdr x)))
+                          (equal (dev-strs (cdr x) nil)
+                                 (list "1:/dev/dri/card0" "2:/dev/input/event1" "3:/dev/input/event0" "4:/dev/snd/pcmC0D0p"
+                                       "5:/dev/snd/controlC0" "7:eth0" "8:/dev/null" "9:/dev/kmsg")))))))))))
+
+;; Corrupt sysfs text and a leading-zero name exclude only those devices; the uevent name matches a whole line only.
+(def- test-scan-malformed () -> (pair i64 i64) (!io !exec !fs)
+  (let ((a (scan-kind "malformed")))
+    (cond
+      ((null a) (tally (check "malformed tree scans" nil)))
+      ((not (= (car a) 0))
+       (if (mknod-denied? "c") (skip-check "malformed tree (char mknod denied: EPERM, EACCES or ENOSYS)")
+         (tally (check "malformed tree builds" nil))))
+      (t
+       (let ((x (cdr a)))
+         (tally (+ (check "malformed tree builds" (= (car a) 0))
+                   (check "malformed entries are excluded, the rest is found"
+                     (and (= (car x) 0)
+                          (equal (dev-strs (cdr x) nil)
+                                 (list "1:/dev/dri/card0" "3:/dev/input/event0" "4:/dev/snd/pcmC0D0p"
+                                       "5:/dev/snd/controlC0" "7:eth0" "8:/dev/null" "9:/dev/kmsg"))))
+                   (check "uevent names the data volume on a whole line only"
+                     (and (li/uevent-data? "MAJOR=252\nPARTNAME=mobileos-data\n")
+                          (not (li/uevent-data? "PARTNAME=mobileos-data2\n")))))))))))
+
+;; The 4096-byte bound is decisive: the KEYS bitmap past 4096 stays hidden (event0 excluded) while the TOUCH bitmap
+;; inside 4096 is found (event1 included). A cap of 8192 would include event0; a cap of 64 would exclude event1.
+(def- test-scan-oversized () -> (pair i64 i64) (!io !exec !fs)
+  (let ((a (scan-kind "oversized")))
+    (cond
+      ((null a) (tally (check "oversized tree scans" nil)))
+      ((not (= (car a) 0))
+       (if (mknod-denied? "c") (skip-check "oversized tree (char mknod denied: EPERM, EACCES or ENOSYS)")
+         (tally (check "oversized tree builds" nil))))
+      (t
+       (let ((x (cdr a)))
+         (tally (+ (check "oversized tree builds" (= (car a) 0))
+                   (check "oversized files scan bounded with well-formed paths"
+                     (and (= (car x) 0) (all-paths-ok? (cdr x))
+                          (equal (dev-strs (cdr x) nil)
+                                 (list "1:/dev/dri/card0" "2:/dev/input/event1" "4:/dev/snd/pcmC0D0p"
+                                       "5:/dev/snd/controlC0" "7:eth0" "8:/dev/null" "9:/dev/kmsg")))))))))))
+
+;; Without sysfs only nodes needing no sysfs are found.
+(def- test-scan-dev-only () -> (pair i64 i64) (!io !exec !fs)
+  (let ((a (scan-dev-only)))
+    (cond
+      ((null a) (tally (check "dev-only tree scans" nil)))
+      ((not (= (car a) 0))
+       (if (mknod-denied? "c") (skip-check "dev-only tree (char mknod denied: EPERM, EACCES or ENOSYS)")
+         (tally (check "dev-only tree builds" nil))))
+      (t
+       (let ((x (cdr a)))
+         (tally (+ (check "dev-only tree builds" (= (car a) 0))
+                   (check "without sysfs only nodes needing no sysfs are found"
+                     (and (= (car x) 0)
+                          (equal (dev-strs (cdr x) nil)
+                                 (list "1:/dev/dri/card0" "4:/dev/snd/pcmC0D0p" "5:/dev/snd/controlC0"
+                                       "8:/dev/null" "9:/dev/kmsg")))))))))))
+
+;; Absent directories and a file root need no device node, so these checks never skip for mknod.
+(def- test-scan-absent () -> i64 (!io !exec !fs)
+  (let ((mk (sh/exec-cmd (list "mktemp" "-d") nil)))
+    (if (not (= (at mk 0) 0)) (check "absent and file roots scan" nil)
+      (let* ((td (s/trim (at mk 1)))
+             (setup (sh/exec-cmd (list "sh" "-c" ": > \"$1/regular\"" "sh" td) nil))
+             (absent (lh/scan-devices (cat td "/absent")))
+             (file-root (lh/scan-devices (cat td "/regular")))
+             (_ (sh/exec-cmd (list "rm" "-rf" td) nil)))
+        (+ (check "absent and file root fixtures build" (= (at setup 0) 0))
+           (check "absent directories scan as empty" (and (= (car absent) 0) (null (cdr absent))))
+           (check "a file root fails cleanly with -ENOTDIR" (and (= (car file-root) -20) (null (cdr file-root)))))))))
+
+;; Shell script for the block tree in $1: vda2 is the data volume, vda1 is a block boot partition, and vda3
+;; carries the data uevent on a regular file. Accepting any block device, or trusting uevent alone, fails.
+(def- block-script () -> str
+  (cat "set -e; cd \"$1\"; mkdir -p dev sys/class/block/vda1 sys/class/block/vda2 sys/class/block/vda3; "
+       "mknod dev/vda1 b 0 0; mknod dev/vda2 b 0 0; : > dev/vda3; "
+       "echo PARTNAME=boot > sys/class/block/vda1/uevent; "
+       "echo PARTNAME=mobileos-data > sys/class/block/vda2/uevent; "
+       "echo PARTNAME=mobileos-data > sys/class/block/vda3/uevent"))
+
+;; The synthetic block check, or nil when block mknod itself was denied and the real-node fallback should run.
+(def- test-scan-block-synthetic () -> (? (pair i64 i64)) (!io !exec !fs)
+  (let ((mk (sh/exec-cmd (list "mktemp" "-d") nil)))
+    (if (not (= (at mk 0) 0)) (tally (check "block tree scans" nil))
+      (let* ((td (s/trim (at mk 1)))
+             (rc (at (sh/exec-cmd (list "sh" "-c" (block-script) "sh" td) nil) 0))
+             (x (lh/scan-devices td))
+             (_ (sh/exec-cmd (list "rm" "-rf" td) nil)))
+        (cond ((and (not (= rc 0)) (mknod-denied? "b")) nil)
+              ((not (= rc 0)) (tally (check "block tree builds" nil)))
+              (t (tally (check "synthetic block tree yields exactly 6:/dev/vda2; uevent text and block type both decide"
+                          (and (= (car x) 0) (equal (dev-strs (cdr x) nil) (list "6:/dev/vda2")))))))))))
+
+;; First name that could be a data partition, or nil.
+(def- first-partition ((names (list str))) -> (? str)
+  (cond ((null names) nil)
+        ((li/device-path-ok? (li/make-devnode (li/DEV-DATA) (cat "/dev/" (car names)))) (car names))
+        (t (first-partition (cdr names)))))
+
+;; A real partition block node in /dev, or nil. The shell tests the block type; device-path-ok? does the naming.
+(def- real-partition () -> (? str) (!io !exec !fs)
+  (let ((r (sh/exec-cmd
+             (list "sh" "-c" "for p in /dev/*; do if [ -b \"$p\" ]; then printf '%s\\n' \"${p#/dev/}\"; fi; done") nil)))
+    (if (not (= (at r 0) 0)) nil (first-partition (s/split-ws (at r 1))))))
+
+;; Scan one real block node through synthetic sysfs: the tree links dev to the real /dev directory (a link to the
+;; node itself would not count), and only the uevent text changes between the two scans. Nothing opens the node.
+(def- test-scan-block-real ((name str)) -> (pair i64 i64) (!io !exec !fs)
+  (let ((mk (sh/exec-cmd (list "mktemp" "-d") nil)))
+    (if (not (= (at mk 0) 0)) (tally (check "real block tree scans" nil))
+      (let* ((td (s/trim (at mk 1)))
+             (setup (sh/exec-cmd
+                      (list "sh" "-c"
+                            (cat "set -e; ln -s /dev \"$1/dev\"; mkdir -p \"$1/sys/class/block/$2\"; "
+                                 "echo PARTNAME=mobileos-data > \"$1/sys/class/block/$2/uevent\"")
+                            "sh" td name)
+                      nil))
+             (probe (probe-scan-error td)))
+        (if (not (= probe 0))
+          (progn (sh/exec-cmd (list "rm" "-rf" td) nil)
+                 (skip-check (cat "real block data volume (a /dev scan directory is denied, -errno " (str (- 0 probe)) ")")))
+          (let* ((x (lh/scan-devices td))
+                 (again (sh/exec-cmd
+                          (list "sh" "-c" "echo PARTNAME=boot > \"$1/sys/class/block/$2/uevent\"" "sh" td name) nil))
+                 (y (lh/scan-devices td))
+                 (_ (sh/exec-cmd (list "rm" "-rf" td) nil)))
+            (tally (+ (check "real block fixtures build" (and (= (at setup 0) 0) (= (at again 0) 0)))
+                      (check "uevent text decides a real block data volume, and the scan is non-empty"
+                        (and (= (car x) 0) (not (null (cdr x))) (all-paths-ok? (cdr x))
+                             (not (null (member (cat "6:/dev/" name) (dev-strs (cdr x) nil))))))
+                      (check "the same block node with a boot uevent is not a data volume"
+                        (and (= (car y) 0) (not (has-kind? (cdr y) (li/DEV-DATA)))))))))))))
+
+;; A block data volume for real where the kernel allows one: synthetic mknod first, then a real /dev partition
+;; with synthetic sysfs. A container with neither reports one counted skip, while the char trees above still run.
+(def- test-scan-block () -> (pair i64 i64) (!io !exec !fs)
+  (let ((x (test-scan-block-synthetic)))
+    (if (not (null x)) x
+      (let ((name (real-partition)))
+        (if (null name)
+          (skip-check "block data volume (block mknod denied and /dev has no partition node)")
+          (test-scan-block-real name))))))
+
+;; One request with only op set.
+(def- bare-req ((op i64)) -> li/SysReq
+  (li/make-sysreq op 0 "" "" "" 0 0 nil nil))
+
+;; Result code of one safe request run through the Linux layer.
+(def- sys-rc ((q li/SysReq)) -> i64 (!io !fs)
+  (li/sysres-rc (cdr (lh/linux-sys 0 q))))
+
+;; Harmless missing calls run live, so returning 0 instead of -38 fails; privileged ones stay in the table.
+;; OP-WAIT asks for 0 ms and OP-PAIR only names a probe channel, so both stay harmless even if connected later.
+(def- test-linux-sys () -> i64 (!io !fs)
+  (let* ((o (lh/linux-sys 11 (li/make-sysreq (li/OP-OPEN) 0 "probe" "/dev/null" "" 0 0 nil nil)))
+         (fd (li/sysres-rc (cdr o)))
+         (c (if (fx< fd 0) -999 (sys-rc (li/make-sysreq (li/OP-CLOSE) 0 "" "" "" 0 fd nil nil))))
+         (_note (print "note: the next two init lines are the expected -ENOSYS refusals being checked"))
+         (pair-r (lh/linux-sys 21 (li/make-sysreq (li/OP-PAIR) 0 "probe" "" "" 0 0 nil nil)))
+         (wait-r (lh/linux-sys 22 (bare-req (li/OP-WAIT)))))
+    (+ (check "harmless missing OP-PAIR and OP-WAIT are invoked live and return exactly -38 (-ENOSYS)"
+         (and (= (li/sysres-rc (cdr pair-r)) -38) (= (car pair-r) 21)
+              (= (li/sysres-rc (cdr wait-r)) -38) (= (car wait-r) 22)))
+       (check (cat "the dispatch table lists all 9 missing ops; privileged MOUNT/KILL/SYNC/UMOUNT/REBOOT and "
+                   "SPAWN/PASS stay table-only, so tests can never trigger their future syscalls")
+         (and (not (equal (lh/init-missing-call (li/OP-MOUNT)) "")) (not (equal (lh/init-missing-call (li/OP-PAIR)) ""))
+              (not (equal (lh/init-missing-call (li/OP-SPAWN)) "")) (not (equal (lh/init-missing-call (li/OP-PASS)) ""))
+              (not (equal (lh/init-missing-call (li/OP-KILL)) "")) (not (equal (lh/init-missing-call (li/OP-WAIT)) ""))
+              (not (equal (lh/init-missing-call (li/OP-SYNC)) "")) (not (equal (lh/init-missing-call (li/OP-UMOUNT)) ""))
+              (not (equal (lh/init-missing-call (li/OP-REBOOT)) ""))))
+       (check "unknown ops fail closed with -ENOSYS"
+         (and (= (sys-rc (bare-req 0)) -38) (= (sys-rc (bare-req 16)) -38) (= (sys-rc (bare-req 20)) -38)))
+       (check "LOG prints and succeeds"
+         (= (sys-rc (li/make-sysreq (li/OP-LOG) 0 "" "" "host-probe" 0 0 nil nil)) 0))
+       (check "OPEN then CLOSE of /dev/null round-trips" (and (fx>= fd 0) (= c 0)))
+       (check "OPEN preserves caller state" (= (car o) 11))
+       (check "CLOSE of a bad descriptor fails"
+         (fx< (sys-rc (li/make-sysreq (li/OP-CLOSE) 0 "" "" "" 0 -1 nil nil)) 0))
+       (check "TELL to a bad descriptor fails"
+         (fx< (sys-rc (li/make-sysreq (li/OP-TELL) 0 "" "" "x" 0 -1 nil nil)) 0))
+       (check "OOM for a missing process fails without touching a live one"
+         (let ((r (lh/linux-sys 12 (li/make-sysreq (li/OP-OOM) 0 "" "" "" -900 999999999 nil nil))))
+           (and (= (li/sysres-rc (cdr r)) -2) (= (car r) 12))))
+       (check "OOM for an invalid pid fails"
+         (fx< (sys-rc (li/make-sysreq (li/OP-OOM) 0 "" "" "" -900 -1 nil nil)) 0)))))
+
+;; An oom_score_adj text as a number, or a sentinel far outside -1000..1000.
+(def- oom-current ((txt str)) -> i64
+  (let ((v (s/parse-int-strict (s/trim txt)))) (if (fixnump v) v 1000000)))
+
+;; OOM writes the requested score for real, on this test process: raising its own score by 1 is the one change an
+;; unprivileged process may make, and the process just exits with it (it may not lower the score back). A host
+;; without a writable /proc/self/oom_score_adj, or already at 1000, reports one counted skip.
+(def- test-oom-own () -> (pair i64 i64) (!io !exec !fs)
+  (let ((self (sys-readlink "/proc/self")))
+    (if (or (null self) (not (s/digits-p self))) (skip-check "OOM on this process (no readable /proc/self)")
+      (let* ((path (cat "/proc/" self "/oom_score_adj"))
+             (before (sh/exec-cmd (list "cat" path) nil))
+             (writable (sh/exec-cmd (list "test" "-w" path) nil))
+             (cur (oom-current (at before 1))))
+        (if (or (not (= (at before 0) 0)) (not (= (at writable 0) 0)) (fx< cur -1000) (fx>= cur 1000))
+          (skip-check "OOM on this process (oom_score_adj is not writable here, or already at 1000)")
+          (let* ((want (+ cur 1))
+                 (r (lh/linux-sys 19 (li/make-sysreq (li/OP-OOM) 0 "" "" "" want (int self) nil nil)))
+                 (after (sh/exec-cmd (list "cat" path) nil)))
+            (tally (+ (check "OOM for this process succeeds" (and (= (li/sysres-rc (cdr r)) 0) (= (car r) 19)))
+                      (check "OOM writes exactly the requested score to /proc/<pid>/oom_score_adj"
+                        (and (= (at after 0) 0) (= (oom-current (at after 1)) want)))))))))))
+
+;; Render queued requests as "op:path:data" lines, so the planner's reaction to a scan can be compared exactly.
+(def- reqs-str ((qs (list li/SysReq))) -> str
+  (if (null qs) ""
+    (cat (str (li/sysreq-op (car qs))) ":" (li/sysreq-path (car qs)) ":" (li/sysreq-data (car qs)) "\n"
+         (reqs-str (cdr qs)))))
+
+;; The queue after feeding scan result x to a fresh machine. SysRes keeps its devices private, and the planner is
+;; the real consumer, so this is where dropped devices show up: /dev/null alone changes the refusal it queues.
+(def- scan-queue ((x li/SysRes)) -> str
+  (reqs-str (li/initstate-queue (li/init-result (li/init-new 1000) (bare-req (li/OP-SCAN)) x))))
+
+;; Live SCAN must agree with an independent probe of the same directories. The probe has to show the very error
+;; SCAN reported before a denial counts as a skip, so a SCAN that always returns -1 fails on a readable /dev.
+(def- test-live-scan () -> (pair i64 i64) (!io !fs)
+  (let* ((t0 (/ (sys-time-ns) 1000000))
+         (a (lh/linux-sys 13 (bare-req (li/OP-SCAN))))
+         (t1 (/ (sys-time-ns) 1000000))
+         (b (lh/linux-sys 13 (bare-req (li/OP-SCAN))))
+         (t2 (/ (sys-time-ns) 1000000))
+         (rc (li/sysres-rc (cdr a))) (rc-b (li/sysres-rc (cdr b)))
+         (now-a (li/sysres-now (cdr a))) (now-b (li/sysres-now (cdr b)))
+         (direct (lh/scan-devices ""))
+         (probe (probe-scan-error "")))
+    (if (and (not (= probe 0)) (= rc probe) (= rc-b probe))
+      (skip-check (cat "live SCAN (the probe confirms a scan directory is denied, -errno " (str (- 0 probe)) ")"))
+      (let* ((bad (+ (check "live SCAN succeeds" (= rc 0))
+                     (check "live SCAN agrees with the independent directory probe"
+                       (and (= rc probe) (= rc-b probe) (= (car direct) probe)))
+                     (check "SCAN timestamp is ms within the call window"
+                       (and (fx>= now-a t0) (fx<= now-a t1) (fx>= now-b t1) (fx<= now-b t2)))
+                     (check "SCAN timestamps are monotonic" (fx>= now-b now-a))
+                     (check "SCAN preserves caller state" (= (car a) 13))
+                     (check "live SCAN paths are well-formed" (all-paths-ok? (cdr direct)))))
+             (carry (if (not (has-kind? (cdr direct) (li/DEV-NULL)))
+                      (skip-check "SCAN devices reaching the planner (the direct scan found no /dev/null)")
+                      (tally (check "SCAN carries its devices to the planner, unlike an empty scan"
+                               (let ((live (scan-queue (cdr b))))
+                                 (and (equal live (scan-queue (li/make-sysres 0 -1 now-b (cdr direct) nil)))
+                                      (not (equal live (scan-queue (li/make-sysres 0 -1 now-b nil nil)))))))))))
+        (cons (+ bad (car carry)) (cdr carry))))))
+
+;; OPEN honors O_NOFOLLOW: a symlink is refused with ELOOP while the target opens, and without the flag the link
+;; is followed. Dropping the flag would open the link and fail this test.
+(def- test-open-nofollow () -> i64 (!io !exec !fs)
+  (let ((mk (sh/exec-cmd (list "mktemp" "-d") nil)))
+    (if (not (= (at mk 0) 0)) (check "OPEN NOFOLLOW fixtures" nil)
+      (let* ((td (s/trim (at mk 1)))
+             (setup (sh/exec-cmd (list "sh" "-c" "echo hi > \"$1/real\"; ln -s \"$1/real\" \"$1/link\"" "sh" td) nil))
+             (ok-setup (= (at setup 0) 0))
+             (r-real (lh/linux-sys 14 (li/make-sysreq (li/OP-OPEN) 0 "real" (cat td "/real") "" 64 0 nil nil)))
+             (fd-real (li/sysres-rc (cdr r-real)))
+             (r-link (lh/linux-sys 15 (li/make-sysreq (li/OP-OPEN) 0 "link" (cat td "/link") "" 64 0 nil nil)))
+             (rc-link (li/sysres-rc (cdr r-link)))
+             (r-follow (lh/linux-sys 16 (li/make-sysreq (li/OP-OPEN) 0 "follow" (cat td "/link") "" 0 0 nil nil)))
+             (fd-follow (li/sysres-rc (cdr r-follow)))
+             (_cr (if (fx>= fd-real 0) (lh/linux-sys 0 (li/make-sysreq (li/OP-CLOSE) 0 "" "" "" 0 fd-real nil nil)) nil))
+             (_cf (if (fx>= fd-follow 0) (lh/linux-sys 0 (li/make-sysreq (li/OP-CLOSE) 0 "" "" "" 0 fd-follow nil nil)) nil))
+             (_ (sh/exec-cmd (list "rm" "-rf" td) nil)))
+        (+ (check "NOFOLLOW fixtures build" ok-setup)
+           (check "real file opens with NOFOLLOW" (fx>= fd-real 0))
+           (check "symlink is refused with ELOOP under NOFOLLOW" (= rc-link -40))
+           (check "symlink is followed without NOFOLLOW" (fx>= fd-follow 0))
+           (check "OPEN preserves caller state" (and (= (car r-real) 14) (= (car r-link) 15))))))))
+
+;; TELL writes the exact payload bytes (data, not name) to a real file; reading back catches a swapped field.
+(def- test-tell-bytes () -> i64 (!io !exec !fs)
+  (let ((mk (sh/exec-cmd (list "mktemp" "-d") nil)))
+    (if (not (= (at mk 0) 0)) (check "TELL fixtures" nil)
+      (let* ((td (s/trim (at mk 1))) (path (cat td "/f"))
+             (setup (sh/exec-cmd (list "sh" "-c" ": > \"$1/f\"" "sh" td) nil))
+             (ok-setup (= (at setup 0) 0))
+             (o (lh/linux-sys 17 (li/make-sysreq (li/OP-OPEN) 0 "f" path "" 1 0 nil nil)))
+             (fd (li/sysres-rc (cdr o)))
+             (t (if (fx< fd 0) nil (lh/linux-sys 18 (li/make-sysreq (li/OP-TELL) 0 "wrong-name" "" "right-data" 0 fd nil nil))))
+             (rc-tell (if (null t) -999 (li/sysres-rc (cdr t))))
+             (_c (if (fx< fd 0) nil (lh/linux-sys 0 (li/make-sysreq (li/OP-CLOSE) 0 "" "" "" 0 fd nil nil))))
+             (back (sh/exec-cmd (list "cat" path) nil))
+             (_ (sh/exec-cmd (list "rm" "-rf" td) nil)))
+        (+ (check "TELL fixtures build" (and ok-setup (fx>= fd 0)))
+           (check "TELL writes ten bytes" (= rc-tell 10))
+           (check "TELL writes data, not name" (equal (at back 1) "right-data"))
+           (check "TELL preserves caller state" (if (null t) nil (= (car t) 18))))))))
+
+;; Counting spy: records one request and always refuses with -ENOSYS.
+(def- spy-step ((count i64) (q li/SysReq)) -> (pair i64 li/SysRes)
+  (cons (fx+ count 1) (li/make-sysres -38 -1 1 nil nil)))
+
+;; How many requests in ops carry opcode op.
+(def- op-count ((ops (list i64)) (op i64)) -> i64
+  (if (null ops) 0 (+ (if (fx= (car ops) op) 1 0) (op-count (cdr ops) op))))
+
+;; The devices a boot needs, for the fake system below.
+(def- boot-devs () -> (list li/DevNode)
+  (list (li/make-devnode (li/DEV-NULL) "/dev/null") (li/make-devnode (li/DEV-LOG) "/dev/kmsg")
+        (li/make-devnode (li/DEV-CARD) "/dev/dri/card0") (li/make-devnode (li/DEV-TOUCH) "/dev/input/event1")
+        (li/make-devnode (li/DEV-DATA) "/dev/vda2")))
+
+;; A fake system that records opcodes, lets the boot spawn roles, and answers the first wait at 1000000 ms with no
+;; events. Early results report 1 ms on purpose, so the initial clock stays observable: a boot that kept a
+;; 1000000 ms start sees no time pass, while one that discarded it for 0 sees roles idle for about 1000 s.
+(def- boot-fake-step ((ops (list i64)) (q li/SysReq)) -> (pair (list i64) li/SysRes)
+  (let* ((op (li/sysreq-op q)) (n (len ops)) (seen (cons op ops)))
+    (cond ((fx= op (li/OP-SCAN)) (cons seen (li/make-sysres 0 -1 1 (boot-devs) nil)))
+          ((fx= op (li/OP-OPEN)) (cons seen (li/make-sysres (+ 100 (* 10 n)) -1 1 nil nil)))
+          ((fx= op (li/OP-PAIR)) (cons seen (li/make-sysres (+ 100 (* 10 n)) (+ 101 (* 10 n)) 1 nil nil)))
+          ((fx= op (li/OP-SPAWN)) (cons seen (li/make-sysres (+ 500 n) -1 1 nil nil)))
+          ((fx= op (li/OP-WAIT))
+           (cons seen (li/make-sysres (if (fx= (op-count ops (li/OP-WAIT)) 0) 0 -38) -1 1000000 nil nil)))
+          (t (cons seen (li/make-sysres 0 -1 1 nil nil))))))
+
+;; Refusal issues zero requests. A boot that fails keeps going through its fail-closed stop, so stopping after one
+;; request fails, and the fake boot above makes a discarded initial clock show up as timed-out, killed roles.
+(def- test-init-run-spy () -> i64 !io
+  (let ((ref (lh/init-linux-run "1234" 1000000 0 spy-step))
+        (boot (lh/init-linux-run nil 1000000 0 spy-step))
+        (clock (lh/init-linux-run nil 1000000 nil boot-fake-step)))
+    (+ (check "refusal exits 1 with zero requests" (and (fx= (car ref) 1) (fx= (cdr ref) 0)))
+       (check "a boot that fails later exits 1 after several requests, not one"
+         (and (fx= (car boot) 1) (fx> (cdr boot) 1)))
+       (check "init-linux-run keeps the non-zero initial clock, so no role times out at its start time"
+         (let ((ops (cdr clock)))
+           (and (fx= (car clock) 1) (fx> (len ops) 1) (fx> (op-count ops (li/OP-SPAWN)) 0)
+                (fx> (op-count ops (li/OP-WAIT)) 0) (fx= (op-count ops (li/OP-KILL)) 0)))))))
+
+;; The real entry point runs only when the guard and spy checks already passed. Otherwise this fails at once and
+;; never invokes init-linux-main, because a reversed guard must not get the chance to boot on this host.
+(def- test-init-main ((guard-ok bool)) -> (pair i64 i64) (!io !fs)
+  (cond ((not guard-ok)
+         (tally (check "init-linux-main is not run, because the guard and spy checks failed first" nil)))
+        ((null (sys-readlink "/proc/self")) (skip-check "init-linux-main host refusal (no readable /proc/self)"))
+        (t (tally (check "init-linux-main refuses where /proc/self is readable" (fx= (lh/init-linux-main) 1))))))
+
+;; Probe source that runs init-linux-main in a subprocess.
+(def- probe-source () -> str
+  "(import hal.linux.init_host :as lh)\n(def xa-cli-main () -> i64 (!io !fs) (lh/init-linux-main))\n")
+
+;; init-linux-main in a subprocess prints the refusal without any boot log, under the same guard-first rule as the
+;; in-process check; SKIP when the toolchain is absent or cannot run here (an x86-64 runner under qemu-aarch64).
+(def- test-init-main-output ((guard-ok bool)) -> (pair i64 i64) (!io !exec !fs)
+  (cond
+    ((not guard-ok)
+     (tally (check "init-linux-main subprocess is not run, because the guard and spy checks failed first" nil)))
+    ((null (sys-readlink "/proc/self")) (skip-check "init-linux-main output (no readable /proc/self)"))
+    (t
+     (let ((ah (sh/getenv "ALIEN_HOME")))
+       (if (or (null ah) (equal ah "")) (skip-check "init-linux-main output (no ALIEN_HOME)")
+         (let ((cwd (sh/cwd)))
+           (if (null cwd) (skip-check "init-linux-main output (no cwd)")
+             (let ((mk (sh/exec-cmd (list "mktemp" "-d") nil)))
+               (if (not (= (at mk 0) 0)) (tally (check "init output fixtures" nil))
+                 (let* ((td (s/trim (at mk 1)))
+                        (wr (sh/exec-cmd (list "sh" "-c" "cat > \"$1/probe.aln\"" "sh" td) (probe-source)))
+                        (ok-wr (= (at wr 0) 0))
+                        (r (sh/exec-cmd
+                             (list (cat ah "/build/alien-run") "--lib-dir" (cat ah "/lib") "--lib-dir" cwd
+                                   (cat td "/probe.aln"))
+                             nil))
+                        (_ (sh/exec-cmd (list "rm" "-rf" td) nil))
+                        (rc (at r 0)) (out (at r 1)) (err (at r 2)))
+                   (if (or (= rc 127) (s/contains err "Exec format") (s/contains err "cannot execute"))
+                     (skip-check "init-linux-main output (runner not runnable here)")
+                     (tally (+ (check "init output fixtures build" ok-wr)
+                               (check "subprocess refuses with exit 1" (= rc 1))
+                               (check "subprocess prints the honest refusal"
+                                 (s/contains out "/proc/self is readable (process "))
+                               (check "subprocess emits no boot log"
+                                 (and (not (s/contains out "[FAIL]")) (not (s/contains out "not implemented")))))))))))))))))
+
+;; hal/linux/init_linux.aln checks clean under --caps none; SKIP when the toolchain is absent.
+(def- test-caps-none () -> (pair i64 i64) (!io !exec !fs)
+  (let ((ah (sh/getenv "ALIEN_HOME")))
+    (if (or (null ah) (equal ah "")) (skip-check "init_linux --caps none (no ALIEN_HOME)")
+      (let ((cwd (sh/cwd)))
+        (if (null cwd) (skip-check "init_linux --caps none (no cwd)")
+          (let ((r (sh/exec-cmd
+                     (list (cat ah "/build/alien") "--caps" "none" "--lib-dir" (cat ah "/lib") "--lib-dir" cwd
+                           "--check-only" "--file" (cat cwd "/hal/linux/init_linux.aln"))
+                     nil)))
+            (if (= (at r 0) 127) (skip-check "init_linux --caps none (alien not runnable)")
+              (tally (check "init_linux checks clean under --caps none" (= (at r 0) 0))))))))))
+
+;; Add tallies into one (failures . skips).
+(def- sum-tallies ((xs (list (pair i64 i64))) (acc (pair i64 i64))) -> (pair i64 i64)
+  (if (null xs) acc
+    (sum-tallies (cdr xs) (cons (+ (car acc) (car (car xs))) (+ (cdr acc) (cdr (car xs)))))))
+
+;; Run the guard and spy checks before anything else, then every suite. The summary always names the skip count
+;; when there is one, and the exit code is 0 exactly when nothing failed.
+(def xa-cli-main () -> i64 (!io !exec !fs)
+  (let* ((guard (+ (test-boot-refusal) (test-init-run-spy)))
+         (guard-ok (= guard 0))
+         (missing (tally (test-missing-call)))
+         (valid (test-scan-valid))
+         (malformed (test-scan-malformed))
+         (oversized (test-scan-oversized))
+         (dev-only (test-scan-dev-only))
+         (absent (tally (test-scan-absent)))
+         (block (test-scan-block))
+         (sys (tally (test-linux-sys)))
+         (oom (test-oom-own))
+         (live (test-live-scan))
+         (nofollow (tally (test-open-nofollow)))
+         (tell (tally (test-tell-bytes)))
+         (main (test-init-main guard-ok))
+         (output (test-init-main-output guard-ok))
+         (caps (test-caps-none))
+         (total (sum-tallies (list missing valid malformed oversized dev-only absent block sys oom live nofollow
+                                   tell main output caps)
+                             (cons guard 0)))
+         (bad (car total)) (skips (cdr total)))
+    (cond ((and (= bad 0) (= skips 0)) (progn (print "[PASS] test_linux_init_host") 0))
+          ((= bad 0) (progn (print (cat "[PASS] test_linux_init_host (skipped " (str skips) ")")) 0))
+          (t (progn (print (cat "[FAIL] test_linux_init_host (failures " (str bad) ", skipped " (str skips) ")")) 1)))))

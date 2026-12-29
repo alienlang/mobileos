@@ -1,0 +1,110 @@
+;;; Provisional host-side diagnostic system adapter and entry point (scan-devices, linux-sys, init-linux-main).
+;;; Its only boot guard checks whether /proc/self is already mounted and readable, so it refuses on an ordinary
+;;; Linux host with /proc mounted; it does not check getpid() == 1, and a non-PID-1 process without /proc would
+;;; not be refused by this guard. It returns -ENOSYS for privileged syscalls. Duty 10 in init_linux.aln section 13
+;;; (PID 1 of the first pid namespace) remains open for the future real static PID-1 /init runtime, which replaces this
+;;; file with a real syscall adapter implementing all 10 safety obligations.
+
+(module hal.linux.init_host
+  (export init-missing-call init-boot-refusal init-host-refuse? init-linux-run scan-devices linux-sys init-linux-main)
+  (import hal.linux.init_linux :as li)
+  (import str :as s)
+
+  ;; The kernel calls request `op` needs that ordinary Alien does not offer, or "" when it is implemented below.
+  (def init-missing-call ((op i64)) -> str
+    (cond ((fx= op 2) "mount") ((fx= op 5) "socketpair")
+          ((fx= op 6) "clone, dup3, close_range, setgroups, setresgid, setresuid, capset, prctl, execve")
+          ((fx= op 8) "sendmsg with SCM_RIGHTS") ((fx= op 10) "kill") ((fx= op 12) "wait4, poll, recv, signalfd")
+          ((fx= op 13) "sync") ((fx= op 14) "umount2") ((fx= op 15) "reboot") (t "")))
+
+  ;; Why this diagnostic adapter must not run, or "". This checks only whether /proc/self is readable: PID 1 with
+  ;; /proc mounted is refused too, while a non-PID-1 process without /proc is not refused. Duty 10 stays open.
+  (def init-boot-refusal ((self (? str))) -> str
+    (if (null self) "" (cat "init: refused: /proc/self is readable (process " self "); it does not check PID 1")))
+
+  ;; True when the /proc/self reading `self` is a PID string, so this adapter refuses. Pure and testable: nil means
+  ;; only that /proc/self was not readable, and it proves neither a real boot nor PID 1.
+  (def init-host-refuse? ((self (? str))) -> bool (not (equal (init-boot-refusal self) "")))
+
+  ;; Read a small sysfs file, or "" when it cannot be read.
+  (def- slurp ((path str)) -> str !fs-rw
+    (let ((fd (fd-open path 0 0)))
+      (if (fx< fd 0) ""
+        (let* ((x (fd-pread fd 4096 0)) (_c (fd-close fd))) (if (stringp x) x "")))))
+
+  ;; File type bits of a path, or 0 when it is absent. A symbolic link counts as a link and never as its target,
+  ;; because init later opens the same path without following links.
+  (def- file-type ((path str)) -> i64 !fs-ro
+    (let ((v (fd-fstatat -100 path 1))) (if (vecp v) (fxand (at v 3) 61440) 0)))
+
+  ;; Classify directory entry `name` of `dir` under `root`, or nil. Nodes in /dev must be character devices, and the
+  ;; data volume a block device. An interface without a hardware device does not count as a network.
+  (def- entry-node ((root str) (dir str) (name str)) -> (? li/DevNode) !fs-rw
+    (let* ((p (cat dir "/" name)) (sys (cat root "/sys/class/input/" name "/device/capabilities/"))
+           (k (cond
+                ((equal dir "/dev") (cond ((equal name "null") 8) ((equal name "kmsg") 9) (t 0)))
+                ((equal dir "/dev/dri") 1)
+                ((equal dir "/dev/input")
+                 (if (s/starts-with name "event") (li/classify-input (slurp (cat sys "abs")) (slurp (cat sys "key"))) 0))
+                ((equal dir "/dev/snd") (if (s/starts-with name "control") 5 4))
+                ((equal dir "/sys/class/block") (if (li/uevent-data? (slurp (cat root p "/uevent"))) 6 0))
+                (t (if (fx= (file-type (cat root p "/device")) 0) 0 7))))
+           (d (li/make-devnode k (cond ((fx= k 6) (cat "/dev/" name)) ((fx= k 7) name) (t p)))))
+      (cond ((not (li/device-path-ok? d)) nil)
+            ((fx= k 7) d)
+            ((fx= (file-type (cat root (li/devnode-path d))) (if (fx= k 6) 24576 8192)) d)
+            (t nil))))
+
+  ;; Classify every name of one directory.
+  (def- scan-names ((root str) (dir str) (names (list str)) (acc (list li/DevNode))) -> (list li/DevNode) !fs-rw
+    (if (null names) acc
+      (let ((d (entry-node root dir (car names)))) (scan-names root dir (cdr names) (if (null d) acc (cons d acc))))))
+
+  ;; Scan each directory. A missing directory is empty; any other error ends the scan with its -errno.
+  (def- scan-dirs ((root str) (dirs (list str)) (acc (list li/DevNode))) -> (pair i64 (list li/DevNode)) !fs-rw
+    (if (null dirs) (cons 0 acc)
+      (let ((x (sys-readdir-result (cat root (car dirs)))))
+        (cond ((not (fixnump x)) (scan-dirs root (cdr dirs) (scan-names root (car dirs) x acc)))
+              ((fx= x -2) (scan-dirs root (cdr dirs) acc))
+              (t (cons x nil))))))
+
+  ;; Devices present under `root` ("" on a real boot) as (0 . nodes), or (-errno . nil).
+  (def scan-devices ((root str)) -> (pair i64 (list li/DevNode)) !fs-rw
+    (scan-dirs root (list "/dev" "/dev/dri" "/dev/input" "/dev/snd" "/sys/class/block" "/sys/class/net") nil))
+
+  ;; Monotonic milliseconds.
+  (def- now-ms () -> i64 !io (/ (sys-time-ns) 1000000))
+
+  ;; Write a short text to an existing file; returns 0 or -errno.
+  (def- write-text ((path str) (txt str)) -> i64 !fs-rw
+    (let ((fd (fd-open path 1 0)))
+      (if (fx< fd 0) fd (let* ((n (fd-write-append fd txt)) (_c (fd-close fd))) (if (fx< n 0) n 0)))))
+
+  ;; Carry out one request on Linux. A request whose kernel call is missing logs the call and returns -ENOSYS (-38).
+  (def linux-sys ((u i64) (q li/SysReq)) -> (pair i64 li/SysRes) (!io !fs-rw)
+    (let ((op (li/sysreq-op q)) (miss (init-missing-call (li/sysreq-op q))))
+      (cond
+        ((not (equal miss ""))
+         (progn (print (cat "init: [FAIL] not implemented, Alien has no call for: " miss))
+                (cons u (li/make-sysres -38 -1 (now-ms) nil nil))))
+        ((fx= op 3) (let ((x (scan-devices ""))) (cons u (li/make-sysres (car x) -1 (now-ms) (cdr x) nil))))
+        (t (let ((rc (cond
+                       ((fx= op 1) (progn (print (li/sysreq-data q)) 0))
+                       ((fx= op 4) (fd-open (li/sysreq-path q) (li/sysreq-flags q) 0))
+                       ((fx= op 7) (fd-close (li/sysreq-num q)))
+                       ((fx= op 9) (fd-write-append (li/sysreq-num q) (li/sysreq-data q)))
+                       ((fx= op 11) (write-text (cat "/proc/" (str (li/sysreq-num q)) "/oom_score_adj") (str (li/sysreq-flags q))))
+                       (t -38))))
+             (cons u (li/make-sysres rc -1 (now-ms) nil nil)))))))
+
+  ;; Run init with an explicit /proc/self reading, clock and system layer; returns (exit-code . sys-state). A refusal
+  ;; prints the reason and issues zero requests, so a counting spy distinguishes it from a boot that fails later.
+  (def (init-linux-run a !e) ((self (? str)) (now i64) (sys a) (step (fn (a li/SysReq) (pair a li/SysRes) !e))) -> (pair i64 a) (!io !e)
+    (if (init-host-refuse? self) (progn (print (init-boot-refusal self)) (cons 1 sys))
+      (let ((r (li/init-drive (li/init-new now) sys step -1))) (cons (if (li/initstate-failed (car r)) 1 0) (cdr r)))))
+
+  ;; Entry point for the diagnostic adapter; it is not a PID-1 check, because init-linux-run only sees the
+  ;; /proc/self reading. A refusal (/proc mounted) and a failed boot both exit 1, and a counting spy tells them
+  ;; apart (zero requests vs several). Returns only when the machine could not be stopped.
+  (def init-linux-main () -> i64 (!io !fs)
+    (car (init-linux-run (sys-readlink "/proc/self") (now-ms) 0 linux-sys))))

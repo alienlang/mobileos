@@ -466,8 +466,16 @@ hardware is not a Backend A target: its display, touch and modem have no open ba
 
 `hal/linux/` provides DRM/KMS, evdev and ALSA PCM protocol codecs and state machines. The AMHAL-1 facade drives
 the shell in a host-tested loopback with in-memory scanout and simulated device events. `hal/linux/init_linux.aln`
-implements the PID 1 boot planner, supervisor state machine and thin system layer. Host tests use a simulated system;
-missing system calls fail closed. Live device access and the P5 QEMU boot harness remain unverified. P5 has not run.
+is the pure, capability-free (`--caps none`) Backend B PID 1 planner, policy and state machine (no filesystem or
+process effects); `hal/linux/init_host.aln` is the provisional host-side diagnostic system adapter and entry point
+(`scan-devices`, `linux-sys`, `init-linux-main`) whose only boot guard checks whether `/proc/self` is already
+mounted and readable, so it refuses on an ordinary Linux host with `/proc` mounted and returns `-ENOSYS` for
+privileged syscalls. It does not check `getpid() == 1`: PID 1 with `/proc` mounted is refused too, while a
+non-PID-1 process without `/proc` is not refused by this guard. Duty 10 (PID 1 of the first pid namespace) remains open
+for the future real static PID-1 `/init` runtime. That production binary replaces the adapter with a real syscall
+adapter implementing the 10 safety obligations in `init_linux.aln` section 13. Host tests use a simulated
+system; missing system calls fail closed. Live device access and the P5 QEMU boot harness remain unverified.
+P5 has not run.
 The design below describes the target.
 
 - Our `init` is PID 1. It mounts the minimum, opens devices, and starts each role with only the descriptors it needs.
