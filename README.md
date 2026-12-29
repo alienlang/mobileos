@@ -1,14 +1,25 @@
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/mobileos-banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/mobileos-banner-light.svg">
+    <img alt="AlienMobile OS: Capability-First Pure-Alien Mobile OS" src="docs/assets/mobileos-banner-light.svg" width="680">
+  </picture>
+</p>
+
 # AlienMobile OS
 
 A mobile operating system designed around capabilities, written in [Alien](https://github.com/alienlang/alien).
+
+> **Try the Live Wasm32 Preview:** **[https://alienlang.github.io/mobileos/](https://alienlang.github.io/mobileos/)** (demo PIN: `1234`, zero server, compiled to `wasm32-unknown-unknown` with zero host imports).
 
 **Status: Milestone 1a foundation preview, in progress.** The mobile core is pure Alien (`--caps none`, no host
 capabilities) and runs as a browser preview compiled to Wasm32. The preview has a lock screen with PIN entry, a
 launcher, permission prompts, and four apps: Clock, Calculator, Notes (with an on-screen keyboard) and a basic
 Settings view.
 
-The notification center and the other apps and system modules in this repository have their own tests but are not
-connected to the preview.
+The standalone multi-window launcher, Mobile AlienBrowser, Comms, Media and Camera, VT100 Terminal, Files, Clock and
+Calendar, App Store, and full tabbed Settings modules each render full `360 x 800` RGBA surfaces and have their own
+product test suites, though they are not yet wired into the single `hal/web/` preview shell.
 
 Not verified or not built yet:
 
@@ -18,14 +29,54 @@ Not verified or not built yet:
 - Gates P5 and P6 (QEMU boot) and P7 (hostile-app isolation) are not implemented. Current isolation checks exercise
   in-process policy only.
 
-See the [architecture](docs/ARCHITECTURE.md) for the design, the gates and their status.
+See the [architecture](docs/ARCHITECTURE.md) for the design, the gates and their status, or jump into the UI subsystem
+guides below.
+
+## Visual Showcase
+
+### Interactive Wasm32 Browser Preview ([Launch Live Demo](https://alienlang.github.io/mobileos/))
+
+Recorded directly from `hal/web/index.html` running `mobileos.wasm` (`wasm32-unknown-unknown`, zero imports, raw
+`putImageData` blitting): unlocking with PIN `1234`, running Calculator (`42 * 7 = 294`), editing Notes with the
+pure-Alien on-screen IME keyboard, approving a 500 ms dwell-gated capability prompt (`GRANTS 0 -> GRANTS 1`), viewing
+Settings, and triggering Immediate Lock.
+
+<p>
+  <img alt="AlienMobile OS live Wasm32 browser preview recording" src="docs/assets/mobileos-wasm-preview.gif" width="640">
+</p>
+
+### Full OS App and Compositor Tour (Pure-Alien `360 x 800` RGBA)
+
+Rendered directly from the pure-Alien `--caps none` app surfaces through `core/raster.aln` (`os.raster_2d` +
+`os.ui_font`): Lock Screen, Multi-Window Launcher and Split-Screen WM, Trusted System Overlay, Mobile AlienBrowser,
+Comms, Media and simulated Camera with presentation-gated privacy indicator, VT100 Terminal, Capability-Scoped Files
+Manager, Clock and Calendar, Signed Sandbox App Store, and Tabbed Settings.
+
+<p>
+  <img alt="AlienMobile OS full OS app and compositor showcase tour" src="docs/assets/mobileos-os-tour.gif" width="380">
+</p>
+
+## Documentation
+
+- [Architecture, Gates and Upstream Boundaries](docs/ARCHITECTURE.md): system layers, AMHAL-1 protocol, capability
+  prompts, HAL backends, verification gates, and upstream `alienlang/alien` delegation map.
+- [Shell, Multi-Window Launcher, IME and Gestures](docs/launcher-wm-and-shell.md): lock screen PIN isolation,
+  permission prompt dwell enforcement, window manager split-screen and trusted system overlays, software rasterizer,
+  and on-screen keyboard (with focused showcase GIF).
+- [Browser, Comms and Media Apps](docs/apps-browser-comms-media.md): Mobile AlienBrowser (`html5` / `doc.markdown`),
+  encrypted local Comms messaging (`os.comms_store`), and audio synthesizer plus presentation-gated simulated Camera
+  (`os.media*`, with focused showcase GIF).
+- [Terminal, Files, Clock/Calendar, App Store and Settings](docs/apps-productivity-and-system.md): VT100 shell
+  (`os.vt100`), capability-scoped VFS Files explorer with hex viewer, Calendar month grid and agenda, signed package
+  sandbox App Store, and tabbed System Settings (with focused showcase GIF).
 
 ## The idea
 
 The goal is one phone userspace, written in pure Alien, on three hosts:
 
-- **Browser (Backend W):** compiled to WebAssembly (`wasm32-unknown-unknown`, zero imports). This is the only host that
-  runs the shell for a user today.
+- **Browser (Backend W):** compiled to WebAssembly (`wasm32-unknown-unknown`, zero imports) and published live at
+  [https://alienlang.github.io/mobileos/](https://alienlang.github.io/mobileos/). This is the only host that runs the
+  shell for a user today.
 - **Real phones (Backend B):** a Linux kernel for drivers and process isolation, with no Android userspace. Today this
   is `hal/linux/`: DRM/KMS, evdev and ALSA adapters that drive the shell in a host-tested loopback.
 - **Bare metal (Backend A):** the AlienOS microkernel, with no Linux. First target: QEMU AArch64. Today this is
@@ -55,6 +106,8 @@ prompt.
 - `hal/web/`: the Wasm32 entry (`wasm_entry.aln`), the preview page (`index.html`, `app.mjs`, `style.css`), and
   `wasm_ime_gestures.aln`, a second entry used only by parity tests.
 - `hal/linux/` and `hal/a64/`: the Linux and AArch64 adapters.
+- `docs/`: architecture and subsystem UI guides, plus brand icons (`docs/assets/mobileos-logo-light.svg`,
+  `docs/assets/mobileos-logo-dark.svg`), banners, and animated showcase GIFs under `docs/assets/`.
 - `tests/`: product tests. `tools/`: the commit hygiene gate and its tests.
 
 ### Built on upstream Alien
@@ -134,6 +187,8 @@ make install-hooks ALIEN_HOME=/path/to/alien
   job passes only when all of them succeed.
 - `.github/workflows/pre-push-gate.yml` runs on pull requests to `main`. It takes the gate from the base commit and
   reads the proposed commits as data, so a pull request cannot change the gate that judges it there.
+- `.github/workflows/pages.yml` builds `build/web/` with the pinned `ALIEN_REV` toolchain, verifies zero Wasm32
+  imports on both modules, and publishes the live preview to [GitHub Pages](https://alienlang.github.io/mobileos/).
 - `.github/workflows/sync-alien-rev.yml` runs daily and on request. When there is a newer upstream Alien revision to
   sync, it builds and validates it with `make check-sources` and `make test-suite`. If validation passes, it opens or
   updates a pull request to move `ALIEN_REV`; if validation fails, it opens or updates an issue. It changes nothing

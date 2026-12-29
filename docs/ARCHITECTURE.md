@@ -610,3 +610,12 @@ Where each stage stands:
 
 M1c carries the most risk. If K5 fails, the fallback is a Typed Alien-S compositor on bare metal. That would break the
 single-userspace goal and needs a new design review.
+
+## 11. UI Subsystem Guides
+
+Subsystem guides with animated `360 x 800` RGBA captures cover every UI-bearing area of MobileOS:
+
+- [Shell, Multi-Window Launcher, IME and Gestures](launcher-wm-and-shell.md) (plus the live
+  [Wasm32 GitHub Pages preview](https://alienlang.github.io/mobileos/))
+- [Browser, Comms and Media Apps](apps-browser-comms-media.md)
+- [Terminal, Files, Clock/Calendar, App Store and Settings](apps-productivity-and-system.md)
