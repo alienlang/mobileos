@@ -1,0 +1,678 @@
+#!/usr/bin/env alien-run
+;;; Backend B role wire codec, control packets and Notes snapshot tests.
+;;; Every group counts its executed cases dynamically and the fixed PRNG seed
+;;; is printed, so any failure reproduces exactly. Fuzzing uses a small LCG
+;;; over byte strings; no live socket or filesystem is touched.
+
+(import core.amhal :as am)
+(import hal.linux.init_linux :as li)
+(import hal.linux.native_notes :as nn)
+(import hal.linux.role_wire :as rw)
+(import str :as s)
+
+;; Fixed PRNG seed, printed with every run so any failure reproduces exactly.
+(def SEED () -> i64 20261229)
+
+;; glibc-style LCG kept in 31 bits; the product of two sub-2^31 values fits i64.
+(def- lcg ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; Boolean equality without relying on equal over bools.
+(def- bool-eq ((a bool) (b bool)) -> bool
+  (if a b (not b)))
+
+;; One executed case: zero or one failure, always one case.
+(def- tally ((ok bool)) -> (pair i64 i64)
+  (if ok (cons 0 1) (cons 1 1)))
+
+;; Add two tallies.
+(def- join ((a (pair i64 i64)) (b (pair i64 i64))) -> (pair i64 i64)
+  (cons (fx+ (car a) (car b)) (fx+ (cdr a) (cdr b))))
+
+;; Report one group with its dynamic case count and pass the tally up.
+(def- group ((label str) (r (pair i64 i64))) -> (pair i64 i64) !io
+  (print (cat (if (fx= (car r) 0) "[PASS] " "[FAIL] ") label " (" (str (cdr r)) " cases)"))
+  r)
+
+;; Single byte 0..255 as a string, so this source stays 7-bit ASCII.
+(def- byte-str ((b i64)) -> str
+  (sub (bytes-u32 b) 0 1))
+
+;; Replace the byte at off with v without depending on the code under test.
+(def- patch-byte ((raw str) (off i64) (v i64)) -> str
+  (cat (sub raw 0 off) (byte-str v) (sub raw (fx+ off 1) (len raw))))
+
+;; Replace an aligned wire field without depending on the encoder under test.
+(def- patch32 ((raw str) (off i64) (value i64)) -> str
+  (cat (sub raw 0 off) (bytes-u32 value) (sub raw (fx+ off 4) (len raw))))
+
+;; True when e is an event with exactly kind, pid and num.
+(def- event-is? ((e (? li/InitEvent)) (kind i64) (pid i64) (num i64)) -> bool
+  (and (not (null e)) (equal e (li/make-initevent kind pid num))))
+
+;; True when decoded notes equal the expected cards and selection exactly.
+(def- notes-eq? ((got (? nn/NotesData)) (a str) (b str) (c str) (sel i64)) -> bool
+  (and (not (null got)) (fx= (nn/notesdata-selected got) sel)
+       (let ((items (nn/notesdata-items got)))
+         (and (fx= (len items) 3) (equal (at items 0) a) (equal (at items 1) b) (equal (at items 2) c)))))
+
+;; ---------------------------------------------------------------------------
+;; Counters
+;; ---------------------------------------------------------------------------
+
+;; Independent canonical-counter check: Horner accumulation that bails past U32-MAX.
+(def- horner-ok? ((v str) (i i64) (n i64) (acc i64)) -> bool
+  (cond ((fx> acc 4294967295) nil)
+        ((fx= i n) t)
+        (t (let ((d (fx- (byte v i) 48)))
+             (if (or (fx< d 0) (fx> d 9)) nil
+               (horner-ok? v (fx+ i 1) n (fx+ (fx* acc 10) d)))))))
+
+;; Reference predicate for valid-counter?, written independently of the module.
+(def- ref-counter? ((v str)) -> bool
+  (let ((n (len v)))
+    (and (fx> n 0) (fx<= n 10) (not (fx= (byte v 0) 48)) (horner-ok? v 0 n 0))))
+
+;; Explicit boundary vectors for valid-counter?: (input . expected).
+(def- counter-vectors () -> (list (pair str bool))
+  (list (cons "1" t) (cons "2" t) (cons "7" t) (cons "9" t) (cons "10" t) (cons "99" t)
+        (cons "100" t) (cons "123456789" t) (cons "1234567890" t) (cons "999999999" t)
+        (cons "1000000000" t) (cons "4294967294" t) (cons "4294967295" t)
+        (cons "" nil) (cons "0" nil) (cons "00" nil) (cons "01" nil) (cons "007" nil)
+        (cons "0000000001" nil) (cons "00000000001" nil) (cons "4294967296" nil)
+        (cons "9999999999" nil) (cons "10000000000" nil) (cons "12345678901" nil)
+        (cons "99999999999999999999" nil) (cons "18446744073709551615" nil)
+        (cons "99999999999999999999999999" nil) (cons "+1" nil) (cons "-1" nil)
+        (cons " 1" nil) (cons "1 " nil) (cons "1a" nil) (cons "a1" nil) (cons "12a34" nil)
+        (cons "0x10" nil) (cons "1.0" nil) (cons "1e3" nil) (cons "4294967295 " nil)
+        (cons " 4294967295" nil) (cons "4_294_967_295" nil) (cons "429496729 5" nil)
+        (cons "++1" nil) (cons "--1" nil) (cons "+-1" nil)))
+
+;; Control bytes and non-ASCII bytes around digits, built without non-ASCII source.
+(def- counter-byte-vectors () -> (list (pair str bool))
+  (list (cons (cat "1" (byte-str 0)) nil) (cons (cat (byte-str 0) "1") nil)
+        (cons (cat "12" (byte-str 0) "34") nil) (cons (cat "1" (byte-str 10)) nil)
+        (cons (cat "1" (byte-str 13)) nil) (cons (cat "1" (byte-str 9)) nil)
+        (cons (cat "1" (byte-str 127)) nil) (cons (byte-str 128) nil)
+        (cons (byte-str 255) nil) (cons (cat "12" (byte-str 128)) nil)
+        (cons (cat (byte-str 200) "7") nil) (cons (cat "429496729" (byte-str 53) "") t)))
+
+;; Run counter vectors against both the module and the reference predicate.
+(def- run-counter-vectors ((xs (list (pair str bool))) (acc (pair i64 i64))) -> (pair i64 i64)
+  (if (null xs) acc
+    (let ((v (car xs)))
+      (run-counter-vectors (cdr xs)
+        (join acc (tally (and (bool-eq (rw/valid-counter? (car v)) (cdr v))
+                              (bool-eq (ref-counter? (car v)) (cdr v)))))))))
+
+;; Next fuzz byte: digits plus every classic troublemaker byte.
+(def- fuzz-byte ((s i64)) -> i64
+  (let ((b (mod (lcg s) 64)))
+    (cond ((fx< b 40) (fx+ 48 (mod b 10)))
+          ((fx= b 40) 0) ((fx= b 41) 9) ((fx= b 42) 10) ((fx= b 43) 13)
+          ((fx= b 44) 32) ((fx= b 45) 43) ((fx= b 46) 45) ((fx= b 47) 47)
+          ((fx= b 48) 58) ((fx= b 49) 97) ((fx= b 50) 122) ((fx= b 51) 126)
+          ((fx= b 52) 127) ((fx= b 53) 128) ((fx= b 54) 255) (t 48))))
+
+;; Build a fuzz string of exactly n bytes from seed s; returns (string . next-seed).
+(def- fuzz-str ((s i64) (n i64) (acc str)) -> (pair str i64)
+  (if (fx<= n 0) (cons acc s)
+    (let ((nx (lcg s)))
+      (fuzz-str nx (fx- n 1) (cat acc (byte-str (fuzz-byte s)))))))
+
+;; Fuzz valid-counter? against the independent predicate over random short strings.
+(def- fuzz-counters ((s i64) (left i64) (acc (pair i64 i64))) -> (pair i64 i64)
+  (if (fx= left 0) acc
+    (let* ((s1 (lcg s)) (n (mod s1 13)) (fs (fuzz-str s1 n "")) (v (car fs)))
+      (fuzz-counters (cdr fs) (fx- left 1)
+        (join acc (tally (bool-eq (rw/valid-counter? v) (ref-counter? v))))))))
+
+;; Canonical decimal 1..U32-MAX only: boundary vectors plus reference-checked fuzz.
+(def- test-counters () -> (pair i64 i64)
+  (join (run-counter-vectors (counter-vectors) (cons 0 0))
+        (join (run-counter-vectors (counter-byte-vectors) (cons 0 0))
+              (fuzz-counters (SEED) 300 (cons 0 0)))))
+
+;; ---------------------------------------------------------------------------
+;; Startup arguments
+;; ---------------------------------------------------------------------------
+
+;; Planner argv becomes a startup packet; only the planner's fourth --locked arg is accepted,
+;; and any other fourth arg or any fifth arg refuses.
+(def- test-start-args () -> (pair i64 i64)
+  (let ((good (list "/system/compositor" "--epoch=7" "--ready=3")))
+    (join (tally (equal (rw/role-start-args good) "start 7 3"))
+    (join (tally (equal (rw/role-start-args (append good (list "--locked"))) "start 7 3"))
+    (join (tally (equal (rw/role-start-args (list "/system/authority" "--epoch=4294967295" "--ready=1"))
+                        "start 4294967295 1"))
+    (join (tally (equal (rw/role-start-args (list "/system/store" "--epoch=1" "--ready=4294967295"))
+                        "start 1 4294967295"))
+    (join (tally (equal (rw/role-start-args nil) ""))
+    (join (tally (equal (rw/role-start-args (list "/system/compositor")) ""))
+    (join (tally (equal (rw/role-start-args (list "/system/compositor" "--epoch=7")) ""))
+    (join (tally (equal (rw/role-start-args (list "/system/compositor" "--epoch=0" "--ready=3")) ""))
+    (join (tally (equal (rw/role-start-args (list "/system/compositor" "--epoch=01" "--ready=3")) ""))
+    (join (tally (equal (rw/role-start-args (list "/system/compositor" "--epoch=4294967296" "--ready=3")) ""))
+    (join (tally (equal (rw/role-start-args (list "/system/compositor" "--epoch=" "--ready=3")) ""))
+    (join (tally (equal (rw/role-start-args (list "/system/compositor" "--epoch=+7" "--ready=3")) ""))
+    (join (tally (equal (rw/role-start-args (list "/system/compositor" "--epoch=7 " "--ready=3")) ""))
+    (join (tally (equal (rw/role-start-args (list "/system/compositor" "--ready=3" "--epoch=7")) ""))
+    (join (tally (equal (rw/role-start-args (list "/system/compositor" "--Epoch=7" "--ready=3")) ""))
+    (join (tally (equal (rw/role-start-args (list "/system/compositor" "epoch=7" "--ready=3")) ""))
+    (join (tally (equal (rw/role-start-args (list "/system/compositor" "--epoch=7" "--ready=0")) ""))
+    (join (tally (equal (rw/role-start-args (list "/system/compositor" "--epoch=7" "--ready=01")) ""))
+    (join (tally (equal (rw/role-start-args (list "/system/compositor" "--epoch=7" "--ready=4294967296")) ""))
+    (join (tally (equal (rw/role-start-args (list "" "" "")) ""))
+    (join (tally (equal (rw/role-start-args (list "/system/compositor" (cat "--epoch=7" (byte-str 0))
+                                                 "--ready=3")) ""))
+    (join (tally (equal (rw/role-start-args (append good (list "--evil"))) ""))
+    (join (tally (equal (rw/role-start-args (append good (list "--locked" "extra"))) ""))
+          (tally (equal (rw/role-start-args (append good (list "--locked "))) "")))))))))))))))))))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Control words
+;; ---------------------------------------------------------------------------
+
+;; Packet splitting keeps the 128 B cap; empty fields survive for the caller to refuse.
+(def- test-control-words () -> (pair i64 i64)
+  (let ((cap (s/repeat "a" 128)))
+    (join (tally (fx= (rw/CONTROL-LIMIT) 128))
+    (join (tally (equal (rw/control-words "beat") (list "beat")))
+    (join (tally (equal (rw/control-words "start 7 3") (list "start" "7" "3")))
+    (join (tally (equal (rw/control-words cap) (list cap)))
+    (join (tally (null (rw/control-words "")))
+    (join (tally (null (rw/control-words (cat cap "a"))))
+    (join (tally (null (rw/control-words (s/repeat "b" 200))))
+    (join (tally (equal (rw/control-words "beat ") (list "beat" "")))
+    (join (tally (equal (rw/control-words " beat") (list "" "beat")))
+    (join (tally (equal (rw/control-words "a  b") (list "a" "" "b")))
+    (join (tally (equal (rw/control-words " ") (list "" "")))
+    (join (tally (equal (rw/control-words "  ") (list "" "" "")))
+    (join (tally (equal (rw/control-words (cat "be" (byte-str 0) "at")) (list (cat "be" (byte-str 0) "at"))))
+    (join (tally (equal (rw/control-words (cat "be" (byte-str 10) "at")) (list (cat "be" (byte-str 10) "at"))))
+    (join (tally (equal (rw/control-words (cat "be" (byte-str 9) "at")) (list (cat "be" (byte-str 9) "at"))))
+          (tally (equal (rw/control-words (cat "a" (byte-str 13) "b c")) (list (cat "a" (byte-str 13) "b") "c"))))))))))))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Role events
+;; ---------------------------------------------------------------------------
+
+;; Exact control packets decode; anything smuggled, spaced or out of range does not. Bare
+;; "unlock" is no event at all, so it can parse as neither a lock nor an unlock.
+(def- test-role-event () -> (pair i64 i64)
+  (join (tally (event-is? (rw/role-event "beat" 2) (li/EV-BEAT) 2 0))
+  (join (tally (event-is? (rw/role-event "lock" 3) (li/EV-LOCK) 3 0))
+  (join (tally (event-is? (rw/role-event "poweroff" 2) (li/EV-SHUTDOWN) 2 (li/MODE-POWEROFF)))
+  (join (tally (event-is? (rw/role-event "ready 1" 4) (li/EV-READY) 4 1))
+  (join (tally (event-is? (rw/role-event "ready 4294967295" 5) (li/EV-READY) 5 4294967295))
+  (join (tally (event-is? (rw/role-event "beat" 1000000) (li/EV-BEAT) 1000000 0))
+  (join (tally (null (rw/role-event "beat" 1)))
+  (join (tally (null (rw/role-event "beat" 0)))
+  (join (tally (null (rw/role-event "beat" -7)))
+  (join (tally (null (rw/role-event "" 2)))
+  (join (tally (null (rw/role-event "beat " 2)))
+  (join (tally (null (rw/role-event " beat" 2)))
+  (join (tally (null (rw/role-event "BEAT" 2)))
+  (join (tally (null (rw/role-event "Beat" 2)))
+  (join (tally (null (rw/role-event (cat "be" (byte-str 0) "at") 2)))
+  (join (tally (null (rw/role-event (cat "be" (byte-str 10) "at") 2)))
+  (join (tally (null (rw/role-event (cat "be" (byte-str 13) "at") 2)))
+  (join (tally (null (rw/role-event (cat "be" (byte-str 9) "at") 2)))
+  (join (tally (null (rw/role-event (cat "beat" (byte-str 127)) 2)))
+  (join (tally (null (rw/role-event (cat "beat" (byte-str 128)) 2)))
+  (join (tally (null (rw/role-event "ready" 2)))
+  (join (tally (null (rw/role-event "ready 0" 2)))
+  (join (tally (null (rw/role-event "ready 01" 2)))
+  (join (tally (null (rw/role-event "ready 4294967296" 2)))
+  (join (tally (null (rw/role-event "ready 1 2" 2)))
+  (join (tally (null (rw/role-event "ready 1 " 2)))
+  (join (tally (null (rw/role-event "ready +1" 2)))
+  (join (join (tally (null (rw/role-event "unlock 1" 3)))
+              (tally (null (rw/role-event "unlock" 3))))
+  (join (tally (null (rw/role-event "stop" 2)))
+  (join (tally (null (rw/role-event "start 7 3" 2)))
+  (join (tally (null (rw/role-event "channel ctl 1" 2)))
+  (join (tally (null (rw/role-event (s/repeat "a" 129) 2)))
+        (tally (null (rw/role-event "poweroffx" 2))))))))))))))))))))))))))))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Role hello
+;; ---------------------------------------------------------------------------
+
+;; Sweep every value but the original at byte off; exact equality rejects all 255 alternatives.
+(def- sweep-hello-byte ((h str) (off i64) (orig i64) (v i64) (epoch i64) (acc (pair i64 i64))) -> (pair i64 i64)
+  (cond ((fx>= v 256) acc)
+        ((fx= v orig) (sweep-hello-byte h off orig (fx+ v 1) epoch acc))
+        (t (sweep-hello-byte h off orig (fx+ v 1) epoch
+             (join acc (tally (not (rw/role-hello? (patch-byte h off v) epoch))))))))
+
+;; Sweep every single-byte mutation of a valid hello: 28 offsets x 255 values = 7140 cases.
+(def- sweep-hello ((h str) (off i64) (epoch i64) (acc (pair i64 i64))) -> (pair i64 i64)
+  (if (fx>= off (len h)) acc
+    (sweep-hello h (fx+ off 1) epoch (sweep-hello-byte h off (byte h off) 0 epoch acc))))
+
+;; Canonical AMHAL hello binds the lock epoch plus exact version and features; role identity
+;; rides the socket, so forgeries fail.
+(def- test-hello () -> (pair i64 i64)
+  (let* ((h (rw/role-hello 7)) (sw (sweep-hello h 0 7 (cons 0 0))))
+    (join (tally (fx= (cdr sw) 7140))
+    (join (tally (fx= (len h) 28))
+    (join (tally (equal (am/bytes-hex-str h) "00000100010000000800000007000000010000000100000000000000"))
+    (join (tally (rw/role-hello? h 7))
+    (join (tally (rw/role-hello? (rw/role-hello 1) 1))
+    (join (tally (rw/role-hello? (rw/role-hello 4294967295) 4294967295))
+    (join (tally (not (rw/role-hello? h 8)))
+    (join (tally (not (rw/role-hello? h 0)))
+    (join (tally (not (rw/role-hello? h -3)))
+    (join (tally (not (rw/role-hello? h 4294967296)))
+    (join (tally (not (rw/role-hello? (rw/role-hello 0) 0)))
+    (join (tally (not (rw/role-hello? (rw/role-hello 0) 7)))
+    (join (tally (equal (rw/role-hello -1) ""))
+    (join (tally (equal (rw/role-hello 0) ""))
+    (join (tally (equal (rw/role-hello 4294967296) ""))
+    (join (tally (not (rw/role-hello? "" 0)))
+    (join (tally (not (rw/role-hello? "" 7)))
+    (join (tally (not (rw/role-hello? "" 4294967296)))
+    (join (tally (not (rw/role-hello? (patch-byte h 20 2) 7)))
+    (join (tally (not (rw/role-hello? (patch-byte h 24 1) 7)))
+    (join (tally (not (rw/role-hello? (cat h "x") 7)))
+    (join (tally (not (rw/role-hello? (cat h (byte-str 0)) 7)))
+    (join (tally (not (rw/role-hello? (sub h 0 27) 7)))
+    (join (tally (not (rw/role-hello? (sub h 1 28) 7)))
+    (join (tally (not (rw/role-hello? (cat "x" h) 7)))
+    (join (tally (not (rw/role-hello? (patch32 h 0 (am/PORT-AUTHORITY)) 7)))
+    (join (tally (not (rw/role-hello? (patch32 h 2 2) 7)))
+    (join (tally (not (rw/role-hello? (patch32 h 4 2) 7)))
+    (join (tally (not (rw/role-hello? (patch32 h 12 8) 7)))
+    (join (tally (not (rw/role-hello? (patch32 h 16 2) 7)))
+          sw))))))))))))))))))))))))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Calls
+;; ---------------------------------------------------------------------------
+
+;; True when a decoded call has exactly seq, epoch and body.
+(def- call-is? ((got (? rw/RoleCall)) (seq i64) (epoch i64) (body str)) -> bool
+  (and (not (null got))
+       (fx= (rw/rolecall-seq got) seq) (fx= (rw/rolecall-epoch got) epoch)
+       (equal (rw/rolecall-body got) body)))
+
+;; Encode bounds: 1..104 byte bodies, live epochs, sequences strictly after HELLO. A sequence
+;; past U32-MAX refuses even when wrapping it mod 2^32 would land on a valid sequence.
+;; One hardcoded wire image pins port 6, opcode 99 and every u32 field independently of the encoder.
+(def- test-call-encode () -> (pair i64 i64)
+  (join (tally (equal (am/bytes-hex-str (rw/encode-call 7 9 2 "hi"))
+                      "0600630002000000060000000700000001000000090000006869"))
+  (join (tally (fx= (len (rw/encode-call 7 9 2 "x")) 25))
+  (join (tally (fx= (len (rw/encode-call 7 9 2 "hi")) 26))
+  (join (tally (fx= (len (rw/encode-call 7 9 2 (s/repeat "b" 104))) 128))
+  (join (tally (not (equal (rw/encode-call 7 4294967295 2 "hi") "")))
+  (join (tally (not (equal (rw/encode-call 7 9 4294967295 "hi") "")))
+  (join (tally (equal (rw/encode-call 0 9 2 "hi") ""))
+  (join (tally (equal (rw/encode-call -1 9 2 "hi") ""))
+  (join (tally (equal (rw/encode-call 7 0 2 "hi") ""))
+  (join (tally (equal (rw/encode-call 7 4294967296 2 "hi") ""))
+  (join (tally (equal (rw/encode-call 7 9 0 "hi") ""))
+  (join (tally (equal (rw/encode-call 7 9 1 "hi") ""))
+  (join (join (tally (equal (rw/encode-call 7 9 -5 "hi") ""))
+              (tally (equal (rw/encode-call 7 9 4294967298 "hi") "")))
+  (join (tally (equal (rw/encode-call 7 9 2 "") ""))
+  (join (tally (equal (rw/encode-call 7 9 2 (s/repeat "b" 105)) ""))
+  (join (tally (equal (rw/encode-call 7 9 2 (s/repeat "b" 200)) ""))
+        (tally (equal (rw/encode-call 4294967296 9 2 "hi") "")))))))))))))))))))
+
+;; Decode checks ports, generations, replay, lengths and framing before slicing. The
+;; patched-field negatives isolate exactly one guard each, and the reframed raw-empty, raw-big
+;; and raw-s0 isolate the minimum length, the maximum length and the positive socket epoch.
+;; The remaining boundary checks add coverage but aren't all single-cause: for example, cutting
+;; a frame to 24 bytes or extending it to 129 also leaves a stale length field, while a socket
+;; epoch of 0 or -1 is both nonpositive and unequal to the frame. Opcode 99 stays private to
+;; role_wire, because core accepts the reframed 98 (its QUARANTINE) while role_wire refuses it.
+(def- test-call-decode () -> (pair i64 i64)
+  (let* ((raw (rw/encode-call 7 9 2 "ping"))
+         (raw-empty (am/amhal-encode-frame (am/PORT-AUTHORITY) 99 2 7 1 (bytes-u32 9)))
+         (raw-big (am/amhal-encode-frame (am/PORT-AUTHORITY) 99 2 7 1
+                                         (cat (bytes-u32 9) (s/repeat "b" 105))))
+         (raw-s0 (am/amhal-encode-frame (am/PORT-AUTHORITY) 99 2 0 1 (cat (bytes-u32 9) "ping"))))
+    (join (tally (call-is? (rw/decode-call raw 7 1) 2 9 "ping"))
+    (join (tally (call-is? (rw/decode-call raw 7 0) 2 9 "ping"))
+    (join (tally (call-is? (rw/decode-call (rw/encode-call 7 4294967295 3 "z") 7 2) 3 4294967295 "z"))
+    (join (tally (call-is? (rw/decode-call (rw/encode-call 7 9 4294967295 "z") 7 4294967294)
+                                4294967295 9 "z"))
+    (join (tally (call-is? (rw/decode-call (rw/encode-call 7 9 2 (s/repeat "q" 104)) 7 1) 2 9
+                                (s/repeat "q" 104)))
+    (join (tally (call-is? (rw/decode-call (rw/encode-call 7 9 2 (cat "a" (byte-str 0) "b"
+                                                                  (byte-str 10) "c")) 7 1)
+                                2 9 (cat "a" (byte-str 0) "b" (byte-str 10) "c")))
+    (join (tally (call-is? (rw/decode-call (patch-byte raw 24 65) 7 1) 2 9 "Aing"))
+    (join (tally (call-is? (rw/decode-call (am/amhal-encode-frame (am/PORT-AUTHORITY) 99 2 7 1
+                                                              (cat (bytes-u32 9) "ping")) 7 1)
+                                2 9 "ping"))
+    (join (tally (fx= (len raw-empty) 24))
+    (join (tally (fx= (len raw-big) 129))
+    (join (tally (fx= (len raw-s0) 28))
+    (join (tally (null (rw/decode-call "" 7 1)))
+    (join (tally (null (rw/decode-call (sub raw 0 24) 7 1)))
+    (join (tally (null (rw/decode-call (sub raw 0 25) 7 1)))
+    (join (tally (null (rw/decode-call (sub raw 0 27) 7 1)))
+    (join (tally (null (rw/decode-call (cat raw "x") 7 1)))
+    (join (tally (null (rw/decode-call (cat raw (s/repeat "x" 101)) 7 1)))
+    (join (tally (null (rw/decode-call (patch-byte raw 0 (am/PORT-CONTROL)) 7 1)))
+    (join (tally (null (rw/decode-call (patch-byte raw 0 5) 7 1)))
+    (join (tally (null (rw/decode-call (patch-byte raw 2 (am/OP-HELLO)) 7 1)))
+    (join (tally (null (rw/decode-call (patch-byte raw 2 98) 7 1)))
+    (join (tally (null (rw/decode-call (patch32 raw 4 1) 7 0)))
+    (join (tally (null (rw/decode-call (patch32 raw 4 0) 7 -1)))
+    (join (tally (null (rw/decode-call (patch32 raw 8 7) 7 1)))
+    (join (tally (null (rw/decode-call (patch32 raw 8 9) 7 1)))
+    (join (tally (null (rw/decode-call (patch32 raw 12 8) 7 1)))
+    (join (tally (null (rw/decode-call (patch32 raw 16 2) 7 1)))
+    (join (tally (null (rw/decode-call (patch32 raw 20 0) 7 1)))
+    (join (tally (null (rw/decode-call raw 8 1)))
+    (join (tally (null (rw/decode-call raw 0 1)))
+    (join (tally (null (rw/decode-call raw -1 1)))
+    (join (tally (null (rw/decode-call raw 7 2)))
+    (join (tally (null (rw/decode-call raw 7 3)))
+    (join (tally (null (rw/decode-call raw-empty 7 1)))
+    (join (tally (null (rw/decode-call raw-big 7 1)))
+    (join (tally (null (rw/decode-call raw-s0 0 1)))
+    (join (tally (not (am/decoderesult-ok (am/amhal-decode-frame raw 0 0))))
+    (join (tally (fx= (am/decoderesult-err-code (am/amhal-decode-frame raw 0 0)) 2))
+          (tally (am/decoderesult-ok (am/amhal-decode-frame (patch-byte raw 2 98) 0 0)))))))))))))))))))))))))))))))))))))))))))
+
+;; One fuzzed field per LCG step. Small ranges draw from high bits (the low bits of a
+;; power-of-two-modulus LCG cycle too fast to cover small ranges); the request epoch keeps the
+;; full 31-bit state because its 1..2^31-1 range needs every bit.
+(def- draw-sock ((s1 i64)) -> i64 (fx+ 1 (mod (fxshr s1 7) 100)))
+(def- draw-ep ((s2 i64)) -> i64 (fx+ 1 (mod s2 2147483647)))
+(def- draw-seq ((s3 i64)) -> i64 (fx+ 2 (mod (fxshr s3 7) 50000)))
+(def- draw-blen ((s4 i64)) -> i64 (fx+ 1 (mod (fxshr s4 7) 104)))
+
+;; Random full-range bytes from high LCG bits, so opaque bodies prove delimiter safety.
+(def- fuzz-bytes ((s i64) (n i64) (acc str)) -> (pair str i64)
+  (if (fx<= n 0) (cons acc s)
+    (let ((nx (lcg s)))
+      (fuzz-bytes nx (fx- n 1) (cat acc (byte-str (mod (fxshr nx 8) 256)))))))
+
+;; Fuzz valid call frames and check exact decoded fields. The result pairs the tally with
+;; (epochs-seen . lengths-seen), the socket epochs and body lengths this very loop used to
+;; construct and verify its real frames, so the variety check can't drift from what was fuzzed.
+(def- fuzz-call-frames ((s i64) (left i64) (acc (pair i64 i64)) (epochs-seen (list i64))
+                       (lengths-seen (list i64))) -> (pair (pair i64 i64) (pair (list i64) (list i64)))
+  (if (fx= left 0) (cons acc (cons epochs-seen lengths-seen))
+    (let* ((s1 (lcg s)) (sock (draw-sock s1))
+           (s2 (lcg s1)) (ep (draw-ep s2))
+           (s3 (lcg s2)) (seq (draw-seq s3))
+           (s4 (lcg s3)) (blen (draw-blen s4))
+           (fb (fuzz-bytes s4 blen "")) (body (car fb)) (s5 (cdr fb))
+           (raw (rw/encode-call sock ep seq body))
+           (dc (rw/decode-call raw sock (fx- seq 1))))
+      (fuzz-call-frames s5 (fx- left 1)
+        (join acc (tally (and (not (equal raw "")) (call-is? dc seq ep body))))
+        (cons sock epochs-seen) (cons blen lengths-seen)))))
+
+;; Count distinct integers in a small list.
+(def- distinct-count ((xs (list i64)) (seen (list i64))) -> i64
+  (cond ((null xs) (len seen))
+        ((null (member (car xs) seen)) (distinct-count (cdr xs) (cons (car xs) seen)))
+        (t (distinct-count (cdr xs) seen))))
+
+;; Variety of the actual draws fuzz-call-frames just used, never a second simulation of them.
+;; Its 300 real frames cover 95 of 100 socket epochs and 95 of 104 body lengths, so require at
+;; least 90 each; reverting that loop alone to low-bit lengths drops it to 15 lengths and fails.
+(def- call-variety ((seen (pair (list i64) (list i64)))) -> (pair i64 i64)
+  (join (tally (fx>= (distinct-count (car seen) nil) 90))
+        (tally (fx>= (distinct-count (cdr seen) nil) 90))))
+
+;; A mutated frame either fails or re-encodes to itself: never a silent misparse.
+(def- call-preimage-ok? ((mut str) (sock i64) (after i64)) -> bool
+  (let ((dc (rw/decode-call mut sock after)))
+    (if (null dc) t
+      (equal mut (rw/encode-call sock (rw/rolecall-epoch dc) (rw/rolecall-seq dc)
+                                 (rw/rolecall-body dc))))))
+
+;; One random single-byte mutation of st; returns (mutated . next-seed). The mutation byte comes
+;; from high LCG bits, because the low bits alternate parity each step and chained call mutations
+;; would otherwise see only odd bytes instead of even and odd bytes in 0..255.
+(def- mutate-byte ((st str) (s i64)) -> (pair str i64)
+  (let* ((s1 (lcg s)) (pos (mod s1 (len st)))
+         (s2 (lcg s1)) (val (mod (fxshr s2 8) 256)))
+    (cons (patch-byte st pos val) s2)))
+
+;; Fuzz single-byte mutations of a valid frame under the preimage property.
+(def- fuzz-call-mutations ((base str) (sock i64) (after i64) (s i64) (left i64)
+                           (acc (pair i64 i64))) -> (pair i64 i64)
+  (if (fx= left 0) acc
+    (let ((m (mutate-byte base s)))
+      (fuzz-call-mutations base sock after (cdr m) (fx- left 1)
+        (join acc (tally (call-preimage-ok? (car m) sock after)))))))
+
+;; Random frames round-trip exactly and mutations never misparse silently. Returns
+;; (fuzz tally . variety tally) from one single run, with the variety measured directly on the
+;; epochs and lengths that run actually fuzzed.
+(def- test-call-fuzz () -> (pair (pair i64 i64) (pair i64 i64))
+  (let ((run (fuzz-call-frames (fx+ (SEED) 1) 300 (cons 0 0) nil nil)))
+    (cons (join (car run)
+                (fuzz-call-mutations (rw/encode-call 7 9 2 "ping-ok") 7 1 (fx+ (SEED) 2) 300 (cons 0 0)))
+          (call-variety (cdr run)))))
+
+;; ---------------------------------------------------------------------------
+;; Spawn base, reboot commands and shutdown signals
+;; ---------------------------------------------------------------------------
+
+;; Descriptor slot choice (a >= 3 lower bound, -1 on negative or overflowing input, including
+;; a negative descriptor that only appears in a later row), planner shutdown modes and signals.
+(def- test-spawn () -> (pair i64 i64)
+  (join (tally (fx= (rw/spawn-temp-base nil 3) 4))
+  (join (tally (fx= (rw/spawn-temp-base nil 0) 3))
+  (join (tally (fx= (rw/spawn-temp-base nil 1) 3))
+  (join (tally (fx= (rw/spawn-temp-base nil 2) 3))
+  (join (tally (fx= (rw/spawn-temp-base (list (cons 5 9)) 3) 10))
+  (join (tally (fx= (rw/spawn-temp-base (list (cons 9 5)) 3) 10))
+  (join (tally (fx= (rw/spawn-temp-base (list (cons 5 6) (cons 20 7) (cons 8 30)) 3) 31))
+  (join (tally (fx= (rw/spawn-temp-base (list (cons 1 2)) 50) 51))
+  (join (tally (fx= (rw/spawn-temp-base (list (cons 63 60)) 3) 64))
+  (join (tally (fx= (rw/spawn-temp-base (list (cons 60 63)) 3) 64))
+  (join (tally (fx= (rw/spawn-temp-base nil 62) 63))
+  (join (tally (fx= (rw/spawn-temp-base (list (cons 63 63)) 63) 64))
+  (join (tally (fx= (rw/spawn-temp-base nil -1) -1))
+  (join (tally (fx= (rw/spawn-temp-base (list (cons 5 6)) -3) -1))
+  (join (tally (fx= (rw/spawn-temp-base (list (cons -1 5)) 3) -1))
+  (join (join (tally (fx= (rw/spawn-temp-base (list (cons 5 -2)) 3) -1))
+              (tally (fx= (rw/spawn-temp-base (list (cons 5 6) (cons -1 7)) 3) -1)))
+  (join (tally (fx= (rw/spawn-temp-base nil (am/I32-MAX)) -1))
+  (join (tally (fx= (rw/spawn-temp-base (list (cons 3 (am/I32-MAX))) 3) -1))
+  (join (tally (fx= (rw/spawn-temp-base nil (fx- (am/I32-MAX) 1)) (am/I32-MAX)))
+  (join (tally (fx= (rw/reboot-command (li/MODE-POWEROFF)) 1126301404))
+  (join (tally (fx= (rw/reboot-command (li/MODE-REBOOT)) 19088743))
+  (join (tally (fx= (rw/reboot-command 0) -22))
+  (join (tally (fx= (rw/reboot-command 3) -22))
+  (join (tally (fx= (rw/reboot-command -1) -22))
+  (join (tally (event-is? (rw/shutdown-signal 2) (li/EV-SHUTDOWN) 0 (li/MODE-POWEROFF)))
+  (join (tally (event-is? (rw/shutdown-signal 15) (li/EV-SHUTDOWN) 0 (li/MODE-POWEROFF)))
+  (join (tally (event-is? (rw/shutdown-signal 10) (li/EV-SHUTDOWN) 0 (li/MODE-REBOOT)))
+  (join (tally (null (rw/shutdown-signal 0)))
+  (join (tally (null (rw/shutdown-signal 1)))
+  (join (tally (null (rw/shutdown-signal 9)))
+  (join (tally (null (rw/shutdown-signal 11)))
+  (join (tally (null (rw/shutdown-signal 31)))
+        (tally (null (rw/shutdown-signal -1))))))))))))))))))))))))))))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Notes encode
+;; ---------------------------------------------------------------------------
+
+;; Snapshots persist three printable cards of at most 28 bytes plus one digit of selection.
+(def- test-notes-encode () -> (pair i64 i64)
+  (let ((full (s/repeat "z" 28)) (over (s/repeat "z" 29)))
+    (join (tally (equal (nn/encode-notes (vec "" "" "") 0) "10\n\n\n\n"))
+    (join (tally (equal (nn/encode-notes (vec "a" "bb" "ccc") 1) "11\na\nbb\nccc\n"))
+    (join (tally (equal (nn/encode-notes (vec "x" "y" "z") 2) "12\nx\ny\nz\n"))
+    (join (tally (equal (nn/encode-notes (vec full full full) 2) (cat "12\n" full "\n" full "\n" full "\n")))
+    (join (tally (equal (nn/encode-notes (vec full "mid" "") 0) (cat "10\n" full "\nmid\n\n")))
+    (join (tally (equal (nn/encode-notes (vec " " "~" "!") 1) "11\n \n~\n!\n"))
+    (join (tally (equal (nn/encode-notes (vec "a" "b") 0) ""))
+    (join (tally (equal (nn/encode-notes (vec "a") 0) ""))
+    (join (tally (equal (nn/encode-notes (vec "a" "b" "c" "d") 0) ""))
+    (join (tally (equal (nn/encode-notes (vec "a" "b" "c") -1) ""))
+    (join (tally (equal (nn/encode-notes (vec "a" "b" "c") 3) ""))
+    (join (tally (equal (nn/encode-notes (vec "a" "b" "c") 99) ""))
+    (join (tally (equal (nn/encode-notes (vec over "b" "c") 0) ""))
+    (join (tally (equal (nn/encode-notes (vec "a" over "c") 0) ""))
+    (join (tally (equal (nn/encode-notes (vec "a" "b" over) 0) ""))
+    (join (tally (equal (nn/encode-notes (vec (cat "a" (byte-str 10) "b") "c" "d") 0) ""))
+    (join (tally (equal (nn/encode-notes (vec "a" (cat "b" (byte-str 10)) "c") 1) ""))
+    (join (tally (equal (nn/encode-notes (vec "a" "b" (cat (byte-str 10))) 2) ""))
+    (join (tally (equal (nn/encode-notes (vec (cat "a" (byte-str 13) "b") "c" "d") 0) ""))
+    (join (tally (equal (nn/encode-notes (vec "a" (cat "b" (byte-str 0)) "c") 1) ""))
+    (join (tally (equal (nn/encode-notes (vec "a" "b" (cat "c" (byte-str 9))) 2) ""))
+    (join (tally (equal (nn/encode-notes (vec (cat "a" (byte-str 127)) "b" "c") 0) ""))
+    (join (tally (equal (nn/encode-notes (vec "a" (cat "b" (byte-str 128)) "c") 1) ""))
+          (tally (equal (nn/encode-notes (vec "a" "b" (cat "c" (byte-str 255))) 2) "")))))))))))))))))))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Notes decode
+;; ---------------------------------------------------------------------------
+
+;; Only canonical 3-card snapshots load; everything else fails closed with nil. That includes
+;; a valid snapshot with an extra line after it, plus a full third card whose last byte is bad.
+(def- test-notes-decode () -> (pair i64 i64)
+  (let ((full (s/repeat "z" 28)) (over (s/repeat "z" 29)))
+    (join (tally (notes-eq? (nn/decode-notes "10\n\n\n\n") "" "" "" 0))
+    (join (tally (notes-eq? (nn/decode-notes "12\nabc\n\nxyz\n") "abc" "" "xyz" 2))
+    (join (tally (notes-eq? (nn/decode-notes "11\n \n~\n!\n") " " "~" "!" 1))
+    (join (tally (notes-eq? (nn/decode-notes (cat "10\n" full "\n" full "\n" full "\n")) full full full 0))
+    (join (tally (notes-eq? (nn/decode-notes (cat "12\n" full "\nmid\n\n")) full "mid" "" 2))
+    (join (tally (notes-eq? (nn/decode-notes "10\na\nb\nc\n") "a" "b" "c" 0))
+    (join (tally (fx= (nn/notesdata-selected (nn/make-notesdata (vec "a" "b" "c") 2)) 2))
+    (join (tally (equal (nn/notesdata-items (nn/make-notesdata (vec "a" "b" "c") 2)) (vec "a" "b" "c")))
+    (join (tally (null (nn/decode-notes "")))
+    (join (tally (null (nn/decode-notes "1")))
+    (join (tally (null (nn/decode-notes "10")))
+    (join (tally (null (nn/decode-notes "10\n")))
+    (join (tally (null (nn/decode-notes "10\n\n")))
+    (join (tally (null (nn/decode-notes "10\na\nb")))
+    (join (join (tally (null (nn/decode-notes "10\na\nb\nc\nd")))
+                (tally (null (nn/decode-notes "10\na\nb\nc\nextra\n"))))
+    (join (tally (null (nn/decode-notes "10\n\n\n")))
+    (join (tally (null (nn/decode-notes "10\na\nb\nc")))
+    (join (tally (null (nn/decode-notes "11\na\nbb\nccc")))
+    (join (tally (null (nn/decode-notes "00\n\n\n\n")))
+    (join (tally (null (nn/decode-notes "20\n\n\n\n")))
+    (join (tally (null (nn/decode-notes "1\n\n\n\n")))
+    (join (tally (null (nn/decode-notes "100\n\n\n\n")))
+    (join (tally (null (nn/decode-notes "13\n\n\n\n")))
+    (join (tally (null (nn/decode-notes "1/\n\n\n\n")))
+    (join (tally (null (nn/decode-notes "1:\n\n\n\n")))
+    (join (tally (null (nn/decode-notes "1a\n\n\n\n")))
+    (join (tally (null (nn/decode-notes "1 \n\n\n\n")))
+    (join (tally (null (nn/decode-notes (cat "1" (byte-str 0) "\n\n\n\n"))))
+    (join (tally (null (nn/decode-notes (cat "10\r\n\n\n\n"))))
+    (join (tally (null (nn/decode-notes (cat "10\n" over "\n\n\n"))))
+    (join (tally (null (nn/decode-notes (cat "10\n\n" over "\n\n"))))
+    (join (tally (null (nn/decode-notes (cat "10\n\n\n" over "\n"))))
+    (join (tally (null (nn/decode-notes (cat "10\n" (s/repeat "q" 100) "\n\n\n"))))
+    (join (tally (null (nn/decode-notes (cat "10\na" (byte-str 0) "b\nc\nd\n"))))
+    (join (tally (null (nn/decode-notes (cat "10\na" (byte-str 13) "b\nc\nd\n"))))
+    (join (tally (null (nn/decode-notes (cat "10\na\nb" (byte-str 9) "\nc\n"))))
+    (join (join (tally (null (nn/decode-notes (cat "10\na\nb\nc" (byte-str 127) "\n"))))
+                (tally (null (nn/decode-notes (cat "10\n\n\n" (s/repeat "z" 27) (byte-str 127) "\n")))))
+    (join (tally (null (nn/decode-notes (cat "10\n" (byte-str 128) "\n\n\n"))))
+    (join (tally (null (nn/decode-notes (cat "10\n\n" (byte-str 255) "\n\n"))))
+          (tally (null (nn/decode-notes (cat "10\n" full "\n" full "\n" full "x\n")))))))))))))))))))))))))))))))))))))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Notes truncation
+;; ---------------------------------------------------------------------------
+
+;; Every proper prefix of raw must fail closed with nil; one case per prefix length.
+(def- prefixes-nil? ((raw str) (i i64) (acc (pair i64 i64))) -> (pair i64 i64)
+  (if (fx>= i (len raw)) acc
+    (prefixes-nil? raw (fx+ i 1) (join acc (tally (null (nn/decode-notes (sub raw 0 i))))))))
+
+;; Truncation defense: EVERY proper prefix of a valid snapshot fails closed with nil.
+(def- test-notes-prefixes () -> (pair i64 i64)
+  (let ((small "10\nalpha\nbeta\ngamma\n")
+        (full (cat "12\n" (s/repeat "z" 28) "\n" (s/repeat "q" 28) "\n" (s/repeat "w" 28) "\n")))
+    (join (tally (equal (nn/encode-notes (vec "alpha" "beta" "gamma") 0) small))
+    (join (tally (notes-eq? (nn/decode-notes small) "alpha" "beta" "gamma" 0))
+    (join (tally (notes-eq? (nn/decode-notes full) (s/repeat "z" 28) (s/repeat "q" 28) (s/repeat "w" 28) 2))
+    (join (prefixes-nil? small 0 (cons 0 0))
+          (prefixes-nil? full 0 (cons 0 0))))))))
+
+;; ---------------------------------------------------------------------------
+;; Notes fuzz
+;; ---------------------------------------------------------------------------
+
+;; Random printable card of exactly n bytes from seed s; returns (card . next-seed).
+(def- fuzz-card ((s i64) (n i64) (acc str)) -> (pair str i64)
+  (if (fx<= n 0) (cons acc s)
+    (let ((nx (lcg s)))
+      (fuzz-card nx (fx- n 1) (cat acc (byte-str (fx+ 32 (mod nx 95))))))))
+
+;; Random valid Notes snapshot from seed s; returns (raw . next-seed).
+(def- fuzz-snapshot ((s i64)) -> (pair str i64)
+  (let* ((s1 (lcg s)) (la (mod s1 29)) (ca (fuzz-card s1 la "")) (s2 (cdr ca))
+         (s3 (lcg s2)) (lb (mod s3 29)) (cb (fuzz-card s3 lb "")) (s4 (cdr cb))
+         (s5 (lcg s4)) (lc (mod s5 29)) (cc (fuzz-card s5 lc "")) (s6 (cdr cc))
+         (s7 (lcg s6)) (sel (mod s7 3)))
+    (cons (nn/encode-notes (vec (car ca) (car cb) (car cc)) sel) s7)))
+
+;; A valid snapshot decodes and re-encodes to itself.
+(def- notes-roundtrip-ok? ((raw str)) -> bool
+  (let ((dc (nn/decode-notes raw)))
+    (and (not (null dc))
+         (equal raw (nn/encode-notes (nn/notesdata-items dc) (nn/notesdata-selected dc))))))
+
+;; A mutated snapshot either fails or re-encodes to itself: never a silent misparse.
+(def- notes-preimage-ok? ((mut str)) -> bool
+  (let ((dc (nn/decode-notes mut)))
+    (if (null dc) t
+      (equal mut (nn/encode-notes (nn/notesdata-items dc) (nn/notesdata-selected dc))))))
+
+;; Fuzz valid snapshots through decode and back.
+(def- fuzz-notes-roundtrip ((s i64) (left i64) (acc (pair i64 i64))) -> (pair i64 i64)
+  (if (fx= left 0) acc
+    (let ((fs (fuzz-snapshot s)))
+      (fuzz-notes-roundtrip (cdr fs) (fx- left 1)
+        (join acc (tally (and (not (equal (car fs) "")) (notes-roundtrip-ok? (car fs)))))))))
+
+;; Fuzz single-byte mutations of valid snapshots under the preimage property.
+(def- fuzz-notes-mutations ((s i64) (left i64) (acc (pair i64 i64))) -> (pair i64 i64)
+  (if (fx= left 0) acc
+    (let* ((fs (fuzz-snapshot s)) (m (mutate-byte (car fs) (cdr fs))))
+      (fuzz-notes-mutations (cdr m) (fx- left 1)
+        (join acc (tally (notes-preimage-ok? (car m))))))))
+
+;; Random snapshots round-trip; mutations never misparse silently.
+(def- test-notes-fuzz () -> (pair i64 i64)
+  (join (fuzz-notes-roundtrip (fx+ (SEED) 3) 200 (cons 0 0))
+        (fuzz-notes-mutations (fx+ (SEED) 4) 200 (cons 0 0))))
+
+;; ---------------------------------------------------------------------------
+;; Main
+;; ---------------------------------------------------------------------------
+
+;; Run all groups, print the seed and the dynamic case total, and fail on any case.
+(def xa-cli-main () -> i64 !io
+  (print (cat "[SEED] test_linux_role_wire_and_notes seed=" (str (SEED))))
+  (let* ((a (group "canonical counters reject everything outside 1..U32-MAX" (test-counters)))
+         (b (group "planner argv maps to a startup packet" (test-start-args)))
+         (c (group "control packets split with a strict 128 B cap" (test-control-words)))
+         (d (group "role events bind exact packets to live pids" (test-role-event)))
+         (e (group "role hello binds lock epoch (role identity is socket-bound)" (test-hello)))
+         (f (group "call encoder bounds bodies, epochs and sequences" (test-call-encode)))
+         (g (group "call decoder checks framing before slicing" (test-call-decode)))
+         (call-run (test-call-fuzz))
+         (h (group "call fuzz round-trips and never misparses" (car call-run)))
+         (v (group "call fuzz draws diverse epochs and body lengths" (cdr call-run)))
+         (i (group "spawn slots, reboot commands and shutdown signals" (test-spawn)))
+         (j (group "notes encoder refuses unpersistable cards" (test-notes-encode)))
+         (k (group "notes decoder loads only canonical snapshots" (test-notes-decode)))
+         (l (group "notes fuzz round-trips and never misparses" (test-notes-fuzz)))
+         (m (group "notes snapshots fail closed on every truncated prefix" (test-notes-prefixes)))
+         (total (join a (join b (join c (join d (join e (join f (join g (join h (join v (join i (join j
+                   (join k (join l m)))))))))))))))
+    (print (cat "[CASES] test_linux_role_wire_and_notes total=" (str (cdr total))
+                " failures=" (str (car total))))
+    (if (fx= (car total) 0) (progn (print "[PASS] test_linux_role_wire_and_notes") 0) 1)))

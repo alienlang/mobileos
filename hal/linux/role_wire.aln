@@ -1,0 +1,129 @@
+;;; Private Backend B control packets and the first packet of a role peer channel.
+
+(module hal.linux.role_wire
+  (export CONTROL-LIMIT valid-counter? role-start-args role-event control-words role-hello role-hello?
+          spawn-temp-base reboot-command shutdown-signal
+          RoleCall rolecall-seq rolecall-epoch rolecall-body encode-call decode-call)
+  (import str :as s)
+  (import core.amhal :as am)
+  (import hal.linux.init_linux :as li)
+
+  ;; The largest complete packet allowed on the private init control sockets.
+  (def CONTROL-LIMIT () -> i64 128)
+
+  ;; A canonical decimal AMHAL generation, bounded before parsing.
+  (def valid-counter? ((v str)) -> bool
+    (and (fx> (len v) 0) (fx<= (len v) 10) (not (fx= (byte v 0) 48))
+         (s/digits-p v) (fx<= (int v) (am/U32-MAX))))
+
+  ;; Return the positive counter written as a command line option, or 0 on a mismatch.
+  (def- arg-count ((v str) (prefix str)) -> i64
+    (if (s/starts-with v prefix)
+      (let ((number (sub v (len prefix) (len v)))) (if (valid-counter? number) (int number) 0))
+      0))
+
+  ;; Convert the planner's argv to a startup control packet; the entry point does not depend on stack layout.
+  ;; The planner emits exactly [exe, --epoch=E, --ready=V] plus "--locked" only for compositor and
+  ;; authority (init_linux begin-start). This converter does not check which role exe names, though:
+  ;; it accepts "--locked" on any startup argv and drops it from the "start <epoch> <ready>" packet,
+  ;; so roles do not learn "--locked" from this wire packet. Any other fourth arg, or any fifth arg,
+  ;; refuses with "".
+  (def role-start-args ((argv (list str))) -> str
+    (if (or (fx< (len argv) 3) (fx> (len argv) 4)
+            (and (fx= (len argv) 4) (not (equal (car (cdr (cdr (cdr argv)))) "--locked")))) ""
+      (let ((epoch (arg-count (car (cdr argv)) "--epoch="))
+            (ready (arg-count (car (cdr (cdr argv))) "--ready=")))
+        (if (and (fx> epoch 0) (fx> ready 0)) (cat "start " (str epoch) " " (str ready)) ""))))
+
+  ;; Split a complete packet with single ASCII space separators; preserves invalid empty fields for the caller.
+  (def control-words ((packet str)) -> (list str)
+    (if (or (fx= (len packet) 0) (fx> (len packet) (CONTROL-LIMIT))) nil (s/split-str packet " ")))
+
+  ;; Decode init events, binding the sender to the parent-owned socket, not to anything in its payload.
+  ;; The native protocol does not implement an unlock attestation and never accepts an unlock event.
+  ;; Syntax and PID attribution only: init_linux on-message MUST authorize which role may send lock or poweroff.
+  (def role-event ((packet str) (pid i64)) -> (? li/InitEvent)
+    (let ((words (control-words packet)))
+      (cond
+        ((fx<= pid 1) nil)
+        ((equal words (list "beat")) (li/make-initevent (li/EV-BEAT) pid 0))
+        ((equal words (list "lock")) (li/make-initevent (li/EV-LOCK) pid 0))
+        ((equal words (list "poweroff")) (li/make-initevent (li/EV-SHUTDOWN) pid (li/MODE-POWEROFF)))
+        ((and (fx= (len words) 2) (equal (car words) "ready") (valid-counter? (car (cdr words))))
+         (li/make-initevent (li/EV-READY) pid (int (car (cdr words)))))
+        (t nil))))
+
+  ;; Send AMHAL version 1 with no optional features, scoped to the current lock epoch.
+  ;; The valid domain is exactly 1..U32-MAX, shared with role-hello?; anything else refuses with "".
+  (def role-hello ((epoch i64)) -> str
+    (if (not (and (fx> epoch 0) (fx<= epoch (am/U32-MAX)))) ""
+      (let ((payload (strbuf-to-str (am/le-push-u56! (strbuf-new 8) 1))))
+        (am/amhal-encode-frame (am/PORT-CONTROL) (am/OP-HELLO) 1 epoch 1 payload))))
+
+  ;; Match the entire canonical hello, rejecting extensions and stale lock epochs (within one lock
+  ;; epoch, fresh socket pairs isolate restarted roles).
+  (def role-hello? ((packet str) (epoch i64)) -> bool
+    (and (fx> epoch 0) (fx<= epoch (am/U32-MAX)) (equal packet (role-hello epoch))))
+
+  ;; True when some source or target descriptor in fds is negative and unusable as a bound.
+  (def- spawn-bad-fd? ((fds (list (pair i64 i64)))) -> bool
+    (and (not (null fds))
+         (or (fx< (car (car fds)) 0) (fx< (cdr (car fds)) 0) (spawn-bad-fd? (cdr fds)))))
+
+  ;; Highest source, target, or incoming bound across the whole spawn map.
+  (def- spawn-max-fd ((fds (list (pair i64 i64))) (above i64)) -> i64
+    (if (null fds) above
+      (let ((hi (if (fx> (car (car fds)) (cdr (car fds))) (car (car fds)) (cdr (car fds)))))
+        (spawn-max-fd (cdr fds) (if (fx> hi above) hi above)))))
+
+  ;; Choose a slot above every child destination, every source, and both exec status descriptors.
+  ;; The last part holds when the caller passes the higher of the two exec status descriptors as
+  ;; `above`, because this function does not receive them separately. Returns a minimum starting
+  ;; lower bound (>= 3, strictly above `above` and every source/target
+  ;; fd), NOT a guaranteed free or RLIMIT_NOFILE-checked descriptor. The caller MUST reserve an
+  ;; actually free descriptor at or above this floor (e.g. F_DUPFD_CLOEXEC) and handle EMFILE/EINVAL
+  ;; exhaustion cleanly. Returns -1 on a negative `above`, a negative fd, or a bound at/above
+  ;; I32-MAX, instead of returning 0/1/2 or wrapping.
+  (def spawn-temp-base ((fds (list (pair i64 i64))) (above i64)) -> i64
+    (cond ((fx< above 0) -1)
+          ((spawn-bad-fd? fds) -1)
+          (t (let ((hi (spawn-max-fd fds above)))
+               (if (fx>= hi (am/I32-MAX)) -1
+                 (let ((base (fx+ hi 1))) (if (fx< base 3) 3 base)))))))
+
+  ;; Only the two planner shutdown modes map to Linux reboot commands.
+  (def reboot-command ((mode i64)) -> i64
+    (cond ((fx= mode (li/MODE-POWEROFF)) 1126301404) ((fx= mode (li/MODE-REBOOT)) 19088743) (t -22)))
+
+  ;; SIGINT and SIGTERM shut down, SIGUSR1 restarts, and SIGCHLD is handled separately by wait4.
+  (def shutdown-signal ((signal i64)) -> (? li/InitEvent)
+    (cond ((or (fx= signal 2) (fx= signal 15)) (li/make-initevent (li/EV-SHUTDOWN) 0 (li/MODE-POWEROFF)))
+          ((fx= signal 10) (li/make-initevent (li/EV-SHUTDOWN) 0 (li/MODE-REBOOT))) (t nil)))
+
+  ;; Internal RPC uses AMHAL field widths but never adds a general-purpose opcode to the core decoder.
+  (def- CALL-OPCODE () -> i64 99)
+
+  ;; Transport validation removes the socket epoch and retains the request epoch and sequence.
+  (struct RoleCall (seq i64) (epoch i64) (body str))
+
+  ;; Frame the private request or reply with both epochs and a sequence strictly after HELLO.
+  (def encode-call ((socket-epoch i64) (epoch i64) (seq i64) (body str)) -> str
+    (if (not (and (fx> socket-epoch 0) (fx> epoch 0) (fx<= epoch (am/U32-MAX))
+                  (fx> seq 1) (fx> (len body) 0) (fx<= (len body) (fx- (CONTROL-LIMIT) 24)))) ""
+      (am/amhal-encode-frame (am/PORT-AUTHORITY) (CALL-OPCODE) seq socket-epoch 1
+        (strbuf-to-str (strbuf-push-str! (am/le-push-u32! (strbuf-new (fx+ (len body) 4)) epoch) body)))))
+
+  ;; Reject wrong ports, stale or future socket generations, replay, and noncanonical lengths before taking a slice.
+  ;; The replay watermark `after` belongs to the trusted socket instance and direction, not to the
+  ;; numeric epoch. The caller owns and advances it on that socket, while a fresh socket pair starts
+  ;; a fresh `after` (0) even when a restarted peer (for example a restarted store) reuses the same
+  ;; numeric lock epoch.
+  (def decode-call ((raw str) (socket-epoch i64) (after i64)) -> (? RoleCall)
+    (let ((n (len raw)))
+      (if (or (fx< n 25) (fx> n (CONTROL-LIMIT))) nil
+        (let ((seq (am/le-read-u32 raw 4)) (epoch (am/le-read-u32 raw 20)))
+          (if (and (fx= (am/le-read-u16 raw 0) (am/PORT-AUTHORITY)) (fx= (am/le-read-u16 raw 2) (CALL-OPCODE))
+                   (fx> seq after) (fx> seq 1) (fx= (am/le-read-u32 raw 8) (fx- n 20))
+                   (fx> socket-epoch 0) (fx= (am/le-read-u32 raw 12) socket-epoch)
+                   (fx= (am/le-read-u32 raw 16) 1) (fx> epoch 0))
+            (make-rolecall seq epoch (sub raw 24 n)) nil))))))
