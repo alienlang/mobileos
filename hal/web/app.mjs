@@ -218,10 +218,10 @@ function pointerPos(e) {
 
 function sendTouch(id, xfp, yfp, phase) {
   const t = nowMs();
-  const promptWasOpen = wasm.prompt_gen() !== 0n;
-  if (promptWasOpen) wasm.step_host_tick(t, nextSeq());
+  const tickFirst = wasm.prompt_gen() !== 0n || wasm.anim_active() !== 2;
+  if (tickFirst) wasm.step_host_tick(t, nextSeq());
   wasm.step_event(EV_TOUCH, BigInt(id & 65535), xfp, yfp, phase, t, nextSeq(), MODE_EPOCH);
-  if (!promptWasOpen) wasm.step_host_tick(t, nextSeq());
+  if (!tickFirst) wasm.step_host_tick(t, nextSeq());
   blitAndAttest();
 }
 
