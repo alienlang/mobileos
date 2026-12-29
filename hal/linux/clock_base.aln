@@ -1,0 +1,245 @@
+;;; hal/linux/clock_base.aln -- Backend B clock anchor, monotonic floor and evdev timestamp policy.
+;;; Maps raw kernel times, timespec (sec, nsec) and input_event (tv_sec, tv_usec), to safe milliseconds since boot.
+;;; Three times are kept apart, so none of them can move another:
+;;; 1. uptime-ms, the timer base for the PIN lockout, consent dwell, power hold and watchdogs. Only an accepted clock
+;;;    reading advances it, and it never goes back.
+;;; 2. event-floor-ms, the time of the last accepted input event. An event never advances uptime-ms, so a device with a
+;;;    wrong clock cannot run a timer forward.
+;;; 3. The wall clock offset, for display only. No timer or event check reads it.
+;;;
+;;; Contract for the native caller:
+;;; - Set every input device to the anchor clock with EVIOCSCLOCKID. Its default is CLOCK_REALTIME.
+;;; - Read the clock after reading the events and before calling clock-base-event, and feed one stream in time order.
+;;; - A refused time does not cancel a KEY_POWER press: the caller must still lock, as evdev_input does.
+;;; - base-ms is always a legal hal-linux-set-time-base value. The u32 wire limit on session time stays with that facade.
+;;; - An accepted event time lies in [max(session floor, event floor, uptime-ms - CLOCK-MAX-PAST-SKEW-MS)
+;;;   .. uptime-ms + MAX-JUMP-MS]. One backdated stamp alone can never satisfy a dwell or hold timer.
+;;; - An accepted event up to 250 ms ahead raises event-floor-ms, so genuine events up to 250 ms behind the clock are then
+;;;   refused as regressed (fail-closed). If a release is lost, drop the stream and resync the floor; do not widen the bound.
+;;;
+;;; 100% pure (--caps none): the caller makes the clock_gettime and read calls.
+
+(module hal.linux.clock_base
+  (export
+    CLOCK-MONOTONIC CLOCK-BOOTTIME
+    NSEC-PER-SEC USEC-PER-SEC CLOCK-MAX-SEC WALL-MAX-SEC MAX-JUMP-MS CLOCK-MAX-PAST-SKEW-MS TZ-MIN-MINUTES TZ-MAX-MINUTES
+    CLOCK-OK CLOCK-CLAMPED CLOCK-ERR-INVALID CLOCK-ERR-WRONG-CLOCK
+    EVENT-ERR-NO-ANCHOR EVENT-ERR-INVALID EVENT-ERR-STALE EVENT-ERR-FUTURE EVENT-ERR-REGRESSED WALL-ERR-INVALID EVENT-ERR-PAST-SKEW
+    STATUS-COUNT
+    ClockBase make-clockbase clockbase-p
+    clockbase-clock-id clockbase-base-ms clockbase-uptime-ms clockbase-session-floor-ms clockbase-event-floor-ms
+    clockbase-wall-set clockbase-wall-offset-ms clockbase-tz-minutes clockbase-counts
+    ClockStep make-clockstep clockstep-p clockstep-state clockstep-status clockstep-ms
+    timespec-to-ms timeval-to-ms
+    clock-base-init clock-base-anchored? clock-base-count
+    clock-base-observe clock-base-begin-session clock-base-event
+    clock-base-set-wall clock-base-wall-ms clock-base-utc-minute clock-base-local-minute)
+
+  (import core.amhal :as amhal)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants
+  ;; ---------------------------------------------------------------------------
+
+  ;; Linux clock id: time since boot without suspended time.
+  (def CLOCK-MONOTONIC () -> i64 1)
+  ;; Linux clock id: time since boot with suspended time.
+  (def CLOCK-BOOTTIME () -> i64 7)
+
+  ;; First nanosecond value that is not a valid tv_nsec.
+  (def NSEC-PER-SEC () -> i64 1000000000)
+  ;; First microsecond value that is not a valid tv_usec.
+  (def USEC-PER-SEC () -> i64 1000000)
+
+  ;; Largest accepted seconds value. Its last millisecond is below the 10^18 time base limit of hal_linux and
+  ;; evdev_input, and so below the 2^60 - 1 fixnum limit.
+  (def CLOCK-MAX-SEC () -> i64 999999999999999)
+  ;; Largest accepted wall clock seconds value, the end of year 9999. Adding any uptime to it cannot overflow.
+  (def WALL-MAX-SEC () -> i64 253402300799)
+
+  ;; How far an event may lie ahead of the last clock reading. It allows for a coarse clock, yet is shorter than the
+  ;; 500 ms consent dwell, so one bad timestamp alone can never satisfy a security timer.
+  (def MAX-JUMP-MS () -> i64 250)
+
+  ;; How far an event may lie behind the last clock reading, the past mirror of MAX-JUMP-MS. A single backdated timestamp
+  ;; (for example a wall clock stamp) can then never satisfy a dwell or hold timer by itself.
+  (def CLOCK-MAX-PAST-SKEW-MS () -> i64 250)
+
+  ;; Lowest time zone offset, UTC-12:00, in minutes.
+  (def TZ-MIN-MINUTES () -> i64 -720)
+  ;; Highest time zone offset, UTC+14:00, in minutes.
+  (def TZ-MAX-MINUTES () -> i64 840)
+
+  ;; Clock id of a state that has no anchor yet. It is not a Linux clock id.
+  (def- NO-CLOCK () -> i64 -1)
+
+  ;; Status: accepted.
+  (def CLOCK-OK () -> i64 0)
+  ;; Status: the clock went back, so the unchanged uptime was returned.
+  (def CLOCK-CLAMPED () -> i64 1)
+  ;; Status: clock reading out of range.
+  (def CLOCK-ERR-INVALID () -> i64 2)
+  ;; Status: the clock id is unsupported or not the anchor clock. The two clocks differ by the suspended time.
+  (def CLOCK-ERR-WRONG-CLOCK () -> i64 3)
+  ;; Status: event before the first clock reading.
+  (def EVENT-ERR-NO-ANCHOR () -> i64 4)
+  ;; Status: event timestamp out of range.
+  (def EVENT-ERR-INVALID () -> i64 5)
+  ;; Status: event from before boot origin or before the current session.
+  (def EVENT-ERR-STALE () -> i64 6)
+  ;; Status: event more than MAX-JUMP-MS ahead of the last clock reading.
+  (def EVENT-ERR-FUTURE () -> i64 7)
+  ;; Status: event older than the last accepted event.
+  (def EVENT-ERR-REGRESSED () -> i64 8)
+  ;; Status: wall clock value or time zone out of range, or set before the first clock reading.
+  (def WALL-ERR-INVALID () -> i64 9)
+  ;; Status: event more than CLOCK-MAX-PAST-SKEW-MS behind the last clock reading.
+  (def EVENT-ERR-PAST-SKEW () -> i64 10)
+  ;; Number of status codes, and so of diagnostic counters.
+  (def STATUS-COUNT () -> i64 11)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. State
+  ;; ---------------------------------------------------------------------------
+
+  ;; Whole clock policy state. All -ms fields except base-ms and wall-offset-ms count from the boot origin base-ms.
+  ;; `counts` holds one counter per status code; slot CLOCK-OK stays 0.
+  (struct ClockBase
+    (clock-id i64)
+    (base-ms i64)
+    (uptime-ms i64)
+    (session-floor-ms i64)
+    (event-floor-ms i64)
+    (wall-set bool)
+    (wall-offset-ms i64)
+    (tz-minutes i64)
+    (counts (vec i64)))
+
+  ;; Result of one reading or event: new state, status code, and time since boot origin, or -1 when refused.
+  (struct ClockStep (state ClockBase) (status i64) (ms i64))
+
+  ;; State before the first clock reading. A boot starts from here; a running system never returns to it.
+  (def clock-base-init () -> ClockBase
+    (make-ClockBase (NO-CLOCK) 0 0 0 0 nil 0 0 (vec 0 0 0 0 0 0 0 0 0 0 0)))
+
+  ;; True once a first clock reading fixed the boot origin.
+  (def clock-base-anchored? ((st ClockBase)) -> bool
+    (not (fx= (clockbase-clock-id st) (NO-CLOCK))))
+
+  ;; How often `status` occurred, or -1 for an unknown status code.
+  (def clock-base-count ((st ClockBase) (status i64)) -> i64
+    (if (or (fx< status 0) (fx>= status (STATUS-COUNT))) -1 (at (clockbase-counts st) status)))
+
+  ;; Count one refusal or clamp. The counter stops at the AMHAL u56 limit instead of wrapping.
+  (def- bump ((st ClockBase) (status i64)) -> ClockBase
+    (let ((n (at (clockbase-counts st) status)))
+      (if (fx>= n (amhal/U56-MAX)) st
+        (clockbase-with-counts st (vec-set (clockbase-counts st) status (fx+ n 1))))))
+
+  ;; Refuse a time: change nothing but the counter, and return -1, which no timer check accepts.
+  (def- refuse ((st ClockBase) (status i64)) -> ClockStep
+    (make-ClockStep (bump st status) status -1))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Raw kernel time to milliseconds
+  ;; ---------------------------------------------------------------------------
+
+  ;; Convert seconds plus a fraction to milliseconds, rounding down, or return -1. Both inputs can be any 64-bit kernel
+  ;; word, so they are matched as fixnums and range checked before any arithmetic.
+  (def- parts-to-ms ((sec int) (frac int) (frac-limit i64) (frac-per-ms i64) (max-sec i64)) -> i64
+    (match sec
+      ((: s i64)
+       (match frac
+         ((: f i64)
+          (if (or (fx< s 0) (fx> s max-sec) (fx< f 0) (fx>= f frac-limit)) -1
+            (fx+ (fx* s 1000) (/ f frac-per-ms))))
+         (_ -1)))
+      (_ -1)))
+
+  ;; Milliseconds of a clock_gettime timespec, or -1 when a field is out of range.
+  (def timespec-to-ms ((sec int) (nsec int)) -> i64
+    (parts-to-ms sec nsec (NSEC-PER-SEC) 1000000 (CLOCK-MAX-SEC)))
+
+  ;; Milliseconds of an input_event timeval, or -1 when a field is out of range.
+  (def timeval-to-ms ((tv-sec int) (tv-usec int)) -> i64
+    (parts-to-ms tv-sec tv-usec (USEC-PER-SEC) 1000 (CLOCK-MAX-SEC)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Monotonic clock
+  ;; ---------------------------------------------------------------------------
+
+  ;; Feed one clock reading. The first valid one becomes the boot origin and fixes the clock id. Later ones advance
+  ;; uptime-ms, and a reading that went back returns the unchanged uptime.
+  (def clock-base-observe ((st ClockBase) (clock-id i64) (sec int) (nsec int)) -> ClockStep
+    (let ((raw (timespec-to-ms sec nsec))
+          (anchored? (clock-base-anchored? st)))
+      (cond
+        ((not (if anchored? (fx= clock-id (clockbase-clock-id st))
+                (or (fx= clock-id (CLOCK-MONOTONIC)) (fx= clock-id (CLOCK-BOOTTIME)))))
+         (refuse st (CLOCK-ERR-WRONG-CLOCK)))
+        ((fx< raw 0) (refuse st (CLOCK-ERR-INVALID)))
+        ((not anchored?)
+         (make-ClockStep (clockbase-with-base-ms (clockbase-with-clock-id st clock-id) raw) (CLOCK-OK) 0))
+        (t
+         (let ((rel (fx- raw (clockbase-base-ms st)))
+               (floor-ms (clockbase-uptime-ms st)))
+           (if (fx< rel floor-ms)
+             (make-ClockStep (bump st (CLOCK-CLAMPED)) (CLOCK-CLAMPED) floor-ms)
+             (make-ClockStep (clockbase-with-uptime-ms st rel) (CLOCK-OK) rel)))))))
+
+  ;; Start a new input session now, for example after resume or after a device was reopened. Events the kernel queued
+  ;; earlier are then stale. Read the clock first. Time and the event floor do not change.
+  (def clock-base-begin-session ((st ClockBase)) -> ClockBase
+    (clockbase-with-session-floor-ms st (clockbase-uptime-ms st)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Input events
+  ;; ---------------------------------------------------------------------------
+
+  ;; Rebase one evdev timestamp. An event may be up to CLOCK-MAX-PAST-SKEW-MS older than uptime-ms, because it waited in the kernel queue,
+  ;; and then keeps its true time. Anything older is refused as too far behind the clock. An event out of order is refused, not clamped:
+  ;; clamping would move a tap to a later time and so lengthen its consent dwell.
+  (def clock-base-event ((st ClockBase) (tv-sec int) (tv-usec int)) -> ClockStep
+    (let* ((raw (timeval-to-ms tv-sec tv-usec))
+           (rel (fx- raw (clockbase-base-ms st))))
+      (cond
+        ((not (clock-base-anchored? st)) (refuse st (EVENT-ERR-NO-ANCHOR)))
+        ((fx< raw 0) (refuse st (EVENT-ERR-INVALID)))
+        ((fx< rel (clockbase-session-floor-ms st)) (refuse st (EVENT-ERR-STALE)))
+        ((fx< rel (fx- (clockbase-uptime-ms st) (CLOCK-MAX-PAST-SKEW-MS))) (refuse st (EVENT-ERR-PAST-SKEW)))
+        ((fx> (fx- rel (clockbase-uptime-ms st)) (MAX-JUMP-MS)) (refuse st (EVENT-ERR-FUTURE)))
+        ((fx< rel (clockbase-event-floor-ms st)) (refuse st (EVENT-ERR-REGRESSED)))
+        (t (make-ClockStep (clockbase-with-event-floor-ms st rel) (CLOCK-OK) rel)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Wall clock, for display only
+  ;; ---------------------------------------------------------------------------
+
+  ;; Set the displayed time from a CLOCK_REALTIME reading and a time zone offset. It may jump either way by any amount,
+  ;; and writes only the wall clock fields. Returns st with one more count when refused.
+  (def clock-base-set-wall ((st ClockBase) (sec int) (nsec int) (tz-minutes i64)) -> ClockBase
+    (let ((wall (parts-to-ms sec nsec (NSEC-PER-SEC) 1000000 (WALL-MAX-SEC))))
+      (if (or (not (clock-base-anchored? st)) (fx< wall 0)
+              (fx< tz-minutes (TZ-MIN-MINUTES)) (fx> tz-minutes (TZ-MAX-MINUTES)))
+        (bump st (WALL-ERR-INVALID))
+        (clockbase-with-tz-minutes
+          (clockbase-with-wall-offset-ms (clockbase-with-wall-set st t) (fx- wall (clockbase-uptime-ms st)))
+          tz-minutes))))
+
+  ;; Displayed UTC time in milliseconds since 1970, or -1 when the wall clock is not set.
+  (def clock-base-wall-ms ((st ClockBase)) -> i64
+    (if (clockbase-wall-set st) (fx+ (clockbase-uptime-ms st) (clockbase-wall-offset-ms st)) -1))
+
+  ;; Minute of the day 0..1439 at `tz` minutes from UTC, or -1 when the wall clock is not set. Division and mod round
+  ;; down, so a zone west of UTC is also right just after the start of 1970.
+  (def- minute-of-day ((st ClockBase) (tz i64)) -> i64
+    (let ((wall (clock-base-wall-ms st)))
+      (if (fx< wall 0) -1 (mod (fx+ (/ wall 60000) tz) 1440))))
+
+  ;; UTC minute of the day for the status bar, or -1 when the wall clock is not set.
+  (def clock-base-utc-minute ((st ClockBase)) -> i64
+    (minute-of-day st 0))
+
+  ;; Local minute of the day for the status bar, or -1 when the wall clock is not set.
+  (def clock-base-local-minute ((st ClockBase)) -> i64
+    (minute-of-day st (clockbase-tz-minutes st))))
