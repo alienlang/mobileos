@@ -78,6 +78,7 @@ Most general modules in `core/` are adapters. Each one imports an upstream libra
   file tree, capabilities, quotas and tighter path limits.
 - **`core/window_mgr.aln`** uses `os.widget_host`. Local: the authority adapter and the MobileOS state hash.
 - **`hal/linux/init_linux.aln`** uses `os.init` for the PID 1 supervisor.
+- **`apps/files.aln`** uses `os.notifications` to sanitize text in its standalone surface.
 - **`apps/media.aln`** uses `os.media`, `os.media_ops`, `os.media_session`, `os.media_sm` and `os.access` for the camera
   and its privacy indicator, plus `image` and `png_decode`.
 - **`apps/terminal.aln`** uses `os.vt100` for the parser, screen, scrollback, line editor and history.
