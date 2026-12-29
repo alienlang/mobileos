@@ -1,0 +1,1124 @@
+#!/usr/bin/env alien-run
+;;; tests/linux/test_backend_b_host_boundary_stress.aln -- Backend B
+;;; host-boundary security stress matrix: 560 deterministic seeded executions
+;;; over hal.linux.ipc_seqpacket (220), hal.linux.shm_surface (200), and
+;;; hal.linux.evdev_input plus hal.linux.hal_linux boot clock (140).
+;;;
+;;; 560 counts executions, not distinct inputs: Suite A enumerative matrices
+;;; repeat each shape 3 to 4 times for scheduling coverage, while Suites B
+;;; and C enumerate each shape once. PRNG-fuzzed cases draw fresh parameters
+;;; per execution. Each suite opens with positive controls that succeed;
+;;; every refusal case then mutates exactly one condition from a freshly
+;;; built valid baseline and asserts the exact status or refusal code.
+;;; Executed and passed counts are threaded through tail loops and printed
+;;; dynamically; no printed total is a literal. The PRNG seed that drives
+;;; all fuzz parameters is printed by the final verdict. Kernel operations
+;;; are injected through mocks; no live socket, memfd, evdev node, or
+;;; scanout is claimed. No ffi, exec, or fs effects are used, so the same
+;;; file cross-compiles to AArch64 and runs under qemu-aarch64.
+;;;
+;;; Suite A proves peer connect plus a valid AMHAL frame succeeds, then
+;;; fuzzes peer-credential mismatch, split and concatenated frames,
+;;; MSG_TRUNC and MSG_CTRUNC drainage, POLLHUP and POLLRDHUP retirement,
+;;; fd reuse across incarnations, the 65,536-byte queue cap independent
+;;; of depth, oversized and mixed SCM_RIGHTS cleanup, and ARM64 TBI
+;;; pointer passthrough through the syscall wrappers and msghdr codec.
+;;;
+;;; Suite B proves a valid sealed memfd with matching stamps succeeds,
+;;; then sweeps every seal mask 0..127 for exact 15, 31, 47, 63
+;;; acceptance, refuses 2^60..2^63-1 and negative off_t without
+;;; trapping, covers all 27 launch, surface-gen and mode-epoch stamp
+;;; combinations distinguishing stale-surface-stamp from
+;;; wrong-surface-stamp, checks the per-app fd budget across sockets,
+;;; and checks the copy path returns only the private snapshot slice
+;;; (the pread mock returns an immutable copy, so this proves snapshot-only
+;;; validation logic; it does not model a concurrent writer racing the read).
+;;;
+;;; Suite C proves valid LP64 input_events decode accurately and advance
+;;; hal_linux cleanly, then stresses tv_sec up to 2^63-1 and negatives,
+;;; tv_usec at and past 1,000,000 and negatives, byte-7 preservation,
+;;; KEY_POWER fail-closed lock priority, timestamp regression and
+;;; exhaustion, SYN_DROPPED recovery, and boot clock monotonicity with
+;;; a midnight wrap.
+
+(import apps.clock :as clock)
+(import core.amhal :as am)
+(import core.app_surface :as surf)
+(import core.authority :as auth)
+(import core.raster :as r)
+(import core.shell :as sh)
+(import hal.linux.evdev_input :as ev)
+(import hal.linux.hal_linux :as hal)
+(import hal.linux.ipc_seqpacket :as ipc)
+(import hal.linux.shm_surface :as shm)
+(import result :as res)
+
+;; Fixed matrix seed; every fuzz parameter below derives from this value.
+(def- MATRIX-SEED () -> i64 20261229)
+
+;; One LCG step over a 32-bit state. Products stay far below the 61-bit
+;; fixnum ceiling, so x86-64 and AArch64 agree without any overflow edge.
+(def- rng-next ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1664525) 1013904223) 4294967295))
+
+;; Draw index i of n from stream x; returns (vec value next-stream).
+(def- rng-draw ((x i64) (n i64)) -> (vec i64)
+  (let ((y (rng-next x))) (vec (mod y n) y)))
+
+;; Render one case bit for digest tokens.
+(def- bit ((b bool)) -> str (if b "1" "0"))
+
+;; Unwrap fixture construction so a failed setup cannot pass a refusal test.
+(def- (must a) ((v (res/Result a str))) -> a
+  (match v ((res/Ok x) x) ((res/Err why) (error why))))
+
+;; Require the expected refusal, not just any error.
+(def- (refused? a) ((v (res/Result a str)) (why str)) -> bool
+  (match v ((res/Err got) (equal got why)) (_ nil)))
+
+;; Replace an aligned wire field without depending on the encoder under test.
+(def- patch32 ((raw str) (off i64) (value i64)) -> str
+  (cat (sub raw 0 off) (bytes-u32 value) (sub raw (fx+ off 4) (len raw))))
+
+;; ---------------------------------------------------------------------------
+;; Suite A shared fixtures: peer-bound ipc_seqpacket channels.
+;; ---------------------------------------------------------------------------
+
+;; Use the same trusted epochs for every transport fixture.
+(def- epochs () -> ipc/PeerEpochs (ipc/make-peerepochs 7 9 11 13))
+
+;; Independent kernel ucred fixture with distinct PID, UID and GID.
+(def- credentials () -> str (cat (bytes-u32 42) (bytes-u32 1001) (bytes-u32 1002)))
+
+;; Build a trusted getsockopt mock for fd that checks level, option and
+;; buffer capacity. The mock answers raw (or nil on injected query failure).
+(def- authenticate-fd ((table ipc/PeerTable) (fd i64) (role i64) (app str)
+                       (protocol i64) (e ipc/PeerEpochs) (raw (? str)))
+  -> (res/Result ipc/PeerTable str)
+  (ipc/ipc-register-peercred table fd role app protocol e (ipc/make-peercred 42 1001 1002)
+    (lambda ((qfd i64) (level i64) (option i64) (capacity i64)) -> (? str)
+      (if (and (fx= qfd fd) (fx= level 1) (fx= option 17) (fx= capacity 12)) raw
+        (error "wrong SO_PEERCRED query")))))
+
+;; Authenticate the default channel: fd 10, role 4, app.notes, AMHAL epochs.
+(def- authenticate ((table ipc/PeerTable) (protocol i64) (raw (? str)))
+  -> (res/Result ipc/PeerTable str)
+  (authenticate-fd table 10 4 "app.notes" protocol (epochs) raw))
+
+;; Snapshot the incarnation and barrier at scheduling time, never after.
+(def- stamp ((p ipc/PeerTable) (fd i64)) -> ipc/IpcStamp
+  (let ((s (ipc/ipc-current-stamp p fd))) (if (null s) (error "no test channel") s)))
+
+;; One valid AMHAL-1 record at a chosen session and object generation.
+(def- packet ((session i64) (generation i64)) -> str
+  (am/amhal-encode-frame (am/PORT-CLOCK) (am/OP-CLOCK-TICK) 1 session generation
+    (am/amhal-encode-clock-tick (am/make-amhalclocktick 1 100))))
+
+;; Use the flags adapter for positive complete AF_UNIX seqpackets on fd 10.
+(def- recv ((p ipc/PeerTable) (s ipc/IpcStamp) (raw str) (ctl str)) -> ipc/IpcStep
+  (ipc/ipc-receive p 10 s (len raw) (ipc/ipc-linux-record-flags (len raw) 0) raw ctl))
+
+;; Check fatal failures removed the socket and return exactly the expected
+;; descriptors to close.
+(def- retired? ((step ipc/IpcStep) (why str) (fds (list i64))) -> bool
+  (and (equal (ipc/ipcstep-status step) why) (equal (ipc/ipcstep-close-fds step) fds)
+       (null (ipc/ipc-peer (ipc/ipcstep-table step) 10)) (not (null (ipc/ipcstep-retired step)))))
+
+;; Fill the bounded FIFO with left copies of raw, failing loudly on surprise.
+(def- fill ((p ipc/PeerTable) (s ipc/IpcStamp) (raw str) (left i64)) -> ipc/PeerTable
+  (if (fx= left 0) p
+    (let ((step (recv p s raw "")))
+      (if (equal (ipc/ipcstep-status step) "queued") (fill (ipc/ipcstep-table step) s raw (fx- left 1))
+        (error "queue filled early")))))
+
+;; Build a valid v1 surface frame with no draw operations.
+(def- frame () -> str
+  (match (surf/app-surface-encode 9 1 13 270545151 nil nil)
+    ((surf/Accepted bytes) bytes) (_ (error "failed to encode test surface"))))
+
+;; Independent kernel-style fixture: cmsg_len is 36, with 4 unused pad bytes.
+(def- five-rights () -> str
+  (cat (bytes-u32 36) (bytes-u32 0) (bytes-u32 1) (bytes-u32 1)
+       (bytes-u32 40) (bytes-u32 41) (bytes-u32 42) (bytes-u32 43) (bytes-u32 44) (bytes-u32 0)))
+
+;; Build fixed-size valid surface operations for byte-cap frames.
+(def- rectangles ((left i64) (acc (list r/DrawOp))) -> (list r/DrawOp)
+  (if (fx= left 0) acc (rectangles (fx- left 1) (r/dl-fill-rect acc 0 0 4 4 270545151))))
+
+;; One 32,768-byte valid surface frame for the byte-cap matrix.
+(def- big-frame () -> str
+  (let ((ops (rectangles 1636 (r/dl-stroke-rrect nil 0 0 4 4 1 1 270545151))))
+    (match (surf/app-surface-encode 9 1 13 270545151 nil ops)
+      ((surf/Accepted bytes) bytes) (_ (error "could not build 32 KiB surface")))))
+
+;; Positive control pool: app ids across empty, short, typical and max size.
+(def- a-app ((k i64)) -> str
+  (cond ((fx= k 0) "app.notes")
+        ((fx= k 1) "app.calc")
+        ((fx= k 2) "a")
+        (t "app.notes.0123456789abcdef0123456789abcdef0123456789abcdef012345")))
+
+;; Positive control: connect plus one valid frame succeeds with fuzzed
+;; fd, role, app, epochs and attached right counts on both protocols.
+(def- a-positive ((rng i64)) -> (vec any)
+  (let* ((d0 (rng-draw rng 4)) (d1 (rng-draw (at d0 1) 8)) (d2 (rng-draw (at d1 1) 4))
+         (d3 (rng-draw (at d2 1) 2)) (d4 (rng-draw (at d3 1) 5))
+         (fd (fx+ 10 (at d0 0))) (role (fx+ 1 (at d1 0))) (app (a-app (at d2 0)))
+         (amhal? (fx= (at d3 0) 0)) (proto (if amhal? (ipc/IPC-AMHAL) (ipc/IPC-SURFACE)))
+         (e (ipc/make-peerepochs (fx+ 7 (at d4 0)) (fx+ 9 (at d4 0)) (fx+ 11 (at d4 0)) (fx+ 13 (at d4 0))))
+         (p (must (authenticate-fd (ipc/ipc-new) fd role app proto e (credentials))))
+         (s (stamp p fd))
+         (nfds (if amhal? (at d4 0) 0))
+         (want (cond ((fx= nfds 0) nil) ((fx= nfds 1) (list 40)) ((fx= nfds 2) (list 40 41))
+                     ((fx= nfds 3) (list 40 41 42)) (t (list 40 41 42 43))))
+         (ctl (must (ipc/scm-rights-encode want)))
+         (gen (fx+ 9 (at d4 0))) (mode (fx+ 13 (at d4 0)))
+         (surf-raw (match (surf/app-surface-encode gen 1 mode 270545151 nil nil)
+                     ((surf/Accepted bytes) bytes) (_ (error "bad fuzzed surface"))))
+         (raw2 (if amhal? (packet (fx+ 7 (at d4 0)) gen) surf-raw))
+         (rc (len raw2))
+         (step (ipc/ipc-receive p fd s rc (ipc/ipc-linux-record-flags rc 0) raw2 ctl))
+         (next (ipc/ipc-dequeue (ipc/ipcstep-table step) fd)) (m (cdr next)))
+    ;; Both protocols use the fuzzed table; the frame always matches it.
+    (vec (at d4 1)
+         (and (equal (ipc/ipcstep-status step) "queued") (not (null m))
+              (fx= (ipc/ipcmessage-fd m) fd) (fx= (ipc/ipcmessage-role-id m) role)
+              (equal (ipc/ipcmessage-app-id m) app) (equal (ipc/ipcmessage-bytes m) raw2)
+              (equal (ipc/ipcmessage-rights m) want)
+              (ipc/ipc-message-current? (car next) m)))))
+
+;; Peer-credential matrix: each single-field mismatch, invalid identity,
+;; malformed length, failed query and double registration is refused with
+;; its exact code and leaves no binding behind.
+(def- a-peercred ((j i64)) -> bool
+  (let* ((empty (ipc/ipc-new)) (raw (credentials)) (proto (ipc/IPC-AMHAL))
+         (k (mod j 10)) (live (must (authenticate empty proto raw))))
+    (cond
+      ((fx= k 0) (refused? (authenticate empty proto (patch32 raw 0 43)) "peercred-mismatch"))
+      ((fx= k 1) (refused? (authenticate empty proto (patch32 raw 4 1002)) "peercred-mismatch"))
+      ((fx= k 2) (refused? (authenticate empty proto (patch32 raw 8 1001)) "peercred-mismatch"))
+      ((fx= k 3) (and (refused? (authenticate empty proto (patch32 raw 0 0)) "invalid-peercred")
+                      (refused? (authenticate empty proto (patch32 raw 0 2147483648)) "invalid-peercred")))
+      ((fx= k 4) (refused? (authenticate empty proto (patch32 raw 4 4294967295)) "invalid-peercred"))
+      ((fx= k 5) (refused? (authenticate empty proto (patch32 raw 8 4294967295)) "invalid-peercred"))
+      ((fx= k 6) (refused? (authenticate empty proto (sub raw 0 11)) "wrong-peercred-size"))
+      ((fx= k 7) (refused? (authenticate empty proto (cat raw "x")) "wrong-peercred-size"))
+      ((fx= k 8) (and (refused? (authenticate empty proto nil) "peercred-query-failed")
+                      (null (ipc/ipc-peer empty 10))))
+      (t (and (refused? (authenticate live proto nil) "socket already registered")
+              (not (null (ipc/ipc-peer live 10))))))))
+
+;; Framing matrix: split and concatenated records retire with framing,
+;; old stamps stay recoverable, future stamps and bad lengths retire,
+;; and undecodable opcodes refuse without touching the table.
+;; The in-range receive count below is pinned by case index, not the LCG
+;; low bit, so the framing equality check is always exercised.
+(def- a-framing ((j i64) (rng i64)) -> (vec any)
+  (let* ((p (must (authenticate (ipc/ipc-new) (ipc/IPC-AMHAL) (credentials)))) (s (stamp p 10))
+         (raw (packet 7 9)) (n (len raw)) (ctl (must (ipc/scm-rights-encode (list 40))))
+         (k (mod j 10)) (d (rng-draw rng 2)))
+    (vec (at d 1)
+         (cond
+           ((fx= k 0) (retired? (recv p s (sub raw 0 (fx- n 1)) ctl) "framing" (list 40 10)))
+           ((fx= k 1) (retired? (recv p s (sub raw 0 21) "") "framing" (list 10)))
+           ((fx= k 2) (retired? (recv p s (cat raw raw) "") "framing" (list 10)))
+           ((fx= k 3) (let ((st (recv p s (packet 6 9) ctl)))
+                        (and (equal (ipc/ipcstep-status st) "stale")
+                             (equal (ipc/ipcstep-close-fds st) (list 40))
+                             (equal (ipc/ipcstep-table st) p) (null (ipc/ipcstep-retired st)))))
+           ((fx= k 4) (let ((st (recv p s (packet 7 8) ctl)))
+                        (and (equal (ipc/ipcstep-status st) "stale")
+                             (equal (ipc/ipcstep-table st) p) (null (ipc/ipcstep-retired st)))))
+           ((fx= k 5) (retired? (recv p s (packet 8 9) "") "framing" (list 10)))
+           ((fx= k 6) (retired? (recv p s (packet 7 10) "") "framing" (list 10)))
+           ((fx= k 7) (let ((st (recv p s (patch32 raw 0 0) ctl)))
+                        (and (equal (ipc/ipcstep-status st) "refused")
+                             (equal (ipc/ipcstep-close-fds st) (list 40))
+                             (equal (ipc/ipcstep-table st) p) (null (ipc/ipcstep-retired st)))))
+           ((fx= k 8) (retired? (ipc/ipc-receive p 10 s n 0 raw "") "missing-eor" (list 10)))
+           ((fx< j 20)
+            (retired? (ipc/ipc-receive p 10 s (fx+ n 5)
+                                       (ipc/ipc-linux-record-flags (fx+ n 5) 0) raw "") "framing" (list 10)))
+           (t (retired? (ipc/ipc-receive p 10 s 65537 128 raw "") "framing" (list 10)))))))
+
+;; Truncation and poll matrix: kernel truncation drains installed and
+;; queued rights, both hangup bits retire even with readable data,
+;; error bits retire, and idle and retryable completions stay live.
+(def- a-trunc-poll ((j i64)) -> bool
+  (let* ((p (must (authenticate (ipc/ipc-new) (ipc/IPC-AMHAL) (credentials)))) (s (stamp p 10))
+         (raw (packet 7 9)) (n (len raw))
+         (one (must (ipc/scm-rights-encode (list 40)))) (two (must (ipc/scm-rights-encode (list 41))))
+         (queued (ipc/ipcstep-table (recv p s raw one))) (k (mod j 10)) (in (ipc/POLL-IN)))
+    (cond
+      ((fx= k 0) (retired? (ipc/ipc-receive p 10 s n (ipc/MSG-TRUNC) raw two) "truncated" (list 41 10)))
+      ((fx= k 1) (retired? (ipc/ipc-receive queued 10 s n (ipc/MSG-CTRUNC) raw (sub two 0 20))
+                           "truncated" (list 41 40 10)))
+      ((fx= k 2) (retired? (ipc/ipc-receive queued 10 s n (fxor (ipc/MSG-TRUNC) (ipc/MSG-CTRUNC)) raw two)
+                           "truncated" (list 41 40 10)))
+      ((fx= k 3) (retired? (ipc/ipc-poll-result queued 10 s 1 (fxor in (ipc/POLL-HUP)))
+                           "peer-hup" (list 40 10)))
+      ((fx= k 4) (retired? (ipc/ipc-poll-result queued 10 s 1 (fxor in 8192)) "peer-hup" (list 40 10)))
+      ((fx= k 5) (retired? (ipc/ipc-poll-result queued 10 s 1 8) "poll-error" (list 40 10)))
+      ((fx= k 6) (retired? (ipc/ipc-poll-result queued 10 s 1 32) "poll-error" (list 40 10)))
+      ((fx= k 7) (let ((st (ipc/ipc-poll-result queued 10 s 1 in)))
+                   (and (equal (ipc/ipcstep-status st) "readable")
+                        (equal (ipc/ipcstep-table st) queued) (null (ipc/ipcstep-retired st)))))
+      ((fx= k 8) (equal (ipc/ipcstep-status (ipc/ipc-poll-result queued 10 s 0 0)) "idle"))
+      ((fx= (mod j 20) 9) (and (equal (ipc/ipcstep-status (ipc/ipc-receive p 10 s -11 0 "" "")) "would-block")
+                               (equal (ipc/ipcstep-status (ipc/ipc-receive p 10 s -4 0 "" "")) "interrupted")))
+      (t (and (equal (ipc/ipcstep-status (ipc/ipc-poll-result p 10 s -11 0)) "would-block")
+              (equal (ipc/ipcstep-status (ipc/ipc-poll-result p 10 s -4 0)) "interrupted"))))))
+
+;; Lifetime matrix: fences drain queued work and invalidate messages,
+;; invalid fences and disconnects retire, fd reuse keeps delayed
+;; completions away from the replacement, and repeated overflow retires.
+(def- a-lifetime ((j i64)) -> bool
+  (let* ((proto (ipc/IPC-AMHAL)) (p (must (authenticate (ipc/ipc-new) proto (credentials)))) (s (stamp p 10))
+         (raw (packet 7 9)) (rights (must (ipc/scm-rights-encode (list 40))))
+         (queued (ipc/ipcstep-table (recv p s raw rights))) (m (cdr (ipc/ipc-dequeue queued 10)))
+         (k (mod j 10)))
+    (cond
+      ((fx= k 0) (let ((fence (ipc/ipc-fence queued 10 s (epochs))))
+                   (and (not (null m)) (equal (ipc/ipcstep-status fence) "fenced")
+                        (equal (ipc/ipcstep-close-fds fence) (list 40))
+                        (not (ipc/ipc-message-current? (ipc/ipcstep-table fence) m)))))
+      ((fx= k 1) (let* ((fenced (ipc/ipcstep-table (ipc/ipc-fence queued 10 s (epochs))))
+                        (late (ipc/ipc-fence fenced 10 s (epochs))))
+                   (and (equal (ipc/ipcstep-status late) "stale")
+                        (equal (ipc/ipcstep-table late) fenced))))
+      ((fx= k 2) (retired? (ipc/ipc-fence queued 10 s (ipc/make-peerepochs 7 8 11 13))
+                           "invalid-fence" (list 40 10)))
+      ((fx= k 3) (retired? (ipc/ipc-fence p 10 s (ipc/make-peerepochs -1 9 11 13))
+                           "invalid-fence" (list 10)))
+      ((fx= k 4) (let* ((drop (ipc/ipc-disconnect queued 10 s))
+                        (again (ipc/ipc-disconnect (ipc/ipcstep-table drop) 10 s)))
+                   (and (retired? drop "disconnected" (list 40 10))
+                        (equal (ipc/ipcstep-status again) "stale"))))
+      ((fx= k 5) (let* ((drop (ipc/ipc-disconnect queued 10 s))
+                        (fresh (must (authenticate (ipc/ipcstep-table drop) proto (credentials))))
+                        (late (recv fresh s raw rights)))
+                   (and (not (null m)) (equal (ipc/ipcstep-status late) "unbound")
+                        (equal (ipc/ipcstep-close-fds late) (list 40))
+                        (not (null (ipc/ipc-peer (ipc/ipcstep-table late) 10)))
+                        (not (ipc/ipc-message-current? fresh m)))))
+      ((fx= k 6) (let* ((fence (ipc/ipc-fence queued 10 s (epochs)))
+                        (fenced (ipc/ipcstep-table fence))
+                        (drop (ipc/ipc-disconnect fenced 10 (stamp fenced 10))))
+                   (and (not (null m)) (ipc/ipc-message-current? queued m)
+                        (not (ipc/ipc-message-current? fenced m))
+                        (not (ipc/ipc-message-current? (ipc/ipcstep-table drop) m)))))
+      ((fx= k 7) (let* ((full (fill p s raw (ipc/IPC-MAX-QUEUE)))
+                        (a (recv full s raw rights)) (b (recv (ipc/ipcstep-table a) s raw rights))
+                        (c (recv (ipc/ipcstep-table b) s raw rights)))
+                   (and (equal (ipc/ipcstep-status a) "backpressure")
+                        (equal (ipc/ipcstep-close-fds a) (list 40))
+                        (equal (ipc/ipcstep-status b) "backpressure")
+                        (equal (ipc/ipcstep-close-fds b) (list 40))
+                        (retired? c "queue-overflow" (list 40 10)))))
+      ((fx= k 8) (let* ((fenced (ipc/ipcstep-table (ipc/ipc-fence p 10 s (epochs))))
+                        (late (recv fenced s raw (five-rights))))
+                   (and (equal (ipc/ipcstep-status late) "stale")
+                        (equal (ipc/ipcstep-close-fds late) (list 40 41 42 43 44))
+                        (equal (ipc/ipcstep-table late) fenced) (null (ipc/ipcstep-retired late)))))
+      (t (let* ((q1 (ipc/ipcstep-table (recv p s raw "")))
+                (q2 (ipc/ipcstep-table (recv q1 s (packet 7 9) "")))
+                (q3 (ipc/ipcstep-table (recv q2 s (packet 7 9) "")))
+                (n1 (ipc/ipc-dequeue q3 10)) (n2 (ipc/ipc-dequeue (car n1) 10))
+                (n3 (ipc/ipc-dequeue (car n2) 10)) (n4 (ipc/ipc-dequeue (car n3) 10))
+                (live (ipc/ipc-peer (car n4) 10)))
+           (and (not (null (cdr n1))) (not (null (cdr n2))) (not (null (cdr n3)))
+                (null (cdr n4)) (not (null live)) (fx= (ipc/peerchannel-queued-bytes live) 0)))))))
+
+;; Queue cap matrix: the byte cap binds independently of depth, the
+;; depth cap binds with tiny bytes, dequeue reclaims bytes, and an
+;; oversized single record retires.
+(def- a-queuecaps ((j i64)) -> bool
+  (let* ((sp (must (authenticate (ipc/ipc-new) (ipc/IPC-SURFACE) (credentials)))) (s (stamp sp 10))
+         (big (big-frame)) (small (frame)) (k (mod j 5)))
+    (cond
+      ((fx= k 0) (let* ((q1 (ipc/ipcstep-table (recv sp s big "")))
+                        (q2 (ipc/ipcstep-table (recv q1 s big "")))
+                        (peer (ipc/ipc-peer q2 10)) (overflow (recv q2 s small ""))
+                        (drained (car (ipc/ipc-dequeue (ipc/ipcstep-table overflow) 10)))
+                        (restored (recv drained s (patch32 big 8 2) "")))
+                   (and (fx= (len big) 32768) (not (null peer))
+                        (fx= (ipc/ipc-queue-depth peer) 2)
+                        (fx= (ipc/peerchannel-queued-bytes peer) 65536)
+                        (equal (ipc/ipcstep-status overflow) "backpressure")
+                        (null (ipc/ipcstep-retired overflow))
+                        (equal (ipc/ipcstep-status restored) "queued")
+                        (let ((live (ipc/ipc-peer (ipc/ipcstep-table restored) 10)))
+                          (and (not (null live)) (fx= (ipc/peerchannel-queued-bytes live) 65536))))))
+      ((fx= k 1) (let* ((p (must (authenticate (ipc/ipc-new) (ipc/IPC-AMHAL) (credentials))))
+                        (t (stamp p 10)) (raw (packet 7 9)) (full (fill p t raw (ipc/IPC-MAX-QUEUE)))
+                        (peer (ipc/ipc-peer full 10)) (more (recv full t raw "")))
+                   (and (not (null peer)) (fx= (ipc/ipc-queue-depth peer) (ipc/IPC-MAX-QUEUE))
+                        (fx= (ipc/peerchannel-queued-bytes peer) (fx* (ipc/IPC-MAX-QUEUE) (len raw)))
+                        (equal (ipc/ipcstep-status more) "backpressure"))))
+      ((fx= k 2) (let* ((q1 (ipc/ipcstep-table (recv sp s big "")))
+                        (peer (ipc/ipc-peer q1 10)) (small2 (recv q1 s small "")))
+                   (and (not (null peer)) (fx= (ipc/ipc-queue-depth peer) 1)
+                        (fx= (ipc/peerchannel-queued-bytes peer) 32768)
+                        (equal (ipc/ipcstep-status small2) "queued"))))
+      ((fx= k 3) (retired? (ipc/ipc-receive sp 10 s 65537 128 (cat big big "x") "") "framing" (list 10)))
+      (t (let* ((p (must (authenticate (ipc/ipc-new) (ipc/IPC-AMHAL) (credentials))))
+                (t (stamp p 10)) (raw (packet 7 9)) (half (fill p t raw 15))
+                (full (recv half t raw "")) (over (recv (ipc/ipcstep-table full) t raw "")))
+           (and (equal (ipc/ipcstep-status full) "queued")
+                (equal (ipc/ipcstep-status over) "backpressure")
+                (null (ipc/ipcstep-retired over))))))))
+
+;; Rights cleanup matrix: oversized and mixed control records refuse
+;; strictly yet drain every complete non-negative slot, while exactly
+;; four fds admit and surface sockets forbid rights entirely.
+(def- a-rights ((j i64)) -> bool
+  (let* ((p (must (authenticate (ipc/ipc-new) (ipc/IPC-AMHAL) (credentials)))) (s (stamp p 10))
+         (raw (packet 7 9)) (five (five-rights))
+         (cred (cat (bytes-u32 28) (bytes-u32 0) (bytes-u32 1) (bytes-u32 2) (credentials) (bytes-u32 0)))
+         (last (must (ipc/scm-rights-encode (list 45))))
+         (multi (cat cred (patch32 five 20 4294967295) (sub last 0 20)))
+         (k (mod j 5)))
+    (cond
+      ((fx= k 0) (and (res/err-p (ipc/scm-rights-decode five))
+                      (equal (ipc/ipc-received-rights five) (list 40 41 42 43 44))
+                      (retired? (recv p s raw five) "bad-control" (list 40 41 42 43 44 10))))
+      ((fx= k 1) (and (res/err-p (ipc/scm-rights-decode multi))
+                      (equal (ipc/ipc-received-rights multi) (list 40 42 43 44 45))
+                      (retired? (ipc/ipc-receive p 10 s (len raw) (ipc/MSG-TRUNC) raw multi)
+                                "truncated" (list 40 42 43 44 45 10))))
+      ((fx= k 2) (let* ((four (must (ipc/scm-rights-encode (list 40 41 42 43))))
+                        (ok (recv p s raw four)) (m (cdr (ipc/ipc-dequeue (ipc/ipcstep-table ok) 10))))
+                   (and (equal (ipc/ipcstep-status ok) "queued") (not (null m))
+                        (equal (ipc/ipcmessage-rights m) (list 40 41 42 43)))))
+      ((fx= k 3) (and (res/err-p (ipc/scm-rights-encode (list 40 41 42 43 44)))
+                      (equal (must (ipc/scm-rights-encode nil)) "")
+                      (null (must (ipc/scm-rights-decode "")))
+                      (res/err-p (ipc/scm-rights-decode (sub (must (ipc/scm-rights-encode (list 40))) 0 20)))))
+      (t (let* ((q (must (authenticate (ipc/ipc-new) (ipc/IPC-SURFACE) (credentials))))
+                (t (stamp q 10)) (surf (frame))
+                (ctl (must (ipc/scm-rights-encode (list 40))))
+                (stale (recv q t (patch32 surf 4 8) "")))
+           (and (retired? (recv q t surf ctl) "unexpected-rights" (list 40 10))
+                (equal (ipc/ipcstep-status stale) "stale") (equal (ipc/ipcstep-table stale) q)
+                (retired? (recv q t (patch32 surf 12 14) "") "framing" (list 10))))))))
+
+;; Syscall wrapper matrix: tagged ARM64 pointers pass through the
+;; send, receive and poll bindings with exact flags, send status
+;; classifies every outcome, and the msghdr codec preserves bit 63.
+(def- a-syscalls ((j i64) (rng i64)) -> (vec any)
+  (let* ((d (rng-draw rng 4096))
+         (ptr (+ 12970367407863369728 (at d 0)))
+         (k (mod j 5)))
+    (vec (at d 1)
+         (cond
+           ((fx= k 0) (fx= (ipc/ipc-sendmsg
+                             (lambda ((fd i64) (msg int) (flags i64)) -> i64
+                               (if (and (fx= fd 10) (= msg ptr) (fx= flags 16448)) 44 -1)) 10 ptr) 44))
+           ((fx= k 1) (and (fx= (ipc/ipc-recvmsg
+                                  (lambda ((fd i64) (msg int) (flags i64)) -> i64
+                                    (if (and (fx= fd 10) (= msg ptr) (fx= flags 1073741888)) -11 -1)) 10 ptr) -11)
+                               (fx= (ipc/ipc-poll
+                                      (lambda ((fds int) (nfds i64) (timeout i64)) -> i64
+                                        (if (and (= fds ptr) (fx= nfds 2) (fx= timeout -1)) -4 -1)) ptr 2 -1) -4)))
+           ((fx= k 2) (and (equal (ipc/ipc-send-status 44 44) "sent")
+                           (equal (ipc/ipc-send-status 43 44) "send-error")
+                           (equal (ipc/ipc-send-status -32 44) "send-error")
+                           (equal (ipc/ipc-send-status -11 44) "would-block")
+                           (equal (ipc/ipc-send-status -4 44) "interrupted")))
+           ((fx= k 3) (and (equal (ipc/ipc-send-status 0 0) "framing")
+                           (equal (ipc/ipc-send-status 65536 65536) "sent")
+                           (equal (ipc/ipc-send-status 65537 65537) "framing")
+                           (equal (ipc/ipc-send-status 10 -5) "framing")))
+           (t (let* ((tbi (cons 4096 3019898992)) (zero (cons 0 0))
+                     (hdr (ipc/make-msghdr tbi 0 zero (cons 1 0) tbi (cons 24 0) 32))
+                     (raw (must (ipc/msghdr-encode hdr))))
+                (and (fx= (len raw) 56)
+                     (equal (am/bytes-hex-str (sub raw 0 8)) "00100000700000b4")
+                     (equal hdr (must (ipc/msghdr-decode raw)))
+                     (refused? (ipc/msghdr-decode (sub raw 0 55)) "wrong msghdr size")
+                     (res/err-p (ipc/msghdr-encode (ipc/make-msghdr (cons 0 4294967296) 0 zero zero zero zero 0))))))))))
+
+;; Dispatch one Suite A case by range; returns (vec next-rng passed).
+(def- a-case ((i i64) (rng i64)) -> (vec any)
+  (cond ((fx< i 20) (a-positive rng))
+        ((fx< i 60) (vec rng (a-peercred (fx- i 20))))
+        ((fx< i 100) (a-framing (fx- i 60) rng))
+        ((fx< i 130) (vec rng (a-trunc-poll (fx- i 100))))
+        ((fx< i 160) (vec rng (a-lifetime (fx- i 130))))
+        ((fx< i 180) (vec rng (a-queuecaps (fx- i 160))))
+        ((fx< i 200) (vec rng (a-rights (fx- i 180))))
+        (t (a-syscalls (fx- i 200) rng))))
+
+;; Tail loop over all 220 Suite A cases; returns (vec digest exec pass bad).
+(def- a-loop ((i i64) (tok str) (pass i64) (bad i64) (rng i64)) -> (vec any)
+  (if (fx>= i 220)
+    (vec (am/str-fnv1a-56 tok) i pass bad)
+    (let ((c (a-case i rng)))
+      (a-loop (fx+ i 1) (cat tok (bit (at c 1))) (fx+ pass (if (at c 1) 1 0))
+        (if (and (fx= bad -1) (not (at c 1))) i bad) (at c 0)))))
+(def- a-run ((rng i64)) -> (vec any) (a-loop 0 "" 0 -1 rng))
+
+;; ---------------------------------------------------------------------------
+;; Suite B shared fixtures: sealed shm_surface leases.
+;; ---------------------------------------------------------------------------
+
+;; Create a descriptor independent of the eventual SCM_RIGHTS fd number.
+(def- descriptor ((id str) (payload str)) -> str
+  (shm/shm-header-encode (must (shm/shm-describe id 7 9 13 payload))))
+
+;; Reserve only after extracting installed rights from the control record.
+(def- lease-at ((b shm/ShmBudget) (p ipc/PeerTable) (socket i64) (fd i64) (raw str))
+  -> (res/Result (pair shm/ShmBudget shm/ShmLease) str)
+  (let* ((ctl (must (ipc/scm-rights-encode (list fd)))) (rights (must (ipc/scm-rights-decode ctl))))
+    (shm/shm-reserve b p socket (stamp p socket) (len raw) (ipc/MSG-EOR) rights raw)))
+
+;; Authenticate a SURFACE table for the default app.
+(def- surf-table () -> ipc/PeerTable
+  (must (authenticate (ipc/ipc-new) (ipc/IPC-SURFACE) (credentials))))
+
+;; Supply controlled fcntl and full-width fstat values; fail loudly on any
+;; unexpected file access or narrowing. mapped mirrors exactly the masks
+;; the oracle accepts, so the mock itself cannot hide a wrong decision.
+(def- surface-read ((owned (pair shm/ShmBudget shm/ShmLease)) (p ipc/PeerTable) (mask i64) (copy bool)
+                 (size int) (bytes str)) -> (res/Result shm/ShmRead str)
+  (let ((mapped (or (fx= mask 15) (fx= mask 31) (fx= mask 47) (fx= mask 63))))
+    (shm/shm-read (car owned) p (cdr owned) copy
+      (lambda ((fd i64) (cmd i64) (arg i64)) -> i64
+        (if (and (fx= fd 40) (fx= cmd 1034) (fx= arg 0)) mask (error "wrong F_GET_SEALS arguments")))
+      (lambda ((fd i64)) -> int
+        (if (and (fx= fd 40) (fx>= mask 0) (or copy mapped)) size (error "unexpected fstat")))
+      (lambda ((fd i64) (n i64)) -> (? str)
+        (if (and (fx= fd 40) copy (not mapped) (= n (+ size 1))) bytes (error "unexpected pread")))
+      (lambda ((fd i64) (n i64)) -> (? ext-bytes)
+        (if (and (fx= fd 40) mapped (= n size)) (ext-bytes-from-str bytes) (error "unexpected mmap"))))))
+
+;; Verify a returned view contains only the expected payload and records
+;; the path that admitted it.
+(def- payload? ((read shm/ShmRead) (bytes str) (mapped bool)) -> bool
+  (let ((view (shm/shmread-payload read)))
+    (and (equal (shm/shmread-zero-copy read) mapped) (fx= (ext-bytes-len view) (len bytes))
+         (ext-bytes-eq-str-at view 0 bytes))))
+
+;; Feed the authenticated view to the actual app-frame validator.
+(def- validate ((read shm/ShmRead) (w i64) (h i64)) -> (surf/Outcome surf/ValidFrame)
+  (let* ((view (shm/shmread-payload read)) (n (ext-bytes-len view))
+         (msg (u8-vec-copy-str (u8-vec-make n 0) 0 (ext-bytes-to-str view 0 n))))
+    (surf/app-surface-validate msg n (surf/make-surfaceexpect "app.notes" 9 0 13) (surf/budget-default) w h)))
+
+;; Positive controls: a valid sealed memfd with matching stamps reads
+;; zero-copy and validates, the copy fallback works, the sender seals,
+;; and fresh fds, apps and header roundtrips all succeed.
+(def- b-positive ((j i64)) -> bool
+  (let* ((p (surf-table)) (bytes (frame)) (raw (descriptor "app.notes" bytes))
+         (file (cat raw bytes)) (n (len file)) (k (mod j 10)))
+    (cond
+      ((fx= k 0) (let ((owned (must (lease-at (shm/shm-budget-new) p 10 40 raw))))
+                   (and (shm/shm-current? (car owned) p (cdr owned))
+                        (payload? (must (surface-read owned p 15 nil n file)) bytes t)
+                        (match (validate (must (surface-read owned p 15 nil n file)) 360 800)
+                          ((surf/Accepted _frame) t) (_ nil)))))
+      ((fx= k 1) (payload? (must (surface-read (must (lease-at (shm/shm-budget-new) p 10 40 raw)) p 31 nil n file)) bytes t))
+      ((fx= k 2) (payload? (must (surface-read (must (lease-at (shm/shm-budget-new) p 10 40 raw)) p 47 nil n file)) bytes t))
+      ((fx= k 3) (payload? (must (surface-read (must (lease-at (shm/shm-budget-new) p 10 40 raw)) p 63 nil n file)) bytes t))
+      ((fx= k 4) (payload? (must (surface-read (must (lease-at (shm/shm-budget-new) p 10 40 raw)) p 0 t n file)) bytes nil))
+      ((fx= k 5) (let ((fd (must (shm/shm-create (lambda ((name str) (flags i64)) -> i64
+                                                   (if (and (equal name "mobileos-surface") (fx= flags 3)) 40 -1))))))
+                   (fx= (must (shm/shm-seal fd (lambda ((f i64) (cmd i64) (arg i64)) -> i64
+                                                (cond ((and (fx= f 40) (fx= cmd 1033) (fx= arg 15)) 0)
+                                                      ((and (fx= f 40) (fx= cmd 1034) (fx= arg 0)) 47)
+                                                      (t (error "unexpected fcntl")))))) 40)))
+      ((fx= k 6) (res/ok-p (lease-at (shm/shm-budget-new) p 10 41 raw)))
+      ((fx= k 7) (let* ((q (must (authenticate-fd (ipc/ipc-new) 10 4 "app.calc"
+                                                     (ipc/IPC-SURFACE) (epochs) (credentials))))
+                        (calc (descriptor "app.calc" bytes)))
+                   (res/ok-p (lease-at (shm/shm-budget-new) q 10 40 calc))))
+      ((fx= k 8) (let* ((a (must (lease-at (shm/shm-budget-new) p 10 40 raw)))
+                        (freed (shm/shm-release (car a) (cdr a)))
+                        (b (must (lease-at freed p 10 40 raw))))
+                   (and (shm/shm-current? (car b) p (cdr b))
+                        (not (shm/shm-current? (car b) p (cdr a))))))
+      (t (match (shm/shm-header-decode raw)
+           ((res/Ok h) (and (equal (shm/shmheader-app-id h) "app.notes")
+                            (fx= (shm/shmheader-launch-gen h) 7) (fx= (shm/shmheader-surface-gen h) 9)
+                            (fx= (shm/shmheader-mode-epoch h) 13)
+                            (fx= (shm/shmheader-payload-len h) (len bytes))
+                            (equal (shm/shm-header-encode h) raw)))
+           (_ nil))))))
+
+;; Seal sweep: mask 0..127 maps zero-copy exactly for 15, 31, 47, 63
+;; and refuses every other mask before fstat or mmap.
+(def- b-seal ((mask i64)) -> bool
+  (let* ((p (surf-table)) (bytes (frame)) (raw (descriptor "app.notes" bytes))
+         (file (cat raw bytes)) (n (len file))
+         (owned (must (lease-at (shm/shm-budget-new) p 10 40 raw)))
+         (ok? (or (fx= mask 15) (fx= mask 31) (fx= mask 47) (fx= mask 63))))
+    (if ok? (payload? (must (surface-read owned p mask nil n file)) bytes t)
+      (refused? (surface-read owned p mask nil n file) "unsealed"))))
+
+;; Stamp matrix: all 27 launch, surface-gen and mode-epoch combinations.
+;; Any launch mismatch or unissued future epoch is fatal, any old epoch
+;; without a future one is stale, and the live stamp reserves cleanly.
+(def- b-stamp ((j i64)) -> bool
+  (let* ((p (surf-table)) (bytes (frame)) (raw (descriptor "app.notes" bytes))
+         (launch (cond ((fx= (mod j 3) 0) 6) ((fx= (mod j 3) 1) 7) (t 8)))
+         (gen (cond ((fx= (mod (/ j 3) 3) 0) 8) ((fx= (mod (/ j 3) 3) 1) 9) (t 10)))
+         (mode (cond ((fx= (mod (/ j 9) 3) 0) 12) ((fx= (mod (/ j 9) 3) 1) 13) (t 14)))
+         (stamped (patch32 (patch32 (patch32 raw 8 launch) 12 gen) 16 mode))
+         (r (lease-at (shm/shm-budget-new) p 10 40 stamped)))
+    (cond ((not (fx= launch 7)) (refused? r "wrong-surface-stamp"))
+          ((or (fx> gen 9) (fx> mode 13)) (refused? r "wrong-surface-stamp"))
+          ((or (fx< gen 9) (fx< mode 13)) (refused? r "stale-surface-stamp"))
+          (t (res/ok-p r)))))
+
+;; Extent matrix: exact size maps, every wrong extent including 2^60,
+;; 2^60+1, 2^63-1 and negatives refuses before file access, and short,
+;; long and grown files refuse after the size check.
+(def- b-extent ((j i64)) -> bool
+  (let* ((p (surf-table)) (bytes (frame)) (raw (descriptor "app.notes" bytes))
+         (file (cat raw bytes)) (n (len file)) (k (mod j 15))
+         (owned (must (lease-at (shm/shm-budget-new) p 10 40 raw))))
+    (cond
+      ((fx= k 0) (payload? (must (surface-read owned p 15 nil n file)) bytes t))
+      ((fx= k 1) (refused? (surface-read owned p 15 nil (fx+ n 1) file) "wrong-file-size"))
+      ((fx= k 2) (refused? (surface-read owned p 15 nil (fx- n 1) file) "wrong-file-size"))
+      ((fx= k 3) (refused? (surface-read owned p 15 nil 0 file) "wrong-file-size"))
+      ((fx= k 4) (refused? (surface-read owned p 15 nil 1152921504606846976 file) "wrong-file-size"))
+      ((fx= k 5) (refused? (surface-read owned p 15 nil 1152921504606846977 file) "wrong-file-size"))
+      ((fx= k 6) (refused? (surface-read owned p 15 nil 9223372036854775807 file) "wrong-file-size"))
+      ((fx= k 7) (refused? (surface-read owned p 15 nil -1 file) "wrong-file-size"))
+      ((fx= k 8) (refused? (surface-read owned p 15 nil -2147483648 file) "wrong-file-size"))
+      ((fx= k 9) (refused? (surface-read owned p 15 nil -9223372036854775808 file) "wrong-file-size"))
+      ((fx= k 10) (refused? (surface-read owned p 15 nil 4294967296 file) "wrong-file-size"))
+      ((fx= k 11) (refused? (surface-read owned p 15 nil n (sub file 0 (fx- n 1))) "wrong-file-size"))
+      ((fx= k 12) (refused? (surface-read owned p 15 nil n (cat file "x")) "wrong-file-size"))
+      ((fx= k 13) (refused? (surface-read owned p 0 t n (cat file "x")) "wrong-file-size"))
+      (t (and (refused? (surface-read owned p -1 t n file) "seal-query-failed")
+              (refused? (surface-read owned p -22 t n file) "seal-query-failed"))))))
+
+;; Reservation matrix: wrong peers, malformed records, wrong right
+;; counts, duplicate or socket fds, and corrupt headers all refuse
+;; with exact codes before any charge.
+(def- b-reserve ((j i64)) -> bool
+  (let* ((p (surf-table)) (bytes (frame)) (raw (descriptor "app.notes" bytes))
+         (b (shm/shm-budget-new)) (s (stamp p 10)) (eor (ipc/MSG-EOR)) (k (mod j 12)))
+    (cond
+      ((fx= k 0) (let ((fenced (ipc/ipcstep-table (ipc/ipc-fence p 10 s (epochs)))))
+                   (refused? (shm/shm-reserve b fenced 10 s (len raw) eor (list 41) raw) "wrong-peer")))
+      ((fx= k 1) (refused? (shm/shm-reserve b p 99 s (len raw) eor (list 41) raw) "wrong-peer"))
+      ((fx= k 2) (refused? (shm/shm-reserve b p 10 s 0 eor (list 41) raw) "bad-record"))
+      ((fx= k 3) (refused? (shm/shm-reserve b p 10 s (fx+ (len raw) 1) eor (list 41) raw) "bad-record"))
+      ((fx= k 4) (refused? (shm/shm-reserve b p 10 s (len raw) 0 (list 41) raw) "bad-record"))
+      ((fx= k 5) (and (refused? (shm/shm-reserve b p 10 s (len raw) (fxor (ipc/MSG-EOR) (ipc/MSG-CTRUNC)) (list 41) raw) "bad-record")
+                      (refused? (shm/shm-reserve b p 10 s (len raw) (fxor (ipc/MSG-EOR) (ipc/MSG-TRUNC)) (list 41) raw) "bad-record")))
+      ((fx= k 6) (refused? (shm/shm-reserve b p 10 s (len raw) eor nil raw) "wrong-rights-count"))
+      ((fx= k 7) (refused? (shm/shm-reserve b p 10 s (len raw) eor (list 41 42) raw) "wrong-rights-count"))
+      ((fx= k 8) (refused? (lease-at b p 10 10 raw) "wrong-fd"))
+      ((fx= k 9) (let ((a (must (lease-at b p 10 40 raw))))
+                   (refused? (lease-at (car a) p 10 40 raw) "wrong-fd")))
+      ((fx= k 10) (and (refused? (shm/shm-header-decode (patch32 raw 0 0)) "bad-magic")
+                       (refused? (shm/shm-header-decode (patch32 raw 4 2)) "bad-version")))
+      (t (and (refused? (shm/shm-header-decode (patch32 raw 24 7)) "bad-required-seals")
+              (refused? (shm/shm-header-decode (patch32 raw 20 4294967295)) "bad-header-fields")
+              (refused? (shm/shm-header-decode (sub raw 0 31)) "bad-header-size"))))))
+
+;; Lifecycle matrix: fences and disconnects stale leases, fd reuse
+;; revives the number without reviving the lease, the budget spans
+;; sockets until release, copy reads return only the private snapshot,
+;; and sender and identity failures refuse exactly. The pread mock is
+;; immutable, so no live writer race is modeled.
+(def- b-lifecycle ((j i64)) -> bool
+  (let* ((p (surf-table)) (bytes (frame)) (raw (descriptor "app.notes" bytes))
+         (file (cat raw bytes)) (n (len file)) (k (mod j 8)))
+    (cond
+      ((fx= k 0) (let* ((owned (must (lease-at (shm/shm-budget-new) p 10 40 raw)))
+                        (fence (ipc/ipc-fence p 10 (stamp p 10) (ipc/make-peerepochs 7 10 11 14)))
+                        (fresh (ipc/ipcstep-table fence)))
+                   (and (equal (ipc/ipcstep-status fence) "fenced")
+                        (not (shm/shm-current? (car owned) fresh (cdr owned)))
+                        (refused? (surface-read owned fresh 15 nil n file) "stale-lease")
+                        (refused? (lease-at (shm/shm-budget-new) fresh 10 41 raw) "stale-surface-stamp")
+                        (res/ok-p (lease-at (car owned) fresh 10 41 (patch32 (patch32 raw 12 10) 16 14))))))
+      ((fx= k 1) (let* ((a (must (lease-at (shm/shm-budget-new) p 10 40 raw)))
+                        (owned (car a)) (old (cdr a))
+                        (bye (ipc/ipc-disconnect p 10 (stamp p 10)))
+                        (new (must (authenticate (ipc/ipcstep-table bye) (ipc/IPC-SURFACE) (credentials))))
+                        (fresh (must (lease-at (shm/shm-release owned old) new 10 40 raw)))
+                        (kept (shm/shm-release (car fresh) old)))
+                   (and (shm/shm-current? owned p old) (not (shm/shm-current? owned new old))
+                        (shm/shm-current? kept new (cdr fresh)) (not (shm/shm-current? kept new old))
+                        (fx= (shm/shm-active-fds kept "app.notes") 1))))
+      ((fx= k 2) (let* ((peers (must (ipc/ipc-register p 11 4 "app.notes" (ipc/IPC-SURFACE) (epochs))))
+                        (a (must (lease-at (shm/shm-budget-new) peers 10 40 raw)))
+                        (b2 (must (lease-at (car a) peers 11 41 raw)))
+                        (c (must (lease-at (car b2) peers 10 42 raw)))
+                        (d (must (lease-at (car c) peers 11 43 raw)))
+                        (full (car d))
+                        (gone (ipc/ipcstep-table (ipc/ipc-disconnect peers 10 (stamp peers 10))))
+                        (left (shm/shm-release full (cdr a))))
+                   (and (fx= (shm/shm-active-fds full "app.notes") 4)
+                        (fx= (shm/shm-active-fds left "app.notes") 3)
+                        (refused? (shm/shm-reserve full gone 11 (stamp gone 11) (len raw)
+                                                  (ipc/MSG-EOR) (list 44) raw) "fd-budget")
+                        (res/ok-p (shm/shm-reserve left gone 11 (stamp gone 11) (len raw)
+                                                  (ipc/MSG-EOR) (list 44) raw)))))
+      ((fx= k 3) (let* ((a (must (lease-at (shm/shm-budget-new) p 10 40 raw)))
+                        (once (shm/shm-release (car a) (cdr a)))
+                        (twice (shm/shm-release once (cdr a))))
+                   (and (fx= (shm/shm-active-fds (car a) "app.notes") 1)
+                        (fx= (shm/shm-active-fds once "app.notes") 0)
+                        (equal twice once) (equal (shm/shm-release once (cdr a)) once))))
+      ((fx= k 4) (let ((owned (must (lease-at (shm/shm-budget-new) p 10 40 raw))))
+                   (and (refused? (surface-read owned p 0 t n (patch32 file (len raw) 2)) "bad-payload-crc")
+                        (refused? (surface-read owned p 0 t n (patch32 file 8 8)) "file-header-mismatch"))))
+      ((fx= k 5) (let* ((owned (must (lease-at (shm/shm-budget-new) p 10 40 raw)))
+                        (read (must (surface-read owned p 0 t n file)))
+                        (view (shm/shmread-payload read)))
+                   (and (payload? read bytes nil) (fx= (ext-bytes-len view) (len bytes))
+                        (ext-bytes-eq-str-at view 0 bytes)
+                        (equal (ext-bytes-to-str view 0 (ext-bytes-len view)) bytes))))
+      ((fx= k 6) (and (refused? (shm/shm-create (lambda ((_name str) (_flags i64)) -> i64 -38))
+                                "memfd-create-failed")
+                      (refused? (shm/shm-seal 40 (lambda ((_f i64) (cmd i64) (_arg i64)) -> i64
+                                                   (if (fx= cmd 1033) -16 (error "sealed after failure"))))
+                                "add-seals-failed")
+                      (refused? (shm/shm-seal 40 (lambda ((_f i64) (cmd i64) (_arg i64)) -> i64
+                                                   (if (fx= cmd 1033) 0 7))) "seal-verification-failed")))
+      (t (and (refused? (lease-at (shm/shm-budget-new) p 10 41 (descriptor "app.calc" (frame)))
+                        "wrong-surface-stamp")
+              (refused? (lease-at (shm/shm-budget-new) p 10 41 (patch32 raw 8 6)) "wrong-surface-stamp")
+              (refused? (shm/shm-describe "" 7 9 13 bytes) "bad-header-fields"))))))
+
+;; Dispatch one Suite B case by range.
+(def- b-case ((i i64)) -> bool
+  (cond ((fx< i 10) (b-positive i))
+        ((fx< i 138) (b-seal (fx- i 10)))
+        ((fx< i 165) (b-stamp (fx- i 138)))
+        ((fx< i 180) (b-extent (fx- i 165)))
+        ((fx< i 192) (b-reserve (fx- i 180)))
+        (t (b-lifecycle (fx- i 192)))))
+
+;; Tail loop over all 200 Suite B cases; returns (vec digest exec pass bad).
+(def- b-loop ((i i64) (tok str) (pass i64) (bad i64)) -> (vec any)
+  (if (fx>= i 200)
+    (vec (am/str-fnv1a-56 tok) i pass bad)
+    (let ((ok (b-case i)))
+      (b-loop (fx+ i 1) (cat tok (bit ok)) (fx+ pass (if ok 1 0))
+        (if (and (fx= bad -1) (not ok)) i bad)))))
+(def- b-run () -> (vec any) (b-loop 0 "" 0 -1))
+
+;; ---------------------------------------------------------------------------
+;; Suite C shared fixtures: evdev LP64 input and hal_linux boot clock.
+;; ---------------------------------------------------------------------------
+
+;; One LP64 evdev record with chosen timestamp, type, code and value.
+(def- ev-at ((sec int) (usec int) (type i64) (code i64) (value i64)) -> ev/EvdevEvent
+  (ev/make-evdevevent sec usec type code value))
+
+;; Fresh Protocol B state: default 360x800 calibration, mode epoch 1.
+(def- ev-init () -> ev/EvdevState
+  (ev/evdev-init (ev/evdev-default-calibration 360 800) 1 1 1 1))
+
+;; Touch down, move and up wire phases in one SYN_REPORT each.
+(def- touch-seq ((t0 i64)) -> (list ev/EvdevEvent)
+  (list (ev-at t0 0 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 5)
+        (ev-at t0 1000 (ev/EV-ABS) (ev/ABS-MT-POSITION-X) 2048)
+        (ev-at t0 2000 (ev/EV-ABS) (ev/ABS-MT-POSITION-Y) 2048)
+        (ev-at t0 3000 (ev/EV-SYN) (ev/SYN-REPORT) 0)
+        (ev-at (fx+ t0 1) 0 (ev/EV-ABS) (ev/ABS-MT-POSITION-X) 3000)
+        (ev-at (fx+ t0 1) 1000 (ev/EV-SYN) (ev/SYN-REPORT) 0)
+        (ev-at (fx+ t0 2) 0 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) -1)
+        (ev-at (fx+ t0 2) 1000 (ev/EV-SYN) (ev/SYN-REPORT) 0)))
+
+;; Encode a typed batch into raw LP64 bytes.
+(def- batch-raw ((evs (list ev/EvdevEvent)) (acc str)) -> str
+  (if (null evs) acc (batch-raw (cdr evs) (cat acc (ev/evdev-encode-event (car evs))))))
+
+;; Repeat string s n times for oversized-read fixtures.
+(def- rep-str ((s str) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (rep-str s (fx- n 1) (cat acc s))))
+
+;; Repeat typed batch evs n times for oversized-batch fixtures.
+(def- rep-events ((evs (list ev/EvdevEvent)) (n i64) (acc (list ev/EvdevEvent))) -> (list ev/EvdevEvent)
+  (if (fx<= n 0) acc (rep-events evs (fx- n 1) (append evs acc))))
+
+;; Positive controls: valid LP64 records roundtrip and decode, time
+;; math is exact, touch and key sequences emit canonical frames, and
+;; hal_linux feeds and ticks advance the shared clock cleanly.
+(def- c-positive ((j i64) (rng i64)) -> (vec any)
+  (let* ((d (rng-draw rng 100000)) (t0 (fx+ 1000 (at d 0))) (k (mod j 20)))
+    (vec (at d 1)
+         (cond
+           ((fx< k 5) (let* ((sec (cond ((fx= k 0) 0) ((fx= k 1) 1) ((fx= k 2) 72057594037927936)
+                                         ((fx= k 3) 4294967) (t 1000000000)))
+                                (usec (cond ((fx= k 0) 0) ((fx= k 1) 1) ((fx= k 2) 999999)
+                                             ((fx= k 3) 295000) (t 123456)))
+                                (raw (ev/evdev-encode-event (ev-at sec usec 3 57 -1)))
+                                (lp (ev/evdev-decode-event-lp64 raw 0))
+                                (norm (ev/evdev-decode-event raw 0)))
+                           (and (not (null lp)) (= (ev/evdevevent-tv-sec lp) sec)
+                                (= (ev/evdevevent-tv-usec lp) usec)
+                                (equal raw (ev/evdev-encode-event lp))
+                                (not (null norm))
+                                (fx= (ev/evdev-event-time-ms sec usec 0)
+                                     (if (or (fx= k 2) (fx= k 4)) -1
+                                       (fx+ (fx* sec 1000) (/ usec 1000)))))))
+           ((fx< k 10) (let* ((r (ev/evdev-feed-batch (ev-init) (touch-seq t0)))
+                              (tchs (ev/evdevstepresult-touch-events r)))
+                         (and (fx= (len tchs) 3)
+                              (fx= (am/amhaltouch-phase (at tchs 0)) (am/TOUCH-DOWN))
+                              (fx= (am/amhaltouch-phase (at tchs 1)) (am/TOUCH-MOVE))
+                              (fx= (am/amhaltouch-phase (at tchs 2)) (am/TOUCH-UP))
+                              (fx= (len (ev/evdevstepresult-wire-frames r)) 3)
+                              (not (ev/evdevstepresult-power-pressed r))
+                              (not (ev/evdevstepresult-time-exhausted r)))))
+           ((fx< k 15) (let* ((kk (fx- k 10))
+                              (code (cond ((fx= kk 0) (ev/KEY-A)) ((fx= kk 1) (ev/KEY-A))
+                                           ((fx= kk 2) (ev/KEY-SPACE)) ((fx= kk 3) (ev/KEY-A)) (t 59)))
+                              (val (if (fx= kk 3) 0 1))
+                              (pre (if (fx= kk 1) (list (ev-at t0 0 (ev/EV-KEY) (ev/KEY-LEFTSHIFT) 1)) nil))
+                              (r (ev/evdev-feed-batch (ev-init)
+                                                      (append pre (list (ev-at (fx+ t0 1) 0 (ev/EV-KEY) code val)))))
+                              (keys (ev/evdevstepresult-key-events r)))
+                         (cond ((fx= kk 0) (and (fx= (len keys) 1)
+                                                (fx= (am/amhalkey-key-code (at keys 0)) 97)))
+                               ((fx= kk 1) (and (fx= (len keys) 1)
+                                                (fx= (am/amhalkey-key-code (at keys 0)) 65)))
+                               ((fx= kk 2) (and (fx= (len keys) 1)
+                                                (fx= (am/amhalkey-key-code (at keys 0)) 32)))
+                               (t (fx= (len keys) 0)))))
+           (t (let* ((st (hal/hal-linux-init))
+                     (fed (hal/hal-linux-feed-evdev st (touch-seq t0))))
+                (and (fx= (ev/evdevstate-dropped-count (hal/hallinuxstate-evdev fed)) 0)
+                     ;; tv_sec t0..t0+2 lands at rel-ms (t0+2)*1000+1.
+                     (fx= (hal/hallinuxstate-clock-ms fed) (fx+ (fx* (fx+ t0 2) 1000) 1))
+                     (fx> (hal/hallinuxstate-next-seq fed) (hal/hallinuxstate-next-seq st)))))))))
+
+;; tv_sec table: zero, one, 2^31-1, 2^32-1, 2^32, 2^56, FX-MAX,
+;; 2^63-1, -1 and -2^63.
+(def- c-sec ((k i64)) -> int
+  (cond ((fx= k 0) 0) ((fx= k 1) 1) ((fx= k 2) 2147483647) ((fx= k 3) 4294967295)
+        ((fx= k 4) 4294967296) ((fx= k 5) 72057594037927936) ((fx= k 6) 1152921504606846975)
+        ((fx= k 7) 9223372036854775807) ((fx= k 8) -1) (t -9223372036854775808)))
+
+;; tv_sec matrix: LP64 preserves every word, normalized input admits
+;; exactly sec >= 0, and u32 time math refuses overflow without trap.
+(def- c-sec-matrix ((j i64)) -> bool
+  (let* ((sec (c-sec (/ j 3))) (k (mod j 3))
+         (raw (ev/evdev-encode-event (ev-at sec 0 3 57 -1))))
+    (cond
+      ((fx= k 0) (let ((lp (ev/evdev-decode-event-lp64 raw 0)))
+                   (and (not (null lp)) (= (ev/evdevevent-tv-sec lp) sec)
+                        (= (ev/evdevevent-tv-usec lp) 0)
+                        (equal raw (ev/evdev-encode-event lp)))))
+      ((fx= k 1) (if (< sec 0) (null (ev/evdev-decode-event raw 0))
+                   (not (null (ev/evdev-decode-event raw 0)))))
+      (t (let ((ms (ev/evdev-event-time-ms sec 0 0)))
+           (if (or (< sec 0) (> sec 4294967)) (fx= ms -1)
+             (match sec ((: s i64) (fx= ms (fx* s 1000))) (_ nil))))))))
+
+;; tv_usec table: 0, 1, 500000, 999999, 1000000, 1000001, 2^31-1,
+;; 2^63-1, -1 and -2^63.
+(def- c-usec ((k i64)) -> int
+  (cond ((fx= k 0) 0) ((fx= k 1) 1) ((fx= k 2) 500000) ((fx= k 3) 999999)
+        ((fx= k 4) 1000000) ((fx= k 5) 1000001) ((fx= k 6) 2147483647)
+        ((fx= k 7) 9223372036854775807) ((fx= k 8) -1) (t -9223372036854775808)))
+
+;; tv_usec matrix: LP64 preserves every word including invalid ones,
+;; normalized input admits exactly 0..999999, and whole-read batch
+;; decode agrees bit for bit with the per-record policy.
+(def- c-usec-matrix ((j i64)) -> bool
+  (let* ((usec (c-usec (/ j 3))) (k (mod j 3))
+         (raw (ev/evdev-encode-event (ev-at 100 usec 3 57 -1)))
+         (valid? (and (>= usec 0) (< usec 1000000))))
+    (cond
+      ((fx= k 0) (let ((lp (ev/evdev-decode-event-lp64 raw 0)))
+                   (and (not (null lp)) (= (ev/evdevevent-tv-usec lp) usec)
+                        (equal raw (ev/evdev-encode-event lp)))))
+      ((fx= k 1) (if valid? (not (null (ev/evdev-decode-event raw 0)))
+                   (null (ev/evdev-decode-event raw 0))))
+      (t (equal (ev/evdevdecoderesult-ok (ev/evdev-decode-batch-checked raw)) valid?)))))
+
+;; Byte-7, monotonicity and recovery matrix: high timestamp bytes
+;; survive the codec, regressed time fails closed, equal time passes,
+;; exhausted u32 time locks, and SYN_DROPPED cancels then resyncs.
+(def- c-time-recovery ((j i64) (rng i64)) -> (vec any)
+  (let* ((d (rng-draw rng 100000)) (t0 (fx+ 5000 (at d 0))) (k (mod j 20)))
+    (vec (at d 1)
+         (cond
+           ((fx< k 4) (let* ((sec (cond ((fx= k 0) 72057594037927936) ((fx= k 1) 9223372036854775807)
+                                         ((fx= k 2) 9223372036854775808) (t -1)))
+                                ;; LP64 preserves bits; 2^63 reads back as signed -2^63.
+                                (want (if (fx= k 2) -9223372036854775808 sec))
+                                (raw (ev/evdev-encode-event (ev-at sec 999999 3 57 -1)))
+                                (lp (ev/evdev-decode-event-lp64 raw 0)))
+                           (and (not (null lp)) (= (ev/evdevevent-tv-sec lp) want)
+                                (equal raw (ev/evdev-encode-event lp))
+                                (if (or (fx= k 2) (fx= k 3)) (null (ev/evdev-decode-event raw 0))
+                                  (not (null (ev/evdev-decode-event raw 0)))))))
+           ((fx< k 8) (let* ((usec (cond ((fx= k 4) 0) ((fx= k 5) 999999)
+                                          ((fx= k 6) 1000000) (t -1)))
+                                (raw (ev/evdev-encode-event (ev-at 100 usec (ev/EV-KEY) (ev/KEY-A) 1)))
+                                (lp (ev/evdev-decode-event-lp64 raw 0)))
+                           (and (not (null lp)) (= (ev/evdevevent-tv-usec lp) usec)
+                                (equal raw (ev/evdev-encode-event lp))
+                                (if (and (>= usec 0) (< usec 1000000))
+                                  (not (null (ev/evdev-decode-event raw 0)))
+                                  (null (ev/evdev-decode-event raw 0))))))
+           ((fx= k 8) (let* ((r (ev/evdev-feed-batch (ev-init)
+                                                     (list (ev-at t0 0 (ev/EV-KEY) (ev/KEY-A) 1)
+                                                           (ev-at (fx- t0 1) 0 (ev/EV-ABS)
+                                                                  (ev/ABS-MT-POSITION-X) 100))))
+                             (st1 (ev/evdevstepresult-state r)))
+                         (and (fx= (ev/evdevstate-dropped-count st1) 1)
+                              (ev/evdevstate-resync-required st1))))
+           ((fx= k 9) (let* ((r (ev/evdev-feed-batch (ev-init)
+                                                     (list (ev-at t0 0 (ev/EV-KEY) (ev/KEY-A) 1)
+                                                           (ev-at t0 0 (ev/EV-KEY) (ev/KEY-B) 1)))))
+                         (and (fx= (ev/evdevstate-dropped-count (ev/evdevstepresult-state r)) 0)
+                              (fx= (len (ev/evdevstepresult-key-events r)) 2))))
+           ((fx= k 10) (let* ((r (ev/evdev-feed-event (ev-init) (ev-at 4294968 0 (ev/EV-KEY) (ev/KEY-A) 1))))
+                         (and (ev/evdevstepresult-time-exhausted r)
+                              (fx= (ev/evdevstate-dropped-count (ev/evdevstepresult-state r)) 1))))
+           ((fx= k 11) (let* ((r (ev/evdev-feed-event (ev-init) (ev-at t0 1000000 (ev/EV-KEY) (ev/KEY-A) 1))))
+                         (and (not (ev/evdevstepresult-power-pressed r))
+                              (fx= (ev/evdevstate-dropped-count (ev/evdevstepresult-state r)) 1))))
+           ((fx< k 16) (let* ((down (ev/evdev-feed-batch (ev-init)
+                                                         (list (ev-at t0 0 (ev/EV-ABS) (ev/ABS-MT-TRACKING-ID) 7)
+                                                               (ev-at t0 1000 (ev/EV-ABS) (ev/ABS-MT-POSITION-X) 100)
+                                                               (ev-at t0 2000 (ev/EV-ABS) (ev/ABS-MT-POSITION-Y) 200)
+                                                               (ev-at t0 3000 (ev/EV-SYN) (ev/SYN-REPORT) 0))))
+                              (live (ev/evdevstepresult-state down))
+                              (drop (ev/evdev-feed-event live (ev-at (fx+ t0 1) 0 (ev/EV-SYN) (ev/SYN-DROPPED) 0)))
+                              (ds (ev/evdevstepresult-state drop))
+                              (rep (ev/evdev-feed-event ds (ev-at (fx+ t0 2) 0 (ev/EV-SYN) (ev/SYN-REPORT) 0)))
+                              (rs (ev/evdevstepresult-state rep))
+                              (restored (ev/evdev-restore-selected-slot rs 0))
+                              (resynced (ev/evdev-resync-tracking-ids restored 0
+                                           (list -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1)))
+                              (kk (fx- k 12)))
+                         (cond
+                           ((fx= kk 0) (and (fx= (len (ev/evdevstepresult-touch-events down)) 1)
+                                            (fx= (len (ev/evdevstepresult-touch-events drop)) 1)
+                                            (fx= (am/amhaltouch-phase
+                                                   (at (ev/evdevstepresult-touch-events drop) 0)) (am/TOUCH-CANCEL))
+                                            (fx= (ev/evdevstate-dropped-count ds) 1)
+                                            (ev/evdevstate-resync-required ds)))
+                           ((fx= kk 1) (and (null (ev/evdevstepresult-wire-frames rep))
+                                            (not (ev/evdevstate-in-dropped-recovery rs))))
+                           ((fx= kk 2) (fx= (ev/evdevstate-current-slot restored) 0))
+                           (t (and (ev/evdev-resync-snapshot-valid? restored 0
+                                    (list -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1))
+                                   (not (ev/evdevstate-resync-required resynced)))))))
+           ((fx= k 16) (null (ev/evdev-decode-event-lp64 (ev/evdev-encode-event (ev-at 1 2 3 57 -1)) (am/FX-MAX))))
+           ((fx= k 17) (null (ev/evdev-decode-event-lp64 "short" 0)))
+           ((fx= k 18) (fx= (ev/evdev-event-time-ms 4294967 295000 0) 4294967295))
+           (t (fx= (ev/evdev-event-time-ms 4294967 296000 0) -1))))))
+
+;; Fresh HAL unlocked with demo PIN 1234, for KEY_POWER transition tests.
+(def- unlocked-hal () -> hal/HalLinuxState
+  (let* ((h0 (hal/hal-linux-init))
+         (pin-raw (cat (ev/evdev-encode-event (ev-at 100 0 (ev/EV-KEY) (ev/KEY-1) 1))
+                       (cat (ev/evdev-encode-event (ev-at 110 0 (ev/EV-KEY) (ev/KEY-2) 1))
+                            (cat (ev/evdev-encode-event (ev-at 120 0 (ev/EV-KEY) (ev/KEY-3) 1))
+                                 (ev/evdev-encode-event (ev-at 130 0 (ev/EV-KEY) (ev/KEY-4) 1)))))))
+    (hal/hal-linux-feed-evdev-raw h0 pin-raw)))
+
+;; KEY_POWER matrix: presses lock fail-closed with priority over
+;; regression, recovery and oversized reads, while releases, repeats
+;; and power-free reads stay quiet.
+(def- c-power ((j i64) (rng i64)) -> (vec any)
+  (let* ((d (rng-draw rng 100000)) (t0 (fx+ 8000 (at d 0))) (k (mod j 20)))
+    (vec (at d 1)
+         (cond
+           ((fx= k 0) (let ((r (ev/evdev-feed-event (ev-init) (ev-at t0 0 (ev/EV-KEY) (ev/KEY-POWER) 1))))
+                        (and (ev/evdevstepresult-power-pressed r)
+                             (fx= (ev/evdevstate-power-key-count (ev/evdevstepresult-state r)) 1)
+                             (null (ev/evdevstepresult-key-events r)))))
+           ((fx= k 1) (let ((r (ev/evdev-feed-event (ev-init) (ev-at t0 0 (ev/EV-KEY) (ev/KEY-POWER) 0))))
+                        (and (not (ev/evdevstepresult-power-pressed r))
+                             (fx= (ev/evdevstate-power-key-count (ev/evdevstepresult-state r)) 0))))
+           ((fx= k 2) (let ((r (ev/evdev-feed-event (ev-init) (ev-at t0 0 (ev/EV-KEY) (ev/KEY-POWER) 2))))
+                        (not (ev/evdevstepresult-power-pressed r))))
+           ((fx= k 3) (let* ((r (ev/evdev-feed-batch (ev-init)
+                                                     (list (ev-at t0 0 (ev/EV-KEY) (ev/KEY-A) 1)
+                                                           (ev-at (fx- t0 1) 0 (ev/EV-KEY) (ev/KEY-POWER) 1)))))
+                        (and (ev/evdevstepresult-power-pressed r)
+                             (fx= (ev/evdevstate-dropped-count (ev/evdevstepresult-state r)) 1))))
+           ((fx= k 4) (let* ((drop (ev/evdev-feed-event (ev-init) (ev-at t0 0 (ev/EV-SYN) (ev/SYN-DROPPED) 0)))
+                             (r (ev/evdev-feed-event (ev/evdevstepresult-state drop)
+                                                     (ev-at (fx+ t0 1) 0 (ev/EV-KEY) (ev/KEY-POWER) 1))))
+                        (ev/evdevstepresult-power-pressed r)))
+           ((fx< k 10) (let* ((kk (fx- k 5))
+                              (big (batch-raw (touch-seq t0) ""))
+                              (power-raw (ev/evdev-encode-event (ev-at t0 0 (ev/EV-KEY) (ev/KEY-POWER) 1)))
+                              (plain (ev/evdev-encode-event (ev-at t0 0 (ev/EV-KEY) (ev/KEY-A) 1))))
+                         (cond
+                           ((fx= kk 0) (ev/evdev-raw-has-power? (cat big power-raw)))
+                           ((fx= kk 1) (not (ev/evdev-raw-has-power? (cat big plain))))
+                           ((fx= kk 2) (ev/evdev-batch-has-power?
+                                         (list (ev-at t0 0 (ev/EV-KEY) (ev/KEY-POWER) 1))))
+                           ((fx= kk 3) (not (ev/evdev-batch-has-power? (touch-seq t0))))
+                           (t (let ((r (ev/evdev-feed-raw-bytes (ev-init) (cat big power-raw "xx"))))
+                                (and (ev/evdevstepresult-power-pressed r)
+                                     (fx= (ev/evdevstate-dropped-count (ev/evdevstepresult-state r)) 1)))))))
+           ((fx< k 15) (let* ((kk (fx- k 10))
+                              ;; 320 valid records exceed the 256-event bound.
+                              (huge (rep-str (batch-raw (touch-seq t0) "") 40 "")))
+                         (cond
+                           ((fx= kk 0) (let ((r (ev/evdev-feed-raw-bytes (ev-init) huge)))
+                                         (ev/evdevstepresult-power-pressed r)))
+                           ((fx= kk 1) (let* ((unlocked (unlocked-hal))
+                                              (fed (hal/hal-linux-feed-evdev unlocked
+                                                     (list (ev-at 200 0 (ev/EV-KEY) (ev/KEY-POWER) 1)))))
+                                         (and (not (auth/authoritystate-locked
+                                                  (sh/shellstate-auth (hal/hallinuxstate-shell unlocked))))
+                                              (auth/authoritystate-locked
+                                                (sh/shellstate-auth (hal/hallinuxstate-shell fed)))
+                                              (fx= (ev/evdevstate-power-key-count
+                                                     (hal/hallinuxstate-evdev fed)) 1))))
+                           ((fx= kk 2) (let* ((st (hal/hal-linux-init))
+                                              (fed (hal/hal-linux-feed-evdev st
+                                                     (list (ev-at 100 0 (ev/EV-KEY) (ev/KEY-POWER) 1)
+                                                           (ev-at 200 0 (ev/EV-KEY) (ev/KEY-POWER) 1)))))
+                                         (fx= (ev/evdevstate-power-key-count
+                                                (hal/hallinuxstate-evdev fed)) 2)))
+                           ((fx= kk 3) (let ((r (ev/evdev-feed-raw-bytes (ev-init) "")))
+                                         (and (not (ev/evdevstepresult-power-pressed r))
+                                              (not (ev/evdevstepresult-time-exhausted r))
+                                              (null (ev/evdevstepresult-wire-frames r))
+                                              (fx= (ev/evdevstate-dropped-count
+                                                     (ev/evdevstepresult-state r)) 0))))
+                           (t (let ((r (ev/evdev-feed-raw-bytes (ev-init)
+                                                                (ev/evdev-encode-event
+                                                                  (ev-at t0 0 (ev/EV-KEY) (ev/KEY-A) 1)))))
+                                (and (not (ev/evdevstepresult-power-pressed r))
+                                     (fx= (len (ev/evdevstepresult-key-events r)) 1)))))))
+           ((fx= k 15) (ev/evdev-batch-too-large? (rep-events (touch-seq t0) 40 nil)))
+           ((fx= k 16) (not (ev/evdev-batch-too-large? (touch-seq t0))))
+           ((fx= k 17) (let ((r (ev/evdev-fail-closed (ev-init))))
+                         (and (fx= (ev/evdevstate-dropped-count (ev/evdevstepresult-state r)) 1)
+                              (ev/evdevstate-resync-required (ev/evdevstepresult-state r))
+                              (not (ev/evdevstepresult-power-pressed r)))))
+           ((fx= k 18) (let* ((st (hal/hal-linux-init))
+                              (fed (hal/hal-linux-feed-evdev-raw st "odd")))
+                         (fx= (ev/evdevstate-dropped-count (hal/hallinuxstate-evdev fed)) 1)))
+           (t (let* ((st (hal/hal-linux-init)) (fed (hal/hal-linux-feed-evdev-raw st "")))
+                (equal fed st)))))))
+
+;; Boot clock matrix: the HAL seed matches direct shell scanout, ticks
+;; advance monotonically across midnight, backward and out-of-range
+;; ticks are ignored, and the shared time base couples evdev, DRM
+;; and the shell clock.
+(def- c-clock ((j i64)) -> bool
+  (let* ((epoch 1767225599) (mono 93000) (w 360) (h 800)
+         (boot (hal/hal-linux-set-time-base (hal/hal-linux-init) mono))
+         (seed (hal/hal-linux-set-clock-base-sec boot epoch))
+         (ticked (hal/hal-linux-tick-clock seed (fx+ mono 2000)))
+         (k (mod j 20)))
+    (cond
+      ((fx= k 0) (equal (clock/clock-format-hhmmss (sh/shellstate-clock (hal/hallinuxstate-shell seed))) "23:59:59"))
+      ((fx= k 1) (let* ((direct (sh/shell-set-clock-base-sec (hal/hallinuxstate-shell boot) epoch))
+                        (direct-hash (am/rgba-fnv1a-56 (r/surface-pixels (sh/shell-render direct w h)))))
+                   (and (fx= (hal/hallinuxstate-last-rgba-hash seed) direct-hash)
+                        (not (fx= direct-hash (hal/hallinuxstate-last-rgba-hash boot))))))
+      ((fx= k 2) (and (fx= (hal/hallinuxstate-time-base-ms seed) mono)
+                      (fx= (hal/hallinuxstate-clock-ms ticked) 2000)
+                      (fx= (clock/clockstate-base-sec (sh/shellstate-clock (hal/hallinuxstate-shell ticked))) epoch)
+                      (equal (clock/clock-format-hhmmss
+                               (sh/shellstate-clock (hal/hallinuxstate-shell ticked))) "00:00:01")))
+      ((fx= k 3) (and (equal seed (hal/hal-linux-set-clock-base-sec seed -1))
+                      (equal seed (hal/hal-linux-set-clock-base-sec seed 1000000000000001))))
+      ((fx= k 4) (and (equal seed (hal/hal-linux-set-time-base seed -1))
+                      (equal seed (hal/hal-linux-set-time-base seed 1000000000000000001))))
+      ((fx= k 5) (equal ticked (hal/hal-linux-tick-clock ticked (fx+ mono 1000))))
+      ((fx= k 6) (equal ticked (hal/hal-linux-tick-clock ticked (fx+ mono 4294967296))))
+      ((fx= k 7) (let ((top (hal/hal-linux-tick-clock seed (fx+ mono 4294967295))))
+                   (fx= (hal/hallinuxstate-clock-ms top) 4294967295)))
+      ((fx= k 8) (let ((again (hal/hal-linux-tick-clock ticked (fx+ mono 2000))))
+                   (and (fx= (hal/hallinuxstate-clock-ms again) 2000)
+                        (fx> (hal/hallinuxstate-next-seq again) (hal/hallinuxstate-next-seq ticked)))))
+      ((fx= k 9) (let* ((mid (hal/hal-linux-set-clock-base-sec boot 1767225600))
+                        (one (hal/hal-linux-tick-clock mid (fx+ mono 1000))))
+                   (and (equal (clock/clock-format-hhmmss
+                                 (sh/shellstate-clock (hal/hallinuxstate-shell mid))) "00:00:00")
+                        (equal (clock/clock-format-hhmmss
+                                 (sh/shellstate-clock (hal/hallinuxstate-shell one))) "00:00:01"))))
+      ((fx= k 10) (let* ((zero (hal/hal-linux-set-clock-base-sec boot 0)))
+                    (equal (clock/clock-format-hhmmss
+                             (sh/shellstate-clock (hal/hallinuxstate-shell zero))) "00:00:00")))
+      ((fx= k 11) (let* ((es (hal/hallinuxstate-evdev seed)))
+                    (and (fx= (ev/evdevstate-time-base-ms es) mono)
+                         (fx= (hal/hallinuxstate-time-base-ms seed) mono))))
+      ((fx= k 12) (let* ((fed (hal/hal-linux-feed-evdev seed (touch-seq 93))))
+                    ;; Raw 93000..95001 ms rebases against 93000 to clock 2001.
+                    (fx= (hal/hallinuxstate-clock-ms fed) 2001)))
+      ((fx= k 13) (let* ((fed (hal/hal-linux-feed-evdev seed (touch-seq -3))))
+                    ;; Negative tv_sec fails closed on every one of 8 events.
+                    (fx= (ev/evdevstate-dropped-count (hal/hallinuxstate-evdev fed)) 8)))
+      ((fx= k 14) (let* ((st (hal/hal-linux-set-time-base (hal/hal-linux-init) 0))
+                         (fed (hal/hal-linux-feed-evdev st (touch-seq 1))))
+                    (and (fx= (hal/hallinuxstate-clock-ms fed) 3001)
+                         (fx= (ev/evdevstate-dropped-count (hal/hallinuxstate-evdev fed)) 0))))
+      ((fx= k 15) (let* ((es (ev/evdev-set-time-base (ev-init) 5000)))
+                    (fx= (ev/evdevstate-time-base-ms es) 5000)))
+      ((fx= k 16) (let ((es (ev-init)))
+                    (and (equal es (ev/evdev-set-time-base es -1))
+                         (equal es (ev/evdev-set-time-base es 1000000000000000001)))))
+      ((fx= k 17) (let* ((st (hal/hal-linux-init))
+                         (fed (hal/hal-linux-feed-evdev-raw st (batch-raw (touch-seq 3) ""))))
+                    (and (fx= (hal/hallinuxstate-clock-ms fed) 5001)
+                         (fx= (ev/evdevstate-dropped-count (hal/hallinuxstate-evdev fed)) 0))))
+      ((fx= k 18) (let ((based (hal/hal-linux-set-evdev-time-base (hal/hal-linux-init) 7000)))
+                    (and (fx= (hal/hallinuxstate-time-base-ms based) 7000)
+                         (fx= (ev/evdevstate-time-base-ms (hal/hallinuxstate-evdev based)) 7000))))
+      (t (let* ((once (hal/hal-linux-tick-clock seed (fx+ mono 1000)))
+                (twice (hal/hal-linux-tick-clock once (fx+ mono 2000))))
+           ;; Clock lands exactly; the ordering stream strictly advances.
+           (and (fx= (hal/hallinuxstate-clock-ms twice) 2000)
+                (fx> (hal/hallinuxstate-next-seq once) (hal/hallinuxstate-next-seq seed))
+                (fx> (hal/hallinuxstate-next-seq twice) (hal/hallinuxstate-next-seq once))))))))
+
+;; Dispatch one Suite C case by range; returns (vec next-rng passed).
+(def- c-case ((i i64) (rng i64)) -> (vec any)
+  (cond ((fx< i 20) (c-positive i rng))
+        ((fx< i 50) (vec rng (c-sec-matrix (fx- i 20))))
+        ((fx< i 80) (vec rng (c-usec-matrix (fx- i 50))))
+        ((fx< i 100) (c-time-recovery (fx- i 80) rng))
+        ((fx< i 120) (c-power (fx- i 100) rng))
+        (t (vec rng (c-clock (fx- i 120))))))
+
+;; Tail loop over all 140 Suite C cases; returns (vec digest exec pass bad).
+(def- c-loop ((i i64) (tok str) (pass i64) (bad i64) (rng i64)) -> (vec any)
+  (if (fx>= i 140)
+    (vec (am/str-fnv1a-56 tok) i pass bad)
+    (let ((c (c-case i rng)))
+      (c-loop (fx+ i 1) (cat tok (bit (at c 1))) (fx+ pass (if (at c 1) 1 0))
+        (if (and (fx= bad -1) (not (at c 1))) i bad) (at c 0)))))
+(def- c-run ((rng i64)) -> (vec any) (c-loop 0 "" 0 -1 rng))
+
+;; ---------------------------------------------------------------------------
+;; Verdict.
+;; ---------------------------------------------------------------------------
+
+;; Print one suite verdict over (vec digest exec pass bad); 0 pass, 1 fail.
+(def- s-line ((name str) (want i64) (r (vec any))) -> i64 !io
+  (let ((ok (and (fx= (at r 1) want) (fx= (at r 2) want) (fx= (at r 3) -1))))
+    (print (cat (if ok "[PASS] " "[FAIL] ") name ": " (str (at r 2)) "/" (str (at r 1))
+                " pass, digest " (str (at r 0))
+                (if ok "" (cat ", first-bad " (str (at r 3))))))
+    (if ok 0 1)))
+
+;; Run all three suites; pass only on 220/220, 200/200, 140/140, 560/560.
+(def xa-cli-main () -> i64 !io
+  (let* ((seed (MATRIX-SEED))
+         (ra (a-run seed)) (rb (b-run)) (rc (c-run (rng-next seed)))
+         (exec (fx+ (fx+ (at ra 1) (at rb 1)) (at rc 1)))
+         (pass (fx+ (fx+ (at ra 2) (at rb 2)) (at rc 2))))
+    (print (cat "[INFO] backend-b-host-boundary-stress seed: " (str seed)))
+    (let* ((n1 (s-line "suite A ipc_seqpacket" 220 ra))
+           (n2 (s-line "suite B shm_surface" 200 rb))
+           (n3 (s-line "suite C evdev_input and boot clock" 140 rc))
+           (fails (fx+ (fx+ n1 n2) n3)))
+      (print (cat (if (and (fx= fails 0) (fx= exec 560) (fx= pass 560)) "[PASS] " "[FAIL] ")
+                    "test_backend_b_host_boundary_stress: " (str pass) "/" (str exec) " cases pass"))
+      (if (and (fx= fails 0) (fx= exec 560) (fx= pass 560)) 0 1))))
