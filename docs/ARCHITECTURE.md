@@ -370,10 +370,16 @@ including `core/keychain.aln` and `apps/clock_cal.aln`. A
 quarantined service is not part of the rule. That is checked separately, for the capability the service enforces. The
 comment on the function gives the exact scope.
 
+**Which apps may ask.** `auth-valid-focus-app?` in `core/authority.aln` lists the built-in ids that may take focus and
+ask for consent, among them the six isolated worker apps: `app.terminal`, `app.browser`, `app.settings`, `app.files`,
+`app.comms` and `app.store`. Every other `app.` or `sys.` id is refused, and a third-party id needs at least three
+labels. The list is not scoped by capability: every admitted app may ask for any valid kind, and the user decides each
+request. All of them are under the same lock, focus, dwell, digest, single-use, revocation and quarantine rules.
+
 Terminal shows its grants from a snapshot of this ledger, and the shell that wires Terminal in owes that snapshot a
-contract. Unmodified `core/authority.aln` admits no consent for `app.terminal` today, so Terminal is grantless by
-design and a real sync shows zero grants. Widening that admission is its own reviewed authority change, not something
-a display test should do to reach a positive row.
+contract. `core/authority.aln` admits `app.terminal` to focus and consent like the other built-in apps, so a real sync
+shows the grants the user allowed that are still live, and none before that. The shell has no Terminal view yet and
+refuses consent requests for it.
 
 - **Refresh before showing or accepting anything.** The shell calls `terminal-sync-authority` before it presents
   Terminal, before it routes a key or touch to Terminal, and again after every authority transition that could change
