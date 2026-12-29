@@ -23,7 +23,7 @@ This file adds only `alienlang/mobileos`-specific boundaries and gates. Read
   IME cores, encrypted messaging stores, or terminal state machines) MUST be placed in `alienlang/alien` under
   `lib/os/` (using nested subdirectories as needed to comply with the `<= 50` files-per-dir rule) as a UI-free
   headless library so AlienOS Desktop and other form factors can reuse it without duplicating code. Pre-existing
-  general modules currently in `core/` (including `a11y`, `calendar_math`, `ime`, `keychain`,
+  general modules currently in `core/` (including `a11y`, `calendar_math`, `ime`,
   `net_policy`, `notifications`, `pkg_sandbox`, `power_thermal`, `vfs`, and `window_mgr`) are tracked for upstream
   migration into `alienlang/alien` `lib/os/` and are not precedent for adding new general OS libraries here.
 - **Keep `alienlang/mobileos` strictly mobile-specific:** Keep only mobile UI/UX views (`apps/*.aln`), mobile

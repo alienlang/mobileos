@@ -63,6 +63,14 @@ Most general modules in `core/` are adapters. Each one imports an upstream libra
   locked or a prompt is open, and the state hash.
 - **`core/ime.aln`** uses `os.ime`. Local: AMHAL-1 touch input, the state hash, keyboard drawing, and the
   SHIFT-after-SPACE rule (SPACE leaves SHIFT active; a character key releases it).
+- **`core/keychain.aln`** uses `os.keychain`. Local: the `AuthorityState` to `KcAuthPolicy` binding (pin salt and digest
+  identity, `SVC-STORE` quarantine and revocation barrier, live-grant focus and session epoch checks, and one-shot
+  consumption in `AuthorityState` only). All KDF, AEAD, quotas, version floors, lockout and wiping come from upstream.
+  Stored vault bytes did not change, but live sessions end at the switch and audit hashes changed (the upstream hash
+  commits fields the old module did not have). A caller of `keychain-export-app` must keep the returned vault state
+  and the returned authority state, not the inputs; keeping an old `AuthorityState` snapshot can repeat a one-shot
+  export, as before. The locked field carries the shared `auth/lock-fenced?` rule, so the vault stays locked
+  between PIN acceptance and the neutral frame.
 - **`core/net_policy.aln`** uses `os.net_policy`. Local: the bindings to authority and power state, the state hash and
   the replay fences.
 - **`core/notifications.aln`** uses `os.notifications`. Local: authority fencing, shade layout, drawing and summaries.
@@ -88,8 +96,6 @@ Most general modules in `core/` are adapters. Each one imports an upstream libra
 These `core/` modules import no `os.*` library:
 
 - `core/amhal.aln` is mobile-specific. `core/app_surface.aln` and `core/replay.aln` build on it and `core/raster.aln`.
-- `core/keychain.aln` does not import the pinned `os.keychain` yet. It takes its cryptography from upstream `crypto` and
-  `crypto_safe`.
 
 General modules that are still local are tracked for upstream migration. They are not precedent for adding new general
 OS libraries here.
@@ -344,7 +350,8 @@ native-vs-Wasm32 parity. Exposing the tree to assistive technology on the previe
 
 While the rule is true, a caller must refuse everything that needs an unlocked device and show its locked view. New
 callers should ask the rule, not the single fields. The authority itself uses it to refuse new prompts, prompt
-decisions, grant checks and single-use grants. Outside the authority, only `apps/clock_cal.aln` calls it so far. A
+decisions, grant checks and single-use grants. Outside the authority, many core and app modules call it,
+including `core/keychain.aln` and `apps/clock_cal.aln`. A
 quarantined service is not part of the rule. That is checked separately, for the capability the service enforces. The
 comment on the function gives the exact scope.
 
