@@ -23,10 +23,13 @@
     hal-linux-present-now hal-linux-drain-cmds hal-linux-poll-heartbeats
     hal-linux-feed-evdev hal-linux-feed-evdev-raw
     hal-linux-restore-evdev-slot hal-linux-resync-evdev-slot hal-linux-resync-evdev-snapshot
+    hal-linux-resync-touch-device hal-linux-clear-pointing-state hal-linux-drop-late-prompt
     hal-linux-set-time-base hal-linux-set-evdev-time-base hal-linux-set-clock-base-sec
     hal-linux-tick-clock hal-linux-a11y-activate hal-linux-request-consent
     hal-linux-lock-now hal-linux-mode-change
     hal-linux-alsa-attach-grant hal-linux-alsa-write hal-linux-alsa-tick
+    LINUX-BRIDGE-SCRATCH-BYTES LINUX-BRIDGE-AT-POLL LINUX-BRIDGE-AT-PCM LINUX-BRIDGE-MAX-POLL-FDS
+    linux-bridge-pcm-frames linux-bridge-poll-fds-ok?
     LinuxPcmPeriod linuxpcmperiod-state linuxpcmperiod-result)
 
   (import core.amhal :as amhal)
@@ -140,11 +143,13 @@
       (ev/touchcalibration-raw-min-y c) (ev/touchcalibration-raw-max-y c) w h
       (ev/touchcalibration-swap-xy c) (ev/touchcalibration-invert-x c) (ev/touchcalibration-invert-y c)))
 
-  ;; Initialize the loopback with the same viewport dimensions across display, shell and input.
+  ;; Initialize the loopback with the same canonical viewport dimensions across display, shell and input.
   (def hal-linux-init-custom ((vp-w i64) (vp-h i64) (pixel-format i64)
                               (calib ev/TouchCalibration) (session-gen i64)
                               (obj-gen i64)) -> HalLinuxState
-    (let* ((drm0 (drm/drm-init-mock vp-w vp-h 60000 pixel-format session-gen obj-gen))
+    (let* ((vw (sh/normalize-viewport-w vp-w 360))
+           (vh (sh/normalize-viewport-h vp-h 800))
+           (drm0 (drm/drm-init-mock vw vh 60000 pixel-format session-gen obj-gen))
            (mode (drm/drmstate-mode drm0))
            (w (drm/drmmode-width mode))
            (h (drm/drmmode-height mode))
@@ -177,7 +182,10 @@
           (hallinuxstate-revoke-acks-sent st) (hallinuxstate-quarantines-sent st)
           (hallinuxstate-time-base-ms st)))))
 
-  ;; Return the current pending queue depth for trusted source src (or -1 if out of bounds).
+  ;; Return the current pending queue depth for trusted source src (or -1 if out of bounds). The
+  ;; reducer can't see reader-owned records, so real wiring must set a non-zero input depth here
+  ;; while a carry remains or a read step hasn't been fed. A fed dropping step needs no help,
+  ;; because reducer recovery stands until its confirmed delimiter.
   (def hal-linux-source-pending ((st HalLinuxState) (src i64)) -> i64
     (if (or (fx< src 0) (fx>= src (amhal/SRC-COUNT)))
       -1
@@ -652,10 +660,10 @@
             (hallinuxstate-hw-watermark st) (hallinuxstate-wire-log st) (hallinuxstate-last-rgba-hash st))))))
 
   ;; Fail closed on evdev decode error or oversized batch: cancel active contacts, fence consent,
-  ;; and still honor any KEY_POWER press recovered from the read.
-  (def- fail-closed-evdev ((st HalLinuxState) (lock? bool)) -> HalLinuxState
+  ;; and count every KEY_POWER press recovered from the read before locking for any of them.
+  (def- fail-closed-evdev ((st HalLinuxState) (power-count i64) (lock? bool)) -> HalLinuxState
     (let* ((es (sync-evdev-seq (hallinuxstate-evdev st) (hallinuxstate-next-seq st)))
-           (er (ev/evdev-fail-closed es))
+           (er (ev/evdev-fail-closed-with-power-count es power-count))
            (es1 (ev/evdevstepresult-state er))
            (nseq (maxi (hallinuxstate-next-seq st) (ev/evdevstate-next-seq es1)))
            (ev-tms (ev/evdevstate-last-time-ms es1))
@@ -762,20 +770,23 @@
              (next (feed-evdev-one busy (car evs))))
         (feed-evdev-loop (hal-linux-set-source-pending next src depth) (cdr evs)))))
 
-  ;; Feed a bounded batch (<= 256 events) of typed evdev records; locks fail-closed on oversized batches
-  ;; because a KEY_POWER press may lie past the 256-event bound.
+  ;; Feed a bounded batch (<= 256 events) of typed evdev records. An oversized batch locks fail-closed
+  ;; with every KEY_POWER press in the whole list, or one fallback press when the list held none.
   (def hal-linux-feed-evdev ((st HalLinuxState) (evs (list ev/EvdevEvent))) -> HalLinuxState
     (if (ev/evdev-batch-too-large? evs)
-      (fail-closed-evdev st t)
+      (let ((n (ev/evdev-stream-power-count evs)))
+        (fail-closed-evdev st (if (fx> n 0) n 1) t))
       (feed-evdev-loop st evs)))
 
   ;; Feed a bounded, whole read of Linux LP64 input_event records through the loopback HAL.
   ;; Empty reads are idle; oversized reads (> 256 records) lock fail-closed, and malformed reads
-  ;; fail closed while preserving KEY_POWER lock priority.
+  ;; fail closed while counting every whole KEY_POWER press in the bytes supplied.
   (def hal-linux-feed-evdev-raw ((st HalLinuxState) (raw str)) -> HalLinuxState
     (let ((dr (ev/evdev-decode-batch-checked raw)))
       (if (not (ev/evdevdecoderesult-ok dr))
-        (fail-closed-evdev st (or (fx> (len raw) 6144) (ev/evdev-raw-has-power? raw)))
+        (let* ((n (ev/evdev-raw-power-count raw))
+               (over? (fx> (len raw) 6144)))
+          (fail-closed-evdev st (if (and over? (fx= n 0)) 1 n) (or over? (fx> n 0))))
         (hal-linux-feed-evdev st (ev/evdevdecoderesult-events dr)))))
 
   ;; Restore the kernel selected slot after SYN_DROPPED recovery (wrapping evdev-restore-selected-slot).
@@ -795,6 +806,31 @@
                (hallinuxstate-mode-epoch st) (hallinuxstate-hw-watermark st)
                (hallinuxstate-wire-log st) (hallinuxstate-last-rgba-hash st))))
 
+  ;; Cancel any currently live evdev contacts into the shell before applying a resync or disconnect;
+  ;; returns nil if u32 sequence headroom is exhausted so the caller fails closed.
+  (def- cancel-live-evdev-into-shell ((st HalLinuxState)) -> (? HalLinuxState)
+    (let* ((es0 (hallinuxstate-evdev st))
+           (live-cnt (ev/evdev-active-slot-count es0))
+           (es-sync (sync-evdev-seq es0 (hallinuxstate-next-seq st))))
+      (cond
+        ((fx= live-cnt 0) st)
+        ((fx> (fx+ (ev/evdevstate-next-seq es-sync) live-cnt) 4294967295) nil)
+        (t
+         (let* ((cr (ev/evdev-cancel-live-to-held es-sync))
+                (es-c (ev/evdevstepresult-state cr))
+                (wfs (ev/evdevstepresult-wire-frames cr))
+                (nseq (maxi (hallinuxstate-next-seq st) (ev/evdevstate-next-seq es-c)))
+                (lseq (last-wire-seq wfs))
+                (wm1 (if (fx<= lseq 0)
+                       (hallinuxstate-hw-watermark st)
+                       (amhal/wm-observe (hallinuxstate-hw-watermark st) (amhal/SRC-INPUT)
+                                         (ev/evdevstate-last-time-ms es-c) lseq)))
+                (st1 (st-core st (hallinuxstate-shell st) (hallinuxstate-drm st) es-c
+                              (hallinuxstate-alsa st) nseq (hallinuxstate-clock-ms st)
+                              (hallinuxstate-mode-epoch st) wm1
+                              (hallinuxstate-wire-log st) (hallinuxstate-last-rgba-hash st))))
+           (feed-wire-list st1 wfs))))))
+
   ;; Post-SYN_DROPPED explicit slot-tracking-ID snapshot resync clearing resync-required when 0 overflow
   ;; IDs remain; cancels any live slots into the shell first so AuthorityState.down-contacts never leaks.
   (def hal-linux-resync-evdev-snapshot ((st HalLinuxState) (selected-slot i64)
@@ -802,38 +838,87 @@
     (let ((es0 (hallinuxstate-evdev st)))
       (if (not (ev/evdev-resync-snapshot-valid? es0 selected-slot slot-tids))
         st
-        (let* ((live-cnt (ev/evdev-active-slot-count es0))
-               (es-sync (sync-evdev-seq es0 (hallinuxstate-next-seq st))))
-          (if (and (fx> live-cnt 0)
-                   (fx> (fx+ (ev/evdevstate-next-seq es-sync) live-cnt) 4294967295))
+        (let ((st-canc (cancel-live-evdev-into-shell st)))
+          (if (null st-canc)
             st
-            (let* ((st-canc
-                     (if (fx= live-cnt 0)
-                       st
-                       (let* ((cr (ev/evdev-cancel-live-to-held es-sync))
-                              (es-c (ev/evdevstepresult-state cr))
-                              (wfs (ev/evdevstepresult-wire-frames cr))
-                              (nseq (maxi (hallinuxstate-next-seq st) (ev/evdevstate-next-seq es-c)))
-                              (lseq (last-wire-seq wfs))
-                              (wm1 (if (fx<= lseq 0)
-                                     (hallinuxstate-hw-watermark st)
-                                     (amhal/wm-observe (hallinuxstate-hw-watermark st) (amhal/SRC-INPUT)
-                                                       (ev/evdevstate-last-time-ms es-c) lseq)))
-                              (st1 (st-core st (hallinuxstate-shell st) (hallinuxstate-drm st) es-c
-                                            (hallinuxstate-alsa st) nseq (hallinuxstate-clock-ms st)
-                                            (hallinuxstate-mode-epoch st) wm1
-                                            (hallinuxstate-wire-log st) (hallinuxstate-last-rgba-hash st))))
-                         (feed-wire-list st1 wfs))))
-                   (es1 (ev/evdev-resync-tracking-ids (hallinuxstate-evdev st-canc) selected-slot slot-tids)))
+            (let ((es1 (ev/evdev-resync-tracking-ids (hallinuxstate-evdev st-canc) selected-slot slot-tids)))
               (st-core st-canc (hallinuxstate-shell st-canc) (hallinuxstate-drm st-canc) es1
                        (hallinuxstate-alsa st-canc) (hallinuxstate-next-seq st-canc)
                        (hallinuxstate-clock-ms st-canc) (hallinuxstate-mode-epoch st-canc)
                        (hallinuxstate-hw-watermark st-canc) (hallinuxstate-wire-log st-canc)
                        (hallinuxstate-last-rgba-hash st-canc))))))))
 
-  ;; Explicitly set the shared kernel CLOCK_MONOTONIC session time base (ms) across evdev, DRM, and ticks.
+  ;; Resync one hardware touch device with slots (1..64) real slots, handling ABS_MT_SLOT >= slots
+  ;; without wedging resync-required and restoring cached raw (x, y) axes without clobbering current-slot.
+  ;; Single-device full-slot snapshot only; multi-device joining lives in a follow-up ticket.
+  ;; The whole snapshot is validated first, padded tracking IDs included, so a short axis list,
+  ;; a count mismatch or a live ID in the padding to 16 leaves st unchanged before any cancel
+  ;; runs. The declared slot range must also agree with slots and with the snapshot count, since
+  ;; a mismatch means the probe and the snapshot didn't describe the same device.
+  (def hal-linux-resync-touch-device ((st HalLinuxState) (slots i64) (slot-abs (? ev/AbsInfo))
+                                      (slot-tids (list i64)) (xs (list i64)) (ys (list i64))) -> HalLinuxState
+    (if (null slot-abs)
+      st
+      (let ((sel (ev/absinfo-value slot-abs))
+            (es0 (hallinuxstate-evdev st)))
+        (if (or (fx< slots 1) (fx> slots 64)
+                (not (fx= (ev/absinfo-min slot-abs) 0))
+                (not (fx= (ev/absinfo-max slot-abs) (fx- slots 1)))
+                (not (ev/evdev-device-resync-valid? es0 slots sel slot-tids))
+                (fx< (len xs) slots) (fx< (len ys) slots))
+          st
+          (let ((st-canc (cancel-live-evdev-into-shell st)))
+            (if (null st-canc)
+              st
+              (let ((es1 (ev/evdev-resync-device-slots (hallinuxstate-evdev st-canc) slots sel slot-tids xs ys)))
+                (st-core st-canc (hallinuxstate-shell st-canc) (hallinuxstate-drm st-canc) es1
+                         (hallinuxstate-alsa st-canc) (hallinuxstate-next-seq st-canc)
+                         (hallinuxstate-clock-ms st-canc) (hallinuxstate-mode-epoch st-canc)
+                         (hallinuxstate-hw-watermark st-canc) (hallinuxstate-wire-log st-canc)
+                         (hallinuxstate-last-rgba-hash st-canc)))))))))
+
+  ;; Clear resync-required, held-cancelled markers, and overflow slots once no contacts remain
+  ;; (e.g. KEYS-only setup or after the touch device disconnects and lifts are confirmed).
+  (def hal-linux-clear-pointing-state ((st HalLinuxState)) -> HalLinuxState
+    (if (ev/evdevstate-in-dropped-recovery (hallinuxstate-evdev st))
+      st
+      (let ((st-canc (cancel-live-evdev-into-shell st)))
+        (if (null st-canc)
+          st
+          (let* ((st-clean (cancel-shell-down-contacts
+                             st-canc
+                             (auth/authoritystate-down-contacts (sh/shellstate-auth (hallinuxstate-shell st-canc)))))
+                 (downs (auth/authoritystate-down-contacts (sh/shellstate-auth (hallinuxstate-shell st-clean)))))
+            (if (not (null downs))
+              st-clean
+              (let ((es1 (ev/evdev-clear-pointing-state (hallinuxstate-evdev st-clean))))
+                (st-core st-clean (hallinuxstate-shell st-clean) (hallinuxstate-drm st-clean) es1
+                         (hallinuxstate-alsa st-clean) (hallinuxstate-next-seq st-clean)
+                         (hallinuxstate-clock-ms st-clean) (hallinuxstate-mode-epoch st-clean)
+                         (hallinuxstate-hw-watermark st-clean) (hallinuxstate-wire-log st-clean)
+                         (hallinuxstate-last-rgba-hash st-clean)))))))))
+
+  ;; Cancel a late-shown consent prompt while preserving every KEY_POWER press in queued. The caller
+  ;; passes queued exactly the packets it is discarding and will never deliver, because this scans
+  ;; them for power presses and drops everything else. Packets the caller does deliver -- through
+  ;; hal-linux-feed-evdev or its raw form, before or after this call -- must not appear here, and a
+  ;; packet passed here must not be delivered later. Doing both would count a press twice and let
+  ;; discarded input answer the prompt it predates, while doing neither could lose the press.
+  ;; now-ms does not advance the evdev clock or stamp the synthetic loss: the caller ticks the HAL
+  ;; clock first, so delivered kernel packets stamped before a stall keep their own times and no
+  ;; now-ms, however large, can strand dropped recovery. Completion comes only from the queued
+  ;; packets themselves ending at a real SYN_REPORT or at the tagged completion a terminal read
+  ;; already earned, so discarding an unfinished queue cancels contacts but leaves recovery
+  ;; standing for the live reader to close. The generated records go
+  ;; in one at a time, since a queue can hold more recovered presses than one batch may carry.
+  (def hal-linux-drop-late-prompt ((st HalLinuxState) (now-ms i64)
+                                   (queued (list ev/EvdevEvent))) -> HalLinuxState
+    (feed-evdev-loop st (ev/evdev-drop-queued-events queued)))
+
+  ;; Explicitly set the shared kernel CLOCK_MONOTONIC session time base (ms) across evdev, DRM, and ticks,
+  ;; rejecting base-ms > 4294967295000 (drm_event_vblank.tv_sec u32 ceiling) up front.
   (def hal-linux-set-time-base ((st HalLinuxState) (base-ms i64)) -> HalLinuxState
-    (if (or (fx< base-ms 0) (fx> base-ms 1000000000000000000))
+    (if (or (fx< base-ms 0) (fx> base-ms (drm/DRM-MAX-TIME-BASE-MS)))
       st
       (let ((drm1 (drm/drm-set-time-base (hallinuxstate-drm st) base-ms))
             (es1 (ev/evdev-set-time-base (hallinuxstate-evdev st) base-ms)))
@@ -955,11 +1040,17 @@
           (cancel-shell-down-contacts
             st2 (auth/authoritystate-down-contacts (sh/shellstate-auth (hallinuxstate-shell st2))))))))
 
-  ;; Perform a coordinated KMS + evdev + shell mode change advancing mode-epoch and obj-gen,
-  ;; cancelling active touches while preserving kernel current-slot, cached raw axes, evdev floor, and held markers.
+  ;; Perform a coordinated KMS + evdev + shell mode change advancing mode-epoch and obj-gen.
+  ;; Hardware modeset REJECTS modes wider than 1080 or taller than 2400 (never clamps them), so a
+  ;; 1280x800-only connector yields nil via drm-pick-modeinfo while QEMU's multi-mode list falls back
+  ;; to 1024x768; only mock init (hal-linux-init-custom via normalize-viewport) clamps to 1080x2400.
   (def hal-linux-mode-change ((st HalLinuxState) (new-mode drm/DrmMode) (now-ms i64)) -> HalLinuxState
-    (let ((rel-ms (rebase-ms st now-ms)))
+    (let ((rel-ms (rebase-ms st now-ms))
+          (mw (drm/drmmode-width new-mode))
+          (mh (drm/drmmode-height new-mode)))
       (if (or (not (u32-time-valid? rel-ms))
+              (fx< mw 1) (fx> mw (sh/MAX-VIEWPORT-W))
+              (fx< mh 1) (fx> mh (sh/MAX-VIEWPORT-H))
               (fx< (hallinuxstate-next-seq st) 1)
               (fx> (hallinuxstate-next-seq st) 4294967277))
         st
@@ -1070,4 +1161,43 @@
             (st-core st (hallinuxstate-shell st) (hallinuxstate-drm st) (hallinuxstate-evdev st)
                      (alsa/alsastepresult-state ar) (hallinuxstate-next-seq st) (hallinuxstate-clock-ms st)
                      (hallinuxstate-mode-epoch st) (hallinuxstate-hw-watermark st)
-                     (hallinuxstate-wire-log st) (hallinuxstate-last-rgba-hash st)) ar))))))
+                     (hallinuxstate-wire-log st) (hallinuxstate-last-rgba-hash st)) ar)))))
+
+  ;; Full Linux device bridge scratch layout (73728 bytes total):
+  ;; [0..53248): 53248 bytes for DRM/EVDEV/ALSA ioctl structs, id arrays, and mode arrays
+  ;; (GETRESOURCES 64B, GETCONNECTOR 80B, modeinfo n*68B, ids n*4B, absinfo 24B, MT slots up to
+  ;; 4+4*64=260B, hw_params 608B, sw_params 136B, xferi 24B, all fitting with headroom).
+  ;; [53248..56320): 3072-byte pollfd array (384 entries x 8B struct pollfd).
+  ;; [56320..73728): 17408-byte ALSA PCM period buffer (fits 16384B max period + 1024B spare).
+  (def LINUX-BRIDGE-SCRATCH-BYTES () -> i64 73728)
+
+  ;; Byte offset of the 3072-byte pollfd array inside Linux device bridge scratch.
+  (def LINUX-BRIDGE-AT-POLL () -> i64 53248)
+
+  ;; Byte offset of the ALSA PCM period buffer inside Linux device bridge scratch.
+  (def LINUX-BRIDGE-AT-PCM () -> i64 56320)
+
+  ;; Maximum input descriptors accepted into the [AT-POLL, AT-PCM) pollfd region (3072 / 8 = 384).
+  ;; Poll budget: 384 fds cover evdev inputs, DRM fd, ALSA fd, IPC sockets, and signalfd with headroom.
+  (def LINUX-BRIDGE-MAX-POLL-FDS () -> i64 384)
+
+  ;; Compute bounded ALSA period frame count fitting strictly inside [AT-PCM, SCRATCH-BYTES) and <= 4096.
+  (def linux-bridge-pcm-frames ((pcm-bytes-len i64)) -> i64
+    (if (fx<= pcm-bytes-len 0)
+      0
+      (let* ((scratch-room (fx- (LINUX-BRIDGE-SCRATCH-BYTES) (LINUX-BRIDGE-AT-PCM)))
+             (max-bytes (fx* (alsa/ALSA-MAX-PERIOD-FRAMES) (alsa/ALSA-FRAME-BYTES)))
+             (cap (if (fx< scratch-room max-bytes) scratch-room max-bytes))
+             (bounded (if (fx> pcm-bytes-len cap) cap pcm-bytes-len)))
+        (/ bounded (alsa/ALSA-FRAME-BYTES)))))
+
+  ;; O(min(len, rem+1)) helper returning t when fds contains at most rem descriptors.
+  (def- fds-within-cap? ((fds (list i64)) (rem i64)) -> bool
+    (cond
+      ((null fds) t)
+      ((fx<= rem 0) nil)
+      (t (fds-within-cap? (cdr fds) (fx- rem 1)))))
+
+  ;; True when input-fds fits within the 384-entry Linux device bridge pollfd scratch region.
+  (def linux-bridge-poll-fds-ok? ((input-fds (list i64))) -> bool
+    (fds-within-cap? input-fds (LINUX-BRIDGE-MAX-POLL-FDS))))

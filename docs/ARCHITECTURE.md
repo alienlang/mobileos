@@ -584,7 +584,64 @@ state by name, and the phone stays locked until the owner can supply the real se
 4. Pixel with an unlocked bootloader and the vendor GKI kernel. **Unproven:** display bring-up depends on vendor modules
    that expect Android userspace, and the modem needs a proprietary interface. No claim until it boots.
 
-### 6.2 Later: Linux as an untrusted island
+### 6.2 Mode selection, single-device input, and bridge scratch
+
+- **Portrait 1080x2400 rejection policy:** hardware mode selection (`drm-decode-modeinfo`, `drm-pick-modeinfo`)
+  and the HAL modeset (`hal-linux-mode-change`) REJECT modes wider than 1080 or taller than 2400,
+  never clamp them, while lower-level `drm-set-mode` and `drm-mode-valid?` retain the
+  `4096x4096` DRM driver cap. A 1280x800-only connector returns nil, whereas QEMU's multi-mode list (for example
+  1920x1080, 1280x800, 1024x768, 800x600) falls back to 1024x768 (preferred or first usable within bounds).
+  Only mock init (`hal-linux-init-custom` via `normalize-viewport`) clamps to 1080x2400 for headless CI.
+  Mode selection also reconciles the `GETCONNECTOR` mode count against the buffer capacity first
+  (`drm-pick-connector-modeinfo`). A count past the whole records that fit refuses selection, so the
+  caller retries with a larger buffer, and stale capacity past the count is never read.
+- **Single-device input bridge:** one evdev device is decoded by `hal/linux/evdev_input.aln`, either as a
+  Protocol B touchscreen (`ABS_MT_SLOT`/`ABS_MT_TRACKING_ID`/`ABS_MT_POSITION_X/Y`) or as keys
+  (`EV_KEY`, including `KEY_POWER`). `evdev-step-device-read-tracked` assembles whole packets across reads (the caller
+  threads its carry and dropping flag through every read, while `evdev-step-device-read`
+  wraps it for one read and starts out of dropping). It drops malformed or oversized input fail-closed, preserves every `KEY_POWER` press, and resyncs from
+  a single-device full-slot `EVIOCGMTSLOTS` snapshot that refuses short axis lists instead of reusing
+  stale coordinates. Joining several devices and converting a tablet pointer into a touch slot are
+  split to a dedicated follow-up ticket; no multi-device claim is made here.
+- **Single-device packet bound:** `EVDEV-MAX-PACKET-EVENTS` is 512, counting the closing
+  `SYN_REPORT`. `evdev-step-device-read-tracked` checks each packet on its own, because one read can
+  finish a packet and start the next, so carry plus read as a whole describes neither. Packet
+  acceptance and preserved `KEY_POWER` press counts therefore do not depend on how a valid stream is
+  split at record boundaries. Drop notifications are not split-invariant, though: an over-long packet
+  can re-signal the loss as later reads discard more of it. The 256-record cap
+  still bounds one raw read and one typed feed, which means a caller drains a longer packet in
+  chunks with `evdev-take-packet`. A malformed read uses `raw-ends-at-valid-syn?` to settle the
+  boundary in both directions (`len(raw) = rc`, `rc >= 24`, `rc % 24 = 0`, and a valid final `SYN_REPORT` with value
+  0 or 1 and a valid timestamp). Losing input and recovering from it are separate records with
+  separate private tags. Discarded data that no delimiter has closed yields a bare loss
+  notification, so reducer recovery stands and snapshots stay refused, while the real
+  `SYN_REPORT` that exits dropping earns the completion that lets the final snapshot follow. A
+  disconnect or an over-cap read is terminal rather than dropping, and `keep = nil` leaves no tail
+  behind its completed loss, and discarding a queue that already ends at that completion
+  preserves it instead of stranding recovery.
+- **What real wiring still owes:** the reducer can't see reader-owned records, so the bridge must
+  report input pending while a carry remains or a read step hasn't been fed yet. Classification
+  from bitmaps alone also can't tell a direct touchscreen from an indirect tablet. Before any
+  real device is routed, the bridge must read `EVIOCGPROP` and require `INPUT_PROP_DIRECT` for
+  touch or `INPUT_PROP_POINTER` for a future pointer conversion, which this module doesn't
+  implement today. A resync snapshot must match the declared slot range exactly, apart from the
+  canonical padding to 16 slots with every padded tracking ID inactive (-1), because a longer
+  list or a live padded ID came from another device or probe. The snapshot is validated before
+  any contact is cancelled, so a refused snapshot changes no snapshot or recovery state.
+- **Synthetic loss has no time, kernel loss does:** reader loss and reader completion carry
+  separate private tags alongside their (-1, -1) stamp. The `EvdevEvent` constructor isn't
+  exported and `input_event` bytes have nowhere to put either tag, so the lossless LP64 decoder
+  can return that stamp without ever minting synthetic loss or completion.
+  Tagged records neither advance the evdev clock nor compare `now-ms` with kernel packets queued
+  behind a stall. A raw `SYN_REPORT` stamped (-1, -1) is just malformed input, and recovery stands. A
+  real kernel `SYN_DROPPED` and the `SYN_REPORT` that ends recovery carry monotonic kernel times
+  instead, so both obey the clock and advance it, and a regressed or pre-session report is rejected.
+- **Bridge scratch (73728 bytes):** [0..53248) holds DRM/EVDEV/ALSA ioctl structs, id arrays, and mode
+  arrays; [53248..56320) holds the 384-entry pollfd array (3072 bytes, 8 bytes per `struct pollfd`);
+  [56320..73728) holds the ALSA PCM period buffer (17408 bytes, fitting the 16384-byte max period).
+  The 384-fd poll budget covers evdev inputs, DRM, ALSA, IPC sockets, and signalfd with headroom.
+
+### 6.3 Later: Linux as an untrusted island
 
 AlienOS could run at EL2 with Linux as a guest that owns only drivers. AMHAL-1 would keep its messages and change its
 transport. This is a direction, not a commitment, and it has two hard parts:
