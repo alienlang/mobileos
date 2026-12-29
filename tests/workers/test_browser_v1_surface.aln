@@ -1,0 +1,884 @@
+;;; Browser app-surface v1: geometry, budget, reachability of the page end, page changes, link taps, redaction and
+;;; golden frames.
+;;; Run from the repository root with alien-run and ALIEN_HOME set to the pinned toolchain checkout.
+;;;
+;;; The wire is read here with the independent reader in tests.support.app_surface_test_helpers, so what the encoder
+;;; painted is compared with what a tap does without trusting the encoder's own layout.
+;;;
+;;; Golden coverage by target: native, and the same file run as an aarch64-linux program, compare 15 wire digests and 15
+;;; RGBA digests. The Wasm32 build of the pure half compares 15 wire digests and 9 RGBA digests, because the buffers of
+;;; the two tallest sizes need more memory than one app worker gets.
+
+(import apps.browser :as br)
+(import core.amhal :as amhal)
+(import core.app_surface :as srf)
+(import core.authority :as auth)
+(import core.raster :as r)
+(import tests.support.app_surface_test_helpers :as sth)
+(import tests.support.browser_test_part :as part)
+
+;; ---------------------------------------------------------------------------
+;; Pages and authority
+;; ---------------------------------------------------------------------------
+
+;; First private page address, which no fenced frame may show.
+(def- url-a () -> str "https://alpha.example.org/CANARY-URL-A?q=CANARY-QUERY-A")
+
+;; Second private page address, different in length as well.
+(def- url-b () -> str "https://beta.example.net/CANARY-URL-B/much/longer/path?token=CANARY-QUERY-B")
+
+;; A valid address close to the 512-byte limit, for the longest URL bar text and a wrapped Origin Inspector.
+(def- long-url () -> str
+  (cat "https://a-very-long-host-name-for-the-inspector.with-many-labels.example.org:8443/" (part/repeat-str "segment/" 50 "")))
+
+;; Unlocked authority with the browser in front and a live network grant.
+(def- granted () -> auth/AuthorityState
+  (part/grant-browser-network (part/make-browser-auth) (url-a)))
+
+;; Load url under a and deliver body, starting from a w x h browser.
+(def- load-page ((a auth/AuthorityState) (url str) (body str) (w i64) (h i64)) -> br/BrowserState
+  (let ((st (br/browserstepresult-state (br/browser-navigate (br/browser-init-with-viewport w h) a url))))
+    (br/browser-on-http-reply st a (br/browserstate-pending-req-token st) url 200 body)))
+
+;; Row number as three digits, so labels sort and never contain each other.
+(def- pad3 ((n i64)) -> str
+  (cat (str (/ n 100)) (str (mod (/ n 10) 10)) (str (mod n 10))))
+
+;; Code rows i..n-1, each as wide as the reading column allows, the most expensive text there is.
+(def- code-rows ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc
+    (code-rows (fx+ i 1) n (cat acc "R" (pad3 i) "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW\n"))))
+
+;; A code page far too expensive for one frame, with text and a link at its very end.
+(def- dense-page () -> str
+  (cat "```\n" (code-rows 0 300 "") "```\n\nLAST-TEXT\n\n[TAIL-LINK](https://example.org/tail)\n"))
+
+;; Links i..n-1 with three full rows of label each and a target that names the row.
+(def- link-rows ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc
+    (link-rows (fx+ i 1) n
+               (cat acc "[L" (pad3 i) " MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM"
+                    " MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM](https://example.org/p/" (pad3 i) ")\n\n"))))
+
+;; A page of n links and nothing else. 90 are denser than one frame on the tallest screen, and 15 stay below the limit
+;; of 256 link rows in the narrowest column.
+(def- link-page ((n i64)) -> str
+  (link-rows 0 n ""))
+
+;; Every kind of line, UTF-8, a direction override, blank code rows and a link at the end.
+(def- mixed-page () -> str
+  (cat "# Mixed heading that wraps\n\n## Second " (part/byte-str 195) (part/byte-str 169) (part/byte-str 226)
+       (part/byte-str 128) (part/byte-str 174) "\n\n### Third\n\n- item one\n- item two wraps around the column edge\n\n"
+       (part/repeat-str "Words before a [link](https://example.org/x) and after.\n\n```\ncode\n\n  more code\n```\n\n" 24 "")
+       "LAST-TEXT\n\n[TAIL-LINK](https://example.org/tail)\n"))
+
+;; More than 64 KiB of one-word blocks, so the line limit and its banner end the page.
+(def- hostile-page () -> str
+  (part/repeat-str "<h1>WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW</h1><li>x</li><pre>\n\n\n</pre>" 1100 ""))
+
+;; ---------------------------------------------------------------------------
+;; Wire and pixels
+;; ---------------------------------------------------------------------------
+
+;; Encoded frame with distinct stamps, or "" when it was refused.
+(def- wire ((st br/BrowserState) (a auth/AuthorityState) (w i64) (h i64)) -> str
+  (sth/bytes-of (br/browser-encode-surface-v1 st a w h 17 4 23)))
+
+;; Accept msg as the next frame of the browser under the default budget.
+(def- accept ((msg str) (w i64) (h i64)) -> (srf/Outcome srf/ValidFrame)
+  (sth/validate msg (srf/make-SurfaceExpect (br/BROWSER-APP-ID) 17 3 23) w h))
+
+;; Draw msg at (vx, vy) of a tw x th target full of 173, or return an empty buffer when any step refuses.
+(def- paint ((msg str) (w i64) (h i64) (tw i64) (th i64) (vx i64) (vy i64)) -> u8-vec
+  (match (accept msg w h)
+    ((srf/Refused _c _e) (u8-vec-make 0 0))
+    ((srf/Accepted frame)
+     (let* ((buf (sth/buf-of msg))
+            ((target !u8-vec) (u8-vec-make (fx* 4 (fx* tw th)) 173))
+            ((layer !u8-vec) (u8-vec-make (srf/app-surface-layer-size w h) 99)))
+       (match (srf/app-surface-place frame target layer tw th vx vy)
+         ((srf/Refused _c _e) (u8-vec-make 0 0))
+         ((srf/Accepted placed)
+          (srf/app-surface-copy! target (srf/app-surface-render! layer buf placed) placed)))))))
+
+;; The five required viewports, by index.
+(def- size-w ((i i64)) -> i64
+  (cond ((fx= i 0) 120) ((fx= i 1) 240) ((fx= i 2) 360) ((fx= i 3) 1080) (t 1440)))
+
+;; Height that belongs to size-w.
+(def- size-h ((i i64)) -> i64
+  (cond ((fx= i 0) 400) ((fx= i 1) 120) ((fx= i 2) 800) ((fx= i 3) 1920) (t 2560)))
+
+;; Golden frame k: the mixed page scrolled halfway, the dense page at its end, or a locked private page.
+(def- golden-wire ((k i64) (w i64) (h i64)) -> str
+  (let ((a (granted)))
+    (cond
+      ((fx= k 0)
+       (let ((st (br/browser-fit-surface-v1 (load-page a (url-a) (mixed-page) 360 800) w h)))
+         (wire (br/browser-scroll-surface-v1 st w h (/ (br/browser-max-scroll st) 2)) a w h)))
+      ((fx= k 1)
+       (wire (br/browser-scroll-surface-v1 (load-page a (url-a) (dense-page) 360 800) w h 1000000) a w h))
+      (t (wire (load-page a (url-a) (mixed-page) 360 800) (auth/auth-init "1234") w h)))))
+
+;; Pack hex digits i..end-1 of sig into one integer.
+(def- digest-word ((sig str) (i i64) (end i64) (n i64)) -> i64
+  (if (or (fx>= i (len sig)) (fx>= i end)) n
+    (let ((b (byte sig i)))
+      (digest-word sig (fx+ i 1) end (fx+ (fxshl n 4) (fx- b (if (fx<= b 57) 48 87)))))))
+
+;; Part 0..4 of the wire digest, or 5..9 of the pixel digest, of golden frame k at size i.
+(def golden-word ((k i64) (i i64) (part i64)) -> i64
+  (let* ((w (size-w i)) (h (size-h i)) (msg (golden-wire k w h))
+         (sig (if (fx< part 5) (amhal/sha256-hex msg) (amhal/rgba-sha256-hex (paint msg w h w h 0 0))))
+         (start (fx* 14 (mod part 5))))
+    (digest-word sig start (fx+ start 14) 0)))
+
+;; NATIVE-ONLY
+(import os.consent_state :as cs)
+(import sh :as shcmd)
+(import str :as s)
+
+;; ---------------------------------------------------------------------------
+;; What a frame shows, read from the wire alone
+;; ---------------------------------------------------------------------------
+
+;; Width of an operation: glyph columns of text, else the width field.
+(def- op-w ((op r/DrawOp)) -> i64
+  (if (fx= (r/drawop-kind op) 7) (fx* 8 (fx* (r/drawop-d op) (len (r/drawop-text op)))) (r/drawop-c op)))
+
+;; Height of an operation.
+(def- op-h ((op r/DrawOp)) -> i64
+  (if (fx= (r/drawop-kind op) 7) (fx* 16 (r/drawop-d op)) (r/drawop-d op)))
+
+;; True when every operation lies completely inside the w x h viewport.
+(def- ops-inside? ((ops (list r/DrawOp)) (w i64) (h i64)) -> bool
+  (or (null ops)
+      (let ((x (r/drawop-a (car ops))) (y (r/drawop-b (car ops))))
+        (and (fx>= x 0) (fx>= y 0) (fx<= (fx+ x (op-w (car ops))) w) (fx<= (fx+ y (op-h (car ops))) h)
+             (ops-inside? (cdr ops) w h)))))
+
+;; Operations of one kind, in order.
+(def- of-kind ((ops (list r/DrawOp)) (kind i64) (acc (list r/DrawOp))) -> (list r/DrawOp)
+  (if (null ops) (reverse acc)
+    (of-kind (cdr ops) kind (if (fx= (r/drawop-kind (car ops)) kind) (cons (car ops) acc) acc))))
+
+;; True when op shares no pixel with any operation in ops.
+(def- clear-of? ((op r/DrawOp) (ops (list r/DrawOp))) -> bool
+  (or (null ops)
+      (let ((q (car ops)) (x (r/drawop-a op)) (y (r/drawop-b op)))
+        (and (or (fx<= (fx+ x (op-w op)) (r/drawop-a q)) (fx<= (fx+ (r/drawop-a q) (op-w q)) x)
+                 (fx<= (fx+ y (op-h op)) (r/drawop-b q)) (fx<= (fx+ (r/drawop-b q) (op-h q)) y))
+             (clear-of? op (cdr ops))))))
+
+;; True when no two operations in ops overlap.
+(def- disjoint? ((ops (list r/DrawOp))) -> bool
+  (or (null ops) (and (clear-of? (car ops) (cdr ops)) (disjoint? (cdr ops)))))
+
+;; True when op crosses the top or bottom edge of a full-width bar in bars instead of lying inside or outside it.
+(def- crosses-bar? ((op r/DrawOp) (bars (list r/DrawOp)) (w i64)) -> bool
+  (and (not (null bars))
+       (let* ((bar (car bars)) (y (r/drawop-b op)) (y1 (fx+ y (op-h op))) (top (r/drawop-b bar)) (end (fx+ top (op-h bar))))
+         (or (and (fx= (op-w bar) w) (fx> (op-h bar) 4)
+                  (or (and (fx< y top) (fx> y1 top)) (and (fx< y end) (fx> y1 end))))
+             (crosses-bar? op (cdr bars) w)))))
+
+;; True when no text, control or pill reaches over the edge of the toolbar or the footer.
+(def- bars-respected? ((ops (list r/DrawOp)) (bars (list r/DrawOp)) (w i64)) -> bool
+  (or (null ops)
+      (and (or (fx= (r/drawop-kind (car ops)) 2) (not (crosses-bar? (car ops) bars w))) (bars-respected? (cdr ops) bars w))))
+
+;; Number of text operations whose text starts with label.
+(def- count-label ((ops (list r/DrawOp)) (label str) (n i64)) -> i64
+  (if (null ops) n
+    (let ((txt (r/drawop-text (car ops))))
+      (count-label (cdr ops) label
+                   (if (and (fx>= (len txt) (len label)) (equal (sub txt 0 (len label)) label)) (fx+ n 1) n)))))
+
+;; Operation whose text starts with label, or nil.
+(def- find-label ((ops (list r/DrawOp)) (label str)) -> (? r/DrawOp)
+  (cond ((null ops) nil)
+        ((fx> (count-label (list (car ops)) label 0) 0) (car ops))
+        (t (find-label (cdr ops) label))))
+
+;; Lowest painted row below a link pill, or 0 without one. Pills are the rounded rectangles that are 26 high.
+(def- last-pill-end ((ops (list r/DrawOp)) (acc i64)) -> i64
+  (if (null ops) acc
+    (last-pill-end (cdr ops)
+                   (if (and (fx= (r/drawop-kind (car ops)) 3) (fx= (r/drawop-d (car ops)) 26))
+                     (fx+ (r/drawop-b (car ops)) 26) acc))))
+
+;; Address after a tap at (x, y).
+(def- url-after ((st br/BrowserState) (a auth/AuthorityState) (w i64) (h i64) (x i64) (y i64)) -> str
+  (br/browserstate-current-url (br/browserstepresult-state (br/browser-tap-surface-v1 st a w h x y))))
+
+;; ---------------------------------------------------------------------------
+;; Geometry and budget
+;; ---------------------------------------------------------------------------
+
+;; Reason why the frame of st breaks a geometry or budget rule at w x h, or "".
+(def- frame-fault ((st br/BrowserState) (a auth/AuthorityState) (w i64) (h i64)) -> str
+  (let ((msg (wire st a w h)))
+    (match (accept msg w h)
+      ((srf/Refused _c e) (cat "refused with " (str e)))
+      ((srf/Accepted v)
+       (let ((ops (sth/all-ops msg)))
+         (cond
+           ((not (fx= (srf/validframe-op-count v) (len ops))) "operation count")
+           ((or (fx> (srf/validframe-cost v) (srf/COST-DEFAULT)) (fx> (len ops) (srf/OPS-MAX))
+                (fx> (len msg) (srf/MSG-MAX))) "over budget")
+           ((not (ops-inside? ops w h)) "operation outside the viewport")
+           ((not (disjoint? (of-kind ops 3 nil))) "overlapping controls")
+           ((not (disjoint? (of-kind ops 7 nil))) "overlapping text")
+           ((not (bars-respected? ops (of-kind ops 2 nil) w)) "content over the toolbar or footer")
+           ((not (equal msg (wire st a w h))) "not deterministic")
+           (t "")))))))
+
+;; Check one state at the top, in the middle, at the end, with the Origin Inspector open, and with a long focused draft.
+(def- state-faults ((name str) (st0 br/BrowserState) (a auth/AuthorityState) (w i64) (h i64)) -> i64 !io
+  (let* ((st (br/browser-fit-surface-v1 st0 w h))
+         (mid (br/browser-scroll-surface-v1 st w h (fx+ 7 (/ (br/browser-max-scroll st) 2))))
+         (draft (br/browser-url-set (br/browser-url-focus st t) (part/repeat-str "draft " 90 (part/byte-str 200))))
+         (open (br/browserstepresult-state (br/browser-tap-surface-v1 mid a w h (/ w 3) (if (fx< h 200) 36 60))))
+         (faults (cat (frame-fault st0 a w h) (frame-fault st a w h) (frame-fault mid a w h)
+                      (frame-fault (br/browser-scroll-surface-v1 st w h 1000000) a w h)
+                      (frame-fault draft a w h) (frame-fault open a w h)
+                      (if (and (fx>= w 120) (fx>= h 120) (not (br/browserstate-inspect-origin open))) "URL bar tap" ""))))
+    (if (equal faults "") 0
+      (progn (print (cat "  " name " at " (str w) "x" (str h) ": " faults)) 1))))
+
+;; Check five pages at every size in ws x hs, taken in pairs.
+(def- sweep ((ws (list i64)) (hs (list i64)) (a auth/AuthorityState) (pages (list br/BrowserState)) (bad i64)) -> i64 !io
+  (if (null ws) bad
+    (let ((w (car ws)) (h (car hs)))
+      (sweep (cdr ws) (cdr hs) a pages
+             (fx+ bad (fx+ (fx+ (state-faults "home" (br/browser-init) a w h) (state-faults "mixed" (at pages 0) a w h))
+                           (fx+ (fx+ (state-faults "dense" (at pages 1) a w h) (state-faults "hostile" (at pages 2) a w h))
+                                (state-faults "empty" (at pages 3) a w h))))))))
+
+;; Number of heights h..end-1 at which a frame of st is wrong, so every line kind meets the footer at every offset.
+(def- height-faults ((st br/BrowserState) (a auth/AuthorityState) (w i64) (h i64) (end i64) (bad i64)) -> i64
+  (if (fx>= h end) bad
+    (height-faults st a w (fx+ h 1) end
+                   (if (equal (frame-fault (br/browser-scroll-surface-v1 st w h (fx* 3 h)) a w h) "") bad (fx+ bad 1)))))
+
+;; Required sizes, both sides of every layout switch, unusably small ones and the largest ones the format allows.
+(def- test-geometry () -> i64 !io
+  (let* ((a (granted))
+         (long (long-url))
+         (al (part/grant-browser-network (part/make-browser-auth) long))
+         (pages (list (load-page a (url-a) (mixed-page) 360 800) (load-page a (url-a) (dense-page) 1440 2560)
+                      (load-page a (url-a) (hostile-page) 360 800) (load-page a (url-a) "" 360 800)))
+         (bad (sweep '(120 240 360 1080 1440 1 64 119 120 120 159 160 279 280 360 361 1440 2048 4096 1536 360)
+                     '(400 120 800 1920 2560 1 64 400 119 120 199 200 201 200 708 640 3200 3072 1536 4096 4096)
+                     a pages 0))
+         (bad-long (sweep '(120 240 1440) '(400 120 2560) al
+                          (list (load-page al long (mixed-page) 360 800) (load-page al long (dense-page) 360 800)
+                                (load-page al long (hostile-page) 360 800) (load-page al long "x" 360 800)) 0)))
+    (part/check "21 sizes and 340 heights: every frame is valid, inside the viewport, within budget, and nothing overlaps"
+                (fx= 0 (fx+ (fx+ bad bad-long) (height-faults (at pages 0) a 240 120 460 0))))))
+
+;; True when pixel (i, j) and all after it are 173 outside the viewport, which starts at (7, 9).
+(def- margins-kept? ((px u8-vec) (tw i64) (th i64) (w i64) (h i64) (i i64) (j i64)) -> bool
+  (cond
+    ((fx>= j th) t)
+    ((fx>= i tw) (margins-kept? px tw th w h 0 (fx+ j 1)))
+    ((and (fx= i 7) (fx>= j 9) (fx< j (fx+ 9 h))) (margins-kept? px tw th w h (fx+ 7 w) j))
+    ((fx= (u8-vec-u32-at px (fx* 4 (fx+ i (fx* j tw)))) 2913840557) (margins-kept? px tw th w h (fx+ i 1) j))
+    (t nil)))
+
+;; Draw golden frame k at size i inside a larger sentinel buffer and look at every pixel around the viewport.
+(def- sentinel-ok? ((k i64) (i i64)) -> bool
+  (let* ((w (size-w i)) (h (size-h i)) (tw (fx+ w 18)) (th (fx+ h 20))
+         (px (paint (golden-wire k w h) w h tw th 7 9)))
+    (and (fx= (u8-vec-len px) (fx* 4 (fx* tw th))) (margins-kept? px tw th w h 0 0))))
+
+;; Real buffers at the five sizes keep every byte outside the viewport.
+(def- test-sentinels ((i i64) (ok bool)) -> i64 !io
+  (if (fx= i 5) (part/check "Real RGBA buffers at the five sizes: no byte outside the viewport changes" ok)
+    (test-sentinels (fx+ i 1) (and ok (sentinel-ok? 0 i) (sentinel-ok? 1 i) (sentinel-ok? 2 i)))))
+
+;; A page that costs far more than a frame stops at the last line that fits: accepted, almost full, and cut short.
+(def- cut-by-budget? ((st br/BrowserState) (a auth/AuthorityState) (w i64) (h i64)) -> bool
+  (let ((msg (wire st a w h)))
+    (match (accept msg w h)
+      ((srf/Refused _c _e) nil)
+      ((srf/Accepted v)
+       (and (fx<= (srf/validframe-cost v) (srf/COST-DEFAULT)) (fx> (fx+ (srf/validframe-cost v) 130000) (srf/COST-DEFAULT))
+            (fx< (fx+ (r/drawop-b (car (reverse (sth/all-ops msg)))) 60) (fx- h 24)))))))
+
+;; The budget really runs out on the tallest screens and never goes below zero.
+(def- test-budget () -> i64 !io
+  (let* ((a (granted)) (dense (load-page a (url-a) (dense-page) 360 800)) (links (load-page a (url-a) (link-page 90) 360 800)))
+    (part/check "Dense pages at 1440x2560, 1536x4096 and 2048x3072 spend the budget to the last whole line, never below 0"
+                (and (cut-by-budget? dense a 1440 2560) (cut-by-budget? links a 1440 2560)
+                     (cut-by-budget? dense a 1536 4096) (cut-by-budget? dense a 2048 3072)))))
+
+;; ---------------------------------------------------------------------------
+;; Reaching every line
+;; ---------------------------------------------------------------------------
+
+;; True when st shows the end of its page and a tap on the last link opens it. Only a view below 240 rows can lack the
+;; room for the text above that link as well.
+(def- tail-works? ((st br/BrowserState) (a auth/AuthorityState) (w i64) (h i64)) -> bool
+  (let* ((ops (sth/all-ops (wire st a w h))) (link (find-label ops "TAIL-LINK")))
+    (and (not (null link)) (or (fx< h 240) (fx= (count-label ops "LAST-TEXT" 0) 1))
+         (equal (url-after st a w h (fx+ (r/drawop-a link) 3) (fx+ (r/drawop-b link) 8)) "https://example.org/tail"))))
+
+;; Page down until the scroll offset stops, collecting the first text column of every frame into one string.
+(def- page-through ((st br/BrowserState) (a auth/AuthorityState) (w i64) (h i64) (left i64) (acc str)) -> str
+  (let* ((seen (cat acc (labels (sth/all-ops (wire st a w h)) "")))
+         (nx (br/browser-key st (br/BROWSER-KEY-PAGE-DOWN))))
+    (if (or (fx= left 0) (fx= (br/browserstate-scroll-y nx) (br/browserstate-scroll-y st))) seen
+      (page-through nx a w h (fx- left 1) seen))))
+
+;; First four bytes of every text, separated by newlines.
+(def- labels ((ops (list r/DrawOp)) (acc str)) -> str
+  (if (null ops) acc
+    (labels (cdr ops) (let ((txt (r/drawop-text (car ops))))
+                        (if (fx< (len txt) 4) acc (cat acc "\n" (sub txt 0 4)))))))
+
+;; True when seen has every row label i..n-1 with the given first letter.
+(def- all-rows? ((seen str) (letter str) (i i64) (n i64)) -> bool
+  (or (fx>= i n) (and (s/contains seen (cat "\n" letter (pad3 i))) (all-rows? seen letter (fx+ i 1) n))))
+
+;; The end of a page and all rows before it can be reached at w x h, with the surface calls and with the plain ones.
+(def- reach-ok? ((w i64) (h i64) (url str) (body str) (rows i64)) -> bool
+  (let* ((a (part/grant-browser-network (part/make-browser-auth) url))
+         (own (load-page a url body w h))
+         (fitted (br/browser-fit-surface-v1 own w h)))
+    (and (tail-works? (br/browser-scroll-surface-v1 own w h 1000000) a w h)
+         (tail-works? (br/browser-scroll fitted 1000000) a w h)
+         (tail-works? (br/browser-scroll own 1000000) a w h)
+         ;; Moving between screens keeps the end of the page at the end.
+         (tail-works? (br/browser-fit-surface-v1 (br/browser-scroll-surface-v1 own 360 640 1000000) w h) a w h)
+         (fx= (br/browserstate-scroll-y (br/browser-scroll-surface-v1 fitted w h -5)) 0)
+         (let ((seen (page-through fitted a w h 2000 "")))
+           (and (s/contains seen "\nLAST") (s/contains seen "\nTAIL") (all-rows? seen "R" 0 rows))))))
+
+;; Every size, for the densest page and for one with all kinds of lines.
+(def- test-reach ((i i64) (bad i64)) -> i64 !io
+  (if (fx= i 5)
+    (fx+ bad (part/check "The largest viewports reach every line too, under the longest URL bar text"
+                         (and (reach-ok? 1536 4096 (long-url) (dense-page) 300) (reach-ok? 2048 3072 (long-url) (dense-page) 300)
+                              (reach-ok? 4096 1536 (long-url) (dense-page) 300) (reach-ok? 360 4096 (long-url) (dense-page) 300))))
+    (let ((w (size-w i)) (h (size-h i)))
+      (test-reach (fx+ i 1)
+                  (fx+ bad (part/check (cat (str w) "x" (str h) ": the last text and link are reachable, and paging shows all 300 dense rows")
+                                       (and (reach-ok? w h (url-a) (dense-page) 300) (reach-ok? w h (url-a) (mixed-page) 0))))))))
+
+;; ---------------------------------------------------------------------------
+;; Page changes and the Origin Inspector on a fitted state
+;; ---------------------------------------------------------------------------
+
+;; State after a tap at (x, y), exactly as the browser returns it.
+(def- tapped ((st br/BrowserState) (a auth/AuthorityState) (w i64) (h i64) (x i64) (y i64)) -> br/BrowserState
+  (br/browserstepresult-state (br/browser-tap-surface-v1 st a w h x y)))
+
+;; Middle of toolbar button n, from back (0) to home (3), on a w wide surface.
+(def- button-x ((w i64) (n i64)) -> i64
+  (cond ((fx< w 177) (fx+ 16 (fx* n 24))) ((fx< w 280) (fx+ 22 (fx* n 37))) (t (fx+ 27 (fx* n 44)))))
+
+;; State after typing url and tapping GO.
+(def- go ((st br/BrowserState) (a auth/AuthorityState) (w i64) (h i64) (url str)) -> br/BrowserState
+  (tapped (br/browser-url-set st url) a w h (fx- w 16) (if (fx< h 200) 36 62)))
+
+;; State after tapping toolbar button n.
+(def- press ((st br/BrowserState) (a auth/AuthorityState) (w i64) (h i64) (n i64)) -> br/BrowserState
+  (tapped st a w h (button-x w n) (if (fx< h 200) 12 22)))
+
+;; State after the reply that st waits for.
+(def- answered ((st br/BrowserState) (a auth/AuthorityState) (code i64) (body str)) -> br/BrowserState
+  (br/browser-on-http-reply st a (br/browserstate-pending-req-token st) (br/browserstate-current-url st) code body))
+
+;; True when st has the wanted address and status and is still fitted to w x h: its viewport is that of the fitted state
+;; it came from, and fitting it again changes no field.
+(def- still-fits? ((st br/BrowserState) (from br/BrowserState) (w i64) (h i64) (url str) (status i64)) -> bool
+  (and (equal (br/browserstate-current-url st) url) (fx= (br/browserstate-status st) status)
+       (fx= (br/browserstate-viewport-w st) (br/browserstate-viewport-w from))
+       (fx= (br/browserstate-viewport-h st) (br/browserstate-viewport-h from))
+       (equal (br/browser-fit-surface-v1 st w h) st)))
+
+;; Fit once, then change pages in every way there is. Each returned state is used as it is, without fitting it again, so
+;; a page change that loses the viewport shows at once: in the state, in skipped rows, or in an unreachable end.
+(def- page-changes-ok? ((w i64) (h i64)) -> bool
+  (let* ((a (granted)) (s0 (br/browser-fit-surface-v1 (br/browser-init) w h)) (tail "https://example.org/tail")
+         (sent (go s0 a w h (url-a))) (page (answered sent a 200 (dense-page)))
+         (end (br/browser-scroll page 1000000)) (link (find-label (sth/all-ops (wire end a w h)) "TAIL-LINK"))
+         (next (if (null link) end (tapped end a w h (fx+ (r/drawop-a link) 3) (fx+ (r/drawop-b link) 8))))
+         (failed (answered next a 404 "")) (back (press failed a w h 0)) (again (answered back a 200 (link-page 15)))
+         (forward (press again a w h 1)) (reload (press page a w h 2)) (home (press page a w h 3))
+         (none (part/make-browser-auth)) (denied (br/browserstepresult-state (br/browser-sync-authority page none)))
+         (seen (page-through page a w h 4000 "")))
+    (and (still-fits? s0 s0 w h "about:home" (br/STATUS-READY)) (still-fits? sent s0 w h (url-a) (br/STATUS-LOADING))
+         (still-fits? page s0 w h (url-a) (br/STATUS-READY))
+         (all-rows? seen "R" 0 300) (s/contains seen "\nLAST") (s/contains seen "\nTAIL") (tail-works? end a w h)
+         (still-fits? next s0 w h tail (br/STATUS-LOADING)) (still-fits? failed s0 w h tail (br/STATUS-ERROR-NET))
+         (still-fits? back s0 w h (url-a) (br/STATUS-LOADING)) (still-fits? again s0 w h (url-a) (br/STATUS-READY))
+         (all-rows? (page-through again a w h 2000 "") "L" 0 15)
+         (still-fits? forward s0 w h tail (br/STATUS-LOADING)) (still-fits? reload s0 w h (url-a) (br/STATUS-LOADING))
+         (still-fits? home s0 w h "about:home" (br/STATUS-READY))
+         (still-fits? (go page a w h "javascript:alert(1)") s0 w h (url-a) (br/STATUS-ERROR-URL))
+         (still-fits? (br/browser-cancel-pending sent) s0 w h (url-a) (br/STATUS-BLOCKED-CAP))
+         (still-fits? (go s0 none w h (url-a)) s0 w h (url-a) (br/STATUS-BLOCKED-CAP))
+         (still-fits? denied s0 w h (url-a) (br/STATUS-BLOCKED-CAP))
+         (still-fits? (br/browserstepresult-state (br/browser-sync-authority denied a)) s0 w h (url-a) (br/STATUS-LOADING)))))
+
+;; Page changes on small surfaces, around the minimum size of the direct renderer, and on the usual sizes.
+(def- test-page-changes () -> i64 !io
+  (part/check "Taps, replies, history and denials keep the fitted viewport: paging right after them shows every row"
+              (and (page-changes-ok? 120 120) (page-changes-ok? 240 120) (page-changes-ok? 120 400) (page-changes-ok? 159 199)
+                   (page-changes-ok? 160 200) (page-changes-ok? 360 800) (page-changes-ok? 1440 2560))))
+
+;; True when the frame of open names its own first origin line, and shows the last line once it cannot scroll further.
+(def- sheet-shows? ((open br/BrowserState) (a auth/AuthorityState) (w i64) (h i64)) -> bool
+  (let* ((ops (sth/all-ops (wire open a w h))) (lines (br/browser-origin-inspector-lines open))
+         (at-line (br/browserstate-inspect-scroll open)) (max (br/browser-origin-inspector-max-scroll open)))
+    (and (or (fx= max 0) (fx= (count-label ops (cat "ORIGIN " (str (fx+ at-line 1)) "-") 0) 1))
+         (or (fx< at-line max) (not (null (find-label ops (at lines (fx- (len lines) 1)))))))))
+
+;; Press key until the sheet stops. Every accepted step must move it by one line and show in the frame. Gives the state
+;; at the stop, or nil.
+(def- step-sheet ((open br/BrowserState) (a auth/AuthorityState) (w i64) (h i64) (key i64) (by i64)) -> (? br/BrowserState)
+  (let* ((nx (br/browser-key open key)) (moved (fx- (br/browserstate-inspect-scroll nx) (br/browserstate-inspect-scroll open))))
+    (cond ((not (sheet-shows? open a w h)) nil)
+          ((fx= moved 0) open)
+          ((or (not (fx= moved by)) (equal (wire nx a w h) (wire open a w h))) nil)
+          (t (step-sheet nx a w h key by)))))
+
+;; Origin rows painted under the title op: texts in its column, each 18 below the one before. n are counted already. Page
+;; text that shows below the sheet starts in another column.
+(def- rows-under ((title r/DrawOp) (ops (list r/DrawOp)) (n i64)) -> i64
+  (if (null ops) n
+    (let ((op (car ops)))
+      (rows-under title (cdr ops)
+                  (if (and (fx= (r/drawop-kind op) 7) (fx= (r/drawop-a op) (r/drawop-a title))
+                           (fx= (r/drawop-b op) (fx+ (r/drawop-b title) (fx* 18 (fx+ n 1))))) (fx+ n 1) n)))))
+
+;; Origin rows that the open sheet of st paints, read from its frame, or 0 without a sheet.
+(def- sheet-rows ((st br/BrowserState) (a auth/AuthorityState) (w i64) (h i64)) -> i64
+  (let* ((ops (sth/all-ops (wire st a w h))) (title (find-label ops "ORIGIN ")))
+    (if (null title) 0 (rows-under title ops 0))))
+
+;; Press a page key left more times. Every press must land exactly by rows away, held within 0..max, and must change the
+;; frame unless it was at that end already. Gives the last state, or nil.
+(def- page-sheet ((open br/BrowserState) (a auth/AuthorityState) (w i64) (h i64) (key i64) (by i64) (max i64) (left i64)) -> (? br/BrowserState)
+  (if (fx= left 0) open
+    (let* ((nx (br/browser-key open key)) (was (br/browserstate-inspect-scroll open)) (to (fx+ was by))
+           (want (cond ((fx< to 0) 0) ((fx> to max) max) (t to))))
+      (if (and (fx= (br/browserstate-inspect-scroll nx) want) (sheet-shows? nx a w h)
+               (equal (fx= want was) (equal (wire nx a w h) (wire open a w h))))
+        (page-sheet nx a w h key by max (fx- left 1)) nil))))
+
+;; Open the sheet of st, go down to its end and up again by lines, then by pages of as many rows as the frame paints,
+;; with two presses more than can be needed each way.
+(def- sheet-ok? ((st br/BrowserState) (a auth/AuthorityState) (w i64) (h i64)) -> bool
+  (let* ((open (tapped (br/browser-fit-surface-v1 st w h) a w h (/ w 3) (if (fx< h 200) 36 60)))
+         (max (br/browser-origin-inspector-max-scroll open)) (rows (sheet-rows open a w h))
+         (hidden (fx- (len (br/browser-origin-inspector-lines open)) rows)) (low (step-sheet open a w h (br/BROWSER-KEY-DOWN) 1))
+         (high (if (null low) nil (step-sheet low a w h (br/BROWSER-KEY-UP) -1))))
+    (and (br/browserstate-inspect-origin open) (not (null low)) (fx= (br/browserstate-inspect-scroll low) max)
+         (not (null high)) (equal high open)
+         (equal (br/browser-scroll-surface-v1 open w h 1000000) low)
+         (equal (br/browser-scroll-surface-v1 low w h -1000000) open)
+         (fx> rows 0) (fx= max (if (fx> hidden 0) hidden 0)) (fx= (br/browserstate-inspect-scroll open) 0)
+         (equal (page-sheet open a w h (br/BROWSER-KEY-PAGE-DOWN) rows max (fx+ max 2)) low)
+         (equal (page-sheet low a w h (br/BROWSER-KEY-PAGE-UP) (fx- 0 rows) max (fx+ max 2)) open))))
+
+;; Number of heights h..end-1 at which a step of the sheet does not show.
+(def- sheet-faults ((st br/BrowserState) (a auth/AuthorityState) (w i64) (h i64) (end i64) (bad i64)) -> i64
+  (if (fx>= h end) bad
+    (sheet-faults st a w (fx+ h 1) end (if (sheet-ok? st a w h) bad (fx+ bad 1)))))
+
+;; SHA-256 of the pixels of the frame of st, or "" when it was refused.
+(def- picture ((st br/BrowserState) (a auth/AuthorityState) (w i64) (h i64)) -> str
+  (let ((px (paint (wire st a w h) w h w h 0 0)))
+    (if (fx= (u8-vec-len px) 0) "" (amhal/rgba-sha256-hex px))))
+
+;; Pictures of the sheet at its offset and after each of left single steps down.
+(def- pictures ((st br/BrowserState) (a auth/AuthorityState) (w i64) (h i64) (left i64) (acc (vec str))) -> (vec str)
+  (let ((all (vec-push acc (picture st a w h))))
+    (if (fx= left 0) all (pictures (br/browser-key st (br/BROWSER-KEY-DOWN)) a w h (fx- left 1) all))))
+
+;; True when no picture from i on is missing or equal to a later one, compared from j on.
+(def- distinct? ((ps (vec str)) (i i64) (j i64)) -> bool
+  (cond ((fx>= i (len ps)) t)
+        ((equal (at ps i) "") nil)
+        ((fx>= j (len ps)) (distinct? ps (fx+ i 1) (fx+ i 2)))
+        (t (and (not (equal (at ps i) (at ps j))) (distinct? ps i (fx+ j 1))))))
+
+;; Press key once for each offset in want. Every press must give that offset and the picture that belongs to it. Gives the
+;; last state, or nil.
+(def- follow ((st br/BrowserState) (a auth/AuthorityState) (w i64) (h i64) (key i64) (want (list i64)) (ps (vec str))) -> (? br/BrowserState)
+  (if (null want) st
+    (let ((nx (br/browser-key st key)))
+      (if (and (fx= (br/browserstate-inspect-scroll nx) (car want)) (equal (picture nx a w h) (at ps (car want))))
+        (follow nx a w h key (cdr want) ps) nil))))
+
+;; Page the sheet at w x h with offsets written out: it opens at 0 and paints rows of its 7 lines, so it can scroll by
+;; 7 - rows. As the picture of every offset is different, a press that moves must change the pixels, one at either end must
+;; keep them, and the way back to 0 must end on the first picture.
+(def- pages-to? ((w i64) (h i64) (rows i64) (down (list i64)) (up (list i64))) -> bool
+  (let* ((long (long-url)) (a (part/grant-browser-network (part/make-browser-auth) long))
+         (st (br/browser-fit-surface-v1 (load-page a long (mixed-page) 360 800) w h))
+         (open (tapped st a w h (/ w 3) (if (fx< h 200) 36 60))) (ps (pictures open a w h (fx- 7 rows) (vec)))
+         (low (follow open a w h (br/BROWSER-KEY-PAGE-DOWN) down ps))
+         (high (if (null low) nil (follow low a w h (br/BROWSER-KEY-PAGE-UP) up ps))))
+    (and (br/browserstate-inspect-origin open) (fx= (br/browserstate-inspect-scroll open) 0)
+         (fx= (len (br/browser-origin-inspector-lines open)) 7) (fx= (sheet-rows open a w h) rows)
+         (fx= (br/browser-origin-inspector-max-scroll open) (fx- 7 rows)) (distinct? ps 0 1)
+         (not (null high)) (equal high open) (equal (picture high a w h) (picture open a w h)))))
+
+;; Pages of one, two and three rows, on both toolbar layouts, each pressed twice more at the bottom and at the top.
+(def- test-sheet-pages () -> i64 !io
+  (part/check "Origin Inspector: Page Down and Page Up move by the painted rows, stop at both ends, and change the pixels"
+              (and (pages-to? 120 120 1 '(1 2 3 4 5 6 6 6) '(5 4 3 2 1 0 0 0))
+                   (pages-to? 120 170 2 '(2 4 5 5 5) '(3 1 0 0 0)) (pages-to? 120 190 3 '(3 4 4 4) '(1 0 0 0))
+                   (pages-to? 120 220 2 '(2 4 5 5 5) '(3 1 0 0 0)) (pages-to? 120 230 3 '(3 4 4 4) '(1 0 0 0)))))
+
+;; Heights from one visible origin line to all of them, and the sizes where the budget shortens the scroll page.
+(def- test-sheet () -> i64 !io
+  (let* ((long (long-url)) (a (part/grant-browser-network (part/make-browser-auth) long))
+         (st (load-page a long (mixed-page) 360 800))
+         (scrolls? (lambda ((w i64) (h i64)) -> bool
+                     (fx> (br/browser-origin-inspector-max-scroll (tapped st a w h (/ w 3) (if (fx< h 200) 36 60))) 0))))
+    (part/check "Origin Inspector: every step down or up shows in the next frame at 480 heights and on the tallest screens"
+                (and (fx= 0 (sheet-faults st a 120 120 360 0)) (fx= 0 (sheet-faults st a 240 120 360 0))
+                     (scrolls? 120 120) (scrolls? 240 120) (scrolls? 120 200) (not (scrolls? 120 359))
+                     (sheet-ok? st a 360 800) (sheet-ok? st a 1440 2560) (sheet-ok? st a 1536 4096)))))
+
+;; ---------------------------------------------------------------------------
+;; Only painted links can be tapped
+;; ---------------------------------------------------------------------------
+
+;; Label of the link that owns painted row y at column x: the latest "Lnnn" whose pills reach that far down, or "".
+(def- owner-at ((ops (list r/DrawOp)) (x i64) (y i64) (cur str) (pill bool)) -> str
+  (if (null ops) ""
+    (let* ((op (car ops)) (k (r/drawop-kind op)) (txt (r/drawop-text op))
+           (in? (and (fx= k 3) (fx= (r/drawop-d op) 26) (fx>= x (r/drawop-a op)) (fx< x (fx+ (r/drawop-a op) (r/drawop-c op)))
+                     (fx>= y (r/drawop-b op)) (fx< y (fx+ (r/drawop-b op) 26))))
+           (name (if (and (fx= k 7) (fx>= (len txt) 4) (fx= (byte txt 0) 76)) (sub txt 1 4) cur)))
+      (cond ((and pill (fx= k 7)) (if (equal name "") "?" name))
+            (t (owner-at (cdr ops) x y name (or pill in?)))))))
+
+;; Compare tap and paint on rows y..h-1 of column x: a link opens exactly where its own pill is painted.
+(def- rows-agree? ((st br/BrowserState) (a auth/AuthorityState) (ops (list r/DrawOp)) (w i64) (h i64) (x i64) (y i64)) -> bool
+  (or (fx>= y h)
+      (let* ((own (owner-at ops x y "" nil)) (hit (br/browser-hit-test-surface-v1 st a w h x y))
+             (link? (fx= hit (br/HIT-LINK))))
+        (and (equal link? (not (equal own "")))
+             (or (not link?) (equal own "?") (equal (url-after st a w h x y) (cat "https://example.org/p/" own)))
+             (rows-agree? st a ops w h x (fx+ y 3))))))
+
+;; Column that crosses every link pill: 30 pixels into the centered reading column, which is at most 360 wide.
+(def- link-column ((w i64)) -> i64
+  (fx+ 30 (if (fx> w 360) (/ (fx- w 360) 2) 0)))
+
+;; One frame of the link page at size i, scrolled by delta from the top.
+(def- taps-agree? ((st0 br/BrowserState) (a auth/AuthorityState) (i i64) (delta i64)) -> bool
+  (let* ((w (size-w i)) (h (size-h i)) (st (br/browser-scroll-surface-v1 st0 w h delta)) (ops (sth/all-ops (wire st a w h))))
+    (and (fx> (last-pill-end ops 0) 0) (rows-agree? st a ops w h (link-column w) (if (fx< h 200) 48 80)))))
+
+;; Links above, below, cut off by the budget, or under the Origin Inspector stay inert on all sizes.
+(def- test-links ((i i64) (bad i64)) -> i64 !io
+  (if (fx= i 5) bad
+    (let* ((a (granted)) (w (size-w i)) (h (size-h i)) (st (load-page a (url-a) (link-page (if (fx< i 2) 15 90)) 360 800))
+           (y (if (fx< h 200) 70 110)) (x (link-column w))
+           (top (br/browser-fit-surface-v1 st w h))
+           (moved (br/browser-scroll-surface-v1 top w h 1000))
+           (open (br/browserstepresult-state (br/browser-tap-surface-v1 top a w h (/ w 3) (if (fx< h 200) 36 60))))
+           (end (last-pill-end (sth/all-ops (wire top a w h)) 0)))
+      (test-links (fx+ i 1)
+                  (fx+ bad (part/check
+                             (cat (str w) "x" (str h) ": links open exactly where their pill is painted, and nowhere else")
+                             (and (taps-agree? st a i 0) (taps-agree? st a i 1000) (taps-agree? st a i 1013)
+                                  (taps-agree? st a i 1000000)
+                                  ;; The first link opens before scrolling and is gone after it.
+                                  (equal (url-after top a w h x y) "https://example.org/p/000")
+                                  (not (equal (url-after moved a w h x y) "https://example.org/p/000"))
+                                  ;; The sheet covers the first link.
+                                  (br/browserstate-inspect-origin open)
+                                  (equal (url-after open a w h x (fx+ y 4)) (url-a))
+                                  ;; Just below the last pill, whether the edge or the budget ended the frame.
+                                  (equal (url-after top a w h x (fx+ end 1)) (url-a))
+                                  (or (not (fx= i 4)) (fx< (fx+ end 60) (fx- h 24)))
+                                  (fx= (br/browser-hit-test-surface-v1 top a w h x (fx- 0 1)) (br/HIT-NONE))
+                                  (fx= (br/browser-hit-test-surface-v1 top a w h w y) (br/HIT-NONE)))))))))
+
+;; Seven taps on the middle of each control in the order the toolbar paints them.
+(def- test-controls () -> i64 !io
+  (let* ((a (granted)) (st (load-page a (url-a) (mixed-page) 360 800))
+         (hits (lambda ((w i64) (h i64) (x0 i64) (step i64) (y1 i64) (y2 i64)) -> str
+                 (cat (str (br/browser-hit-test-surface-v1 st a w h x0 y1))
+                      (str (br/browser-hit-test-surface-v1 st a w h (fx+ x0 step) y1))
+                      (str (br/browser-hit-test-surface-v1 st a w h (fx+ x0 (fx* 2 step)) y1))
+                      (str (br/browser-hit-test-surface-v1 st a w h (fx+ x0 (fx* 3 step)) y1))
+                      (str (br/browser-hit-test-surface-v1 st a w h (fx+ x0 (fx* 4 step)) y1))
+                      (str (br/browser-hit-test-surface-v1 st a w h (/ w 3) y2))
+                      (str (br/browser-hit-test-surface-v1 st a w h (fx- w 16) y2))))))
+    (part/check "Back, forward, reload, home, badge, URL bar and GO answer where they are painted at all five sizes"
+                (and (equal (hits 120 400 16 24 22 62) "1234056") (equal (hits 240 120 22 37 12 36) "1234056")
+                     (equal (hits 360 800 27 44 22 62) "1234056") (equal (hits 1080 1920 27 44 22 62) "1234056")
+                     (equal (hits 1440 2560 27 44 22 62) "1234056")
+                     (equal (url-after st a 240 120 135 12) "about:home") (equal (url-after st a 120 400 88 22) "about:home")
+                     (equal (url-after st a 240 120 22 12) "about:home")))))
+
+;; ---------------------------------------------------------------------------
+;; Redaction
+;; ---------------------------------------------------------------------------
+
+;; Private page with its address, title, body, link target, history entry and unsent draft all marked.
+(def- private-page ((a auth/AuthorityState) (url str) (tag str)) -> br/BrowserState
+  (let ((st (load-page a url (cat "<title>CANARY-TITLE-" tag "</title><h1>CANARY-HEAD-" tag "</h1><p>CANARY-BODY-" tag
+                                  "</p><form><input value=\"CANARY-FORM-" tag "\"></form><a href=\"https://example.org/CANARY-LINK-"
+                                  tag "\">CANARY-LABEL-" tag "</a>" (part/repeat-str "<p>filler</p>" (len url) "")) 360 800)))
+    (br/browser-url-set (br/browser-url-focus st t) (cat "https://CANARY-DRAFT-" tag ".example.org"))))
+
+;; Open the network consent prompt over the browser.
+(def- prompted ((a auth/AuthorityState)) -> auth/AuthorityState
+  (auth/authresult-state (br/browser-request-network-consent a (url-b) 3000 40 24 210 312 340)))
+
+;; Answer the open prompt, but leave the decision waiting for the input sources.
+(def- deciding ((a0 auth/AuthorityState)) -> auth/AuthorityState
+  (let* ((a (prompted a0)) (pr (auth/authoritystate-active-prompt a)))
+    (if (null pr) a
+      (let* ((gen (auth/promptrequest-present-gen pr)) (dig (auth/promptrequest-content-digest pr))
+             (shown (auth/auth-on-presented a gen dig 3050 41 360 800)))
+        (auth/authresult-state
+          (auth/auth-accessible-activate (auth/auth-advance-trusted-ms shown 3700) (auth/promptrequest-req-id pr) 2
+                                         gen dig 3700 48))))))
+
+;; Confirm that the network service has dropped every revoked grant.
+(def- net-acked ((a auth/AuthorityState)) -> auth/AuthorityState
+  (auth/auth-ack-revoke a (auth/SVC-NET) (auth/authoritystate-barrier-gen a)))
+
+;; Every reason to hide a remote page: locked at start and later, revoking, locked after the revocation, in the
+;; background, under a prompt, under a prompt whose decision is pending, and with the grant of the page gone, also after a
+;; focus return.
+(def- fences ((a auth/AuthorityState)) -> (list auth/AuthorityState)
+  (let* ((fresh (auth/auth-record-user-gesture (auth/auth-advance-trusted-ms a 2990) 2990))
+         (revoking (auth/auth-revoke-all-grants a))
+         (locked (auth/auth-lock-immediate a nil 5000)))
+    (list (auth/auth-init "1234") locked revoking (net-acked locked) (auth/auth-focus-change (net-acked revoking) "app.notes" 5000 60)
+          (prompted fresh) (deciding fresh) (net-acked revoking)
+          (auth/auth-focus-change (net-acked (auth/auth-focus-change a "app.notes" 5000 60)) (br/BROWSER-APP-ID) 5100 61))))
+
+;; True when no tap on rows y..h-1 of the middle column, or on the toolbar, has an effect or changes any field of st.
+(def- inert? ((st br/BrowserState) (a auth/AuthorityState) (w i64) (h i64) (y i64)) -> bool
+  (or (fx>= y h)
+      (let ((sr (br/browser-tap-surface-v1 st a w h (if (fx< y 40) 88 (/ w 3)) y)))
+        (and (null (br/browserstepresult-effects sr))
+             (fx= (br/browser-hit-test-surface-v1 st a w h (/ w 3) y) (br/HIT-NONE))
+             (equal (br/browserstepresult-state sr) st)
+             (inert? st a w h (fx+ y 11))))))
+
+;; Number of fences that leak at size i. want is the one hidden frame of that size.
+(def- leaks ((as (list auth/AuthorityState)) (sa br/BrowserState) (sb br/BrowserState) (w i64) (h i64)
+             (want str) (n i64) (bad i64)) -> i64 !io
+  (if (null as) bad
+    (let* ((a (car as)) (ma (wire sa a w h)) (mb (wire (br/browser-scroll-surface-v1 sb w h 90) a w h))
+           (ok (and (equal ma want) (equal mb want) (not (s/contains ma "CANARY")) (not (s/contains ma "http"))
+                    (fx= (len (sth/all-ops ma)) 2) (fx= (count-label (sth/all-ops ma) "CONTENT HIDDEN" 0) 1)
+                    (inert? sa a w h 3) (inert? sb a w h 5))))
+      (progn
+        (if ok 0 (progn (print (cat "  fence " (str n) " at " (str w) "x" (str h))) 0))
+        (leaks (cdr as) sa sb w h want (fx+ n 1) (if ok bad (fx+ bad 1)))))))
+
+;; What stands between the browser and its input, one letter each: L locked, R revocation not confirmed, N neutral frame
+;; not confirmed, B in the background, P prompt open, D decision pending.
+(def- reasons ((a auth/AuthorityState)) -> str
+  (let ((pr (auth/authoritystate-active-prompt a)))
+    (cat (if (auth/authoritystate-locked a) "L" "") (if (auth/authoritystate-revocation-pending a) "R" "")
+         (if (auth/auth-scanout-needs-neutral-latch? a) "N" "")
+         (if (equal (auth/authoritystate-foreground-app a) (br/BROWSER-APP-ID)) "" "B")
+         (if (or (null pr) (auth/promptrequest-consumed pr) (auth/promptrequest-invalidated pr)) "" "P")
+         (if (null (auth/authoritystate-pending-decision a)) "" "D"))))
+
+;; Enter the PIN on a locked device and bring the browser to the front before the display confirms the neutral frame.
+(def- unlocking ((a0 auth/AuthorityState)) -> auth/AuthorityState
+  (let* ((sa (auth/authoritystate-scanout a0))
+         (a (auth/auth-on-lock-frame-presented a0 (cs/scanoutauthority-fence-gen sa) (cs/scanoutauthority-scanout-gen sa) 5010 61)))
+    (auth/auth-focus-change (auth/authresult-state (auth/auth-verify-pin (auth/auth-advance-trusted-ms a 5020) "1234" 5020))
+                            (br/BROWSER-APP-ID) 5030 62)))
+
+;; Confirm the neutral frame.
+(def- neutral-shown ((a auth/AuthorityState)) -> auth/AuthorityState
+  (let ((sa (auth/authoritystate-scanout a)))
+    (auth/auth-on-neutral-frame-presented a (cs/scanoutauthority-handoff-token sa) (cs/scanoutauthority-scanout-gen sa) 5040 63)))
+
+;; Report input sources i..3 idle, so the pending decision of a is carried out.
+(def- decided ((a auth/AuthorityState) (i i64)) -> auth/AuthorityState
+  (let ((pd (auth/authoritystate-pending-decision a)))
+    (if (or (null pd) (fx= i 4)) a
+      (decided (auth/authresult-state (auth/auth-on-source-heartbeat a i (auth/pendingdecision-query-id pd) 3700 48 3700))
+               (fx+ i 1)))))
+
+;; One reason to hide: its letters, the authority while it holds, and the authority right after it ends.
+(struct Gate (why str) (shut auth/AuthorityState) (after auth/AuthorityState))
+
+;; Each reason without any other, except the last. "PD" is the real overlap that answering a prompt makes: the decision is
+;; pending while its prompt is still open. No state with a pending decision and no open prompt is built or tested here.
+;; No state here has or loses a grant that a local page needs.
+(def- gates () -> (list Gate)
+  (let* ((a (part/make-browser-auth)) (away (auth/auth-focus-change a "app.notes" 5000 60))
+         (locked (auth/auth-focus-change (auth/auth-lock-immediate a nil 5000) (br/BROWSER-APP-ID) 5000 60))
+         (revoking (auth/auth-revoke-all-grants (granted))) (asked (prompted a)) (pending (deciding a)))
+    (list (make-Gate "B" away (auth/auth-focus-change away (br/BROWSER-APP-ID) 5100 61))
+          (make-Gate "N" (unlocking locked) (neutral-shown (unlocking locked)))
+          (make-Gate "L" locked (neutral-shown (unlocking locked)))
+          (make-Gate "R" revoking (net-acked revoking))
+          (make-Gate "P" asked (auth/auth-fail-open-prompt asked 3100))
+          (make-Gate "PD" pending (decided pending 0)))))
+
+;; Number of gates that show or change the local page st while shut, or that do not give back its frame and taps after.
+(def- gate-faults ((gs (list Gate)) (st br/BrowserState) (w i64) (h i64) (want str) (bad i64)) -> i64 !io
+  (if (null gs) bad
+    (let* ((g (car gs)) (shut (gate-shut g)) (after (gate-after g)) (live (part/make-browser-auth))
+           (x (/ w 3)) (y (if (fx< h 200) 36 60)) (open (tapped st after w h x y))
+           (ok (and (equal (reasons shut) (gate-why g)) (equal (reasons after) "")
+                    (equal (wire st shut w h) want) (inert? st shut w h 3) (inert? st shut w h 7)
+                    (equal (tapped st shut w h x y) st)
+                    (equal (wire st after w h) (wire st live w h)) (not (equal (wire st after w h) want))
+                    (not (equal open st)) (equal open (tapped st live w h x y)) (not (inert? st after w h 3)))))
+      (progn
+        (if ok 0 (progn (print (cat "  gate " (gate-why g) " is " (reasons shut) " then " (reasons after) " at " (str w) "x" (str h))) 0))
+        (gate-faults (cdr gs) st w h want (if ok bad (fx+ bad 1)))))))
+
+;; A built-in page needs no grant, so nothing but the gate itself can hide it: with a draft, scrolled, at every size.
+(def- test-gates ((i i64) (bad i64)) -> i64 !io
+  (if (fx= i 5)
+    (part/check "A local page is hidden by each reason, no refused tap changes any field, and it returns unchanged"
+                (fx= bad 0))
+    (let* ((w (size-w i)) (h (size-h i)) (live (part/make-browser-auth))
+           (home (br/browser-url-set (br/browser-fit-surface-v1 (br/browser-init) w h) "about:guide"))
+           (st (br/browser-scroll home 20)))
+      (test-gates (fx+ i 1)
+                  (fx+ (gate-faults (gates) st w h (wire (br/browser-init) (auth/auth-init "1234") w h) bad)
+                       (if (and (equal (reasons live) "") (fx= (br/browserstate-badge st) (br/BADGE-OFFLINE))
+                                (fx= (br/browserstate-req-grant-id st) 0) (fx= (br/browserstate-pending-req-token st) 0)) 0 1))))))
+
+;; Two private pages give one hidden frame and one picture for every fence at every size, and both show when unfenced.
+(def- test-redaction ((i i64) (bad i64)) -> i64 !io
+  (if (fx= i 5) bad
+    (let* ((a (granted)) (w (size-w i)) (h (size-h i))
+           (sa (private-page a (url-a) "A")) (sb (private-page a (url-b) "B"))
+           (want (wire (br/browser-init) (auth/auth-init "1234") w h))
+           (la (wire (br/browser-url-focus sa nil) a w h)) (lb (wire (br/browser-url-focus sb nil) a w h))
+           (deny (at (fences a) 7)) (synced (br/browserstepresult-state (br/browser-sync-authority sa deny))))
+      (test-redaction
+        (fx+ i 1)
+        (fx+ bad (part/check
+                   (cat (str w) "x" (str h) ": 9 kinds of lock, denial and prompt give one frame and one picture, and take no taps")
+                   (and (fx= 0 (leaks (fences a) sa sb w h want 0 0))
+                        (equal (paint (wire sa (at (fences a) 1) w h) w h w h 0 0) (paint (wire sb (at (fences a) 5) w h) w h w h 0 0))
+                        ;; The premises: the pages differ, and after a denial or a focus return only the grant is missing.
+                        (not (equal la lb)) (or (fx< w 360) (s/contains la "CANARY-HEAD-A")) (fx> (len la) (len want))
+                        (equal (reasons deny) "") (equal (reasons (at (fences a) 8)) "")
+                        ;; Once the browser has dropped the denied page, it is usable again.
+                        (not (equal (wire synced deny w h) want)) (not (s/contains (wire synced deny w h) "CANARY-BODY")))))))))
+
+;; ---------------------------------------------------------------------------
+;; Refusals, golden frames and other targets
+;; ---------------------------------------------------------------------------
+
+;; Refusal code of an encoding, or 0.
+(def- code-of ((o (srf/Outcome str))) -> i64
+  (match o ((srf/Accepted _m) 0) ((srf/Refused _c e) e)))
+
+;; Impossible viewports and stamps are refused; too small ones get a fixed notice, do not scroll and take no taps.
+(def- test-refusals () -> i64 !io
+  (let* ((a (granted)) (st (load-page a (url-a) (mixed-page) 360 800)) (locked (auth/auth-init "1234"))
+         (enc (lambda ((w i64) (h i64) (g i64)) -> i64 (code-of (br/browser-encode-surface-v1 st a w h g 4 23))))
+         (small (wire st a 119 400)) (mid (br/browser-scroll-surface-v1 st 360 800 300))
+         (open (br/browser-key (tapped (load-page a (long-url) "x" 360 800) a 120 120 40 36) (br/BROWSER-KEY-DOWN)))
+         (stuck? (lambda ((s0 br/BrowserState) (w i64) (h i64)) -> bool
+                   (and (equal (br/browser-scroll-surface-v1 s0 w h 90) s0) (equal (br/browser-scroll-surface-v1 s0 w h -90) s0)))))
+    (part/check "Impossible viewports and stamps are refused, and too small viewports show no page, scroll nothing and take no taps"
+                (and (fx= (enc 0 400 17) (srf/ERR-VIEWPORT)) (fx= (enc 360 -1 17) (srf/ERR-VIEWPORT))
+                     (fx= (enc 4097 100 17) (srf/ERR-VIEWPORT)) (fx= (enc 4096 4096 17) (srf/ERR-VIEWPORT))
+                     (fx= (enc 1152921504606846975 2 17) (srf/ERR-VIEWPORT)) (fx= (enc 360 800 0) (srf/ERR-STAMP))
+                     (fx= (code-of (br/browser-encode-surface-v1 st locked 0 0 17 4 23)) (srf/ERR-VIEWPORT))
+                     (fx= (len small) 24) (fx= (count-label (sth/all-ops (wire st a 200 119)) "VIEW TOO SMALL" 0) 1)
+                     (inert? st a 119 400 0) (inert? st a 400 119 0) (inert? st a 4096 4096 4000)
+                     (stuck? mid 119 400) (stuck? mid 400 119) (stuck? mid 4096 4096) (stuck? mid 0 0)
+                     (stuck? open 119 400) (stuck? open 400 119)
+                     ;; The premises: both would scroll either way on a usable surface.
+                     (fx> (br/browserstate-scroll-y mid) 90) (fx> (br/browser-max-scroll mid) (fx+ (br/browserstate-scroll-y mid) 90))
+                     (br/browserstate-inspect-origin open) (fx> (br/browserstate-inspect-scroll open) 0)))))
+
+;; Pinned SHA-256 of the message and of the full RGBA target for golden frames 0..2 at sizes 0..4.
+(def- goldens () -> (vec str)
+  (vec "09e8472e084c5da1588c2d5d927051faa2881437eb0b7ed0496a5d9cd792c981 08c88b9a276052b5e16f4f795b59e571504aab0c97ca88bb4cb666018bf6c065"
+       "cffe2bd87beac9505ea71149c7e63a0721a0586de859932d755025abd6d28c6b b6556280065b81d30b3bca41229f38fc3939ddae9a0ebcc60c94db851af5911c"
+       "9ac5e63f34173b9b6420911e12f37c2780537d6b92fb67c765ff5f887ba02daa 59dcd8d0451a6acfce3ffa59a56eb949c536d616c93722d136b0dab629e99ba5"
+       "f3bdcecf98182c3936a90920a6bdd7a1ef5ec3d59c2f99a6ece0238a83da57c6 27bf7b77f094721120b68e53b579869930e2d1fc4f3f74dde0a86d17c3aa7389"
+       "fd38235b2c2a9ea170a867b4befdc327bca99282557ade8a17eb28c200034455 667c29bdfdc35e7d869fdb3d9e2fc0b95246c4bce80e58af2f7d5a4d422a69ae"
+       "a656b269d5a7da1f98c7d198fdbf858019c029845c5ff1ab3140aaed70f560b4 4bb05e990e7dffd4fa3983edd78e648b515eafd39b9f0d7ae1d950e59267fdf8"
+       "510c304ade1a341c10a8973b7ce7f6e85c2d1d1470552c57e3cc449c4d16337d 06fa0be23d0358b4bbea8bb29ceadc92fd341e35f8a8009ada1d28bb58f05c97"
+       "7618afee3401424ccb6bd11ce73e8fe712af6460c952d4eb877009dc0a935ab5 ff0b2bf9a5dd4c4a70c45971a839c9c853b6cda35c8491e9403a258c0c4e231c"
+       "d6338ebfac4c03a409de3e78fa199ee6a3536eb9cffd0f2f904e6bad2c8a81cb 2c47248212fc8b79838f8fd2b998399ddc410e6bad8356fff3c857952d783b50"
+       "98bcb88a21c47d912ab38b0c5ab1ece06808b490cc53574be5ac11795185a188 469aa3f1a8c53dd7d2c50e472a93740036b1e5277be4e9f8aa2c882cd0c46246"
+       "354747c2b8e4ecfa336c7a7d572574fc21c83eab2c16df2e505e7e5f37e4b29e 4ce70dad46ab86a1e24b778845be6367379ff619f44ab6c4bd1f9256edb90b94"
+       "fb0951a31f6db6c1d76ccbe5234728ddbf4b998100f320347e1f61db0180c037 915e2bd3853074c4d47e3df1346c3832248025a360e42cff969006d0d9a91eec"
+       "ce3057d3e7c43283f6391da20110c7f28e8ed68742d47892dc7dda9fbfa8e0d6 d7d0eff8b067434165d3e0e7b485b6d2271c6a9f8fe2f4b3c2499d78effacb1d"
+       "fa5293958ea843305c79c8bba806374016f20fa2d8abc59b3074925a060ff6f4 3c67d53913d2f76637ed9c590083477abdb911fdff78599e868314d7c5cdf8c7"
+       "4a010e9ffb0d611538ac56e2abfee946f9e2f4baec568fefc9afdd7c007d1b7d 44d6f77dd272be0570fe9b3be35645898f880e182a397ca7b52a4d5f7e0f8875"))
+
+;; Compare the message digest and the pixel digest of golden frames from number n on.
+(def- golden-faults ((n i64) (bad i64)) -> i64 !io
+  (if (fx= n 15) bad
+    (let* ((k (/ n 5)) (i (mod n 5)) (w (size-w i)) (h (size-h i)) (msg (golden-wire k w h))
+           (got (cat (amhal/sha256-hex msg) " " (amhal/rgba-sha256-hex (paint msg w h w h 0 0)))))
+      (if (equal got (at (goldens) n)) (golden-faults (fx+ n 1) bad)
+        (progn (print (cat "  golden " (str n) ": " got)) (golden-faults (fx+ n 1) (fx+ bad 1)))))))
+
+;; Node program: refuse imports, then compare each digest word of the Wasm32 module with the pinned digests. The two
+;; tall sizes compare the message only, because their buffers need more memory than one app worker gets.
+(def- node-script () -> str
+  (cat "const fs = require('fs'), want = process.argv[2].split(',');\n"
+       "const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));\n"
+       "if (WebAssembly.Module.imports(mod).length) throw new Error('unexpected Wasm imports');\n"
+       "for (let n = 0; n < 15; n++) {\n"
+       "  const {word} = new WebAssembly.Instance(mod, {}).exports, [wire, rgba] = want[n].split(' ');\n"
+       "  const got = (o) => [0,1,2,3,4].map((p) => word(BigInt(Math.floor(n / 5)), BigInt(n % 5), BigInt(o + p))\n"
+       "    .toString(16).padStart(p === 4 ? 8 : 14, '0')).join('');\n"
+       "  if (got(0) !== wire) throw new Error(`wire ${n}`);\n"
+       "  if (n % 5 < 3 && got(5) !== rgba) throw new Error(`rgba ${n}`);\n"
+       "}\n"))
+
+;; Join strings with commas.
+(def- join ((xs (vec str)) (i i64) (acc str)) -> str
+  (if (fx>= i (len xs)) acc (join xs (fx+ i 1) (cat acc (if (fx= i 0) "" ",") (at xs i)))))
+
+;; Compile the pure half of this file as a zero-import Wasm32 library and check it against the same golden digests.
+(def- wasm-ok? ((home str) (dir str)) -> bool (!io !exec !fs)
+  (let* ((source (read-file "tests/workers/test_browser_v1_surface.aln")) (end (s/index-of source ";; NATIVE-ONLY\n"))
+         (entry (cat dir "/entry.aln")) (wasm (cat dir "/browser.wasm")))
+    (if (fx< end 0) nil
+      (progn
+        (write-file entry (cat (sub source 0 end)
+                               "(export-c \"word\" golden-word ((k i64) (i i64) (part i64)) -> i64)\n"))
+        (let ((comp (shcmd/exec-cmd
+                      (list (cat home "/build/alien") "--target" "wasm32-unknown-unknown" "--lib" "-O2"
+                            "--wasm-no-eh" "--wasm-no-tail-call" "--wasm-strip"
+                            "--lib-dir" (cat home "/lib") "--lib-dir" "." "--file" entry "--out-obj" wasm) nil)))
+          (if (not (fx= (at comp 0) 0))
+            (progn (print (cat "  Wasm32 compile: " (at comp 1) (at comp 2))) nil)
+            (let ((run (shcmd/exec-cmd (list "node" "-e" (node-script) "--" wasm (join (goldens) 0 "")) nil)))
+              (if (fx= (at run 0) 0) t (progn (print (cat "  Wasm32: " (at run 2))) nil)))))))))
+
+;; Sum of failure counts.
+(def- total ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (total (cdr xs) (fx+ acc (car xs)))))
+
+;; Exit 1 on any failed check. Nothing is skipped.
+(def xa-cli-main () -> i64 (!io !exec !fs !try)
+  (let* ((ev (shcmd/getenv "ALIEN_HOME")) (home (if (or (null ev) (equal ev "")) "../alien" ev))
+         (pure (list (test-geometry) (test-sentinels 0 t) (test-budget) (test-reach 0 0) (test-page-changes) (test-sheet)
+                     (test-sheet-pages)
+                     (test-links 0 0) (test-controls) (test-redaction 0 0) (test-gates 0 0) (test-refusals)
+                     (part/check "15 golden frames: message and RGBA SHA-256 match the pinned digests" (fx= (golden-faults 0 0) 0))))
+         (wasm (part/check "Zero-import Wasm32 gives the same 15 wire digests and 9 RGBA digests"
+                           (shcmd/with-temp-dir "browser-surface-v1" (lambda ((d str)) (wasm-ok? home d)))))
+         (bad (fx+ wasm (total pure 0))))
+    (if (fx= bad 0) (progn (print "[PASS] test_browser_v1_surface") 0)
+      (progn (print (cat "[FAIL] test_browser_v1_surface: " (str bad) " checks failed")) 1))))

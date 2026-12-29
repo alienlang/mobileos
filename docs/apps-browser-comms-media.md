@@ -24,6 +24,11 @@ with zero host sensor FFI.
   grant is revoked.
 - **Origin Inspector and Status Chrome:** Displays canonical origin badges (`OFFLINE`, `TLS`, `CAP BLOCKED`) and
   navigation history controls (`<`, `>`, reload, home) with deterministic link hitboxes.
+- **App-Surface v1 Frames:** `browser-encode-surface-v1` encodes the browser as one `core/app_surface.aln` message for
+  any viewport, within the default frame budget. `browser-tap-surface-v1` opens only links that the frame shows.
+  Locked, background, prompted or revoked states give one fixed frame without page data and ignore taps. Call
+  `browser-fit-surface-v1` once per viewport size, then scroll with `browser-scroll` or `browser-key`. Navigation and
+  replies keep that fit.
 
 ## Comms and Encrypted Messaging (`apps/comms.aln`, `core/comms_store.aln`)
 
@@ -53,5 +58,6 @@ with zero host sensor FFI.
   [core/comms_store.aln](../core/comms_store.aln), [apps/media.aln](../apps/media.aln),
   [core/net_policy.aln](../core/net_policy.aln)
 - Tests: [tests/test_browser.aln](../tests/test_browser.aln),
+  [tests/workers/test_browser_v1_surface.aln](../tests/workers/test_browser_v1_surface.aln),
   [tests/test_comms.aln](../tests/test_comms.aln),
   [tests/test_media.aln](../tests/test_media.aln)

@@ -4,6 +4,9 @@
 ;;; WHATWG HTML5 parsing (html5), and CommonMark/GFM parsing + HTML escaping (doc.markdown)
 ;;; to upstream alienlang/alien/lib/.
 ;;;
+;;; The direct renderer and the app-surface v1 encoder draw from the same dl- display-list builders. A v1 frame shows
+;;; whole lines only, in a reading column of at most 360 pixels, and its taps see exactly what it painted.
+;;;
 ;;; 100% pure (--caps none): zero ambient capabilities, zero raw network I/O,
 ;;; Wasm32-compatible (0 imports), deterministic across native and Wasm32 targets.
 
@@ -68,6 +71,8 @@
     browser-url-focus browser-url-set browser-url-append-char browser-url-backspace
     browser-url-submit
     browser-render-buf! browser-render!
+    browser-fit-surface-v1 browser-scroll-surface-v1 browser-encode-surface-v1
+    browser-hit-test-surface-v1 browser-tap-surface-v1
     browser-canonical-state browser-state-digest)
 
   (import result :as res)
@@ -81,6 +86,7 @@
   (import doc.markdown_lines :as mdl)
   (import doc.markdown_text :as mdt)
   (import core.amhal :as amhal)
+  (import core.app_surface :as srf)
   (import core.authority :as auth)
   (import core.raster :as r)
 
@@ -250,9 +256,18 @@
   ;; Internal result of deduplicating a link href into the layout link-targets table.
   (struct InternLink (id i64) (targets (vec str)))
 
-  ;; Shared rounded-rect chrome geometry used identically by render-chrome! and fp256 hit-testing.
+  ;; Shared rounded-rect chrome geometry used identically by dl-chrome and every hit-test.
   (struct ChromeGeom
     (back UiRect) (fwd UiRect) (rel UiRect) (home UiRect) (badge UiRect) (url UiRect) (go UiRect))
+
+  ;; App-surface v1 layout of a w x h viewport: reading column at ox, cw wide, content rows top..bot-1. page is the
+  ;; scroll page: every line of any page-high slice, plus one partly scrolled line, fits the rows and the budget.
+  (struct SurfaceView (w i64) (h i64) (cw i64) (ox i64) (top i64) (bot i64) (page i64))
+
+  ;; App-surface v1 frame under construction: newest-first operations, painted link pills in viewport coordinates, and
+  ;; the cost, operations and record bytes that are left. full is set once something did not fit.
+  (struct SurfacePage
+    (ops (list r/DrawOp)) (links (vec LinkHitbox)) (cost i64) (count i64) (bytes i64) (full bool))
 
   ;; Explicit O(1)-stack work item for iterative traversal of an upstream html5 DOM tree.
   (data HtmlWork (HwNode (nid i64)) (HwFlush (next-kind i64)))
@@ -1647,10 +1662,9 @@
            (make-LayoutResult (vec-push lines banner) links targets
                               (fx+ (fx+ ban-y ban-h) 12) t))))))
 
-  ;; Reflow to clamped width and emit visible truncation banner when parse-trunc? or >2048 lines.
-  (def- layout-with-trunc ((bs (vec DocBlock)) (vw i64) (_vh i64) (parse-trunc? bool)) -> LayoutResult
-    (let* ((cw (clampi vw (BROWSER-MIN-VIEWPORT-W) 4096))
-           (r0 (layout-blocks-loop bs 0 (len bs) cw 8 (vec) (vec) (vec) nil)))
+  ;; Reflow to width cw, which callers clamp, and emit visible truncation banner when parse-trunc? or >2048 lines.
+  (def- layout-with-trunc ((bs (vec DocBlock)) (cw i64) (parse-trunc? bool)) -> LayoutResult
+    (let ((r0 (layout-blocks-loop bs 0 (len bs) cw 8 (vec) (vec) (vec) nil)))
       (if (or parse-trunc? (layoutresult-truncated r0))
         (apply-truncation-banner r0 cw)
         (make-LayoutResult (layoutresult-lines r0) (layoutresult-links r0)
@@ -1659,8 +1673,8 @@
 
   ;; Reflow to the clamped target width; height only affects clipping and scroll, not line breaks.
   ;; Emits an explicit truncation banner line and sets truncated=t when exceeding 2048 lines.
-  (def browser-layout ((bs (vec DocBlock)) (vw i64) (vh i64)) -> LayoutResult
-    (layout-with-trunc bs vw vh nil))
+  (def browser-layout ((bs (vec DocBlock)) (vw i64) (_vh i64)) -> LayoutResult
+    (layout-with-trunc bs (clampi vw (BROWSER-MIN-VIEWPORT-W) 4096) nil))
 
   ;; ---------------------------------------------------------------------------
   ;; Built-in offline about: pages + capability blocked views
@@ -1797,10 +1811,11 @@
           (hn (len (browserstate-history st))))
       (and (fx>= idx 0) (fx< (fx+ idx 1) hn))))
 
-  ;; Compute the visible document viewport height inside viewport-h.
+  ;; Compute the visible document viewport height inside viewport-h. Only a state fitted to a short app surface has
+  ;; fewer than the 88 rows that BROWSER-MIN-VIEWPORT-H leaves.
   (def- content-viewport-h ((vh i64)) -> i64
     (let ((h (fx- (fx- vh (BROWSER-CONTENT-TOP)) (BROWSER-FOOTER-H))))
-      (if (fx< h 40) 40 h)))
+      (if (fx< h 1) 1 h)))
 
   ;; Maximum valid vertical scroll offset for current document and viewport height.
   (def browser-max-scroll ((st BrowserState)) -> i64
@@ -1861,7 +1876,8 @@
   ;; State construction & navigation reducer
   ;; ---------------------------------------------------------------------------
 
-  ;; Build a new BrowserState by parsing and reflowing doc into the clamped viewport,
+  ;; Build a new BrowserState by parsing and reflowing doc into exactly the vw x vh viewport of the state it replaces, so
+  ;; a page change keeps a fitted app surface fitted (only browser-init-with-viewport takes unclamped sizes), and
   ;; propagating byte (>64 KiB), block (>512), and line (>2048) truncation into truncated.
   (def- build-page-state ((url str) (url-in str) (focused bool)
                           (req-id i64) (next-tok i64) (pend-tok i64)
@@ -1869,31 +1885,30 @@
                           (status i64) (badge i64) (progress i64) (err str)
                           (hist (vec str)) (hidx i64) (doc str)
                           (vw i64) (vh i64)) -> BrowserState
-    (let* ((cw (clampi vw (BROWSER-MIN-VIEWPORT-W) 4096))
-           (ch (clampi vh (BROWSER-MIN-VIEWPORT-H) 4096))
-           (pr (parse-doc-full doc))
+    (let* ((pr (parse-doc-full doc))
            (bounded (sub doc 0 (clampi (len doc) 0 (BROWSER-MAX-DOC-BYTES))))
            (blocks (parseresult-blocks pr))
            (ptrunc (parseresult-truncated pr))
            (title (bidi/v18-strip-chrome-bidi (extract-title-loop blocks 0 (len blocks) url)))
-           (lay (layout-with-trunc blocks cw ch ptrunc)))
+           (lay (layout-with-trunc blocks vw ptrunc)))
       (make-BrowserState
         url url-in focused req-id next-tok pend-tok req-gid req-fep req-sep
         title status badge progress (layoutresult-truncated lay) ptrunc nil 0 err
         hist hidx bounded blocks
         (layoutresult-lines lay) (layoutresult-links lay) (layoutresult-link-targets lay)
-        0 (layoutresult-content-height lay) cw ch)))
+        0 (layoutresult-content-height lay) vw vh)))
 
   ;; Advance next-req-token if a pending request is being superseded or cancelled.
   (def- next-tok-on-cancel ((st BrowserState)) -> i64
     (let ((nt (browserstate-next-req-token st)))
       (if (fx> (browserstate-pending-req-token st) 0) (fx+ nt 1) nt)))
 
-  ;; Initialize AlienBrowser at about:home with explicit viewport dimensions (vw, vh).
+  ;; Initialize AlienBrowser at about:home with explicit viewport dimensions (vw, vh), clamped like browser-set-viewport.
   (def browser-init-with-viewport ((vw i64) (vh i64)) -> BrowserState
     (let ((url "about:home"))
       (build-page-state url url nil 0 1 0 0 0 0 (STATUS-READY) (BADGE-OFFLINE) 100 ""
-                        (vec url) 0 (resolve-offline-doc url) vw vh)))
+                        (vec url) 0 (resolve-offline-doc url) (clampi vw (BROWSER-MIN-VIEWPORT-W) 4096)
+                        (clampi vh (BROWSER-MIN-VIEWPORT-H) 4096))))
 
   ;; Initialize AlienBrowser at about:home for the standard 360x800 mobile preview viewport.
   (def browser-init () -> BrowserState
@@ -2070,21 +2085,22 @@
                                  (req-id i64) (url str) (http-code i64) (body str)) -> BrowserState
     (browser-on-http-reply st a req-id url http-code body))
 
+  ;; True when st shows or awaits remote content whose exact grant is no longer live.
+  (def- unbacked-remote? ((st BrowserState) (a auth/AuthorityState)) -> bool
+    (let ((gid (browserstate-req-grant-id st)))
+      (and (or (fx> gid 0) (fx> (browserstate-pending-req-token st) 0)
+               (fx= (browserstate-badge st) (BADGE-TLS-GRANTED)) (fx= (browserstate-status st) (STATUS-LOADING)))
+           (not (has-exact-network-grant? a gid (browserstate-req-focus-epoch st)
+                                          (browserstate-req-session-epoch st))))))
+
   ;; Apply every authority transition before rendering; evicts remote content and advances next-req-token while
   ;; the shared lock rule holds (locked, revoking, or display not ready), and on grant/epoch mismatch.
   (def browser-sync-authority ((st BrowserState) (a auth/AuthorityState)) -> BrowserStepResult
-    (let* ((badge (browserstate-badge st)) (status (browserstate-status st))
-           (gid (browserstate-req-grant-id st)) (fep (browserstate-req-focus-epoch st))
-           (sep (browserstate-req-session-epoch st)) (pending (browserstate-pending-req-token st))
-           (bound-remote? (or (fx> gid 0) (fx> pending 0)
-                              (fx= badge (BADGE-TLS-GRANTED)) (fx= status (STATUS-LOADING)))))
-      (cond
-        ((and bound-remote? (not (has-exact-network-grant? a gid fep sep)))
-         (make-BrowserStepResult (block-remote st) nil))
-        ((auth/lock-fenced? a)
-         (make-BrowserStepResult (browser-cancel-pending st) nil))
-        ((and (fx= badge (BADGE-CAP-BLOCKED)) (network-granted? a)) (browser-reload st a))
-        (t (make-BrowserStepResult st nil)))))
+    (cond
+      ((unbacked-remote? st a) (make-BrowserStepResult (block-remote st) nil))
+      ((auth/lock-fenced? a) (make-BrowserStepResult (browser-cancel-pending st) nil))
+      ((and (fx= (browserstate-badge st) (BADGE-CAP-BLOCKED)) (network-granted? a)) (browser-reload st a))
+      (t (make-BrowserStepResult st nil))))
 
   ;; Submit only validated HTTPS consent intents through core/authority.aln with destination host rationale.
   (def browser-request-network-consent ((auth-st auth/AuthorityState) (url str)
@@ -2125,18 +2141,22 @@
   (def browser-origin-inspector-lines ((st BrowserState)) -> (vec str)
     (origin-inspector-lines-for (browserstate-current-url st) (browserstate-viewport-w st)))
 
+  ;; Rows that an Origin Inspector sheet may cover at viewport height vh, for input and rendering alike. A fitted app
+  ;; surface has at least 50 content rows, enough for the title and one line, even where its scroll page is shorter.
+  (def- origin-inspector-room ((vh i64)) -> i64
+    (let ((h (content-viewport-h vh))) (if (fx< h 50) 50 h)))
+
   ;; Compute the clamped pixel height of an open Origin Inspector sheet for url at viewport (w, h).
   (def- origin-inspector-sheet-h ((url str) (w i64) (h i64)) -> i64
     (let* ((lines (origin-inspector-lines-for url w))
            (raw-h (fx+ 12 (fx* (fx+ (len lines) 1) 18)))
-           (max-h (content-viewport-h h)))
+           (max-h (origin-inspector-room h)))
       (if (fx> raw-h max-h) max-h raw-h)))
 
-  ;; Compute the clamped pixel height of the Origin Inspector sheet at viewport (w, h) (0 if closed).
-  (def- origin-inspector-height ((st BrowserState) (w i64) (h i64)) -> i64
-    (if (not (browserstate-inspect-origin st))
-      0
-      (origin-inspector-sheet-h (browserstate-current-url st) w h)))
+  ;; Compute the clamped pixel height of the Origin Inspector sheet of st at its own viewport (0 if closed).
+  (def- origin-inspector-height ((st BrowserState)) -> i64
+    (if (not (browserstate-inspect-origin st)) 0
+      (origin-inspector-sheet-h (browserstate-current-url st) (browserstate-viewport-w st) (browserstate-viewport-h st))))
 
   ;; Compute visible origin line count fitting inside the clamped Origin Inspector sheet at (w, h).
   (def- origin-inspector-visible-for ((url str) (w i64) (h i64)) -> i64
@@ -2226,12 +2246,10 @@
           ((fx= key-code (BROWSER-KEY-PAGE-DOWN)) (browser-scroll st page))
           (t st)))))
 
-  ;; Reflow the active document for new viewport dimensions (vw, vh) and re-clamp scroll offsets.
-  (def browser-set-viewport ((st BrowserState) (vw i64) (vh i64)) -> BrowserState
-    (let* ((cw (clampi vw (BROWSER-MIN-VIEWPORT-W) 4096))
-           (ch (clampi vh (BROWSER-MIN-VIEWPORT-H) 4096))
-           (ptrunc (browserstate-parse-truncated st))
-           (lay (layout-with-trunc (browserstate-blocks st) cw ch ptrunc))
+  ;; Reflow the active document to exactly cw x ch, which callers clamp, and re-clamp scroll offsets.
+  (def- resize-state ((st BrowserState) (cw i64) (ch i64)) -> BrowserState
+    (let* ((ptrunc (browserstate-parse-truncated st))
+           (lay (layout-with-trunc (browserstate-blocks st) cw ptrunc))
            (cvh (content-viewport-h ch))
            (max-s (let ((d (fx- (layoutresult-content-height lay) cvh))) (if (fx> d 0) d 0)))
            (next-y (clampi (browserstate-scroll-y st) 0 max-s))
@@ -2251,6 +2269,10 @@
         (browserstate-blocks st) (layoutresult-lines lay) (layoutresult-links lay)
         (layoutresult-link-targets lay) next-y (layoutresult-content-height lay) cw ch)))
 
+  ;; Reflow the active document for new viewport dimensions (vw, vh) and re-clamp scroll offsets.
+  (def browser-set-viewport ((st BrowserState) (vw i64) (vh i64)) -> BrowserState
+    (resize-state st (clampi vw (BROWSER-MIN-VIEWPORT-W) 4096) (clampi vh (BROWSER-MIN-VIEWPORT-H) 4096)))
+
   ;; Fit BrowserState to surface dimensions (w, h) using one shared viewport contract across
   ;; browser-render-buf!, browser-hit-test-fp256-in, and browser-tap-fp256-in.
   (def- fit-viewport-state ((st BrowserState) (w i64) (h i64)) -> BrowserState
@@ -2264,17 +2286,17 @@
       (and (fx>= px 0) (fx< px vw) (fx>= py 0) (fx< py vh) (fx> rw 0) (fx> rh 0)
            (rrect/v18-point-in-rrect-u? rx ry rw rh (rrect/v18-norm-rad-u rw rh (uirect-rad rc)) px py))))
 
-  ;; Fill UiRect rc through core/raster.aln using the exact geometry shared with hit-testing.
-  (def- fill-ui-rrect! ((buf !u8-vec) (w i64) (h i64) (rc UiRect) (c i64)) -> !u8-vec
-    (r/fill-rrect! buf w h (uirect-x rc) (uirect-y rc) (uirect-w rc) (uirect-h rc) (uirect-rad rc) c))
+  ;; Fill UiRect rc using the exact geometry shared with hit-testing.
+  (def- dl-fill-ui ((acc (list r/DrawOp)) (rc UiRect) (c i64)) -> (list r/DrawOp)
+    (r/dl-fill-rrect acc (uirect-x rc) (uirect-y rc) (uirect-w rc) (uirect-h rc) (uirect-rad rc) c))
 
-  ;; Stroke UiRect rc through core/raster.aln using the exact geometry shared with hit-testing.
-  (def- stroke-ui-rrect! ((buf !u8-vec) (w i64) (h i64) (rc UiRect) (thick i64) (c i64)) -> !u8-vec
-    (r/stroke-rrect! buf w h (uirect-x rc) (uirect-y rc) (uirect-w rc) (uirect-h rc) (uirect-rad rc) thick c))
+  ;; Stroke UiRect rc one pixel thick using the exact geometry shared with hit-testing.
+  (def- dl-stroke-ui ((acc (list r/DrawOp)) (rc UiRect) (c i64)) -> (list r/DrawOp)
+    (r/dl-stroke-rrect acc (uirect-x rc) (uirect-y rc) (uirect-w rc) (uirect-h rc) (uirect-rad rc) 1 c))
 
-  ;; Draw centered ASCII text inside UiRect rc.
-  (def- draw-ui-rrect-label! ((buf !u8-vec) (w i64) (h i64) (rc UiRect) (txt str) (c i64)) -> !u8-vec
-    (r/draw-text-centered! buf w h (uirect-x rc) (uirect-y rc) (uirect-w rc) (uirect-h rc) txt c 1))
+  ;; Fill UiRect rc and center an ASCII label in it.
+  (def- dl-button ((acc (list r/DrawOp)) (rc UiRect) (txt str) (bg i64) (fg i64)) -> (list r/DrawOp)
+    (r/dl-draw-text-centered (dl-fill-ui acc rc bg) (uirect-x rc) (uirect-y rc) (uirect-w rc) (uirect-h rc) txt fg 1))
 
   ;; Search link hitboxes for a rounded-rect pill containing screen pixel (px, py).
   (def- hit-link-loop ((links (vec LinkHitbox)) (targets (vec str)) (i i64) (n i64)
@@ -2295,8 +2317,7 @@
     (let* ((c-top (BROWSER-CONTENT-TOP))
            (c-bot (fx- (browserstate-viewport-h st-fit) (BROWSER-FOOTER-H)))
            (lim-bot (if (fx< h c-bot) h c-bot))
-           (insp-bot (fx+ c-top (origin-inspector-height st-fit (browserstate-viewport-w st-fit)
-                                                         (browserstate-viewport-h st-fit)))))
+           (insp-bot (fx+ c-top (origin-inspector-height st-fit))))
       (if (or (fx< tap-x 0) (fx>= tap-x w) (fx< tap-y c-top) (fx>= tap-y lim-bot)
               (fx< tap-y insp-bot))
         ""
@@ -2333,7 +2354,7 @@
   (def browser-url-submit ((st BrowserState) (auth-st auth/AuthorityState)) -> BrowserStepResult
     (browser-navigate st auth-st (browserstate-url-input st)))
 
-  ;; Compute shared UiRect chrome geometry used identically by render-chrome! and fp256 hit-test.
+  ;; Compute shared UiRect chrome geometry used identically by dl-chrome and every hit-test.
   (def- chrome-geom ((w i64)) -> ChromeGeom
     (if (fx>= w (WIDE-CHROME-MIN-W))
       (make-ChromeGeom (make-UiRect 8 6 38 32 8) (make-UiRect 52 6 38 32 8) (make-UiRect 96 6 38 32 8)
@@ -2356,6 +2377,17 @@
            (equal (auth/authoritystate-foreground-app a) (BROWSER-APP-ID))
            (or (null pr) (auth/promptrequest-consumed pr) (auth/promptrequest-invalidated pr)))))
 
+  ;; Toolbar or URL bar control painted at pixel (px, py) of a w x h surface, or HIT-NONE.
+  (def- chrome-hit ((g ChromeGeom) (w i64) (h i64) (px i64) (py i64)) -> i64
+    (cond
+      ((in-ui-rrect? px py w h (chromegeom-back g)) (HIT-BACK))
+      ((in-ui-rrect? px py w h (chromegeom-fwd g)) (HIT-FORWARD))
+      ((in-ui-rrect? px py w h (chromegeom-rel g)) (HIT-RELOAD))
+      ((in-ui-rrect? px py w h (chromegeom-home g)) (HIT-HOME))
+      ((in-ui-rrect? px py w h (chromegeom-go g)) (HIT-GO))
+      ((in-ui-rrect? px py w h (chromegeom-url g)) (HIT-URL-BAR))
+      (t (HIT-NONE))))
+
   ;; Exact half-open fp256 hit-test inside explicit rendered surface dimensions (w, h).
   ;; Uses the exact same fit-viewport-state and ChromeGeom contract as browser-render-buf!/browser-render!.
   ;; Callers MUST either match (w, h) via browser-set-viewport or pass (w, h) here.
@@ -2368,16 +2400,8 @@
       (let* ((st-fit (fit-viewport-state st w h))
              (px (fxshr x-fp256 8))
              (py (fxshr y-fp256 8))
-             (g (chrome-geom (browserstate-viewport-w st-fit))))
-        (cond
-          ((in-ui-rrect? px py w h (chromegeom-back g)) (HIT-BACK))
-          ((in-ui-rrect? px py w h (chromegeom-fwd g)) (HIT-FORWARD))
-          ((in-ui-rrect? px py w h (chromegeom-rel g)) (HIT-RELOAD))
-          ((in-ui-rrect? px py w h (chromegeom-home g)) (HIT-HOME))
-          ((in-ui-rrect? px py w h (chromegeom-go g)) (HIT-GO))
-          ((in-ui-rrect? px py w h (chromegeom-url g)) (HIT-URL-BAR))
-          ((fx> (len (hit-link-in st-fit w h px py)) 0) (HIT-LINK))
-          (t (HIT-NONE))))))
+             (hit (chrome-hit (chrome-geom (browserstate-viewport-w st-fit)) w h px py)))
+        (if (and (fx= hit (HIT-NONE)) (fx> (len (hit-link-in st-fit w h px py)) 0)) (HIT-LINK) hit))))
 
   ;; Exact half-open fp256 hit-test against st's stored viewport (viewport-w, viewport-h).
   ;; When rendering at different dimensions (w, h), call browser-hit-test-fp256-in instead.
@@ -2394,6 +2418,20 @@
         (HIT-NONE)
         (browser-hit-test-fp256-in st vw vh (amhal/fp256-from-px x) (amhal/fp256-from-px y)))))
 
+  ;; Carry out a tap on control hit. href is the target of a HIT-LINK; any tap that hits nothing closes the URL UI.
+  (def- dispatch-hit ((st BrowserState) (auth-st auth/AuthorityState) (hit i64) (href str)) -> BrowserStepResult
+    (cond
+      ((fx= hit (HIT-BACK)) (browser-back st auth-st))
+      ((fx= hit (HIT-FORWARD)) (browser-forward st auth-st))
+      ((fx= hit (HIT-RELOAD)) (browser-reload st auth-st))
+      ((fx= hit (HIT-HOME)) (browser-home st auth-st))
+      ((fx= hit (HIT-GO)) (browser-url-submit st auth-st))
+      ((fx= hit (HIT-URL-BAR))
+       (let ((next-open (not (browserstate-inspect-origin st))))
+         (make-BrowserStepResult (with-url-ui st next-open next-open) nil)))
+      ((and (fx= hit (HIT-LINK)) (fx> (len href) 0)) (browser-navigate st auth-st href))
+      (t (make-BrowserStepResult (with-url-ui st nil nil) nil))))
+
   ;; Exact half-open fp256 touch tap handler synchronized to explicit rendered surface (w, h).
   ;; Tapping HIT-URL-BAR toggles the full-origin Origin Inspector sheet; rejects out-of-surface
   ;; taps and every tap while the shared lock rule holds, backgrounded, or under a consent prompt.
@@ -2406,21 +2444,8 @@
       (make-BrowserStepResult st nil)
       (let* ((st-fit (fit-viewport-state st w h))
              (hit (browser-hit-test-fp256-in st-fit w h x-fp256 y-fp256)))
-        (cond
-          ((fx= hit (HIT-BACK)) (browser-back st-fit auth-st))
-          ((fx= hit (HIT-FORWARD)) (browser-forward st-fit auth-st))
-          ((fx= hit (HIT-RELOAD)) (browser-reload st-fit auth-st))
-          ((fx= hit (HIT-HOME)) (browser-home st-fit auth-st))
-          ((fx= hit (HIT-GO)) (browser-url-submit st-fit auth-st))
-          ((fx= hit (HIT-URL-BAR))
-           (let ((next-open (not (browserstate-inspect-origin st-fit))))
-             (make-BrowserStepResult (with-url-ui st-fit next-open next-open) nil)))
-          ((fx= hit (HIT-LINK))
-           (let ((href (hit-link-in st-fit w h (fxshr x-fp256 8) (fxshr y-fp256 8))))
-             (if (fx> (len href) 0)
-               (browser-navigate st-fit auth-st href)
-               (make-BrowserStepResult (with-url-ui st-fit nil nil) nil))))
-          (t (make-BrowserStepResult (with-url-ui st-fit nil nil) nil))))))
+        (dispatch-hit st-fit auth-st hit
+                      (if (fx= hit (HIT-LINK)) (hit-link-in st-fit w h (fxshr x-fp256 8) (fxshr y-fp256 8)) "")))))
 
   ;; Exact half-open fp256 touch tap handler against st's stored viewport (viewport-w, viewport-h).
   ;; When rendering at different dimensions (w, h), call browser-tap-fp256-in instead.
@@ -2494,18 +2519,16 @@
                 (t (format-truncated-auth host port-sfx canon-origin max-chars)))))))
         (t (fit-text-left url max-chars)))))
 
-  ;; Compute visible character column count inside the URL bar for viewport width w.
-  (def- url-bar-cols ((w i64)) -> i64
-    (let* ((uw (uirect-w (chromegeom-url (chrome-geom w))))
-           (c (/ (fx- uw 12) 8)))
-      (if (fx< c 4) 4 c)))
-
-  ;; Return the exact anti-spoof, Bidi-stripped text rendered inside the URL bar for state st.
-  (def browser-url-bar-text ((st BrowserState)) -> str
-    (let ((cols (url-bar-cols (browserstate-viewport-w st))))
+  ;; Anti-spoof, Bidi-stripped text for a URL bar with rectangle rc: the columns that fit, but at least 4 and at most cap.
+  (def- url-text-in ((st BrowserState) (rc UiRect) (cap i64)) -> str
+    (let ((cols (clampi (/ (fx- (uirect-w rc) 12) 8) 4 cap)))
       (if (browserstate-url-focused st)
         (fit-text-left (bidi/v18-strip-chrome-bidi (browserstate-url-input st)) cols)
         (format-url-bar (bidi/v18-strip-chrome-bidi (browserstate-current-url st)) cols))))
+
+  ;; Return the exact anti-spoof, Bidi-stripped text rendered inside the URL bar for state st.
+  (def browser-url-bar-text ((st BrowserState)) -> str
+    (url-text-in st (chromegeom-url (chrome-geom (browserstate-viewport-w st))) (BROWSER-MAX-URL-LEN)))
 
   ;; Binary search for the first LayoutLine whose bottom (y + h) is strictly below scroll-y.
   (def- find-first-vis-line ((lines (vec LayoutLine)) (lo i64) (hi i64) (scroll-y i64)) -> i64
@@ -2517,79 +2540,55 @@
           (find-first-vis-line lines (fx+ mid 1) hi scroll-y)
           (find-first-vis-line lines lo mid scroll-y)))))
 
-  ;; Render only the visible slice of laid-out document lines, stopping immediately past c-bot.
-  (def- render-lines-loop! ((buf !u8-vec) (w i64) (h i64) (lines (vec LayoutLine))
-                            (i i64) (n i64) (scroll-y i64) (c-top i64) (c-bot i64)) -> !u8-vec
-    (if (fx>= i n)
-      buf
-      (let* ((ll (at lines i))
-             (sy (fx+ c-top (fx- (layoutline-y ll) scroll-y)))
-             (lh (layoutline-h ll)))
-        (cond
-          ((fx>= sy c-bot) buf)
-          ((fx<= (fx+ sy lh) c-top)
-           (render-lines-loop! buf w h lines (fx+ i 1) n scroll-y c-top c-bot))
-          (t
-           (let* ((k (layoutline-kind ll))
-                  (lx (layoutline-x ll))
-                  (lw (layoutline-w ll))
-                  (sc (layoutline-scale ll))
-                  (txt (layoutline-text ll))
-                  ((b1 !u8-vec)
-                   (cond
-                     ((fx= k (BLK-H1))
-                      (r/draw-text! buf w h lx (fx+ sy 2) txt (r/rgba 248 250 252 255) sc))
-                     ((fx= k (BLK-H2))
-                      (let* (((p1 !u8-vec) (r/draw-text! buf w h lx (fx+ sy 2) txt (r/rgba 56 189 248 255) 1)))
-                        (r/fill-rect! p1 w h lx (fx+ sy 20) (fx- w 28) 1 (r/rgba 30 64 100 255))))
-                     ((fx= k (BLK-H3))
-                      (r/draw-text! buf w h lx (fx+ sy 2) txt (r/rgba 167 139 250 255) 1))
-                     ((fx= k (BLK-LI))
-                      (r/draw-text! buf w h lx (fx+ sy 2) txt (r/rgba 226 232 240 255) 1))
-                     ((fx= k (BLK-PRE))
-                      (let* (((p1 !u8-vec) (r/fill-rect! buf w h lx sy lw lh (r/rgba 2 6 23 255)))
-                             ((p2 !u8-vec) (r/fill-rect! p1 w h lx sy 2 lh (r/rgba 16 185 129 255))))
-                        (r/draw-text! p2 w h (fx+ lx 8) (fx+ sy 1) txt (r/rgba 110 231 183 255) 1)))
-                     ((fx= k (BLK-LINK))
-                      (let* ((rc (make-UiRect lx sy lw lh 6))
-                             ((p1 !u8-vec) (fill-ui-rrect! buf w h rc (r/rgba 12 74 110 255)))
-                             ((p2 !u8-vec) (stroke-ui-rrect! p1 w h rc 1 (r/rgba 56 189 248 255)))
-                             ((p3 !u8-vec) (r/draw-text! p2 w h (fx+ lx 8) (fx+ sy 5) txt
-                                                         (r/rgba 186 230 253 255) 1)))
-                        (r/fill-rect! p3 w h (fx+ lx 8) (fx+ sy 21) (fx- lw 16) 1 (r/rgba 56 189 248 255))))
-                     ((fx= k (BLK-TRUNCATED))
-                      (let* ((cols (let ((c (/ (fx- lw 12) 8))) (if (fx< c 4) 4 c)))
-                             (tn (len txt))
-                             (nl (find-byte txt 10 0 tn))
-                             ((p1 !u8-vec) (r/fill-rect! buf w h lx sy lw lh (r/rgba 120 53 15 255)))
-                             ((p2 !u8-vec) (r/fill-rect! p1 w h lx sy 3 lh (r/rgba 245 158 11 255))))
-                        (if (fx>= nl 0)
-                          (let* (((p3 !u8-vec) (r/draw-text! p2 w h (fx+ lx 8) (fx+ sy 3)
-                                                             (fit-text (sub txt 0 nl) cols)
-                                                             (r/rgba 254 243 199 255) 1)))
-                            (r/draw-text! p3 w h (fx+ lx 8) (fx+ sy 21)
-                                          (fit-text (sub txt (fx+ nl 1) tn) cols)
-                                          (r/rgba 254 243 199 255) 1))
-                          (r/draw-text! p2 w h (fx+ lx 8) (fx+ sy 3) (fit-text txt cols)
-                                        (r/rgba 254 243 199 255) 1))))
-                     (t
-                      (r/draw-text! buf w h lx (fx+ sy 2) txt (r/rgba 203 213 225 255) 1)))))
-             (render-lines-loop! b1 w h lines (fx+ i 1) n scroll-y c-top c-bot)))))))
+  ;; Draw one laid-out document line with its top at sy, shifted right by ox, on a page w pixels wide.
+  (def- dl-line ((acc (list r/DrawOp)) (w i64) (ox i64) (ll LayoutLine) (sy i64)) -> (list r/DrawOp)
+    (let ((k (layoutline-kind ll)) (lx (fx+ ox (layoutline-x ll))) (lw (layoutline-w ll)) (lh (layoutline-h ll))
+          (txt (layoutline-text ll)))
+      (cond
+        ((fx= k (BLK-H1)) (r/dl-draw-text acc lx (fx+ sy 2) txt (r/rgba 248 250 252 255) (layoutline-scale ll)))
+        ((fx= k (BLK-H2))
+         (r/dl-fill-rect (r/dl-draw-text acc lx (fx+ sy 2) txt (r/rgba 56 189 248 255) 1)
+                         lx (fx+ sy 20) (fx- w 28) 1 (r/rgba 30 64 100 255)))
+        ((fx= k (BLK-H3)) (r/dl-draw-text acc lx (fx+ sy 2) txt (r/rgba 167 139 250 255) 1))
+        ((fx= k (BLK-LI)) (r/dl-draw-text acc lx (fx+ sy 2) txt (r/rgba 226 232 240 255) 1))
+        ((fx= k (BLK-PRE))
+         (r/dl-draw-text (r/dl-fill-rect (r/dl-fill-rect acc lx sy lw lh (r/rgba 2 6 23 255))
+                                         lx sy 2 lh (r/rgba 16 185 129 255))
+                         (fx+ lx 8) (fx+ sy 1) txt (r/rgba 110 231 183 255) 1))
+        ((fx= k (BLK-LINK))
+         (let* ((rc (make-UiRect lx sy lw lh 6))
+                (pill (dl-stroke-ui (dl-fill-ui acc rc (r/rgba 12 74 110 255)) rc (r/rgba 56 189 248 255))))
+           (r/dl-fill-rect (r/dl-draw-text pill (fx+ lx 8) (fx+ sy 5) txt (r/rgba 186 230 253 255) 1)
+                           (fx+ lx 8) (fx+ sy 21) (fx- lw 16) 1 (r/rgba 56 189 248 255))))
+        ((fx= k (BLK-TRUNCATED))
+         (let* ((cols (let ((c (/ (fx- lw 12) 8))) (if (fx< c 4) 4 c)))
+                (tn (len txt)) (nl (find-byte txt 10 0 tn)) (fg (r/rgba 254 243 199 255))
+                (card (r/dl-fill-rect (r/dl-fill-rect acc lx sy lw lh (r/rgba 120 53 15 255))
+                                      lx sy 3 lh (r/rgba 245 158 11 255)))
+                (row1 (r/dl-draw-text card (fx+ lx 8) (fx+ sy 3)
+                                      (fit-text (if (fx< nl 0) txt (sub txt 0 nl)) cols) fg 1)))
+           (if (fx< nl 0) row1
+             (r/dl-draw-text row1 (fx+ lx 8) (fx+ sy 21) (fit-text (sub txt (fx+ nl 1) tn) cols) fg 1))))
+        (t (r/dl-draw-text acc lx (fx+ sy 2) txt (r/rgba 203 213 225 255) 1)))))
 
-  ;; Draw the vertical scrollbar track and thumb when content overflows viewport height.
-  (def- render-scrollbar! ((buf !u8-vec) (w i64) (h i64) (st BrowserState)
-                           (c-top i64) (c-bot i64)) -> !u8-vec
-    (let* ((track-h (fx- c-bot c-top))
-           (sx (fx- (browserstate-viewport-w st) 6))
-           (ch (browserstate-content-height st)))
-      (if (or (fx<= track-h 16) (fx<= ch track-h))
-        buf
-        (let* ((thumb-h (clampi (/ (fx* track-h track-h) ch) 20 track-h))
-               (max-s (fx- ch track-h))
-               (travel (fx- track-h thumb-h))
-               (thumb-y (fx+ c-top (if (fx> max-s 0) (/ (fx* (browserstate-scroll-y st) travel) max-s) 0)))
-               ((b1 !u8-vec) (r/fill-rect! buf w h sx c-top 4 track-h (r/rgba 30 41 59 255))))
-          (r/fill-rrect! b1 w h sx thumb-y 4 thumb-h 2 (r/rgba 100 116 139 255))))))
+  ;; Draw only the visible slice of laid-out document lines, stopping immediately past c-bot.
+  (def- dl-lines ((acc (list r/DrawOp)) (w i64) (lines (vec LayoutLine))
+                  (i i64) (n i64) (scroll-y i64) (c-top i64) (c-bot i64)) -> (list r/DrawOp)
+    (if (fx>= i n) acc
+      (let* ((ll (at lines i)) (sy (fx+ c-top (fx- (layoutline-y ll) scroll-y))))
+        (cond ((fx>= sy c-bot) acc)
+              ((fx<= (fx+ sy (layoutline-h ll)) c-top) (dl-lines acc w lines (fx+ i 1) n scroll-y c-top c-bot))
+              (t (dl-lines (dl-line acc w 0 ll sy) w lines (fx+ i 1) n scroll-y c-top c-bot))))))
+
+  ;; Draw the scrollbar track and thumb at x, rows top..top+track-h-1, when content overflows the scroll page of st.
+  (def- dl-scrollbar ((acc (list r/DrawOp)) (x i64) (top i64) (track-h i64) (st BrowserState)) -> (list r/DrawOp)
+    (let ((page (content-viewport-h (browserstate-viewport-h st)))
+          (ch (browserstate-content-height st)) (max-s (browser-max-scroll st)))
+      (if (or (fx<= track-h 16) (fx<= max-s 0)) acc
+        (let* ((thumb-h (clampi (/ (fx* track-h page) ch) (if (fx< track-h 20) track-h 20) track-h))
+               (thumb-y (fx+ top (/ (fx* (browserstate-scroll-y st) (fx- track-h thumb-h)) max-s))))
+          (r/dl-fill-rrect (r/dl-fill-rect acc x top 4 track-h (r/rgba 30 41 59 255))
+                           x thumb-y 4 thumb-h 2 (r/rgba 100 116 139 255))))))
 
   ;; Return accurate security badge label: shows "HTTPS CAP:OK" ONLY when STATUS-READY on HTTPS.
   (def browser-badge-label ((st BrowserState)) -> str
@@ -2623,72 +2622,62 @@
             ((fx= status (STATUS-BLOCKED-CAP)) (r/rgba 245 158 11 255))
             ((fx= status (STATUS-ERROR-URL)) (r/rgba 239 68 68 255)) (t (r/rgba 56 189 248 255)))))
 
-  ;; Render the top navigation toolbar, anti-spoof URL bar, and progress/cap indicator strip
-  ;; using the shared ChromeGeom UiRect descriptors so painted pixels and hit-tests agree 100%.
-  (def- render-chrome! ((buf !u8-vec) (w i64) (h i64) (st BrowserState)) -> !u8-vec
+  ;; Draw the top navigation toolbar, the URL bar showing url-txt, and the progress/cap strip in the strip-h rows above
+  ;; top, all w pixels wide. Controls use the shared rectangles in g, so painted pixels and hit-tests agree 100%.
+  (def- dl-chrome ((acc (list r/DrawOp)) (w i64) (g ChromeGeom) (top i64) (strip-h i64)
+                   (url-txt str) (st BrowserState)) -> (list r/DrawOp)
     (let* ((white (r/rgba 248 250 252 255)) (muted (r/rgba 100 116 139 255))
            (btn-on (r/rgba 30 41 59 255)) (btn-off (r/rgba 15 23 42 255))
            (back-ok (browser-can-back? st)) (fwd-ok (browser-can-forward? st))
-           (g (chrome-geom (browserstate-viewport-w st)))
-           (rc-back (chromegeom-back g)) (rc-fwd (chromegeom-fwd g)) (rc-rel (chromegeom-rel g))
-           (rc-home (chromegeom-home g)) (rc-badge (chromegeom-badge g))
-           (rc-url (chromegeom-url g)) (rc-go (chromegeom-go g))
+           (rc-badge (chromegeom-badge g)) (rc-url (chromegeom-url g)) (strip-y (fx- top strip-h))
            (url-border (if (browserstate-url-focused st) (r/rgba 56 189 248 255) (r/rgba 51 65 85 255)))
            (prog-w (/ (fx* w (clampi (browserstate-progress st) 0 100)) 100))
-           ((b1 !u8-vec) (r/fill-rect! buf w h 0 0 w 84 (r/rgba 9 13 26 255)))
-           ((b2 !u8-vec) (fill-ui-rrect! b1 w h rc-back (if back-ok btn-on btn-off)))
-           ((b3 !u8-vec) (draw-ui-rrect-label! b2 w h rc-back "<" (if back-ok white muted)))
-           ((b4 !u8-vec) (fill-ui-rrect! b3 w h rc-fwd (if fwd-ok btn-on btn-off)))
-           ((b5 !u8-vec) (draw-ui-rrect-label! b4 w h rc-fwd ">" (if fwd-ok white muted)))
-           ((b6 !u8-vec) (fill-ui-rrect! b5 w h rc-rel btn-on))
-           ((b7 !u8-vec) (draw-ui-rrect-label! b6 w h rc-rel "R" white))
-           ((b8 !u8-vec) (fill-ui-rrect! b7 w h rc-home btn-on))
-           ((b9 !u8-vec) (draw-ui-rrect-label! b8 w h rc-home "H" white))
-           ((b10 !u8-vec) (fill-ui-rrect! b9 w h rc-badge (badge-color st)))
-           ((b11 !u8-vec) (draw-ui-rrect-label! b10 w h rc-badge
-                                                (badge-label-fit st (/ (uirect-w rc-badge) 8)) white))
-           ((b12 !u8-vec) (fill-ui-rrect! b11 w h rc-url (r/rgba 15 23 42 255)))
-           ((b13 !u8-vec) (stroke-ui-rrect! b12 w h rc-url 1 url-border))
-           ((b14 !u8-vec) (r/draw-text! b13 w h (fx+ (uirect-x rc-url) 8) 55 (browser-url-bar-text st) white 1))
-           ((b15 !u8-vec) (fill-ui-rrect! b14 w h rc-go (r/rgba 14 116 144 255)))
-           ((b16 !u8-vec) (draw-ui-rrect-label! b15 w h rc-go "GO" white))
-           ((b17 !u8-vec) (r/fill-rect! b16 w h 0 84 w 4 (r/rgba 30 41 59 255))))
-      (if (fx> prog-w 0) (r/fill-rect! b17 w h 0 84 prog-w 4 (prog-color st)) b17)))
+           (b1 (r/dl-fill-rect acc 0 0 w strip-y (r/rgba 9 13 26 255)))
+           (b2 (dl-button b1 (chromegeom-back g) "<" (if back-ok btn-on btn-off) (if back-ok white muted)))
+           (b3 (dl-button b2 (chromegeom-fwd g) ">" (if fwd-ok btn-on btn-off) (if fwd-ok white muted)))
+           (b4 (dl-button b3 (chromegeom-rel g) "R" btn-on white))
+           (b5 (dl-button b4 (chromegeom-home g) "H" btn-on white))
+           (b6 (if (fx<= (uirect-w rc-badge) 0) b5
+                 (dl-button b5 rc-badge (badge-label-fit st (/ (uirect-w rc-badge) 8)) (badge-color st) white)))
+           (b7 (dl-stroke-ui (dl-fill-ui b6 rc-url (r/rgba 15 23 42 255)) rc-url url-border))
+           (b8 (r/dl-draw-text b7 (fx+ (uirect-x rc-url) 8) (fx+ (uirect-y rc-url) (/ (fx- (uirect-h rc-url) 16) 2))
+                               url-txt white 1))
+           (b9 (dl-button b8 (chromegeom-go g) "GO" (r/rgba 14 116 144 255) white))
+           (b10 (r/dl-fill-rect b9 0 strip-y w strip-h (r/rgba 30 41 59 255))))
+      (if (fx> prog-w 0) (r/dl-fill-rect b10 0 strip-y prog-w strip-h (prog-color st)) b10)))
 
-  ;; Render the bottom status and scroll footer bar cleanly clipping content at CONTENT-BOTTOM.
-  (def- render-footer! ((buf !u8-vec) (w i64) (h i64) (st BrowserState)) -> !u8-vec
-    (let* ((fy (fx- (browserstate-viewport-h st) (BROWSER-FOOTER-H)))
-           (st-lbl (case (browserstate-status st)
-                     (1 "LOADING") (2 "CONSENT REQ") (3 "URL ERR") (4 "NET ERR") (else "READY")))
-           (info (bidi/v18-strip-chrome-bidi
-                   (cat st-lbl (if (browserstate-truncated st) " TRUNC" "")
-                        " H:" (str (fx+ (browserstate-hist-idx st) 1)) "/" (str (len (browserstate-history st)))
-                        " L:" (str (len (browserstate-links st))) " Y:" (str (browserstate-scroll-y st)))))
-           (cols (let ((c (/ (fx- w 16) 8))) (if (fx< c 4) 4 c)))
-           ((b1 !u8-vec) (r/fill-rect! buf w h 0 fy w (BROWSER-FOOTER-H) (r/rgba 9 13 26 255)))
-           ((b2 !u8-vec) (r/fill-rect! b1 w h 0 fy w 1 (r/rgba 51 65 85 255))))
-      (r/draw-text! b2 w h 8 (fx+ fy 4) (fit-text info cols) (r/rgba 148 163 184 255) 1)))
+  ;; Load status, truncation, history position, link count and scroll offset for the footer bar.
+  (def- footer-text ((st BrowserState)) -> str
+    (bidi/v18-strip-chrome-bidi
+      (cat (case (browserstate-status st) (1 "LOADING") (2 "CONSENT REQ") (3 "URL ERR") (4 "NET ERR") (else "READY"))
+           (if (browserstate-truncated st) " TRUNC" "")
+           " H:" (str (fx+ (browserstate-hist-idx st) 1)) "/" (str (len (browserstate-history st)))
+           " L:" (str (len (browserstate-links st))) " Y:" (str (browserstate-scroll-y st)))))
 
-  ;; Draw each wrapped canonical origin line inside the Origin Inspector sheet, stopping before bot.
-  (def- render-origin-lines-loop! ((buf !u8-vec) (w i64) (h i64) (lines (vec str))
-                                   (i i64) (n i64) (y i64) (bot i64)) -> !u8-vec
-    (if (or (fx>= i n) (fx>= (fx+ y 16) bot)) buf
-      (let (((b1 !u8-vec) (r/draw-text! buf w h 10 y (bidi/v18-strip-chrome-bidi (at lines i))
-                                        (r/rgba 248 250 252 255) 1)))
-        (render-origin-lines-loop! b1 w h lines (fx+ i 1) n (fx+ y 18) bot))))
+  ;; Draw the bottom status and scroll footer bar with txt in rows fy..fy+fh-1.
+  (def- dl-footer ((acc (list r/DrawOp)) (w i64) (fy i64) (fh i64) (txt str)) -> (list r/DrawOp)
+    (let ((cols (let ((c (/ (fx- w 16) 8))) (if (fx< c 4) 4 c)))
+          (bar (r/dl-fill-rect (r/dl-fill-rect acc 0 fy w fh (r/rgba 9 13 26 255)) 0 fy w 1 (r/rgba 51 65 85 255))))
+      (r/dl-draw-text bar 8 (fx+ fy (/ (fx- fh 16) 2)) (fit-text txt cols) (r/rgba 148 163 184 255) 1)))
 
-  ;; Render the tappable, scrollable Origin Inspector sheet immediately below the URL bar when
-  ;; inspect-origin=t, showing a compact range indicator and Punycode homograph warning if present.
-  (def- render-origin-inspector! ((buf !u8-vec) (w i64) (h i64) (st BrowserState)) -> !u8-vec
-    (if (not (browserstate-inspect-origin st)) buf
+  ;; Draw each wrapped canonical origin line at x inside the Origin Inspector sheet, stopping before bot.
+  (def- dl-origin-lines ((acc (list r/DrawOp)) (x i64) (lines (vec str)) (i i64) (n i64) (y i64) (bot i64)) -> (list r/DrawOp)
+    (if (or (fx>= i n) (fx>= (fx+ y 16) bot)) acc
+      (dl-origin-lines (r/dl-draw-text acc x y (bidi/v18-strip-chrome-bidi (at lines i)) (r/rgba 248 250 252 255) 1)
+                       x lines (fx+ i 1) n (fx+ y 18) bot)))
+
+  ;; Draw the tappable, scrollable Origin Inspector sheet at (ox, top) when inspect-origin=t, with a compact range
+  ;; indicator and a Punycode warning if needed. Its size comes from the stored viewport, like the bound of every step.
+  (def- dl-origin-inspector ((acc (list r/DrawOp)) (st BrowserState) (ox i64) (top i64)) -> (list r/DrawOp)
+    (if (not (browserstate-inspect-origin st)) acc
       (let* ((vw (browserstate-viewport-w st)) (vh (browserstate-viewport-h st))
              (url (browserstate-current-url st))
              (origin (bidi/v18-strip-chrome-bidi (browser-canonical-origin url)))
              (hwarn? (url-homograph-warn? url)) (lines (origin-inspector-lines-for url vw))
              (total (len lines)) (vis (origin-inspector-visible-for url vw vh))
-             (scroll (clampi (browserstate-inspect-scroll st) 0 (origin-inspector-max-scroll-for url vw vh)))
+             (scroll (clampi (browserstate-inspect-scroll st) 0 (browser-origin-inspector-max-scroll st)))
              (end-idx (let ((e (fx+ scroll vis))) (if (fx> e total) total e)))
-             (top (BROWSER-CONTENT-TOP)) (sh (origin-inspector-height st vw vh)) (bot (fx+ top sh))
+             (sh (origin-inspector-height st))
              (cols (let ((c (/ (fx- vw 20) 8))) (if (fx< c 4) 4 c)))
              (fp (if (starts-ci? url 0 "https://") (sub (amhal/sha256-hex origin) 0 4) ""))
              (hdr (cond
@@ -2700,28 +2689,27 @@
                     ((fx> (len fp) 0) (cat "ORIGIN [" fp "]")) (t "ORIGIN (LOCAL)")))
              (border-c (if hwarn? (r/rgba 245 158 11 255) (r/rgba 56 189 248 255)))
              (hdr-c (if hwarn? (r/rgba 253 224 71 255) (r/rgba 125 211 252 255)))
-             (rc (make-UiRect 4 top (fx- vw 8) sh 6))
-             ((b1 !u8-vec) (fill-ui-rrect! buf w h rc (r/rgba 12 40 64 255)))
-             ((b2 !u8-vec) (stroke-ui-rrect! b1 w h rc 1 border-c))
-             ((b3 !u8-vec) (r/draw-text! b2 w h 10 (fx+ top 6)
-                                         (fit-text (bidi/v18-strip-chrome-bidi hdr) cols) hdr-c 1)))
-        (render-origin-lines-loop! b3 w h lines scroll total (fx+ top 24) bot))))
+             (rc (make-UiRect (fx+ ox 4) top (fx- vw 8) sh 6))
+             (sheet (dl-stroke-ui (dl-fill-ui acc rc (r/rgba 12 40 64 255)) rc border-c))
+             (titled (r/dl-draw-text sheet (fx+ ox 10) (fx+ top 6)
+                                     (fit-text (bidi/v18-strip-chrome-bidi hdr) cols) hdr-c 1)))
+        (dl-origin-lines titled (fx+ ox 10) lines scroll total (fx+ top 24) (fx+ top sh)))))
 
   ;; Render the complete AlienBrowser UI into an existing affine !u8-vec pixel buffer.
   ;; Uses fit-viewport-state identically to browser-hit-test-fp256-in and browser-tap-fp256-in;
   ;; callers MUST either match (w, h) via browser-set-viewport or pass (w, h) to *-in input calls.
   (def browser-render-buf! ((buf !u8-vec) (w i64) (h i64) (st BrowserState)) -> !u8-vec
     (if (not (r/surface-dims-ok? w h)) buf
-      (let* ((st-fit (fit-viewport-state st w h)) (c-top (BROWSER-CONTENT-TOP))
-             (c-bot (fx- (browserstate-viewport-h st-fit) (BROWSER-FOOTER-H)))
+      (let* ((st-fit (fit-viewport-state st w h)) (c-top (BROWSER-CONTENT-TOP)) (vh (browserstate-viewport-h st-fit))
+             (c-bot (fx- vh (BROWSER-FOOTER-H))) (g (chrome-geom (browserstate-viewport-w st-fit)))
              (lines (browserstate-lines st-fit)) (nlines (len lines))
              (sy (browserstate-scroll-y st-fit)) (first-i (find-first-vis-line lines 0 nlines sy))
-             ((b1 !u8-vec) (r/fill-rect! buf w h 0 0 w h (r/rgba 15 23 42 255)))
-             ((b2 !u8-vec) (render-lines-loop! b1 w h lines first-i nlines sy c-top c-bot))
-             ((b3 !u8-vec) (render-scrollbar! b2 w h st-fit c-top c-bot))
-             ((b4 !u8-vec) (render-origin-inspector! b3 w h st-fit))
-             ((b5 !u8-vec) (render-chrome! b4 w h st-fit)))
-        (render-footer! b5 w h st-fit))))
+             (b1 (dl-lines (r/dl-fill-rect nil 0 0 w h (r/rgba 15 23 42 255)) w lines first-i nlines sy c-top c-bot))
+             (b2 (dl-scrollbar b1 (fx- (browserstate-viewport-w st-fit) 6) c-top (fx- c-bot c-top) st-fit))
+             (b3 (dl-origin-inspector b2 st-fit 0 c-top))
+             (b4 (dl-chrome b3 w g c-top (BROWSER-PROG-H) (browser-url-bar-text st-fit) st-fit))
+             (b5 (dl-footer b4 w c-bot (BROWSER-FOOTER-H) (footer-text st-fit))))
+        (r/dl-exec-u8! buf w h (reverse b5)))))
 
   ;; Pure core/raster.aln renderer drawing toolbar, URL bar, Origin Inspector sheet, indicator,
   ;; visible reflowed blocks, and clickable link highlights into a deterministic 32-bit RGBA Surface.
@@ -2731,6 +2719,188 @@
       (let* (((b0 !u8-vec) (r/surface-alloc w h (r/rgba 15 23 42 255)))
              ((b1 !u8-vec) (browser-render-buf! b0 w h st)))
         (r/make-Surface w h b1))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; App-surface v1: whole lines only, inside the viewport, within srf/budget-default
+  ;; ---------------------------------------------------------------------------
+
+  ;; Smallest viewport side with room for every control and the tallest document line. Anything smaller gets a notice.
+  (def- SURFACE-MIN-SIDE () -> i64 120)
+
+  ;; At least the frame cost of one row of any document text in the 360-pixel reading column; code rows cost the most.
+  (def- SURFACE-ROW-COST () -> i64 5500)
+
+  ;; Tallest document line: the two-row truncation banner.
+  (def- SURFACE-LINE-H () -> i64 40)
+
+  ;; Cost that is left for operations after clearing and copying a w x h viewport.
+  (def- surface-budget ((w i64) (h i64)) -> i64
+    (fx- (srf/COST-DEFAULT) (fx* 2 (fx* (srf/COST-PIXEL) (fx* w h)))))
+
+  ;; True when a w x h app surface shows the browser instead of a notice.
+  (def- surface-usable? ((w i64) (h i64)) -> bool
+    (and (fx>= w (SURFACE-MIN-SIDE)) (fx>= h (SURFACE-MIN-SIDE)) (fx> (srf/app-surface-layer-size w h) 0)))
+
+  ;; Lay out a usable viewport. The scroll page is bounded by the budget that is left after the most expensive chrome,
+  ;; so the end of the densest page still fits a frame on a very tall screen.
+  (def- surface-view ((w i64) (h i64)) -> SurfaceView
+    (let* ((short? (fx< h (BROWSER-MIN-VIEWPORT-H))) (cw (if (fx> w 360) 360 w))
+           (top (if short? 52 (BROWSER-CONTENT-TOP))) (bot (fx- h (if short? 18 (BROWSER-FOOTER-H))))
+           (chrome (fx+ 650000 (fx+ (fx* w 220) (fx* h 264))))
+           (rows (clampi (/ (fx- (surface-budget w h) chrome) (SURFACE-ROW-COST)) 0 (fx- bot top))))
+      (make-SurfaceView w h cw (/ (fx- w cw) 2) top bot (fx- rows (SURFACE-LINE-H)))))
+
+  ;; Move a chrome rectangle into the two 22-pixel rows of a short viewport.
+  (def- compact-rect ((rc UiRect)) -> UiRect
+    (make-UiRect (uirect-x rc) (if (fx< (uirect-y rc) 44) 2 26) (uirect-w rc) 22 (uirect-rad rc)))
+
+  ;; Shared chrome rectangles for view v. Below BROWSER-MIN-VIEWPORT-W the badge does not fit; the footer shows it.
+  (def- surface-geom ((v SurfaceView)) -> ChromeGeom
+    (let* ((g (chrome-geom (surfaceview-w v))) (b (chromegeom-badge g))
+           (badge (if (fx< (surfaceview-w v) (BROWSER-MIN-VIEWPORT-W)) (make-UiRect (uirect-x b) (uirect-y b) 0 0 0) b)))
+      (if (fx= (surfaceview-top v) (BROWSER-CONTENT-TOP))
+        (make-ChromeGeom (chromegeom-back g) (chromegeom-fwd g) (chromegeom-rel g) (chromegeom-home g) badge
+                         (chromegeom-url g) (chromegeom-go g))
+        (make-ChromeGeom (compact-rect (chromegeom-back g)) (compact-rect (chromegeom-fwd g))
+                         (compact-rect (chromegeom-rel g)) (compact-rect (chromegeom-home g)) (compact-rect badge)
+                         (compact-rect (chromegeom-url g)) (compact-rect (chromegeom-go g))))))
+
+  ;; Reflow st into the column and scroll page of view v. A new size keeps the relative scroll position, so the end of
+  ;; the page stays the end.
+  (def- surface-fit ((st BrowserState) (v SurfaceView)) -> BrowserState
+    (let ((vh (fx+ (surfaceview-page v) (fx+ (BROWSER-CONTENT-TOP) (BROWSER-FOOTER-H)))) (old (browser-max-scroll st)))
+      (if (and (fx= (browserstate-viewport-w st) (surfaceview-cw v)) (fx= (browserstate-viewport-h st) vh)) st
+        (let ((s1 (resize-state st (surfaceview-cw v) vh)))
+          (copy-ui-state s1 (browserstate-url-input s1) (browserstate-url-focused s1) (browserstate-inspect-origin s1)
+                         (browserstate-inspect-scroll s1)
+                         (if (fx<= old 0) 0 (/ (fx* (browserstate-scroll-y st) (browser-max-scroll s1)) old)))))))
+
+  ;; Cost of an operation that lies inside the viewport, from the published app-surface weights. Kinds are those of the
+  ;; message format: 7 text, 2 rectangle, 3 rounded rectangle, 4 rounded border with its thickness above bit 16 of e.
+  (def- surface-op-cost ((op r/DrawOp)) -> i64
+    (let* ((k (r/drawop-kind op)) (w (r/drawop-c op)) (h (r/drawop-d op)) (e (r/drawop-e op)) (thick (fxshr e 16)))
+      (if (fx= k 7)
+        (fx+ (srf/COST-OP) (fx* (len (r/drawop-text op))
+                                (fx+ (srf/COST-CHAR) (if (fx= h 1) (srf/COST-GLYPH) (srf/COST-GLYPH2)))))
+        (let ((edges (if (fx= k 2) 0 (clampi (fx* 2 (fxand e 65535)) 2 h)))
+              (area (if (fx= k 4) (fx* (fx* 2 thick) (fx- (fx+ w h) (fx* 2 thick))) (fx* w h))))
+          (fx+ (fx+ (fx+ (srf/COST-OP) (srf/COST-SHAPE)) (fx* (srf/COST-PIXEL) (fx+ area w)))
+               (fx+ (fx* h (srf/COST-ROW)) (fx* edges (srf/COST-EDGE))))))))
+
+  ;; Add oldest-first operations to pg and pay for them, even into debt. Text becomes printable ASCII; empty text is
+  ;; dropped.
+  (def- surface-pay ((pg SurfacePage) (ops (list r/DrawOp))) -> SurfacePage
+    (if (null ops) pg
+      (let* ((op0 (car ops)) (txt (r/drawop-text op0)) (n (clampi (len txt) 0 (srf/TEXT-MAX)))
+             (text? (fx= (r/drawop-kind op0) 7))
+             (op (if (not text?) op0
+                   (car (r/dl-draw-text nil (r/drawop-a op0) (r/drawop-b op0) (sanitize-ascii-loop txt 0 n (strbuf-new n))
+                                        (r/drawop-c op0) (r/drawop-d op0))))))
+        (surface-pay (if (and text? (fx= n 0)) pg
+                       (make-SurfacePage (cons op (surfacepage-ops pg)) (surfacepage-links pg)
+                                         (fx- (surfacepage-cost pg) (surface-op-cost op))
+                                         (fx- (surfacepage-count pg) 1)
+                                         (fx- (surfacepage-bytes pg) (fx+ 24 n)) (surfacepage-full pg)))
+                     (cdr ops)))))
+
+  ;; Add a newest-first group to pg as a whole, or, when any budget would go below zero, add nothing and mark pg full.
+  (def- surface-put ((pg SurfacePage) (group (list r/DrawOp)) (links (vec LinkHitbox))) -> SurfacePage
+    (let ((nx (surface-pay pg (reverse group))))
+      (if (or (fx< (surfacepage-cost nx) 0) (fx< (surfacepage-count nx) 0) (fx< (surfacepage-bytes nx) 0))
+        (make-SurfacePage (surfacepage-ops pg) (surfacepage-links pg) (surfacepage-cost pg) (surfacepage-count pg)
+                          (surfacepage-bytes pg) t)
+        (make-SurfacePage (surfacepage-ops nx) links (surfacepage-cost nx) (surfacepage-count nx)
+                          (surfacepage-bytes nx) (surfacepage-full nx)))))
+
+  ;; Add document lines i.. of st while they lie whole between rows from and bot of view v and fit the budget. A line's
+  ;; top is at its document y plus dy. Links are recorded only once their pill is in the frame.
+  (def- surface-lines ((pg SurfacePage) (v SurfaceView) (st BrowserState) (i i64) (dy i64) (from i64)) -> SurfacePage
+    (if (fx>= i (len (browserstate-lines st))) pg
+      (let* ((ll (at (browserstate-lines st) i)) (sy (fx+ dy (layoutline-y ll))) (lh (layoutline-h ll))
+             (links (surfacepage-links pg)))
+        (cond
+          ((fx> (fx+ sy lh) (surfaceview-bot v)) pg)
+          ((fx< sy from) (surface-lines pg v st (fx+ i 1) dy from))
+          (t (let ((nx (surface-put pg (dl-line nil (surfaceview-cw v) (surfaceview-ox v) ll sy)
+                                    (if (not (fx= (layoutline-kind ll) (BLK-LINK))) links
+                                      (vec-push links (make-LinkHitbox (fx+ (surfaceview-ox v) (layoutline-x ll)) sy
+                                                                       (layoutline-w ll) lh (layoutline-link-id ll)))))))
+               (if (surfacepage-full nx) nx (surface-lines nx v st (fx+ i 1) dy from))))))))
+
+  ;; Compose the whole frame of a fitted state: chrome, footer, scrollbar and Origin Inspector first, then the document
+  ;; lines beside them. A line that is partly scrolled off the top is shown whole, so paging never skips one, and the
+  ;; last line stays when a very short page is scrolled into the space below it.
+  (def- surface-page ((v SurfaceView) (st BrowserState)) -> SurfacePage
+    (let* ((w (surfaceview-w v)) (h (surfaceview-h v)) (ox (surfaceview-ox v)) (top (surfaceview-top v))
+           (bot (surfaceview-bot v)) (rows (fx- bot top)) (g (surface-geom v)) (lines (browserstate-lines st))
+           (scroll (browserstate-scroll-y st)) (n (len lines)) (next (find-first-vis-line lines 0 n scroll))
+           (first (if (and (fx= next n) (fx> n 0)) (fx- n 1) next))
+           (start (if (fx= n 0) 0 (clampi (layoutline-y (at lines first)) 0 scroll)))
+           (chrome (dl-chrome nil w g top (if (fx= top (BROWSER-CONTENT-TOP)) (BROWSER-PROG-H) 2)
+                              (url-text-in st (chromegeom-url g) (srf/TEXT-MAX)) st))
+           (foot (dl-footer chrome w bot (fx- h bot)
+                            (if (fx> (uirect-w (chromegeom-badge g)) 0) (footer-text st) (browser-badge-label st))))
+           (bar (if (browserstate-inspect-origin st) foot (dl-scrollbar foot (fx- w 6) top rows st)))
+           (blank (make-SurfacePage nil (vec) (surface-budget w h) (srf/OPS-MAX) (fx- (srf/MSG-MAX) (srf/HEADER-SIZE)) nil)))
+      (surface-lines (surface-put blank (dl-origin-inspector bar st ox top) (vec)) v st first
+                     (fx- top start) (fx+ top (origin-inspector-height st)))))
+
+  ;; True when the frame must hide everything about the browser and refuse taps: locked or waiting for the neutral
+  ;; frame, in the background, under a consent prompt or its pending decision, or holding a remote page without its grant.
+  (def- surface-fenced? ((st BrowserState) (a auth/AuthorityState)) -> bool
+    (or (not (input-live? a)) (not (null (auth/authoritystate-pending-decision a))) (unbacked-remote? st a)))
+
+  ;; Fixed frame content that depends only on the viewport and a fixed 14-character notice.
+  (def- surface-notice ((w i64) (h i64) (txt str)) -> (list r/DrawOp)
+    (if (or (fx< w (SURFACE-MIN-SIDE)) (fx< h 36)) nil
+      (reverse (r/dl-draw-text (r/dl-fill-rect nil 0 0 w 36 (r/rgba 9 13 26 255)) 8 10 txt (r/rgba 148 163 184 255) 1))))
+
+  ;; Fit st to a w x h app surface. Do this once after creating the state or changing the size: every page change keeps
+  ;; the fit, so the other calls below need no reflow, and browser-scroll and browser-key move over exactly the range
+  ;; that the frames can show.
+  (def browser-fit-surface-v1 ((st BrowserState) (w i64) (h i64)) -> BrowserState
+    (if (surface-usable? w h) (surface-fit st (surface-view w h)) st))
+
+  ;; Scroll a w x h app surface by delta-y pixels, from the first line to the last on every usable viewport. A viewport
+  ;; that shows only a notice does not scroll: st comes back unchanged.
+  (def browser-scroll-surface-v1 ((st BrowserState) (w i64) (h i64) (delta-y i64)) -> BrowserState
+    (if (surface-usable? w h) (browser-scroll (surface-fit st (surface-view w h)) delta-y) st))
+
+  ;; Encode the browser as one app-surface v1 message in viewport coordinates, without damage hints. A fenced frame is
+  ;; the same bytes for every page and every reason. The caller supplies live authority and the stamps it issued.
+  (def browser-encode-surface-v1 ((st BrowserState) (a auth/AuthorityState) (w i64) (h i64)
+                                  (gen i64) (seq i64) (epoch i64)) -> (srf/Outcome str)
+    (if (fx= (srf/app-surface-layer-size w h) 0)
+      (srf/Refused (srf/CLASS-CALLER) (srf/ERR-VIEWPORT))
+      (srf/app-surface-encode gen seq epoch (r/rgba 15 23 42 255) nil
+                              (cond
+                                ((surface-fenced? st a) (surface-notice w h "CONTENT HIDDEN"))
+                                ((not (surface-usable? w h)) (surface-notice w h "VIEW TOO SMALL"))
+                                (t (let ((v (surface-view w h)))
+                                     (reverse (surfacepage-ops (surface-page v (surface-fit st v))))))))))
+
+  ;; True when a tap at viewport pixel (x, y) may reach the browser at all.
+  (def- surface-takes-tap? ((st BrowserState) (a auth/AuthorityState) (w i64) (h i64) (x i64) (y i64)) -> bool
+    (and (surface-usable? w h) (fx>= x 0) (fx< x w) (fx>= y 0) (fx< y h) (not (surface-fenced? st a))))
+
+  ;; Target of the link pill that the frame of a fitted state really shows at (x, y), or "".
+  (def- surface-link-at ((v SurfaceView) (st BrowserState) (x i64) (y i64)) -> str
+    (let ((links (surfacepage-links (surface-page v st))))
+      (hit-link-loop links (browserstate-link-targets st) 0 (len links) x y (surfaceview-w v) (surfaceview-h v) 0 0)))
+
+  ;; Control or link that browser-encode-surface-v1 shows at viewport pixel (x, y), as a HIT- code.
+  (def browser-hit-test-surface-v1 ((st BrowserState) (a auth/AuthorityState) (w i64) (h i64) (x i64) (y i64)) -> i64
+    (if (not (surface-takes-tap? st a w h x y)) (HIT-NONE)
+      (let* ((v (surface-view w h)) (hit (chrome-hit (surface-geom v) w h x y)))
+        (if (and (fx= hit (HIT-NONE)) (fx> (len (surface-link-at v (surface-fit st v) x y)) 0)) (HIT-LINK) hit))))
+
+  ;; Handle a tap at viewport pixel (x, y) of the frame that browser-encode-surface-v1 gives for the same arguments.
+  ;; Scrolled-off, cut-off and covered links are not in the frame, so they can't be tapped. A fenced tap changes nothing.
+  (def browser-tap-surface-v1 ((st BrowserState) (a auth/AuthorityState) (w i64) (h i64) (x i64) (y i64)) -> BrowserStepResult
+    (if (not (surface-takes-tap? st a w h x y)) (make-BrowserStepResult st nil)
+      (let* ((v (surface-view w h)) (sf (surface-fit st v)) (hit (chrome-hit (surface-geom v) w h x y))
+             (href (if (fx= hit (HIT-NONE)) (surface-link-at v sf x y) "")))
+        (dispatch-hit sf a (if (fx> (len href) 0) (HIT-LINK) hit) href))))
 
   ;; ---------------------------------------------------------------------------
   ;; Canonical state serializer for deterministic replay hashing (strict budget)
