@@ -1,0 +1,821 @@
+#!/usr/bin/env alien-run
+;;; tests/workers/test_app_surface_v1_codec_and_clip_fuzz.aln -- Standalone v1 wire-codec, cost-budget,
+;;; viewport-clip and determinism fuzz matrix for core/app_surface.aln (1,000+ dynamically counted cases).
+;;;
+;;; Suite A: positive controls for the four v1 opcodes (rect, rounded rect, border, text) with deterministic
+;;;   non-blank RGBA hashes; exact MSG-MAX and OPS-MAX edges; truncation; trailing bytes; unknown opcodes
+;;;   (clear, circle, dim and line have no v1 encoding and are refused); versions; dimensions; coordinate sums;
+;;;   text bytes; record lengths; shapes; colors; flags; stamps; hints; plus a 250-frame PRNG fault sweep.
+;;; Suite B: cost budget edges for fill area, op count and dense glyphs; refused frames fail closed with
+;;;   byte-identical targets and layers; plus a PRNG in-budget cost sweep.
+;;; Suite C: sentinel framebuffers (360x800 and smaller) with viewports at several sizes and offsets; every
+;;;   pixel outside the viewport stays byte-identical while every pixel inside is drawn.
+;;; Suite D: a 300-frame PRNG valid plus adversarial corpus run twice from the printed seed; per-frame codes,
+;;;   accept and reject counts and the RGBA digest must match across runs.
+;;; Cross-target parity for this codec path is covered by tests/test_app_surface.aln (501 native-vs-Wasm32
+;;; messages); this suite asserts repeated-run determinism only and stays under 3 seconds.
+
+(import core.amhal :as amhal)
+(import core.app_surface :as srf)
+(import core.raster :as r)
+
+;; ---------------------------------------------------------------------------
+;; Table-driven check helpers
+;; ---------------------------------------------------------------------------
+
+;; One test case: a label, the value the code gave, and the value it must give.
+(struct Row
+  (label str)
+  (got i64)
+  (want i64))
+
+;; Shorthand for one test case.
+(def- row ((label str) (got i64) (want i64)) -> Row
+  (make-Row label got want))
+
+;; Turn a bool into 1 or 0 so it can be a test case value.
+(def- b01 ((b bool)) -> i64
+  (if b 1 0))
+
+;; Print every case that does not match and return how many there are.
+(def- bad-rows ((rows (list Row)) (bad i64)) -> i64 !io
+  (if (null rows)
+    bad
+    (let ((x (car rows)))
+      (if (fx= (row-got x) (row-want x))
+        (bad-rows (cdr rows) bad)
+        (progn
+          (print (cat "  mismatch: " (row-label x) ": got " (str (row-got x)) ", want " (str (row-want x))))
+          (bad-rows (cdr rows) (fx+ bad 1)))))))
+
+;; Run one named table, print one result line, and return 0 on pass or 1 on failure.
+(def- check ((name str) (rows (list Row))) -> i64 !io
+  (let ((bad (bad-rows rows 0)))
+    (print (cat (if (fx= bad 0) "[PASS] " "[FAIL] ") name " (" (str (len rows)) " cases)"))
+    (if (fx= bad 0) 0 1)))
+
+;; ---------------------------------------------------------------------------
+;; Message builders
+;; ---------------------------------------------------------------------------
+
+;; Opaque dark background used by most test frames.
+(def- BG () -> i64 (r/rgba 15 23 42 255))
+
+;; Opaque test color with a different value in each channel.
+(def- INK () -> i64 (r/rgba 17 34 51 255))
+
+;; Encode v as n little-endian bytes (n is 2 or 4). Negative values use two's complement.
+(def- le ((v i64) (n i64)) -> str
+  (let (((sb !strbuf) (strbuf-new 4)))
+    (if (fx= n 2)
+      (strbuf-to-str (amhal/le-push-u16! sb v))
+      (strbuf-to-str (amhal/le-push-i32! sb v)))))
+
+;; Replace n bytes of msg at off with the little-endian encoding of v.
+(def- patch ((msg str) (off i64) (n i64) (v i64)) -> str
+  (cat (sub msg 0 off) (le v n) (sub msg (fx+ off n) (len msg))))
+
+;; Replace byte off of msg with the low 8 bits of v.
+(def- set-byte ((msg str) (off i64) (v i64)) -> str
+  (cat (sub msg 0 off) (sub (le v 2) 0 1) (sub msg (fx+ off 1) (len msg))))
+
+;; Repeat the string s n times.
+(def- rep ((s str) (n i64)) -> str
+  (if (fx<= n 0) "" (cat s (rep s (fx- n 1)))))
+
+;; Prepend n copies of op onto acc.
+(def- copies ((op r/DrawOp) (n i64) (acc (list r/DrawOp))) -> (list r/DrawOp)
+  (if (fx<= n 0) acc (copies op (fx- n 1) (cons op acc))))
+
+;; Prepend n copies of a small damage hint onto acc.
+(def- hints-n ((n i64) (acc (list srf/DamageHint))) -> (list srf/DamageHint)
+  (if (fx<= n 0) acc (hints-n (fx- n 1) (cons (srf/make-DamageHint 1 2 3 4) acc))))
+
+;; One fill-rectangle operation.
+(def- rect ((x i64) (y i64) (w i64) (h i64)) -> r/DrawOp
+  (car (r/dl-fill-rect nil x y w h (INK))))
+
+;; One fill-rounded-rectangle operation.
+(def- rrect ((x i64) (y i64) (w i64) (h i64) (rad i64)) -> r/DrawOp
+  (car (r/dl-fill-rrect nil x y w h rad (INK))))
+
+;; One stroke-rounded-rectangle operation.
+(def- stroke ((x i64) (y i64) (w i64) (h i64) (rad i64) (thick i64)) -> r/DrawOp
+  (car (r/dl-stroke-rrect nil x y w h rad thick (INK))))
+
+;; One text operation.
+(def- text ((x i64) (y i64) (s str) (scale i64)) -> r/DrawOp
+  (car (r/dl-draw-text nil x y s (INK) scale)))
+
+;; Bytes of an accepted encoding, or the empty string when it was refused.
+(def- bytes-of ((o (srf/Outcome str))) -> str
+  (match o ((srf/Accepted v) v) ((srf/Refused _c _e) "")))
+
+;; Refusal code of an encoding, or 0 when it was accepted.
+(def- enc-code ((o (srf/Outcome str))) -> i64
+  (match o ((srf/Accepted _v) 0) ((srf/Refused _c e) e)))
+
+;; Message bytes in a buffer of exactly their length, the way the module reads them.
+(def- buf-of ((msg str)) -> u8-vec
+  (u8-vec-copy-str (u8-vec-make (len msg) 0) 0 msg))
+
+;; Refusal code of a decoded message, or 0 when it was accepted.
+(def- dec ((msg str)) -> i64
+  (match (srf/app-surface-decode (buf-of msg) (len msg)) ((srf/Accepted _v) 0) ((srf/Refused _c e) e)))
+
+;; Encode ops in a frame with generation, sequence and epoch 1.
+(def- frame-of ((ops (list r/DrawOp))) -> (srf/Outcome str)
+  (srf/app-surface-encode 1 1 1 (BG) nil ops))
+
+;; Message with the single operation op, whose record starts at byte 24.
+(def- one ((op r/DrawOp)) -> str
+  (bytes-of (frame-of (list op))))
+
+;; Encoder refusal code for a frame with the single operation op.
+(def- enc1 ((op r/DrawOp)) -> i64
+  (enc-code (frame-of (list op))))
+
+;; Message with one hint and one operation of each v1 kind.
+(def- sample-msg () -> str
+  (bytes-of (srf/app-surface-encode 1 1 1 (BG)
+                                    (list (srf/make-DamageHint 0 0 10 10))
+                                    (list (rect -5 3 20 10) (rrect 25 -6 30 20 8)
+                                          (stroke -3 15 50 30 7 2) (text -4 -7 "Hi ~" 2)))))
+
+;; Operation record of opcode k with a valid prefix and n - 20 more bytes, saying it is size bytes long.
+(def- record ((k i64) (size i64) (n i64)) -> str
+  (cat (le k 2) (le size 2) (le 0 4) (le 0 4) (le 2 2) (le 2 2) (le (INK) 4) (rep "A" (fx- n 20))))
+
+;; Decoder result for a header and the given records, which must be nops operations.
+(def- dec-records ((nops i64) (records str)) -> i64
+  (dec (cat (patch (bytes-of (frame-of nil)) 22 2 nops) records)))
+
+;; Message with n one-pixel rectangles and the given stamps, without the encoder's operation limit.
+(def- many ((n i64) (gen i64) (seq i64) (epoch i64)) -> str
+  (let ((m (one (rect 0 0 1 1))))
+    (cat (patch (patch (patch (patch (sub m 0 24) 4 4 gen) 8 4 seq) 12 4 epoch) 22 2 n) (rep (sub m 24 44) n))))
+
+;; Frame of 65388 + 20 + last bytes: 419 full-length texts plus one of last bytes.
+(def- big-frame ((last i64)) -> (srf/Outcome str)
+  (frame-of (copies (text 0 0 (rep "A" 136) 1) 419 (list (text 0 0 (rep "B" last) 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Pipeline helpers: validate, draw, hash and scan
+;; ---------------------------------------------------------------------------
+
+;; Refusal code of validating msg with generation 1 stamps in vw x vh, or 0.
+(def- val-code-msg ((msg str) (vw i64) (vh i64)) -> i64
+  (match (srf/app-surface-validate (buf-of msg) (len msg) (srf/make-SurfaceExpect "a" 1 0 1) (srf/budget-default) vw vh)
+    ((srf/Accepted _v) 0) ((srf/Refused _c e) e)))
+
+;; Total cost of ops in vw x vh under a profile, or the negated refusal code.
+(def- cost-under ((ops (list r/DrawOp)) (profile srf/BudgetProfile) (vw i64) (vh i64)) -> i64
+  (let ((msg (bytes-of (frame-of ops))))
+    (match (srf/app-surface-validate (buf-of msg) (len msg) (srf/make-SurfaceExpect "a" 1 0 1) profile vw vh)
+      ((srf/Refused _c e) (fx- 0 e))
+      ((srf/Accepted v) (srf/validframe-cost v)))))
+
+;; Draw ops as vw x vh at (vx, vy) of a w x h target filled with 170; empty when a step refuses.
+(def- draw-target ((ops (list r/DrawOp)) (vw i64) (vh i64) (w i64) (h i64) (vx i64) (vy i64)) -> u8-vec
+  (let ((msg (bytes-of (frame-of ops))))
+    (match (srf/app-surface-validate (buf-of msg) (len msg) (srf/make-SurfaceExpect "a" 1 0 1) (srf/budget-default) vw vh)
+      ((srf/Refused _c _e) (u8-vec-make 0 0))
+      ((srf/Accepted v)
+        (let* (((buf !u8-vec) (u8-vec-make (fxshl (fx* w h) 2) 170))
+               ((layer !u8-vec) (u8-vec-make (srf/app-surface-layer-size vw vh) 99)))
+          (match (srf/app-surface-place v buf layer w h vx vy)
+            ((srf/Refused _c2 _e2) (u8-vec-make 0 0))
+            ((srf/Accepted p)
+              (let (((drawn !u8-vec) (srf/app-surface-render! layer (buf-of msg) p)))
+                (srf/app-surface-copy! buf drawn p)))))))))
+
+;; FNV-1a hash of bytes i..end-1 of px.
+(def- fnv-range ((px u8-vec) (i i64) (end i64) (h i64)) -> i64
+  (if (fx>= i end) h
+    (fnv-range px (fx+ i 1) end (fxand (fx* (fxxor h (u8-vec-ref px i)) 16777619) 4294967295))))
+
+;; RGBA hash of ops drawn full-frame in vw x vh, or -1 when a step refuses.
+(def- render-hash ((ops (list r/DrawOp)) (vw i64) (vh i64)) -> i64
+  (let ((px (draw-target ops vw vh vw vh 0 0)))
+    (if (fx= (u8-vec-len px) 0) -1 (fnv-range px 0 (u8-vec-len px) 2166136261))))
+
+;; Sentinel pixel: every target byte starts at 170.
+(def- SENT-U32 () -> i64 2863311530)
+
+;; Scan result: pixels wrongly changed outside, and pixels wrongly kept inside.
+(struct Scan
+  (outside i64)
+  (inside i64))
+
+;; Scan columns x..w-1 of row y: outside must equal the sentinel, inside must differ.
+(def- scan-cols ((px u8-vec) (w i64) (vx i64) (vy i64) (vw i64) (vh i64) (x i64) (y i64) (o i64) (n i64)) -> Scan
+  (if (fx>= x w)
+    (make-Scan o n)
+    (let ((inside
+            (and (fx>= x vx)
+              (fx< x (fx+ vx vw))
+              (fx>= y vy)
+              (fx< y (fx+ vy vh))))
+          (same (fx= (u8-vec-u32-at px (fxshl (fx+ (fx* y w) x) 2)) (SENT-U32))))
+      (scan-cols px w vx vy vw vh (fx+ x 1) y
+                 (if (and (not inside) (not same)) (fx+ o 1) o)
+                 (if (and inside same) (fx+ n 1) n)))))
+
+;; Scan rows y..h-1 of a w x h target against the viewport.
+(def- scan-rows ((px u8-vec) (w i64) (h i64) (vx i64) (vy i64) (vw i64) (vh i64) (y i64) (o i64) (n i64)) -> Scan
+  (if (fx>= y h) (make-Scan o n)
+    (let ((r (scan-cols px w vx vy vw vh 0 y 0 0)))
+      (scan-rows px w h vx vy vw vh (fx+ y 1) (fx+ o (scan-outside r)) (fx+ n (scan-inside r))))))
+
+;; Scan rows for one placement: outside identical, inside drawn.
+(def- clip-rows ((label str) (ops (list r/DrawOp)) (vw i64) (vh i64) (w i64) (h i64) (vx i64) (vy i64)) -> (list Row)
+  (let ((px (draw-target ops vw vh w h vx vy)))
+    (if (fx= (u8-vec-len px) 0)
+      (list (row (cat label " draws") 1 0))
+      (let ((r (scan-rows px w h vx vy vw vh 0 0 0)))
+        (list (row (cat label " outside identical") (scan-outside r) 0)
+              (row (cat label " inside drawn") (scan-inside r) 0))))))
+
+;; Scan columns of row y for a single INK rect on BG: exact inside, sentinel outside.
+(def- scan-cols-rect ((px u8-vec) (w i64) (vx i64) (vy i64) (vw i64) (vh i64)
+                      (rx i64) (ry i64) (rw i64) (rh i64) (inku i64) (bgu i64)
+                      (x i64) (y i64) (o i64) (n i64)) -> Scan
+  (if (fx>= x w)
+    (make-Scan o n)
+    (let* ((lx (fx- x vx))
+           (ly (fx- y vy))
+           (inside (and (fx>= lx 0) (fx< lx vw) (fx>= ly 0) (fx< ly vh)))
+           (onrect
+             (and (fx>= lx rx)
+               (fx< lx (fx+ rx rw))
+               (fx>= ly ry)
+               (fx< ly (fx+ ry rh))))
+           (want (if inside (if onrect inku bgu) (SENT-U32)))
+           (got (u8-vec-u32-at px (fxshl (fx+ (fx* y w) x) 2))))
+      (scan-cols-rect px w vx vy vw vh rx ry rw rh inku bgu (fx+ x 1) y
+                      (if (and (not inside) (not (fx= got want))) (fx+ o 1) o)
+                      (if (and inside (not (fx= got want))) (fx+ n 1) n)))))
+
+;; Scan rows y..h-1 against a single INK rect on BG.
+(def- scan-rows-rect ((px u8-vec) (w i64) (h i64) (vx i64) (vy i64) (vw i64) (vh i64)
+                      (rx i64) (ry i64) (rw i64) (rh i64) (inku i64) (bgu i64)
+                      (y i64) (o i64) (n i64)) -> Scan
+  (if (fx>= y h) (make-Scan o n)
+    (let ((r (scan-cols-rect px w vx vy vw vh rx ry rw rh inku bgu 0 y 0 0)))
+      (scan-rows-rect px w h vx vy vw vh rx ry rw rh inku bgu (fx+ y 1)
+                      (fx+ o (scan-outside r)) (fx+ n (scan-inside r))))))
+
+;; Scan rows for a single-rect frame with pixel-exact expectations.
+(def- clip-rect-rows ((label str) (rx i64) (ry i64) (rw i64) (rh i64)
+                      (vw i64) (vh i64) (w i64) (h i64) (vx i64) (vy i64)) -> (list Row)
+  (let ((px (draw-target (list (rect rx ry rw rh)) vw vh w h vx vy)))
+    (if (fx= (u8-vec-len px) 0)
+      (list (row (cat label " draws") 1 0))
+      (let ((r (scan-rows-rect px w h vx vy vw vh rx ry rw rh
+                               (r/color-le-u32 (INK)) (r/color-le-u32 (BG)) 0 0 0)))
+        (list (row (cat label " outside identical") (scan-outside r) 0)
+              (row (cat label " inside exact") (scan-inside r) 0))))))
+
+;; ---------------------------------------------------------------------------
+;; Deterministic PRNG and random frame builders
+;; ---------------------------------------------------------------------------
+
+;; Printed seed of every PRNG sweep in this suite.
+(def SEED () -> i64 177001)
+
+;; Park-Miller step; stays in 1..2147483646 from a nonzero seed.
+(def- rnd-next ((s i64)) -> i64
+  (mod (fx* s 48271) 2147483647))
+
+;; j-th state from s.
+(def- nth-state ((s i64) (j i64)) -> i64
+  (if (fx<= j 0) s (nth-state (rnd-next s) (fx- j 1))))
+
+;; Draw j of a frame substream in 0..span-1.
+(def- draw-at ((s i64) (j i64) (span i64)) -> i64
+  (mod (nth-state s j) span))
+
+;; Next frame substream seed, 64 draws apart.
+(def- next-seed ((s i64)) -> i64
+  (nth-state s 64))
+
+;; 64 printable ASCII bytes to pick text from.
+(def- ALPHA () -> str "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!?")
+
+;; One printable char picked by state s.
+(def- pchar ((s i64)) -> str
+  (let ((k (mod s 64))) (sub (ALPHA) k (fx+ k 1))))
+
+;; One random valid op from draws j..j+7 of s.
+(def- gen-op ((s i64) (j i64)) -> r/DrawOp
+  (let* ((kind (draw-at s j 4))
+         (x (fx- (draw-at s (fx+ j 1) 56) 8))
+         (y (fx- (draw-at s (fx+ j 2) 46) 8))
+         (w (fx+ 2 (draw-at s (fx+ j 3) 24)))
+         (h (fx+ 2 (draw-at s (fx+ j 4) 24)))
+         (half (/ (if (fx< w h) w h) 2)))
+    (cond
+      ((fx= kind 0) (car (r/dl-fill-rect nil x y w h (INK))))
+      ((fx= kind 1) (car (r/dl-fill-rrect nil x y w h (fx+ 1 (draw-at s (fx+ j 5) (if (fx< half 8) half 8))) (INK))))
+      ((fx= kind 2) (car (r/dl-stroke-rrect nil x y w h (draw-at s (fx+ j 5) (fx+ half 1))
+                                            (fx+ 1 (draw-at s (fx+ j 6) (if (fx< half 8) half 8))) (INK))))
+      (t (car (r/dl-draw-text nil x y (rep (pchar (nth-state s (fx+ j 5))) (draw-at s (fx+ j 6) 13))
+                              (INK) (fx+ 1 (draw-at s (fx+ j 7) 2))))))))
+
+;; k random valid ops from s, op t at draws t*8.
+(def- gen-ops ((s i64) (t i64) (k i64) (acc (list r/DrawOp))) -> (list r/DrawOp)
+  (if (fx>= t k) (reverse acc) (gen-ops s (fx+ t 1) k (cons (gen-op s (fx* t 8)) acc))))
+
+;; Valid message with seq from frame substream s and at most mx ops.
+(def- gen-valid-msg ((s i64) (seq i64) (mx i64)) -> str
+  (bytes-of (srf/app-surface-encode 1 seq 1 (BG) nil (gen-ops s 0 (draw-at s 63 (fx+ mx 1)) nil))))
+
+;; Message with one fault picked by draws of s: byte, truncation, garbage, opcode or version.
+(def- mutate ((msg str) (s i64)) -> str
+  (let ((kind (draw-at s 60 5)) (n (len msg)))
+    (cond
+      ((fx= kind 0) (set-byte msg (draw-at s 61 n) (draw-at s 62 256)))
+      ((fx= kind 1) (sub msg 0 (draw-at s 61 n)))
+      ((fx= kind 2) (cat msg (rep "Q" (fx+ 1 (draw-at s 61 8)))))
+      ((fx= kind 3) (patch msg 24 2 (draw-at s 61 512)))
+      (t (patch msg 0 2 (draw-at s 61 4))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite A1: positive controls with deterministic non-blank RGBA hashes
+;; ---------------------------------------------------------------------------
+
+;; Every v1 opcode decodes, validates, places and renders with a stable non-blank hash.
+(def- suite-a1-rows () -> (list Row)
+  (let ((blank (render-hash nil 40 30))
+        (hr (render-hash (list (rect 2 3 20 10)) 40 30))
+        (hg (render-hash (list (rrect 2 3 20 10 4)) 40 30))
+        (hs (render-hash (list (stroke 2 3 20 10 4 2)) 40 30))
+        (ht (render-hash (list (text 2 3 "Hello" 1)) 40 30))
+        (hall (render-hash (list (rect 0 0 10 10) (rrect 12 0 10 10 3) (stroke 24 0 10 10 2 1)
+                                     (text 0 14 "mix" 2)) 40 30)))
+    (list (row "rect decodes" (dec (one (rect 2 3 20 10))) 0)
+          (row "rect renders" (b01 (not (fx= hr -1))) 1)
+          (row "rect non-blank" (b01 (not (fx= hr blank))) 1)
+          (row "rect stable" (render-hash (list (rect 2 3 20 10)) 40 30) hr)
+          (row "rounded decodes" (dec (one (rrect 2 3 20 10 4))) 0)
+          (row "rounded renders" (b01 (not (fx= hg -1))) 1)
+          (row "rounded non-blank" (b01 (not (fx= hg blank))) 1)
+          (row "rounded stable" (render-hash (list (rrect 2 3 20 10 4)) 40 30) hg)
+          (row "border decodes" (dec (one (stroke 2 3 20 10 4 2))) 0)
+          (row "border renders" (b01 (not (fx= hs -1))) 1)
+          (row "border non-blank" (b01 (not (fx= hs blank))) 1)
+          (row "border stable" (render-hash (list (stroke 2 3 20 10 4 2)) 40 30) hs)
+          (row "text decodes" (dec (one (text 2 3 "Hello" 1))) 0)
+          (row "text renders" (b01 (not (fx= ht -1))) 1)
+          (row "text non-blank" (b01 (not (fx= ht blank))) 1)
+          (row "text stable" (render-hash (list (text 2 3 "Hello" 1)) 40 30) ht)
+          (row "mixed decodes" (dec (bytes-of (frame-of (list (rect 0 0 10 10) (text 0 0 "m" 1))))) 0)
+          (row "mixed non-blank" (b01 (not (fx= hall blank))) 1)
+          (row "mixed stable" (render-hash (list (rect 0 0 10 10) (rrect 12 0 10 10 3)
+                                                     (stroke 24 0 10 10 2 1) (text 0 14 "mix" 2)) 40 30) hall)
+          (row "blank hash stable" (render-hash nil 40 30) blank))))
+
+;; ---------------------------------------------------------------------------
+;; Suite A2: exact boundary wire codec
+;; ---------------------------------------------------------------------------
+
+;; Message size and count limits, truncation, trailing bytes, versions, flags, stamps and hints.
+(def- suite-a2a-rows () -> (list Row)
+  (let* ((m (sample-msg))
+         (n (len m))
+         (blank (bytes-of (frame-of nil)))
+         (below (bytes-of (big-frame 107)))
+         (big (bytes-of (big-frame 108)))
+         (dot (rect 0 0 1 1))
+         (o2048 (bytes-of (frame-of (copies dot 2048 nil))))
+         (o2049 (patch (cat o2048 (sub (one dot) 24 44)) 22 2 2049))
+         (hint (cat (le 1 2) (le 2 2) (le 3 2) (le 4 2)))
+         (h8 (bytes-of (srf/app-surface-encode 1 1 1 (BG) (hints-n 8 nil) nil)))
+         (h9 (patch (cat h8 hint) 20 2 9))
+         (over (fx+ (srf/SEQ-MAX) 1)))
+    (list (row "alphabet length" (len (ALPHA)) 64)
+          (row "size below the limit" (len below) (fx- (srf/MSG-MAX) 1))
+          (row "size at the limit" (len big) (srf/MSG-MAX))
+          (row "decode below the limit" (dec below) 0)
+          (row "decode at the limit" (dec big) 0)
+          (row "decode above the limit" (dec (cat big "x")) (srf/ERR-TOO-LONG))
+          (row "encode above the limit" (enc-code (big-frame 109)) (srf/ERR-TOO-LONG))
+          (row "encode 2047 operations" (enc-code (frame-of (copies dot 2047 nil))) 0)
+          (row "encode 2049 operations" (enc-code (frame-of (copies dot 2049 nil))) (srf/ERR-OP-COUNT))
+          (row "decode 2048 operations" (dec o2048) 0)
+          (row "decode 2049 operations" (dec o2049) (srf/ERR-OP-COUNT))
+          (row "prefix 0" (dec (sub m 0 0)) (srf/ERR-TRUNCATED))
+          (row "prefix 1" (dec (sub m 0 1)) (srf/ERR-TRUNCATED))
+          (row "prefix 2" (dec (sub m 0 2)) (srf/ERR-TRUNCATED))
+          (row "prefix 5" (dec (sub m 0 5)) (srf/ERR-TRUNCATED))
+          (row "prefix 22" (dec (sub m 0 22)) (srf/ERR-TRUNCATED))
+          (row "prefix 23" (dec (sub m 0 23)) (srf/ERR-TRUNCATED))
+          (row "prefix 24" (dec (sub m 0 24)) (srf/ERR-TRUNCATED))
+          (row "prefix 25" (dec (sub m 0 25)) (srf/ERR-TRUNCATED))
+          (row "prefix 40" (dec (sub m 0 40)) (srf/ERR-TRUNCATED))
+          (row "prefix half" (dec (sub m 0 (/ n 2))) (srf/ERR-TRUNCATED))
+          (row "prefix last-1" (dec (sub m 0 (fx- n 1))) (srf/ERR-TRUNCATED))
+          (row "hint count beyond the end" (dec (patch m 20 2 65535)) (srf/ERR-TRUNCATED))
+          (row "operation count beyond the end" (dec (patch m 22 2 65535)) (srf/ERR-TRUNCATED))
+          (row "trailing byte" (dec (cat m "x")) (srf/ERR-TRAILING))
+          (row "trailing 8 bytes" (dec (cat m "zyxwvu12")) (srf/ERR-TRAILING))
+          (row "blank plus one byte" (dec (cat blank "x")) (srf/ERR-TRAILING))
+          (row "version 0" (dec (patch m 0 2 0)) (srf/ERR-VERSION))
+          (row "version 2" (dec (patch m 0 2 2)) (srf/ERR-VERSION))
+          (row "version 3" (dec (patch m 0 2 3)) (srf/ERR-VERSION))
+          (row "version 9" (dec (patch m 0 2 9)) (srf/ERR-VERSION))
+          (row "version 255" (dec (patch m 0 2 255)) (srf/ERR-VERSION))
+          (row "version 256" (dec (patch m 0 2 256)) (srf/ERR-VERSION))
+          (row "version 65535" (dec (patch m 0 2 65535)) (srf/ERR-VERSION))
+          (row "flag 1" (dec (patch m 2 2 1)) (srf/ERR-FLAGS))
+          (row "flag 2" (dec (patch m 2 2 2)) (srf/ERR-FLAGS))
+          (row "flag 256" (dec (patch m 2 2 256)) (srf/ERR-FLAGS))
+          (row "flag 32768" (dec (patch m 2 2 32768)) (srf/ERR-FLAGS))
+          (row "flag 65535" (dec (patch m 2 2 65535)) (srf/ERR-FLAGS))
+          (row "generation 0" (dec (patch m 4 4 0)) (srf/ERR-STAMP))
+          (row "sequence 0" (dec (patch m 8 4 0)) (srf/ERR-STAMP))
+          (row "epoch 0" (dec (patch m 12 4 0)) (srf/ERR-STAMP))
+          (row "encode generation 0" (enc-code (srf/app-surface-encode 0 1 1 (BG) nil nil)) (srf/ERR-STAMP))
+          (row "encode sequence above" (enc-code (srf/app-surface-encode 1 over 1 (BG) nil nil)) (srf/ERR-STAMP))
+          (row "encode stamps at max" (enc-code (srf/app-surface-encode (srf/SEQ-MAX) (srf/SEQ-MAX) (srf/SEQ-MAX)
+                                                                       (BG) nil nil)) 0)
+          (row "background alpha 254" (dec (patch m 16 4 254)) (srf/ERR-NOT-OPAQUE))
+          (row "encode background 0" (enc-code (srf/app-surface-encode 1 1 1 0 nil nil)) (srf/ERR-NOT-OPAQUE))
+          (row "encode 9 hints" (enc-code (srf/app-surface-encode 1 1 1 (BG) (hints-n 9 nil) nil)) (srf/ERR-HINT-COUNT))
+          (row "decode 8 hints" (dec h8) 0)
+          (row "decode 9 hints" (dec h9) (srf/ERR-HINT-COUNT))
+          (row "viewport 0 wide" (val-code-msg blank 0 30) (srf/ERR-VIEWPORT))
+          (row "viewport 0 high" (val-code-msg blank 40 0) (srf/ERR-VIEWPORT))
+          (row "viewport negative" (val-code-msg blank -1 30) (srf/ERR-VIEWPORT))
+          (row "viewport 4097 wide" (val-code-msg blank 4097 1) (srf/ERR-VIEWPORT))
+          (row "viewport huge" (val-code-msg blank 1000000 1) (srf/ERR-VIEWPORT))
+          (row "viewport 1 x 1" (val-code-msg blank 1 1) 0)
+          (row "viewport 4096 x 1536" (val-code-msg blank 4096 1536) 0))))
+
+;; Opcodes, coordinates and their sums, dimensions, text, record lengths, shapes and colors.
+(def- suite-a2b-rows () -> (list Row)
+  (let* ((m (one (rect 0 0 5 5)))
+         (rr (one (rrect 0 0 200 101 1)))
+         (st (one (stroke 0 0 200 101 0 1)))
+         (thick (one (stroke 0 0 200 300 0 1)))
+         (tm (one (text 0 0 "abc" 1)))
+         (full (one (text 0 0 (rep "A" 136) 1)))
+         (above (patch (cat full "A") 26 2 157))
+         (good-text (patch (record 7 20 20) 14 2 0))
+         (bad (srf/ERR-OPCODE)))
+    (append
+      (list (row "opcode 0" (dec (patch m 24 2 0)) bad)
+            (row "opcode 1 (clear)" (dec (patch m 24 2 1)) bad)
+            (row "opcode 5 (circle)" (dec (patch m 24 2 5)) bad)
+            (row "opcode 6 (dim)" (dec (patch m 24 2 6)) bad)
+            (row "opcode 8 (line)" (dec (patch m 24 2 8)) bad)
+            (row "opcode 9" (dec (patch m 24 2 9)) bad)
+            (row "opcode 99" (dec (patch m 24 2 99)) bad)
+            (row "opcode 255" (dec (patch m 24 2 255)) bad)
+            (row "opcode 256" (dec (patch m 24 2 256)) bad)
+            (row "opcode 65535" (dec (patch m 24 2 65535)) bad)
+            (row "encode clear" (enc1 (car (r/dl-clear nil (INK)))) bad)
+            (row "encode circle" (enc1 (car (r/dl-fill-circle nil 5 5 3 (INK)))) bad)
+            (row "encode dim" (enc1 (car (r/dl-dim-rect nil 0 0 5 5))) bad)
+            (row "x -4097" (dec (patch m 28 4 -4097)) (srf/ERR-COORD))
+            (row "x -4096" (dec (patch m 28 4 -4096)) 0)
+            (row "x 4096" (dec (patch m 28 4 4096)) 0)
+            (row "x 4097" (dec (patch m 28 4 4097)) (srf/ERR-COORD))
+            (row "x i32 max" (dec (patch m 28 4 2147483647)) (srf/ERR-COORD))
+            (row "x i32 min" (dec (patch m 28 4 -2147483648)) (srf/ERR-COORD))
+            (row "y -4097" (dec (patch m 32 4 -4097)) (srf/ERR-COORD))
+            (row "y -4096" (dec (patch m 32 4 -4096)) 0)
+            (row "y 4096" (dec (patch m 32 4 4096)) 0)
+            (row "y 4097" (dec (patch m 32 4 4097)) (srf/ERR-COORD))
+            (row "y i32 max" (dec (patch m 32 4 2147483647)) (srf/ERR-COORD))
+            (row "y i32 min" (dec (patch m 32 4 -2147483648)) (srf/ERR-COORD))
+            (row "sum 4096 + 4096" (dec (patch (patch m 28 4 4096) 36 2 4096)) 0)
+            (row "sum -4096 + 4096" (dec (patch (patch m 28 4 -4096) 36 2 4096)) 0)
+            (row "sum 4096 + 1" (dec (patch (patch m 28 4 4096) 36 2 1)) 0)
+            (row "sum -1 + 4096" (dec (patch (patch m 28 4 -1) 36 2 4096)) 0)
+            (row "encode x 4096 w 4096" (enc1 (rect 4096 0 4096 10)) 0)
+            (row "encode x 4097" (enc1 (rect 4097 0 1 1)) (srf/ERR-COORD))
+            (row "w 0" (dec (patch m 36 2 0)) (srf/ERR-SIZE))
+            (row "w 1" (dec (patch m 36 2 1)) 0)
+            (row "w 4096" (dec (patch m 36 2 4096)) 0)
+            (row "w 4097" (dec (patch m 36 2 4097)) (srf/ERR-SIZE))
+            (row "w 65535" (dec (patch m 36 2 65535)) (srf/ERR-SIZE))
+            (row "h 0" (dec (patch m 38 2 0)) (srf/ERR-SIZE))
+            (row "h 1" (dec (patch m 38 2 1)) 0)
+            (row "h 4096" (dec (patch m 38 2 4096)) 0)
+            (row "h 4097" (dec (patch m 38 2 4097)) (srf/ERR-SIZE))
+            (row "h 65535" (dec (patch m 38 2 65535)) (srf/ERR-SIZE))
+            (row "encode w 0" (enc1 (rect 0 0 0 5)) (srf/ERR-SIZE))
+            (row "encode h -1" (enc1 (rect 0 0 5 -1)) (srf/ERR-SIZE))
+            (row "scale 0" (dec (patch tm 36 2 0)) (srf/ERR-SCALE))
+            (row "scale 3" (dec (patch tm 36 2 3)) (srf/ERR-SCALE))
+            (row "scale 255" (dec (patch tm 36 2 255)) (srf/ERR-SCALE))
+            (row "scale 65535" (dec (patch tm 36 2 65535)) (srf/ERR-SCALE))
+            (row "scale 1" (dec tm) 0)
+            (row "scale 2" (dec (patch tm 36 2 2)) 0)
+            (row "text length 136" (dec full) 0)
+            (row "text length 137" (dec above) (srf/ERR-TEXT-LEN))
+            (row "encode length 137" (enc1 (text 0 0 (rep "A" 137) 1)) (srf/ERR-TEXT-LEN)))
+      (append
+        (list (row "byte 0 first" (dec (set-byte tm 44 0)) (srf/ERR-TEXT-BYTE))
+              (row "byte 31 first" (dec (set-byte tm 44 31)) (srf/ERR-TEXT-BYTE))
+              (row "byte 127 first" (dec (set-byte tm 44 127)) (srf/ERR-TEXT-BYTE))
+              (row "byte 255 first" (dec (set-byte tm 44 255)) (srf/ERR-TEXT-BYTE))
+              (row "byte 0 mid" (dec (set-byte tm 45 0)) (srf/ERR-TEXT-BYTE))
+              (row "byte 31 mid" (dec (set-byte tm 45 31)) (srf/ERR-TEXT-BYTE))
+              (row "byte 127 mid" (dec (set-byte tm 45 127)) (srf/ERR-TEXT-BYTE))
+              (row "byte 255 mid" (dec (set-byte tm 45 255)) (srf/ERR-TEXT-BYTE))
+              (row "byte 0 last" (dec (set-byte tm 46 0)) (srf/ERR-TEXT-BYTE))
+              (row "byte 31 last" (dec (set-byte tm 46 31)) (srf/ERR-TEXT-BYTE))
+              (row "byte 127 last" (dec (set-byte tm 46 127)) (srf/ERR-TEXT-BYTE))
+              (row "byte 255 last" (dec (set-byte tm 46 255)) (srf/ERR-TEXT-BYTE))
+              (row "byte 32 ok" (dec (set-byte tm 44 32)) 0)
+              (row "byte 126 ok" (dec (set-byte tm 44 126)) 0)
+              (row "text q 1" (dec (patch tm 38 2 1)) (srf/ERR-UNUSED-FIELD))
+              (row "text q max" (dec (patch tm 38 2 65535)) (srf/ERR-UNUSED-FIELD))
+              (row "rectangle of 21 bytes" (dec-records 1 (record 2 21 21)) (srf/ERR-OP-LEN))
+              (row "rounded of 21 bytes" (dec-records 1 (record 3 21 21)) (srf/ERR-OP-LEN))
+              (row "rounded of 23 bytes" (dec-records 1 (record 3 23 23)) (srf/ERR-OP-LEN))
+              (row "border of 23 bytes" (dec-records 1 (record 4 23 23)) (srf/ERR-OP-LEN))
+              (row "border of 25 bytes" (dec-records 1 (record 4 25 25)) (srf/ERR-OP-LEN))
+              (row "length 19" (dec-records 1 (record 2 19 20)) (srf/ERR-OP-SHORT))
+              (row "unknown of length 19" (dec-records 1 (record 99 19 20)) (srf/ERR-OP-SHORT))
+              (row "text of 20 bytes" (dec-records 1 good-text) 0)
+              (row "text unused set" (dec-records 1 (patch good-text 14 2 1)) (srf/ERR-UNUSED-FIELD))
+              (row "rounded radius 0" (dec (patch rr 44 2 0)) (srf/ERR-SHAPE))
+              (row "rounded radius 50" (dec (patch rr 44 2 50)) 0)
+              (row "rounded radius 51" (dec (patch rr 44 2 51)) (srf/ERR-SHAPE))
+              (row "thickness 0" (dec (patch thick 46 2 0)) (srf/ERR-SHAPE))
+              (row "thickness 64" (dec (patch thick 46 2 64)) 0)
+              (row "thickness 65" (dec (patch thick 46 2 65)) (srf/ERR-SHAPE))
+              (row "border radius 51" (dec (patch st 44 2 51)) (srf/ERR-SHAPE))
+              (row "encode radius 2049" (enc1 (rrect 0 0 4096 4096 2049)) (srf/ERR-SHAPE))
+              (row "rect alpha 254" (dec (patch m 40 4 254)) (srf/ERR-NOT-OPAQUE))
+              (row "text alpha 254" (dec (patch tm 40 4 254)) (srf/ERR-NOT-OPAQUE))
+              (row "encode border alpha" (enc1 (r/make-DrawOp 4 0 0 5 5 65536 254 "")) (srf/ERR-NOT-OPAQUE)))
+        (clip-rows "sumclip" (list (rect 4096 0 4096 4096) (rect -4096 -4096 4096 4096)) 40 30 60 50 10 10)))))
+
+;; ---------------------------------------------------------------------------
+;; Suite A3: PRNG single-fault mutation sweep
+;; ---------------------------------------------------------------------------
+
+;; Rows for 250 mutated frames from s: known code plus stable re-decode, 2 cases each.
+(def- fuzz-rows ((s i64) (i i64) (acc (list Row))) -> (list Row)
+  (if (fx>= i 250) acc
+    (let* ((base (gen-valid-msg s (fx+ i 1) 4))
+           (m (mutate base s))
+           (code (dec m)))
+      (fuzz-rows (next-seed s) (fx+ i 1)
+        (cons (row (cat "fuzz " (str i) " re-decodes") (dec m) code)
+        (cons (row (cat "fuzz " (str i) " known code")
+                   (b01 (or (fx= code 0) (and (fx>= code 201) (fx<= code 236)))) 1) acc))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite B: cost budget and fail-closed behavior
+;; ---------------------------------------------------------------------------
+
+;; Default-profile frame costing 16777178 + k on 100 x 100: 644 full fills and two smaller ones.
+(def- budget-ops ((k i64)) -> (list r/DrawOp)
+  (copies (rect 0 0 100 100) 644 (list (rect 0 0 100 64) (rect 50 0 (fx+ 50 k) 58))))
+
+;; N dense scale-2 full-length texts.
+(def- glyph-ops ((n i64)) -> (list r/DrawOp)
+  (copies (text 0 0 (rep "A" 136) 2) n nil))
+
+;; Placed 40 x 30 frame of one rectangle.
+(def- good-place () -> (srf/Outcome srf/PlacedFrame)
+  (let ((msg (bytes-of (frame-of (list (rect 0 0 5 5))))))
+    (match (srf/app-surface-validate (buf-of msg) (len msg) (srf/make-SurfaceExpect "a" 1 0 1) (srf/budget-default) 40 30)
+      ((srf/Refused c e) (srf/Refused c e))
+      ((srf/Accepted v) (srf/app-surface-place v (u8-vec-make 4800 170) (u8-vec-make 4960 99) 40 30 0 0)))))
+
+;; Code of draw-check for p with the given message bytes, or 0.
+(def- check-code ((p srf/PlacedFrame) (msg str)) -> i64
+  (match (srf/app-surface-draw-check p (u8-vec-make 4800 170) (u8-vec-make 4960 99) (buf-of msg))
+    ((srf/Accepted _q) 0) ((srf/Refused _c e) e)))
+
+;; Code of draw-check for p with tlen and llen buffers, or 0.
+(def- check-sizes ((p srf/PlacedFrame) (tlen i64) (llen i64) (msg str)) -> i64
+  (match (srf/app-surface-draw-check p (u8-vec-make tlen 170) (u8-vec-make llen 99) (buf-of msg))
+    ((srf/Accepted _q) 0) ((srf/Refused _c e) e)))
+
+;; Layer returned by render! of a 10-byte layer with msg; unchanged when refused.
+(def- render-short ((p srf/PlacedFrame) (msg str)) -> u8-vec
+  (srf/app-surface-render! (u8-vec-make 10 99) (buf-of msg) p))
+
+;; Layer returned by render! of a correct layer with msg; unchanged when refused.
+(def- render-full ((p srf/PlacedFrame) (msg str)) -> u8-vec
+  (srf/app-surface-render! (u8-vec-make 4960 99) (buf-of msg) p))
+
+;; Target returned by copy! into a 10-byte target; unchanged when refused.
+(def- copy-short ((p srf/PlacedFrame)) -> u8-vec
+  (srf/app-surface-copy! (u8-vec-make 10 170) (u8-vec-make 4960 99) p))
+
+;; Fail-closed rows: an over-budget frame refuses and never mutates a buffer.
+(def- fail-rows () -> (list Row)
+  (let ((good (bytes-of (frame-of (list (rect 0 0 5 5))))))
+    (match (good-place)
+      ((srf/Refused _c e) (list (row "good places" e 0)))
+      ((srf/Accepted p)
+        (let ((bad (bytes-of (frame-of (budget-ops 39)))))
+          (list (row "over budget refuses" (val-code-msg bad 100 100) (srf/ERR-BUDGET))
+                (row "draw-check good bytes" (check-code p good) 0)
+                (row "draw-check refused bytes" (check-code p bad) (srf/ERR-MESSAGE))
+                (row "draw-check exact sizes" (check-sizes p 4800 4960 good) 0)
+                (row "draw-check short target" (check-sizes p 4799 4960 good) (srf/ERR-TARGET-SIZE))
+                (row "draw-check short layer" (check-sizes p 4800 4959 good) (srf/ERR-LAYER-SIZE))
+                (row "render short layer unchanged" (b01 (equal (render-short p good) (u8-vec-make 10 99))) 1)
+                (row "render refused bytes unchanged" (b01 (equal (render-full p bad) (u8-vec-make 4960 99))) 1)
+                (row "copy short target unchanged" (b01 (equal (copy-short p) (u8-vec-make 10 170))) 1)
+                (row "good draws exact twice"
+                     (b01 (equal (draw-target (list (rect 0 0 5 5)) 40 30 40 30 0 0)
+                                 (draw-target (list (rect 0 0 5 5)) 40 30 40 30 0 0))) 1)))))))
+
+;; Budget edges for blank frames, fill area, op count and dense glyphs, plus fail-closed rows.
+(def- suite-b1-rows () -> (list Row)
+  (append
+    (list (row "blank 40 x 30" (cost-under nil (srf/budget-default) 40 30) 2400)
+          (row "blank 1 x 1" (cost-under nil (srf/budget-default) 1 1) 2)
+          (row "blank 360 x 708" (cost-under nil (srf/budget-default) 360 708) 509760)
+          (row "blank 240 x 320" (cost-under nil (srf/budget-default) 240 320) 153600)
+          (row "rect accepted" (b01 (fx> (cost-under (list (rect 0 0 10 10)) (srf/budget-default) 40 30) 0)) 1)
+          (row "rounded accepted" (b01 (fx> (cost-under (list (rrect 0 0 10 10 3)) (srf/budget-default) 40 30) 0)) 1)
+          (row "border accepted" (b01 (fx> (cost-under (list (stroke 0 0 10 10 2 1)) (srf/budget-default) 40 30) 0)) 1)
+          (row "text accepted" (b01 (fx> (cost-under (list (text 0 0 "hi" 1)) (srf/budget-default) 40 30) 0)) 1)
+          (row "one below default" (cost-under (budget-ops 37) (srf/budget-default) 100 100) (fx- (srf/COST-DEFAULT) 1))
+          (row "exactly default" (cost-under (budget-ops 38) (srf/budget-default) 100 100) (srf/COST-DEFAULT))
+          (row "one above default" (cost-under (budget-ops 39) (srf/budget-default) 100 100) (fx- 0 (srf/ERR-BUDGET)))
+          (row "above default under max" (cost-under (budget-ops 39) (srf/make-BudgetProfile (srf/COST-MAX) 2048) 100 100)
+               (fx+ (srf/COST-DEFAULT) 1))
+          (row "134 glyph texts fit" (cost-under (glyph-ops 134) (srf/budget-default) 360 696) 16709760)
+          (row "135 glyph texts refuse" (cost-under (glyph-ops 135) (srf/budget-default) 360 696) (fx- 0 (srf/ERR-BUDGET)))
+          (row "3 ops under 3" (b01 (fx> (cost-under (copies (rect 0 0 1 1) 3 nil)
+                                                    (srf/make-BudgetProfile (srf/COST-MAX) 3) 100 50) 0)) 1)
+          (row "4 ops under 3" (cost-under (copies (rect 0 0 1 1) 4 nil)
+                                           (srf/make-BudgetProfile (srf/COST-MAX) 3) 100 50) (fx- 0 (srf/ERR-OP-COUNT))))
+    (fail-rows)))
+
+;; Rows for 40 random in-budget frames: accepted with cost inside the default budget.
+(def- budget-fuzz-rows ((s i64) (i i64) (acc (list Row))) -> (list Row)
+  (if (fx>= i 40) acc
+    (let ((c (cost-under (gen-ops s 0 (fx+ 1 (draw-at s 63 4)) nil) (srf/budget-default) 40 30)))
+      (budget-fuzz-rows (next-seed s) (fx+ i 1)
+        (cons (row (cat "budget within " (str i)) (b01 (and (fx> c 0) (fx<= c (srf/COST-DEFAULT)))) 1) acc)))))
+
+;; ---------------------------------------------------------------------------
+;; Suite C: viewport placement with full-buffer sentinel scans
+;; ---------------------------------------------------------------------------
+
+;; Adversarial ops for a vw x vh viewport: negative, 1px overflows, giant and offscreen.
+(def- clip-ops ((vw i64) (vh i64)) -> (list r/DrawOp)
+  (list (rect -5 -5 20 20)
+        (rect (fx- vw 1) 0 2 3)
+        (rect 0 (fx- vh 1) 3 2)
+        (rect 0 0 4096 4096)
+        (rrect -3 (fx- vh 2) 50 50 8)
+        (stroke (fx- vw 2) -4 60 60 7 2)
+        (text -4 -7 "Hi ~" 2)
+        (text (fx- vw 2) (fx- vh 2) "edge" 1)))
+
+;; Small clean frame for a vw x vh viewport.
+(def- clean-ops ((vw i64) (vh i64)) -> (list r/DrawOp)
+  (list (rect 1 1 (if (fx< vw 10) vw 10) (if (fx< vh 10) vh 10)) (text 2 2 "ok" 1)))
+
+;; Sentinel placements on 360x800 and smaller targets, clean and adversarial.
+(def- suite-c-rows () -> (list Row)
+  (append (clip-rows "708tl-clean" (clean-ops 360 708) 360 708 360 800 0 0)
+  (append (clip-rows "708b-adv" (clip-ops 360 708) 360 708 360 800 0 92)
+  (append (clip-rows "320c-adv" (clip-ops 240 320) 240 320 360 800 60 240)
+  (append (clip-rows "320tl-clean" (clean-ops 240 320) 240 320 360 800 0 0)
+  (append (clip-rows "1pxbr-adv" (clip-ops 1 1) 1 1 360 800 359 799)
+  (append (clip-rows "1pxtl-clean" (clean-ops 1 1) 1 1 360 800 0 0)
+  (append (clip-rows "30off-adv" (clip-ops 40 30) 40 30 360 800 7 9)
+  (append (clip-rows "100br-adv" (clip-ops 200 100) 200 100 360 800 160 700)
+  (append (clip-rows "e-right1" (list (rect 39 0 1 1)) 40 30 60 50 10 10)
+  (append (clip-rows "e-right2" (list (rect 39 0 2 1)) 40 30 60 50 10 10)
+  (append (clip-rows "e-right3" (list (rect 40 0 1 1)) 40 30 60 50 10 10)
+  (append (clip-rows "e-right4" (list (rect 41 0 2 1)) 40 30 60 50 10 10)
+  (append (clip-rows "e-bot1" (list (rect 0 29 1 1)) 40 30 60 50 10 10)
+  (append (clip-rows "e-bot2" (list (rect 0 29 1 2)) 40 30 60 50 10 10)
+  (append (clip-rows "e-bot3" (list (rect 0 30 1 1)) 40 30 60 50 10 10)
+  (append (clip-rows "e-neg1" (list (rect -1 0 2 1)) 40 30 60 50 10 10)
+  (append (clip-rows "e-neg2" (list (rect -2 5 2 2)) 40 30 60 50 10 10)
+  (append (clip-rows "e-giant" (list (rect 0 0 4096 4096)) 40 30 60 50 10 10)
+  (append (clip-rows "e-text1" (list (text 39 29 "Q" 1)) 40 30 60 50 10 10)
+  (append (clip-rows "e-text2" (list (text 40 30 "Q" 1)) 40 30 60 50 10 10)
+  (append (clip-rect-rows "x-mid" 5 5 10 8 40 30 60 50 10 10)
+  (append (clip-rect-rows "x-edge" 39 29 2 2 40 30 60 50 10 10)
+  (append (clip-rect-rows "x-neg" -2 -3 6 6 40 30 60 50 10 10)
+  (append (clip-rect-rows "x-giant" 0 0 4096 4096 40 30 60 50 10 10)
+           (clip-rect-rows "x-708" 100 100 50 40 360 708 360 800 0 92))))))))))))))))))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite D: determinism across repeated runs
+;; ---------------------------------------------------------------------------
+
+;; One corpus frame result: refusal code (0 when accepted) and RGBA hash (0 when refused).
+(struct FR
+  (code i64)
+  (hash i64))
+
+;; Full corpus run: per-frame results plus accept and reject counts and rolling digest.
+(struct Run
+  (res (list FR))
+  (acc i64)
+  (rej i64)
+  (dig i64))
+
+;; Corpus frame i: valid on even i, adversarial on odd i, with sequence i+1.
+(def- corpus-msg ((s i64) (i i64)) -> str
+  (let ((base (gen-valid-msg s (fx+ i 1) 4)))
+    (cond
+      ((fx= (mod i 2) 0) base)
+      ((fx= i 1) (sub base 0 5))
+      (t (mutate base s)))))
+
+;; Draw validated corpus frame v of msg bytes on a 40 x 30 sentinel target; empty when refused.
+(def- draw-corpus ((msg str) (v srf/ValidFrame)) -> u8-vec
+  (let* (((buf !u8-vec) (u8-vec-make 4800 170))
+         ((layer !u8-vec) (u8-vec-make (srf/app-surface-layer-size 40 30) 99)))
+    (match (srf/app-surface-place v buf layer 40 30 0 0)
+      ((srf/Refused _c _e) (u8-vec-make 0 0))
+      ((srf/Accepted p)
+        (let (((drawn !u8-vec) (srf/app-surface-render! layer (buf-of msg) p)))
+          (srf/app-surface-copy! buf drawn p))))))
+
+;; Validate frame i of s and hash it when accepted.
+(def- run-one ((s i64) (i i64)) -> FR
+  (let ((msg (corpus-msg s i)))
+    (match (srf/app-surface-validate (buf-of msg) (len msg) (srf/make-SurfaceExpect "a" 1 i 1) (srf/budget-default) 40 30)
+      ((srf/Refused _c e) (make-FR e 0))
+      ((srf/Accepted v)
+        (let ((px (draw-corpus msg v)))
+          (make-FR 0 (if (fx= (u8-vec-len px) 0) -1 (fnv-range px 0 (u8-vec-len px) 2166136261))))))))
+
+;; Run n corpus frames from s.
+(def- run-corpus ((s i64) (i i64) (n i64) (acc i64) (rej i64) (dig i64) (res (list FR))) -> Run
+  (if (fx>= i n) (make-Run res acc rej dig)
+    (let ((f (run-one s i)))
+      (run-corpus (next-seed s) (fx+ i 1) n
+                  (if (fx= (fr-code f) 0) (fx+ acc 1) acc)
+                  (if (fx= (fr-code f) 0) rej (fx+ rej 1))
+                  (fxand (fx+ (fx* dig 33) (fx+ (fr-code f) (fr-hash f))) 4294967295)
+                  (cons f res)))))
+
+;; Rows comparing two runs frame by frame: code and hash equal, 2 cases each.
+(def- cmp-rows ((a (list FR)) (b (list FR)) (i i64) (acc (list Row))) -> (list Row)
+  (if (null a) acc
+    (cmp-rows (cdr a) (cdr b) (fx+ i 1)
+      (cons (row (cat "det hash " (str i)) (fr-hash (car b)) (fr-hash (car a)))
+      (cons (row (cat "det code " (str i)) (fr-code (car b)) (fr-code (car a))) acc)))))
+
+;; Rows proving every even corpus frame of res was accepted, walking down from idx.
+(def- even-rows ((res (list FR)) (idx i64) (acc (list Row))) -> (list Row)
+  (if (null res) acc
+    (even-rows (cdr res) (fx- idx 1)
+      (if (fx= (mod idx 2) 1) acc
+        (cons (row (cat "even accepts " (str idx)) (fr-code (car res)) 0) acc)))))
+
+;; Run the 300-frame corpus twice and compare everything.
+(def- suite-d-rows () -> (list Row)
+  (let ((r1 (run-corpus (SEED) 0 300 0 0 2166136261 nil))
+        (r2 (run-corpus (SEED) 0 300 0 0 2166136261 nil)))
+    (append (cmp-rows (run-res r1) (run-res r2) 0 nil)
+      (append (even-rows (run-res r1) 299 nil)
+        (list (row "accepts equal" (run-acc r2) (run-acc r1))
+              (row "rejects equal" (run-rej r2) (run-rej r1))
+              (row "digest equal" (run-dig r2) (run-dig r1))
+              (row "some accepted" (b01 (fx> (run-acc r1) 0)) 1)
+              (row "some rejected" (b01 (fx> (run-rej r1) 0)) 1)
+              (row "digest nonzero" (b01 (not (fx= (run-dig r1) 0))) 1))))))
+
+;; ---------------------------------------------------------------------------
+;; Main
+;; ---------------------------------------------------------------------------
+
+;; Run every suite and report the total; the corpus seed is printed first.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (print (cat "seed: " (str (SEED))))
+    (let* ((a1 (suite-a1-rows))
+           (a2a (suite-a2a-rows))
+           (a2b (suite-a2b-rows))
+           (a3 (fuzz-rows (SEED) 0 nil))
+           (b1 (suite-b1-rows))
+           (b2 (budget-fuzz-rows (rnd-next (SEED)) 0 nil))
+           (c (suite-c-rows))
+           (d (suite-d-rows))
+           (bad (fx+ (check "A1: positive controls and stable hashes" a1)
+                (fx+ (check "A2a: size, count, framing, version, flags, stamps, hints" a2a)
+                (fx+ (check "A2b: opcodes, coords, dims, text, records, shapes" a2b)
+                (fx+ (check "A3: PRNG fault sweep" a3)
+                (fx+ (check "B1: budget edges and fail-closed buffers" b1)
+                (fx+ (check "B2: PRNG in-budget sweep" b2)
+                (fx+ (check "C: sentinel viewport scans" c)
+                     (check "D: repeated-run determinism" d)))))))))
+           (total (fx+ (len a1) (fx+ (len a2a) (fx+ (len a2b) (fx+ (len a3)
+                      (fx+ (len b1) (fx+ (len b2) (fx+ (len c) (len d))))))))))
+      (progn
+        (print (cat (if (fx= bad 0) "[PASS] " "[FAIL] ")
+                    "test_app_surface_v1_codec_and_clip_fuzz (" (str total) " cases, seed " (str (SEED)) ")"))
+        (if (and (fx= bad 0) (fx>= total 1000)) 0 1)))))
