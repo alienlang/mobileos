@@ -1,0 +1,816 @@
+#!/usr/bin/env alien-run
+;;; tests/linux/test_p5_lockout_and_recovery_contract.aln -- Backend B P5 PIN lockout,
+;;; monotonic backoff, reboot-surviving fail counter, and power-cut recovery matrix.
+;;;   Suite A: valid PIN 1234 unlocks with 0..3 prior wrongs; exact 5x ladder (codes
+;;;     1,1,1,1,2); correct PIN rejected during lockout without moving the deadline;
+;;;     unlock only at/after the exact 30s backoff deadline; untrusted ticks never
+;;;     move trusted time or the deadline.
+;;;   Suite B: 110 xorshift-randomized locked/locked-out sequences (wrong PIN, keypad
+;;;     touch, focus attempt, stray touch, wild clock tick, stale attestation) on twin
+;;;     states holding different Notes secrets; twin lock RGBA SHA-256 and a11y text
+;;;     stay identical and secret-free; stale lock/neutral attestations refused.
+;;;   Suite C: shell-step-auth-restart mid-session (live grant), mid-prompt, mid-handoff,
+;;;     and during lockout always locks, revokes grants, retires tokens, preserves the
+;;;     fail counter and deadline, and recovers cleanly on fresh re-attestation.
+;;;   Suite D: fixed trace replayed twice gives identical state hash, RGBA hashes, and
+;;;     a11y text; final digest printed for x86-64 vs qemu-aarch64 comparison.
+;;; Counts 400+ cases dynamically; prints the PRNG seed; deterministic output.
+
+(import str :as s)
+(import os.consent_state :as cs)
+(import core.a11y :as a11y)
+(import core.amhal :as amhal)
+(import core.authority :as auth)
+(import core.raster :as r)
+(import core.shell :as sh)
+(import apps.notes :as notes)
+
+;; Suite outcome: failure count, case count, and witness string for the digest.
+(struct SOut (fails i64) (cases i64) (wit str))
+
+;; Phase outcome threading shell state, captured deadline, next seq, and tally.
+(struct POut (st sh/ShellState) (until i64) (seq i64) (acc SOut))
+
+;; Suite B loop state: twin shells, next seq, untrusted ms clock, PRNG, tally.
+(struct BLoop (a sh/ShellState) (b sh/ShellState) (seq i64) (tms i64) (r i64) (acc SOut))
+
+;; Combine two tallies, concatenating witness strings.
+(def- s+ ((x SOut) (y SOut)) -> SOut
+  (make-SOut (fx+ (sout-fails x) (sout-fails y))
+             (fx+ (sout-cases x) (sout-cases y))
+             (cat (sout-wit x) (sout-wit y))))
+
+;; Sum a list of tallies.
+(def- s-sum ((xs (list SOut))) -> SOut
+  (if (null xs)
+    (make-SOut 0 0 "")
+    (s+ (car xs) (s-sum (cdr xs)))))
+
+;; Record one named case, printing only failures to keep output deterministic.
+(def- case1 ((name str) (ok bool)) -> SOut !io
+  (progn
+    (if ok nil (print (cat "[FAIL] " name)))
+    (make-SOut (if ok 0 1) 1 "")))
+
+;; Empty tally with a witness string and no cases.
+(def- swit ((w str)) -> SOut (make-SOut 0 0 w))
+
+;; Next value of a 32-bit xorshift PRNG (low and high bits equally mixed).
+(def- next-rand ((x i64)) -> i64
+  (let* ((a (fxand (fxxor x (fxshl x 13)) 4294967295))
+         (b (fxxor a (fxshr a 17))))
+    (fxand (fxxor b (fxshl b 5)) 4294967295)))
+
+;; Field of width n (as mod n) taken from random value x at bit position b.
+(def- pick ((x i64) (b i64) (n i64)) -> i64 (mod (fxshr x b) n))
+
+;; Step one ShellEvent and keep the next state.
+(def- step1 ((st sh/ShellState) (ev sh/ShellEvent)) -> sh/ShellState
+  (sh/stepresult-state (sh/shell-step st ev)))
+
+;; Send one key with explicit untrusted time and sequence.
+(def- key-at ((st sh/ShellState) (k i64) (tms i64) (sq i64)) -> sh/ShellState
+  (step1 st (sh/ev-key k tms sq 1)))
+
+;; Tap once at (x, y) with contact id, starting at (tms, sq).
+(def- tap-at ((st sh/ShellState) (id i64) (x i64) (y i64) (tms i64) (sq i64)) -> sh/ShellState
+  (let ((dn (step1 st (sh/ev-touch id (amhal/fp256-from-px x) (amhal/fp256-from-px y)
+                                   (amhal/TOUCH-DOWN) tms sq 1))))
+    (step1 dn (sh/ev-touch id (amhal/fp256-from-px x) (amhal/fp256-from-px y)
+                            (amhal/TOUCH-UP) (fx+ tms 10) (fx+ sq 1) 1))))
+
+;; Submit a 4-digit PIN via key events starting at (tms, sq); 4th digit submits.
+(def- enter-pin ((st sh/ShellState) (d0 i64) (d1 i64) (d2 i64) (d3 i64)
+                 (tms i64) (sq i64)) -> sh/ShellState
+  (let* ((s1 (key-at st (fx+ 48 d0) tms sq))
+         (s2 (key-at s1 (fx+ 48 d1) (fx+ tms 10) (fx+ sq 1)))
+         (s3 (key-at s2 (fx+ 48 d2) (fx+ tms 20) (fx+ sq 2))))
+    (key-at s3 (fx+ 48 d3) (fx+ tms 30) (fx+ sq 3))))
+
+;; Attest the live lock frame latch with receipt tms (advances trusted time).
+(def- attest-lock ((st sh/ShellState) (tms i64) (sq i64)) -> sh/ShellState
+  (let ((sa (auth/authoritystate-scanout (sh/shellstate-auth st))))
+    (sh/stepresult-state
+      (sh/shell-step-presented-frame st 1 (cs/scanoutauthority-fence-gen sa)
+                                     (cs/scanoutauthority-scanout-gen sa) tms sq tms))))
+
+;; Attest the live neutral frame latch with receipt tms (reveals home on match).
+(def- attest-neutral ((st sh/ShellState) (tms i64) (sq i64)) -> sh/ShellState
+  (let ((sa (auth/authoritystate-scanout (sh/shellstate-auth st))))
+    (sh/stepresult-state
+      (sh/shell-step-presented-frame st 2 (cs/scanoutauthority-handoff-token sa)
+                                     (cs/scanoutauthority-scanout-gen sa) tms sq tms))))
+
+;; Advance trusted host time (and clock display) to receipt-ms.
+(def- host-tick ((st sh/ShellState) (rcpt i64) (sq i64)) -> sh/ShellState
+  (sh/stepresult-state (sh/shell-step-host-tick st rcpt sq)))
+
+;; Exact 64-char SHA-256 hex over the rendered 360x800 lock RGBA framebytes.
+(def- lock-sha ((st sh/ShellState)) -> str
+  (amhal/rgba-sha256-hex (r/surface-pixels (sh/shell-render st 360 800))))
+
+;; Fast 56-bit FNV over the rendered 360x800 RGBA framebytes.
+(def- lock-fnv ((st sh/ShellState)) -> i64
+  (amhal/rgba-fnv1a-56 (r/surface-pixels (sh/shell-render st 360 800))))
+
+;; Concatenate a11y node labels of the visible screen for leak comparison.
+(def- labels-loop ((ns (vec a11y/A11yNode)) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n)
+    acc
+    (labels-loop ns (fx+ i 1) n (cat acc "|" (a11y/a11ynode-label (at ns i))))))
+
+;; Full a11y snapshot text of the visible screen.
+(def- a11y-text ((st sh/ShellState)) -> str
+  (let ((ns (sh/shell-a11y-nodes st))) (labels-loop ns 0 (len ns) "")))
+
+;; Root label naming the visible screen.
+(def- screen ((st sh/ShellState)) -> str
+  (a11y/a11ynode-label (at (sh/shell-a11y-nodes st) 0)))
+
+;; Find an outgoing command by kind, or nil.
+(def- has-cmd ((cmds (list sh/ShellCmd)) (k i64)) -> (? sh/ShellCmd)
+  (cond ((null cmds) nil)
+        ((fx= (sh/shellcmd-kind (car cmds)) k) (car cmds))
+        (t (has-cmd (cdr cmds) k))))
+
+;; Expected PIN submit code from pre-submit state: barrier, lockout, 5th, else 1.
+(def- expected-pin-code ((st sh/ShellState)) -> i64
+  (let ((a (sh/shellstate-auth st)))
+    (cond
+      ((or (auth/authoritystate-revocation-pending a)
+           (auth/auth-scanout-needs-lock-latch? a)) 3)
+      ((and (fx> (auth/authoritystate-lockout-until-ms a) 0)
+            (fx< (auth/authoritystate-latest-trusted-ms a)
+                 (auth/authoritystate-lockout-until-ms a))) 2)
+      ((fx>= (auth/authoritystate-failed-attempts a) 4) 2)
+      (t 1))))
+
+;; True when the shell shows the raw locked screen behind the shared fence.
+(def- locked-view? ((st sh/ShellState)) -> bool
+  (let ((a (sh/shellstate-auth st)))
+    (and (auth/authoritystate-locked a) (auth/lock-fenced? a)
+         (fx= (sh/shellstate-view st) (sh/VIEW-LOCK))
+         (equal (screen st) "LOCK SCREEN"))))
+
+;; Unlock a fresh latched shell to home; asserts codes, handoff, and latch.
+(def- unlock-to-home ((t0 i64) (acc SOut)) -> POut !io
+  (let* ((s0 (attest-lock (sh/shell-init) t0 1))
+         (s1 (enter-pin s0 1 2 3 4 (fx+ t0 10) 2))
+         (s2 (attest-neutral s1 (fx+ t0 100) 6)))
+    (make-POut s2 0 7
+      (s+ acc (s-sum (list
+        (case1 "U:latched" (not (auth/auth-scanout-needs-lock-latch?
+                               (sh/shellstate-auth s0))))
+        (case1 "U:pin-ok" (fx= (sh/shellstate-last-auth-code s1) 0))
+        (case1 "U:neutral-view" (fx= (sh/shellstate-view s1) (sh/VIEW-NEUTRAL)))
+        (case1 "U:needs-neutral" (auth/auth-scanout-needs-neutral-latch?
+                                (sh/shellstate-auth s1)))
+        (case1 "U:home" (and (fx= (sh/shellstate-view s2) (sh/VIEW-HOME))
+                          (equal (screen s2) "HOME")))
+        (case1 "U:unfenced" (not (auth/lock-fenced? (sh/shellstate-auth s2))))))))))
+
+;; Submit wrong PIN "9999" n times, asserting code 1 and the rising fail count.
+(def- a-wrongs ((st sh/ShellState) (n i64) (tms i64) (sq i64) (acc SOut)) -> POut !io
+  (if (fx<= n 0)
+    (make-POut st 0 sq acc)
+    (let* ((f0 (auth/authoritystate-failed-attempts (sh/shellstate-auth st)))
+           (s1 (enter-pin st 9 9 9 9 tms sq))
+           (a1 (sh/shellstate-auth s1))
+           (tag (cat "A:w" (str n) ":" (str f0) "@" (str tms))))
+      (a-wrongs s1 (fx- n 1) (fx+ tms 100) (fx+ sq 4)
+        (s+ acc (s-sum (list
+          (case1 (cat tag ":code1") (fx= (sh/shellstate-last-auth-code s1) 1))
+          (case1 (cat tag ":fails") (fx= (auth/authoritystate-failed-attempts a1)
+                                      (fx+ f0 1)))
+          (case1 (cat tag ":locked") (locked-view? s1))
+          (case1 (cat tag ":buf") (equal (sh/shellstate-pin-buf s1) "")))))))))
+
+;; Prove correct PIN unlocks after exactly k prior wrongs (k = 3..0 countdown).
+(def- a-phase1 ((s0 sh/ShellState) (k i64) (tms i64) (acc SOut)) -> SOut !io
+  (if (fx< k 0)
+    acc
+    (let* ((w (a-wrongs s0 k tms 2 (make-SOut 0 0 "")))
+           (ws (pout-st w))
+           (sq (pout-seq w))
+           (s1 (enter-pin ws 1 2 3 4 (fx+ tms (fx* k 100)) sq))
+           (s2 (attest-neutral s1 (fx+ tms 500) (fx+ sq 4)))
+           (tag (cat "A:k" (str k))))
+      (a-phase1 s0 (fx- k 1) (fx+ tms 1000)
+        (s+ acc (s+ (pout-acc w) (s-sum (list
+          (case1 (cat tag ":ok") (fx= (sh/shellstate-last-auth-code s1) 0))
+          (case1 (cat tag ":neutral") (fx= (sh/shellstate-view s1) (sh/VIEW-NEUTRAL)))
+          (case1 (cat tag ":fails0") (fx= (auth/authoritystate-failed-attempts
+                                         (sh/shellstate-auth s1)) 0))
+          (case1 (cat tag ":home") (and (fx= (sh/shellstate-view s2) (sh/VIEW-HOME))
+                                      (equal (screen s2) "HOME")))
+          (case1 (cat tag ":open") (not (auth/lock-fenced?
+                                       (sh/shellstate-auth s2))))))))))))
+
+;; Run the full 5x lockout cycle at trusted base t0: ladder, in-lockout probes
+;; (correct PIN rejected, deadline frozen), exact-deadline edges, and recovery.
+(def- a-lockout-cycle ((s0 sh/ShellState) (t0 i64) (tag str) (acc SOut)) -> SOut !io
+  (let* ((w (a-wrongs s0 4 (fx+ t0 10) 2 (make-SOut 0 0 "")))
+         (w4 (pout-st w))
+         (sq4 (pout-seq w))
+         (s5 (enter-pin w4 5 5 5 5 (fx+ t0 410) sq4))
+         (a5 (sh/shellstate-auth s5))
+         (tru (auth/authoritystate-latest-trusted-ms a5))
+         (until (auth/authoritystate-lockout-until-ms a5))
+         (sq5 (fx+ sq4 4))
+         ;; In-lockout probes: correct, wrong, and wild-payload correct PINs.
+         (p-ok (enter-pin s5 1 2 3 4 (fx+ t0 500) sq5))
+         (p-wr (enter-pin s5 9 9 9 9 (fx+ t0 600) (fx+ sq5 4)))
+         (p-fut (auth/auth-verify-pin a5 "1234" 99999999))
+         (p-bak (auth/auth-verify-pin a5 "1234" 0))
+         (p-tick (step1 p-ok (sh/ev-clock-tick 99999999 (fx+ sq5 8))))
+         ;; Exact deadline edges on sibling lineages.
+         (pre (host-tick s5 (fx- until 1) (fx+ sq5 9)))
+         (s-pre (enter-pin pre 1 2 3 4 until (fx+ sq5 10)))
+         (at (host-tick s5 until (fx+ sq5 14)))
+         (s-at (enter-pin at 1 2 3 4 (fx+ until 10) (fx+ sq5 15)))
+         (s-atw (enter-pin at 7 7 7 7 (fx+ until 10) (fx+ sq5 15)))
+         (s-home (attest-neutral s-at (fx+ until 100) (fx+ sq5 19))))
+    (s+ acc (s+ (pout-acc w) (s-sum (list
+      (case1 (cat tag ":5th-code2") (fx= (sh/shellstate-last-auth-code s5) 2))
+      (case1 (cat tag ":fails-reset") (fx= (auth/authoritystate-failed-attempts a5) 0))
+      (case1 (cat tag ":until-exact") (fx= until (fx+ tru (auth/PIN-LOCKOUT-MS))))
+      (case1 (cat tag ":until-30s") (fx= until (fx+ tru 30000)))
+      (case1 (cat tag ":in-ok2") (fx= (sh/shellstate-last-auth-code p-ok) 2))
+      (case1 (cat tag ":in-ok-frozen") (fx= (auth/authoritystate-lockout-until-ms
+                                           (sh/shellstate-auth p-ok)) until))
+      (case1 (cat tag ":in-wr2") (fx= (sh/shellstate-last-auth-code p-wr) 2))
+      (case1 (cat tag ":in-wr-frozen") (fx= (auth/authoritystate-lockout-until-ms
+                                           (sh/shellstate-auth p-wr)) until))
+      (case1 (cat tag ":fut2") (fx= (auth/authresult-code p-fut) 2))
+      (case1 (cat tag ":bak2") (fx= (auth/authresult-code p-bak) 2))
+      (case1 (cat tag ":tick-trusted") (fx= (auth/authoritystate-latest-trusted-ms
+                                           (sh/shellstate-auth p-tick)) tru))
+      (case1 (cat tag ":tick-until") (fx= (auth/authoritystate-lockout-until-ms
+                                         (sh/shellstate-auth p-tick)) until))
+      (case1 (cat tag ":pre2") (fx= (sh/shellstate-last-auth-code s-pre) 2))
+      (case1 (cat tag ":pre-locked") (auth/authoritystate-locked
+                                    (sh/shellstate-auth s-pre)))
+      (case1 (cat tag ":at0") (fx= (sh/shellstate-last-auth-code s-at) 0))
+      (case1 (cat tag ":at-neutral") (fx= (sh/shellstate-view s-at) (sh/VIEW-NEUTRAL)))
+      (case1 (cat tag ":atw1") (fx= (sh/shellstate-last-auth-code s-atw) 1))
+      (case1 (cat tag ":atw-fresh") (fx= (auth/authoritystate-failed-attempts
+                                        (sh/shellstate-auth s-atw)) 1))
+      (case1 (cat tag ":atw-until") (fx= (auth/authoritystate-lockout-until-ms
+                                        (sh/shellstate-auth s-atw)) until))
+      (case1 (cat tag ":home") (and (fx= (sh/shellstate-view s-home) (sh/VIEW-HOME))
+                                  (not (auth/lock-fenced?
+                                         (sh/shellstate-auth s-home)))))))))))
+
+;; Suite A: positive controls plus the exact 5x lockout ladder at two bases.
+(def- suite-a () -> SOut !io
+  (let* ((s0 (attest-lock (sh/shell-init) 10000 1))
+         (s0b (attest-lock (sh/shell-init) 200000 1))
+         (acc (a-phase1 s0 3 11000 (make-SOut 0 0 "")))
+         (acc2 (a-lockout-cycle s0 10000 "A:t10k" acc))
+         (acc3 (a-lockout-cycle s0b 200000 "A:t200k" acc2))
+         (wit (lock-sha (attest-neutral (enter-pin (host-tick s0 40000 90)
+                                                   1 2 3 4 40010 91) 40100 95))))
+    (s+ acc3 (swit wit))))
+
+;; Type string s from index i with key events; returns state and next seq.
+(def- type-str ((st sh/ShellState) (s str) (i i64) (tms i64) (sq i64)) -> POut
+  (if (fx>= i (len s))
+    (make-POut st 0 sq (make-SOut 0 0 ""))
+    (type-str (key-at st (byte s i) tms sq) s (fx+ i 1)
+              (fx+ tms 10) (fx+ sq 1))))
+
+;; Build a locked twin holding secret text in Notes; asserts the secret landed.
+(def- b-make-twin ((secret str) (tms i64) (acc SOut)) -> POut !io
+  (let* ((u (unlock-to-home tms (make-SOut 0 0 "")))
+         (h (pout-st u))
+         (sq0 (pout-seq u))
+         (n0 (tap-at h 1 80 380 (fx+ tms 200) sq0))
+         (n1 (tap-at n0 1 64 632 (fx+ tms 300) (fx+ sq0 2)))
+         (tp (type-str n1 secret 0 (fx+ tms 400) (fx+ sq0 4)))
+         (tpst (pout-st tp))
+         (tpsq (pout-seq tp))
+         (lk (step1 tpst (sh/ev-lock-now 0 (fx+ tms 900) tpsq)))
+         (lat (attest-lock lk (fx+ tms 1000) (fx+ tpsq 1)))
+         (txt (notes/notes-current-text (sh/shellstate-notes lat))))
+    (make-POut lat 0 (fx+ tpsq 2)
+      (s+ acc (s+ (pout-acc u) (s-sum (list
+        (case1 (cat "B:secret:" secret) (s/contains txt secret))
+        (case1 (cat "B:locked:" secret) (locked-view? lat))
+        (case1 (cat "B:latched:" secret) (not (auth/auth-scanout-needs-lock-latch?
+                                             (sh/shellstate-auth lat)))))))))))
+
+;; Common per-iteration twin checks: fence, pixel/a11y equality, secret absence.
+(def- b-check ((lp BLoop) (i i64) (sec-a str) (sec-b str)) -> SOut !io
+  (let* ((a (bloop-a lp))
+         (b (bloop-b lp))
+         (sha-a (lock-sha a))
+         (sha-b (lock-sha b))
+         (ax (a11y-text a))
+         (bx (a11y-text b))
+         (tag (cat "B:i" (str i))))
+    (s-sum (list
+      (case1 (cat tag ":a-locked") (locked-view? a))
+      (case1 (cat tag ":b-locked") (locked-view? b))
+      (case1 (cat tag ":a-nogrant") (fx= (auth/auth-active-grant-count
+                                        (sh/shellstate-auth a)) 0))
+      (case1 (cat tag ":b-nogrant") (fx= (auth/auth-active-grant-count
+                                        (sh/shellstate-auth b)) 0))
+      (case1 (cat tag ":sha-eq") (equal sha-a sha-b))
+      (case1 (cat tag ":fnv-eq") (fx= (lock-fnv a) (lock-fnv b)))
+      (case1 (cat tag ":a11y-eq") (equal ax bx))
+      (case1 (cat tag ":no-a-in-a") (not (s/contains ax sec-a)))
+      (case1 (cat tag ":no-a-in-b") (not (s/contains bx sec-a)))
+      (case1 (cat tag ":no-b-in-a") (not (s/contains ax sec-b)))
+      (case1 (cat tag ":no-b-in-b") (not (s/contains bx sec-b)))))))
+
+;; Clear both buffers, submit one PIN to both twins, verify the exact code.
+(def- b-submit-both ((lp BLoop) (d0 i64) (d1 i64) (d2 i64) (d3 i64)
+                     (tag str)) -> BLoop !io
+  (let* ((sq (bloop-seq lp))
+         (tms (bloop-tms lp))
+         (ac (key-at (bloop-a lp) 8 tms sq))
+         (bc (key-at (bloop-b lp) 8 tms sq))
+         (ea (expected-pin-code ac))
+         (eb (expected-pin-code bc))
+         (a1 (enter-pin ac d0 d1 d2 d3 (fx+ tms 10) (fx+ sq 1)))
+         (b1 (enter-pin bc d0 d1 d2 d3 (fx+ tms 10) (fx+ sq 1)))
+         (ca (sh/shellstate-last-auth-code a1))
+         (cb (sh/shellstate-last-auth-code b1))
+         (acc (s+ (bloop-acc lp) (s-sum (list
+           (case1 (cat tag ":a-code") (fx= ca ea))
+           (case1 (cat tag ":b-code") (fx= cb eb))
+           (case1 (cat tag ":sync") (fx= ca cb))
+           (case1 (cat tag ":buf") (and (equal (sh/shellstate-pin-buf a1) "")
+                                        (equal (sh/shellstate-pin-buf b1) "")))
+           (case1 (cat tag ":a-fenced") (auth/lock-fenced? (sh/shellstate-auth a1)))
+           (case1 (cat tag ":b-fenced") (auth/lock-fenced? (sh/shellstate-auth b1))))))))
+    (make-BLoop a1 b1 (fx+ sq 5) (fx+ tms 50) (bloop-r lp) acc)))
+
+;; Randomized wrong-PIN submit with adjacent-different PRNG digits (never 1234).
+;; Adjacent difference keeps every key-repeat run at length 1, so the shell's
+;; held-key filter can never swallow a digit no matter how far apart submits are.
+(def- b-op-submit ((lp BLoop) (i i64) (r2 i64)) -> BLoop !io
+  (let* ((x0 (pick r2 0 10))
+         (x1 (mod (fx+ (fx+ x0 1) (pick r2 4 9)) 10))
+         (x2 (mod (fx+ (fx+ x1 1) (pick r2 8 9)) 10))
+         (x3 (mod (fx+ (fx+ x2 1) (pick r2 12 9)) 10))
+         (bad? (and (fx= x0 1) (fx= x1 2) (fx= x2 3) (fx= x3 4)))
+         (d3 (if bad? (mod (fx+ x3 1) 10) x3)))
+    (b-submit-both lp x0 x1 x2 d3 (cat "B:i" (str i) ":pin"))))
+
+;; Tap a random keypad cell on both twins; verify submit-or-append behavior.
+(def- b-op-keypad ((lp BLoop) (i i64) (r2 i64)) -> BLoop !io
+  (let* ((a (bloop-a lp))
+         (b (bloop-b lp))
+         (sq (bloop-seq lp))
+         (tms (bloop-tms lp))
+         (idx (pick r2 0 12))
+         (cx (fx+ 42 (fx+ (fx* (mod idx 3) 96) 42)))
+         (cy (fx+ 330 (fx+ (fx* (/ idx 3) 84) 36)))
+         (cid (fx+ 5000 i))
+         (ea (expected-pin-code a))
+         (a1 (tap-at a cid cx cy tms sq))
+         (b1 (tap-at b cid cx cy tms sq))
+         (ca (sh/shellstate-last-auth-code a1))
+         (cb (sh/shellstate-last-auth-code b1))
+         (sub-a? (and (equal (sh/shellstate-pin-buf a1) "")
+                      (or (fx= ca 1) (fx= ca 2))))
+         (sub-b? (and (equal (sh/shellstate-pin-buf b1) "")
+                      (or (fx= cb 1) (fx= cb 2))))
+         (tag (cat "B:i" (str i) ":pad"))
+         (acc (s+ (bloop-acc lp) (s-sum (list
+           (case1 (cat tag ":sync") (and (fx= ca cb)
+                                      (equal (sh/shellstate-pin-buf a1)
+                                             (sh/shellstate-pin-buf b1))))
+           (case1 (cat tag ":a-exact") (or (and sub-a? (fx= ca ea))
+                                        (and (not sub-a?) (fx<= (len (sh/shellstate-pin-buf a1)) 3))))
+           (case1 (cat tag ":b-exact") (or (and sub-b? (fx= cb ea))
+                                        (and (not sub-b?) (fx<= (len (sh/shellstate-pin-buf b1)) 3))))
+           (case1 (cat tag ":rel") (and (not (auth/auth-contact-down?
+                                            (sh/shellstate-auth a1) cid))
+                                     (not (auth/auth-contact-down?
+                                            (sh/shellstate-auth b1) cid)))))))))
+    (make-BLoop a1 b1 (fx+ sq 2) (fx+ tms 20) (bloop-r lp) acc)))
+
+;; Attempt trusted focus change while locked; both twins must refuse code 3.
+(def- b-op-focus ((lp BLoop) (i i64)) -> BLoop !io
+  (let* ((sq (bloop-seq lp))
+         (tms (bloop-tms lp))
+         (a1 (sh/stepresult-state
+               (sh/shell-step-focus-change (bloop-a lp) "app.calc" tms sq tms)))
+         (b1 (sh/stepresult-state
+               (sh/shell-step-focus-change (bloop-b lp) "app.calc" tms sq tms)))
+         (tag (cat "B:i" (str i) ":foc"))
+         (acc (s+ (bloop-acc lp) (s-sum (list
+           (case1 (cat tag ":a-code3") (fx= (sh/shellstate-last-auth-code a1) 3))
+           (case1 (cat tag ":b-code3") (fx= (sh/shellstate-last-auth-code b1) 3))
+           (case1 (cat tag ":fg") (and (equal (auth/authoritystate-foreground-app
+                                             (sh/shellstate-auth a1)) "lockscreen")
+                                    (equal (auth/authoritystate-foreground-app
+                                             (sh/shellstate-auth b1)) "lockscreen"))))))))
+    (make-BLoop a1 b1 sq (fx+ tms 10) (bloop-r lp) acc)))
+
+;; Stray touch outside the keypad; contacts release and no app input lands.
+(def- b-op-touch ((lp BLoop) (i i64) (r2 i64)) -> BLoop !io
+  (let* ((sq (bloop-seq lp))
+         (tms (bloop-tms lp))
+         (cid (fx+ 7000 i))
+         (x (fx+ 280 (pick r2 0 40)))
+         (apply-one (lambda ((st sh/ShellState)) -> sh/ShellState
+                      (let* ((d (step1 st (sh/ev-touch cid (amhal/fp256-from-px x)
+                                                      (amhal/fp256-from-px 20)
+                                                      (amhal/TOUCH-DOWN) tms sq 1)))
+                             (m (step1 d (sh/ev-touch cid (amhal/fp256-from-px (fx+ x 5))
+                                                      (amhal/fp256-from-px 40)
+                                                      (amhal/TOUCH-MOVE) (fx+ tms 10)
+                                                      (fx+ sq 1) 1))))
+                        (step1 m (sh/ev-touch cid (amhal/fp256-from-px (fx+ x 5))
+                                               (amhal/fp256-from-px 40)
+                                               (amhal/TOUCH-UP) (fx+ tms 20)
+                                               (fx+ sq 2) 1)))))
+         (a1 (apply-one (bloop-a lp)))
+         (b1 (apply-one (bloop-b lp)))
+         (tag (cat "B:i" (str i) ":tch"))
+         (acc (s+ (bloop-acc lp) (s-sum (list
+           (case1 (cat tag ":rel") (and (not (auth/auth-contact-down?
+                                            (sh/shellstate-auth a1) cid))
+                                     (not (auth/auth-contact-down?
+                                            (sh/shellstate-auth b1) cid))))
+           (case1 (cat tag ":trace") (and (null (sh/shellstate-app-trace a1))
+                                       (null (sh/shellstate-app-trace b1)))))))))
+    (make-BLoop a1 b1 (fx+ sq 3) (fx+ tms 30) (bloop-r lp) acc)))
+
+;; Wild untrusted clock tick; trusted time and lockout must not move.
+(def- b-op-tick ((lp BLoop) (i i64) (r2 i64)) -> BLoop !io
+  (let* ((sq (bloop-seq lp))
+         (tms (bloop-tms lp))
+         (wild (fx+ (pick r2 0 7) (fx* r2 1000)))
+         (wt (if (fx= (pick r2 20 4) 0) 0 wild))
+         (ta0 (auth/authoritystate-latest-trusted-ms (sh/shellstate-auth (bloop-a lp))))
+         (ua0 (auth/authoritystate-lockout-until-ms (sh/shellstate-auth (bloop-a lp))))
+         (a1 (step1 (bloop-a lp) (sh/ev-clock-tick wt sq)))
+         (b1 (step1 (bloop-b lp) (sh/ev-clock-tick wt sq)))
+         (tag (cat "B:i" (str i) ":clk"))
+         (acc (s+ (bloop-acc lp) (s-sum (list
+           (case1 (cat tag ":a-trusted") (fx= (auth/authoritystate-latest-trusted-ms
+                                             (sh/shellstate-auth a1)) ta0))
+           (case1 (cat tag ":b-trusted") (fx= (auth/authoritystate-latest-trusted-ms
+                                             (sh/shellstate-auth b1)) ta0))
+           (case1 (cat tag ":until") (and (fx= (auth/authoritystate-lockout-until-ms
+                                              (sh/shellstate-auth a1)) ua0)
+                                       (fx= (auth/authoritystate-lockout-until-ms
+                                              (sh/shellstate-auth b1)) ua0))))))))
+    (make-BLoop a1 b1 sq (fx+ tms 10) (bloop-r lp) acc)))
+
+;; Stale lock or neutral attestation on both twins; latch state must not move.
+(def- b-op-stale ((lp BLoop) (i i64)) -> BLoop !io
+  (let* ((sq (bloop-seq lp))
+         (tms (bloop-tms lp))
+         (lock-var? (fx= (mod i 2) 0))
+         (grab (lambda ((st sh/ShellState)) -> i64
+                 (let ((sa (auth/authoritystate-scanout (sh/shellstate-auth st))))
+                   (fx+ (fx* (cs/scanoutauthority-fence-gen sa) 1000000)
+                        (cs/scanoutauthority-scanout-gen sa)))))
+         (ga0 (grab (bloop-a lp)))
+         (gb0 (grab (bloop-b lp)))
+         (att (lambda ((st sh/ShellState)) -> sh/ShellState
+                (let ((sa (auth/authoritystate-scanout (sh/shellstate-auth st))))
+                  (sh/stepresult-state
+                    (if lock-var?
+                      (sh/shell-step-presented-frame st 1
+                        (fx+ (cs/scanoutauthority-fence-gen sa) 7)
+                        (fx+ (cs/scanoutauthority-scanout-gen sa) 7) tms sq tms)
+                      (sh/shell-step-presented-frame st 2 999999
+                        (fx+ (cs/scanoutauthority-scanout-gen sa) 7) tms sq tms))))))
+         (a1 (att (bloop-a lp)))
+         (b1 (att (bloop-b lp)))
+         (tag (cat "B:i" (str i) (if lock-var? ":stL" ":stN")))
+         (acc (s+ (bloop-acc lp) (s-sum (list
+           (case1 (cat tag ":a-gens") (fx= (grab a1) ga0))
+           (case1 (cat tag ":b-gens") (fx= (grab b1) gb0))
+           (case1 (cat tag ":latched") (and (not (auth/auth-scanout-needs-lock-latch?
+                                               (sh/shellstate-auth a1)))
+                                         (not (auth/auth-scanout-needs-lock-latch?
+                                                (sh/shellstate-auth b1)))))
+           (case1 (cat tag ":locked") (and (auth/authoritystate-locked
+                                          (sh/shellstate-auth a1))
+                                        (auth/authoritystate-locked
+                                          (sh/shellstate-auth b1)))))))))
+    (make-BLoop a1 b1 sq tms (bloop-r lp) acc)))
+
+;; Run one randomized iteration, then the common twin checks.
+(def- b-iter ((lp BLoop) (i i64) (sec-a str) (sec-b str)) -> BLoop !io
+  (let* ((r1 (next-rand (bloop-r lp)))
+         (r2 (next-rand r1))
+         (op (pick r1 0 6))
+         (lp0 (make-BLoop (bloop-a lp) (bloop-b lp) (bloop-seq lp)
+                          (bloop-tms lp) r2 (bloop-acc lp)))
+         (lp1 (cond ((fx= op 0) (b-op-submit lp0 i r2))
+                    ((fx= op 1) (b-op-keypad lp0 i r2))
+                    ((fx= op 2) (b-op-focus lp0 i))
+                    ((fx= op 3) (b-op-touch lp0 i r2))
+                    ((fx= op 4) (b-op-tick lp0 i r2))
+                    (t (b-op-stale lp0 i))))
+         (chk (b-check lp1 i sec-a sec-b)))
+    (make-BLoop (bloop-a lp1) (bloop-b lp1) (bloop-seq lp1) (bloop-tms lp1)
+                (bloop-r lp1) (s+ (bloop-acc lp1) chk))))
+
+;; Run n randomized locked iterations over the twin loop state.
+(def- b-loop ((lp BLoop) (i i64) (n i64) (sec-a str) (sec-b str)) -> BLoop !io
+  (if (fx>= i n)
+    lp
+    (b-loop (b-iter lp i sec-a sec-b) (fx+ i 1) n sec-a sec-b)))
+
+;; Suite B: 110 randomized twin sequences proving redaction and barriers.
+(def- suite-b ((seed i64)) -> SOut !io
+  (let* ((sec-a "ALPHASECRET")
+         (sec-b "BETASECRETZ")
+         (pa (b-make-twin sec-a 30000 (make-SOut 0 0 "")))
+         (pb (b-make-twin sec-b 30000 (make-SOut 0 0 "")))
+         (lp0 (make-BLoop (pout-st pa) (pout-st pb) 100 32000 seed
+                          (s+ (pout-acc pa) (pout-acc pb))))
+         (lpn (b-loop lp0 0 110 sec-a sec-b))
+         (wit (lock-sha (bloop-a lpn))))
+    (s+ (bloop-acc lpn) (s+ (case1 "B:seq-advanced" (fx> (bloop-seq lpn) 100))
+                            (swit wit)))))
+
+;; Deliver heartbeat replies for every queried source id in list qs.
+(def- c-heartbeats ((st sh/ShellState) (qs (list i64)) (qid i64)
+                    (tms i64) (sq i64) (rcpt i64)) -> sh/ShellState
+  (if (null qs)
+    st
+    (c-heartbeats
+      (sh/stepresult-state
+        (sh/shell-step-heartbeat st (car qs) qid tms sq rcpt))
+      (cdr qs) qid tms sq rcpt)))
+
+;; Grant Notes the storage-export capability through the full consent flow.
+(def- c-grant-export ((st sh/ShellState) (t0 i64) (sq i64) (acc SOut)) -> POut !io
+  (let* ((s-req (step1 st (sh/ev-consent-request (auth/CAP-STORAGE-EXPORT)
+                                                (auth/LIFE-ONCE) "Export note" t0 sq)))
+         (pr (auth/authoritystate-active-prompt (sh/shellstate-auth s-req)))
+         (gen (if (null pr) 0 (auth/promptrequest-present-gen pr)))
+         (dig (if (null pr) "" (auth/promptrequest-content-digest pr)))
+         (rid (if (null pr) 0 (auth/promptrequest-req-id pr)))
+         (s-pres (sh/stepresult-state
+                   (sh/shell-step-presented s-req gen dig (fx+ t0 50)
+                                            (fx+ sq 1) (fx+ t0 50))))
+         (s-al (sh/stepresult-state
+                 (sh/shell-step-a11y s-pres rid (auth/BTN-ALLOW) gen dig
+                                     (fx+ t0 700) (fx+ sq 2) (fx+ t0 700))))
+         (cmd (has-cmd (sh/stepresult-commands
+                         (sh/shell-step-a11y s-pres rid (auth/BTN-ALLOW) gen dig
+                                             (fx+ t0 700) (fx+ sq 2) (fx+ t0 700)))
+                       (sh/CMD-QUERY-IDLE-HEARTBEAT)))
+         (s-fin (if (null cmd) s-al
+                  (c-heartbeats s-al (sh/shellcmd-list cmd) (sh/shellcmd-a cmd)
+                                (fx+ t0 700) (fx+ sq 2) (fx+ t0 710))))
+         (af (sh/shellstate-auth s-fin)))
+    (make-POut s-fin 0 (fx+ sq 3)
+      (s+ acc (s-sum (list
+        (case1 "C:grant-open" (sh/shell-prompt-open? s-req))
+        (case1 "C:grant-query" (not (null cmd)))
+        (case1 "C:grant-live" (auth/auth-has-grant? af "app.notes"
+                                                 (auth/CAP-STORAGE-EXPORT)))
+        (case1 "C:grant-count" (fx>= (auth/auth-active-grant-count af) 1))))))))
+
+;; Tap from home into Notes; returns state and next seq.
+(def- c-goto-notes ((st sh/ShellState) (tms i64) (sq i64)) -> POut
+  (let* ((n0 (tap-at st 1 80 380 tms sq)))
+    (make-POut n0 0 (fx+ sq 2) (make-SOut 0 0 ""))))
+
+;; Scenario C1: restart mid-session with a live grant; barrier then recovery.
+(def- c-scn-midsession ((acc SOut)) -> SOut !io
+  (let* ((u (unlock-to-home 50000 (make-SOut 0 0 "")))
+         (gn (c-goto-notes (pout-st u) 50200 (pout-seq u)))
+         (g (c-grant-export (pout-st gn) 50300 (pout-seq gn) (make-SOut 0 0 "")))
+         (gs (pout-st g))
+         (sq0 (pout-seq g))
+         (bg0 (auth/authoritystate-barrier-gen (sh/shellstate-auth gs)))
+         (fg0 (cs/scanoutauthority-fence-gen
+                (auth/authoritystate-scanout (sh/shellstate-auth gs))))
+         (sg0 (cs/scanoutauthority-scanout-gen
+                (auth/authoritystate-scanout (sh/shellstate-auth gs))))
+         (rst (sh/shell-step-auth-restart gs 51000 sq0 51000))
+         (r (sh/stepresult-state rst))
+         (ar (sh/shellstate-auth r))
+         (bg1 (auth/authoritystate-barrier-gen ar))
+         (stale (sh/stepresult-state
+                  (sh/shell-step-presented-frame r 1 fg0 sg0 51100 (fx+ sq0 1) 51100)))
+         (lat (attest-lock r 51200 (fx+ sq0 2)))
+         (blk (enter-pin lat 1 2 3 4 51300 (fx+ sq0 3)))
+         (ack (sh/stepresult-state
+                (sh/shell-step-revoke-ack blk (auth/SVC-STORE) bg1 51400
+                                          (fx+ sq0 7) 51400)))
+         (ok (enter-pin ack 1 2 3 4 51500 (fx+ sq0 8)))
+         (home (attest-neutral ok 51600 (fx+ sq0 12)))
+         (gn2 (c-goto-notes home 51700 (fx+ sq0 13)))
+         (early (step1 (pout-st gn2) (sh/ev-consent-request (auth/CAP-STORAGE-EXPORT)
+                                                            (auth/LIFE-ONCE) "Early" 51800 (fx+ sq0 15))))
+         (tkd (host-tick (pout-st gn2) 52100 (fx+ sq0 16)))
+         (g2 (c-grant-export tkd 52300 (fx+ sq0 17) (make-SOut 0 0 ""))))
+    (s+ acc (s+ (pout-acc u) (s+ (pout-acc g) (s+ (pout-acc g2) (s-sum (list
+      (case1 "C1:locked" (locked-view? r))
+      (case1 "C1:grants-gone" (and (fx= (auth/auth-active-grant-count ar) 0)
+                                (null (auth/authoritystate-grants ar))))
+      (case1 "C1:prompt-gone" (null (auth/authoritystate-active-prompt ar)))
+      (case1 "C1:barrier" (and (auth/authoritystate-revocation-pending ar)
+                            (equal (auth/authoritystate-pending-services ar) (list 1))))
+      (case1 "C1:bgen-bump" (fx> bg1 bg0))
+      (case1 "C1:relatch-cmd" (not (null (has-cmd (sh/stepresult-commands rst)
+                                               (sh/CMD-PRESENT-LOCK)))))
+      (case1 "C1:stale-refused" (auth/auth-scanout-needs-lock-latch?
+                               (sh/shellstate-auth stale)))
+      (case1 "C1:latched" (not (auth/auth-scanout-needs-lock-latch?
+                              (sh/shellstate-auth lat))))
+      (case1 "C1:pin-blocked" (fx= (sh/shellstate-last-auth-code blk) 3))
+      (case1 "C1:ack-clears" (not (auth/authoritystate-revocation-pending
+                                 (sh/shellstate-auth ack))))
+      (case1 "C1:pin-ok" (fx= (sh/shellstate-last-auth-code ok) 0))
+      (case1 "C1:home" (fx= (sh/shellstate-view home) (sh/VIEW-HOME)))
+      (case1 "C1:early16" (fx= (sh/shellstate-last-auth-code early) 16))
+      (case1 "C1:early-shut" (not (sh/shell-prompt-open? early)))
+      (case1 "C1:regrant" (auth/auth-has-grant? (sh/shellstate-auth (pout-st g2))
+                                             "app.notes" (auth/CAP-STORAGE-EXPORT)))))))))))
+
+;; Scenario C2: restart with an open presented prompt; prompt retires cleanly.
+(def- c-scn-midprompt ((acc SOut)) -> SOut !io
+  (let* ((u (unlock-to-home 60000 (make-SOut 0 0 "")))
+         (gn (c-goto-notes (pout-st u) 60200 (pout-seq u)))
+         (ns (pout-st gn))
+         (sq0 (pout-seq gn))
+         (s-req (step1 ns (sh/ev-consent-request (auth/CAP-STORAGE-EXPORT)
+                                                (auth/LIFE-ONCE) "Export note" 60300 sq0)))
+         (pr (auth/authoritystate-active-prompt (sh/shellstate-auth s-req)))
+         (pgen (if (null pr) 0 (auth/promptrequest-present-gen pr)))
+         (pdig (if (null pr) "" (auth/promptrequest-content-digest pr)))
+         (s-pres (sh/stepresult-state
+                   (sh/shell-step-presented s-req pgen pdig
+                                            60350 (fx+ sq0 1) 60350)))
+         (rst (sh/shell-step-auth-restart s-pres 60400 (fx+ sq0 2) 60400))
+         (r (sh/stepresult-state rst))
+         (ar (sh/shellstate-auth r))
+         (lat (attest-lock r 60500 (fx+ sq0 3)))
+         (ok (enter-pin lat 1 2 3 4 60600 (fx+ sq0 4)))
+         (home (attest-neutral ok 60700 (fx+ sq0 8)))
+         (tkd (host-tick home 61500 (fx+ sq0 9)))
+         (re (step1 tkd (sh/ev-consent-request (auth/CAP-STORAGE-EXPORT)
+                                              (auth/LIFE-ONCE) "Again" 61600 (fx+ sq0 10)))))
+    (s+ acc (s+ (pout-acc u) (s-sum (list
+      (case1 "C2:was-open" (sh/shell-prompt-open? s-pres))
+      (case1 "C2:locked" (locked-view? r))
+      (case1 "C2:prompt-nil" (null (auth/authoritystate-active-prompt ar)))
+      (case1 "C2:pending-nil" (null (auth/authoritystate-pending-decision ar)))
+      (case1 "C2:grants-gone" (fx= (auth/auth-active-grant-count ar) 0))
+      (case1 "C2:no-barrier" (not (auth/authoritystate-revocation-pending ar)))
+      (case1 "C2:pin-ok" (fx= (sh/shellstate-last-auth-code ok) 0))
+      (case1 "C2:home" (fx= (sh/shellstate-view home) (sh/VIEW-HOME)))
+      (case1 "C2:reask" (and (fx= (sh/shellstate-last-auth-code re) 0)
+                          (sh/shell-prompt-open? re)))))))))
+
+;; Scenario C3: restart mid-unlock-handoff; old handoff token dies with it.
+(def- c-scn-handoff ((acc SOut)) -> SOut !io
+  (let* ((s0 (attest-lock (sh/shell-init) 70000 1))
+         (s1 (enter-pin s0 1 2 3 4 70010 2))
+         (sa1 (auth/authoritystate-scanout (sh/shellstate-auth s1)))
+         (tok (cs/scanoutauthority-handoff-token sa1))
+         (sg (cs/scanoutauthority-scanout-gen sa1))
+         (rst (sh/shell-step-auth-restart s1 70100 6 70100))
+         (r (sh/stepresult-state rst))
+         (stale (sh/stepresult-state
+                  (sh/shell-step-presented-frame r 2 tok sg 70200 7 70200)))
+         (lat (attest-lock r 70300 8))
+         (ok (enter-pin lat 1 2 3 4 70400 9))
+         (home (attest-neutral ok 70500 13)))
+    (s+ acc (s-sum (list
+      (case1 "C3:was-neutral" (fx= (sh/shellstate-view s1) (sh/VIEW-NEUTRAL)))
+      (case1 "C3:locked" (locked-view? r))
+      (case1 "C3:token-zero" (fx= (cs/scanoutauthority-handoff-token
+                                 (auth/authoritystate-scanout
+                                   (sh/shellstate-auth r))) 0))
+      (case1 "C3:stale-n-refused" (and (auth/authoritystate-locked
+                                      (sh/shellstate-auth stale))
+                                    (fx= (sh/shellstate-view stale) (sh/VIEW-LOCK))
+                                    (auth/auth-scanout-needs-lock-latch?
+                                      (sh/shellstate-auth stale))))
+      (case1 "C3:pin-ok" (fx= (sh/shellstate-last-auth-code ok) 0))
+      (case1 "C3:home" (and (fx= (sh/shellstate-view home) (sh/VIEW-HOME))
+                         (not (auth/lock-fenced?
+                                (sh/shellstate-auth home))))))))))
+
+;; Scenario C4: restart preserves the fail counter, then the live lockout.
+(def- c-scn-lockout ((acc SOut)) -> SOut !io
+  (let* ((s0 (attest-lock (sh/shell-init) 80000 1))
+         (w (a-wrongs s0 4 80010 2 (make-SOut 0 0 "")))
+         (w4 (pout-st w))
+         (sq4 (pout-seq w))
+         (rst1 (sh/shell-step-auth-restart w4 80500 sq4 80500))
+         (r1 (sh/stepresult-state rst1))
+         (lat1 (attest-lock r1 80600 (fx+ sq4 1)))
+         (s5 (enter-pin lat1 5 5 5 5 80700 (fx+ sq4 2)))
+         (until (auth/authoritystate-lockout-until-ms (sh/shellstate-auth s5)))
+         (rst2 (sh/shell-step-auth-restart s5 80800 (fx+ sq4 6) 80800))
+         (r2 (sh/stepresult-state rst2))
+         (lat2 (attest-lock r2 80900 (fx+ sq4 7)))
+         (blk (enter-pin lat2 1 2 3 4 81000 (fx+ sq4 8)))
+         (past (host-tick lat2 until (fx+ sq4 12)))
+         (ok (enter-pin past 1 2 3 4 (fx+ until 10) (fx+ sq4 13)))
+         (home (attest-neutral ok (fx+ until 100) (fx+ sq4 17))))
+    (s+ acc (s+ (pout-acc w) (s-sum (list
+      (case1 "C4:fails4" (fx= (auth/authoritystate-failed-attempts
+                             (sh/shellstate-auth w4)) 4))
+      (case1 "C4:restart-keeps4" (fx= (auth/authoritystate-failed-attempts
+                                     (sh/shellstate-auth r1)) 4))
+      (case1 "C4:restart-locked" (locked-view? r1))
+      (case1 "C4:5th-locks" (fx= (sh/shellstate-last-auth-code s5) 2))
+      (case1 "C4:restart-keeps-until" (fx= (auth/authoritystate-lockout-until-ms
+                                          (sh/shellstate-auth r2)) until))
+      (case1 "C4:restart-keeps0" (fx= (auth/authoritystate-failed-attempts
+                                     (sh/shellstate-auth r2)) 0))
+      (case1 "C4:still-out" (fx= (sh/shellstate-last-auth-code blk) 2))
+      (case1 "C4:until-frozen" (fx= (auth/authoritystate-lockout-until-ms
+                                   (sh/shellstate-auth blk)) until))
+      (case1 "C4:pin-ok" (fx= (sh/shellstate-last-auth-code ok) 0))
+      (case1 "C4:home" (and (fx= (sh/shellstate-view home) (sh/VIEW-HOME))
+                         (not (auth/lock-fenced?
+                                (sh/shellstate-auth home)))))))))))
+
+;; Suite C: power-cut recovery across session, prompt, handoff, and lockout.
+(def- suite-c () -> SOut !io
+  (let* ((acc (c-scn-midsession (make-SOut 0 0 "")))
+         (acc2 (c-scn-midprompt acc))
+         (acc3 (c-scn-handoff acc2))
+         (acc4 (c-scn-lockout acc3))
+         (h (attest-neutral (enter-pin (attest-lock (sh/shell-init) 90000 1)
+                                       1 2 3 4 90010 2) 90100 6)))
+    (s+ acc4 (swit (lock-sha h)))))
+
+;; Fixed scripted trace for determinism replay (unlock, apps, lock, fail, tick).
+(def- d-run-trace () -> sh/ShellState !io
+  (let* ((u (pout-st (unlock-to-home 100000 (make-SOut 0 0 ""))))
+         (n0 (tap-at u 1 80 380 100200 7))
+         (n1 (tap-at n0 1 64 632 100300 9))
+         (tp (pout-st (type-str n1 "DETERMINISM" 0 100400 11)))
+         (c0 (tap-at tp 1 260 200 100700 22))
+         (c1 (key-at c0 55 100800 24))
+         (lk (step1 c1 (sh/ev-lock-now 0 100900 25)))
+         (lat (attest-lock lk 101000 26))
+         (w1 (enter-pin lat 9 9 9 9 101100 27))
+         (tk (step1 w1 (sh/ev-clock-tick 102000 31))))
+    tk))
+
+;; Suite D: identical replay hashes, pixels, and a11y across two fresh runs.
+(def- suite-d () -> SOut !io
+  (let* ((r1 (d-run-trace))
+         (r2 (d-run-trace))
+         (h1 (sh/shell-state-hash r1))
+         (h2 (sh/shell-state-hash r2))
+         (f1 (lock-fnv r1))
+         (f2 (lock-fnv r2))
+         (d1 (lock-sha r1))
+         (d2 (lock-sha r2))
+         (t1 (a11y-text r1))
+         (t2 (a11y-text r2)))
+    (s-sum (list
+      (case1 "D:state-hash" (fx= h1 h2))
+      (case1 "D:fnv" (fx= f1 f2))
+      (case1 "D:sha" (equal d1 d2))
+      (case1 "D:a11y" (equal t1 t2))
+      (case1 "D:code" (fx= (sh/shellstate-last-auth-code r1)
+                        (sh/shellstate-last-auth-code r2)))
+      (case1 "D:fails" (fx= (auth/authoritystate-failed-attempts
+                           (sh/shellstate-auth r1))
+                         (auth/authoritystate-failed-attempts
+                           (sh/shellstate-auth r2))))
+      (case1 "D:nonzero" (and (not (fx= h1 0)) (not (fx= f1 0))
+                           (fx= (len d1) 64)))
+      (swit d1)))))
+
+;; Run all suites, print seed, counts, digest, and verdict; exit 0 iff clean.
+(def xa-cli-main () -> i64 !io
+  (let* ((seed 20261229)
+         (a (suite-a))
+         (b (suite-b seed))
+         (c (suite-c))
+         (d (suite-d))
+         (fails (fx+ (sout-fails a) (fx+ (sout-fails b)
+                                         (fx+ (sout-fails c) (sout-fails d)))))
+         (cases (fx+ (sout-cases a) (fx+ (sout-cases b)
+                                         (fx+ (sout-cases c) (sout-cases d)))))
+         (digest (amhal/str-fnv1a-56 (cat (sout-wit a) (sout-wit b)
+                                          (sout-wit c) (sout-wit d)))))
+    (progn
+      (print (cat "[INFO] p5-lockout-recovery seed=" (str seed)))
+      (print (cat "[INFO] suite A cases=" (str (sout-cases a))
+                  " fails=" (str (sout-fails a))))
+      (print (cat "[INFO] suite B cases=" (str (sout-cases b))
+                  " fails=" (str (sout-fails b))))
+      (print (cat "[INFO] suite C cases=" (str (sout-cases c))
+                  " fails=" (str (sout-fails c))))
+      (print (cat "[INFO] suite D cases=" (str (sout-cases d))
+                  " fails=" (str (sout-fails d))))
+      (print (cat "[INFO] total cases=" (str cases) " fails=" (str fails)))
+      (print (cat "[INFO] digest=" (str digest)))
+      (if (and (fx= fails 0) (fx>= cases 400))
+        (progn (print "[PASS] test_p5_lockout_and_recovery_contract") 0)
+        (progn (print "[FAIL] test_p5_lockout_and_recovery_contract") 1)))))
