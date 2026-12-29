@@ -194,7 +194,11 @@ make install-hooks ALIEN_HOME=/path/to/alien
   the demo PIN `1234`.
 - `make test-suite` builds the preview and runs the P1 to P4 gate tests and the shell, app, core and HAL tests listed
   in `Makefile`. The native-vs-Wasm32 parity checks compare full 360 x 800 RGBA frame digests.
-- `make test-gate` runs the tests of the hygiene gate itself. It is slow, so `GATE_SHARD=K/N` runs one slice.
+  A new `tests/test_*.aln` has to be added to `test-root-suites` in `Makefile`. The one exception is
+  `tests/test_anti_vendor.aln`, which only `make test-gate` runs. Suites one directory deeper are found without that.
+- `make test-gate` runs the tests of the hygiene gate itself. It is slow, so `GATE_SHARD=K/N` runs one slice. Every
+  slice first runs `tools/scripts/check_no_orphan_tests.aln`, which fails when a test suite exists that nothing runs or
+  whose failure would go unnoticed.
 - `make test` runs `make test-suite`, then all of `make test-gate`.
 - `make check` is the check to run before a push. It does not run the product tests or the gate regression suite.
   It needs a clean working tree, and then:

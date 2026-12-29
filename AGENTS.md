@@ -108,6 +108,9 @@ opinions from different families, not particular providers. The lists named here
 - Run `make test ALIEN_HOME=/path/to/alien` (or `make test-gate ALIEN_HOME=/path/to/alien`) whenever changing
   `Makefile`, `.githooks/`, CI workflows, or `tools/scripts/check_pre_push.aln`. A change to the review rule also needs
   a row in `tools/test_review_rule.aln`.
+- Every `tests/test_*.aln` needs its own line in `test-root-suites`, in the same plain form as the others. The one
+  exception is `tests/test_anti_vendor.aln`, which only `test-gate` runs. Suites in `tests/*/` are found on their own,
+  deeper ones never run. `make test-gate` fails when a suite is left out.
 - Write each review as one line, `Reviewed-By: <name>[, ...] (0C/0H/0M[/NL])`, with single spaces, no tabs and no
   indented next line. Keep all trailers together in Git's final trailer block, which is what
   `git interpret-trailers --parse --no-divider` reads: the last paragraph, not counting blank lines or `#` comments

@@ -1,0 +1,633 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/check_no_orphan_tests.aln -- Fails when a test suite exists that no make target really runs.
+;;;
+;;; A suite is any file tests/**/test_*.aln. Each one has to be run by the target for its place:
+;;;   - tests/test_*.aln by `make test-root-suites`, except the few in GATE-SUITES, which a shard of `make test-gate` runs;
+;;;   - tests/*/test_*.aln by the loop of `make test-suite`. That loop does not look deeper, so a deeper suite fails here.
+;;;
+;;; Three checks, because each sees what the others cannot. Each one runs only when those before it pass:
+;;;   1. The recipe that `make -n test-root-suites` prints may hold only `set -eu`, the `ah=` line and plain runs of one
+;;;      suite each, in exactly the form that suite-of accepts. Everything else is refused: other alien-run options, a
+;;;      suite as an option value or as an argument of another program, echo, comments, `|| true`, conditions.
+;;;   2. The workflow .github/workflows/ci.yml has to run `make test-suite` in one step, and `make test-gate` in one step of
+;;;      a job whose matrix is exactly the shards 1 to N and whose step takes its shard from that matrix. A key of these
+;;;      jobs and steps that is not listed below fails, so `if:` and `continue-on-error:` do. The whole file has to be YAML
+;;;      without repeated keys for the parser of the pinned Alien toolchain. Apart from that it has to keep to the plain
+;;;      spelling that bad-block accepts, so that no flow mapping, anchor or quoted key can hold what this check does not
+;;;      see. Not judged: the triggers, the other steps, and whether the last job of the workflow waits for these two.
+;;;   3. The real recipes then run with a stand-in toolchain whose alien-run only records its arguments. This shows what
+;;;      make prints nowhere, such as a `-` prefix, .IGNORE or another SHELL. It also shows which branch a shard takes.
+;;;      Each target then runs again once for every recorded run, which fails that time: make has to stop there and fail.
+;;;
+;;; Cost for N suites: every lookup is a sort and one merge, O(N log N) comparisons; --self-test measures that. The failure
+;;; checks of (3) need N short runs of make with at most N stand-in runs each. No suite runs here, so 61 suites take
+;;; about four seconds.
+;;;
+;;; Usage, from the repository root: alien-run --lib-dir $ALIEN_HOME/lib tools/scripts/check_no_orphan_tests.aln
+;;; With --self-test it checks its own record reader and the growth of its lookups instead of the repository.
+
+(import data.yaml :as yaml)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+
+;; Root suites that belong to `make test-gate` and not to `make test-root-suites`, because they test the gate.
+(def- GATE-SUITES () -> (list str)
+  '("tests/test_anti_vendor.aln"))
+
+;; Path of this script, as `make test-gate` has to name it.
+(def- GUARD () -> str
+  "tools/scripts/check_no_orphan_tests.aln")
+
+;; Workflow that runs the suites and the gate shards.
+(def- WORKFLOW () -> str
+  ".github/workflows/ci.yml")
+
+;; Step of the workflow that runs the product suites.
+(def- SUITE-RUN () -> str
+  "run: make test-suite ALIEN_HOME=\"$ALIEN_HOME\"")
+
+;; Step of the workflow that runs one gate shard, taken from the variables in SHARD-ENV.
+(def- GATE-RUN () -> str
+  "run: make test-gate ALIEN_HOME=/tmp/mobileos-alien GATE_SHARD=\"${SHARD}/${SHARD_TOTAL}\"")
+
+;; What the env of the gate step has to hold, so that each job of the matrix runs its own shard.
+(def- SHARD-ENV () -> (list str)
+  '("SHARD: ${{ matrix.shard }}" "SHARD_TOTAL: ${{ strategy.job-total }}"))
+
+;; Variables that the two steps may set. Others are refused, because one such as MAKEFLAGS can keep make from running.
+(def- STEP-ENV () -> (list str)
+  '("ALIEN_HOME" "ALIEN_POOL_MAX_WORKERS" "ALIEN_PAR_WORKERS" "SHARD" "SHARD_TOTAL"))
+
+;; Keys of the workflow that need a block below them wherever they stand, because this check reads that block.
+(def- BLOCK-KEYS () -> (list str)
+  '("jobs" "strategy" "matrix" "steps" "env"))
+
+;; Environment for every command: bytewise order, and no options inherited from a make that runs this check.
+(def- CLEAN-ENV () -> (list (pair str (? str)))
+  (list (cons "LC_ALL" "C") (cons "MAKEFLAGS" nil) (cons "GNUMAKEFLAGS" nil) (cons "MFLAGS" nil)
+        (cons "MAKEOVERRIDES" nil) (cons "MAKEFILES" nil) (cons "MAKELEVEL" nil) (cons "GATE_SHARD" nil)))
+
+;; Stand-in for alien-run. It adds one record to the file log: the number of its arguments, then each argument, each with a
+;; NUL behind it. No argument can hold a NUL, so none can look like the end of an argument or like another record. The
+;; run whose number is in the file fail fails; the file count holds the number of runs so far.
+(def- RECORDER () -> str
+  (cat "#!/bin/sh\n"
+       "d=${0%/*}/..\n"
+       "read -r n < \"$d/count\" && read -r f < \"$d/fail\" || exit 1\n"
+       "n=$((n + 1))\n"
+       "echo \"$n\" > \"$d/count\" || exit 1\n"
+       "printf '%s\\0' \"$#\" \"$@\" >> \"$d/log\" || exit 1\n"
+       "[ \"$n\" != \"$f\" ]\n"))
+
+;; One traced run of a target: the exit status of make, and the arguments of each run of alien-run, in order.
+(struct Outcome
+  (rc i64)
+  (runs (list (list str))))
+
+;; A step of the workflow with its job, each as a list of nodes.
+(struct Step
+  (job (list (list str)))
+  (keys (list (list str))))
+
+;; Exact membership test for x in one of the short fixed lists above. Lookups that grow with the suites use absent.
+(def- in-list? ((x str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal x (car xs)) t)
+    (t (in-list? x (cdr xs)))))
+
+;; Prepend to acc, in reverse order, each string of want that is not in have. Both are sorted, so one pass is enough:
+;; every step drops the head of one of the two lists.
+(def- absent-from ((want (list str)) (have (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null want) acc)
+    ((null have) (absent-from (cdr want) have (cons (car want) acc)))
+    (t (let ((c (s/cmp (car want) (car have))))
+         (cond
+           ((fx= c 0) (absent-from (cdr want) have acc))
+           ((fx< c 0) (absent-from (cdr want) have (cons (car want) acc)))
+           (t (absent-from want (cdr have) acc)))))))
+
+;; The strings of want that are not in have, sorted, in O(N log N) comparisons for N strings in both lists together.
+(def- absent ((want (list str)) (have (list str))) -> (list str)
+  (reverse (absent-from (s/sort-strings want) (s/sort-strings have) nil)))
+
+;; Run make on target with extra options, with toolchain ah in place of Alien.
+(def- run-make ((ah str) (opts (list str))) -> (vec any) !exec
+  (sh/exec-in-dir "." (CLEAN-ENV)
+    (append (list "make" "--no-print-directory" "-o" "check-toolchain" "-o" "build-web" (cat "ALIEN_HOME=" ah)) opts) ""))
+
+;; True when p[i..] holds only bytes that the shell takes literally in one word: letters, digits, and - . / _
+(def- plain-from? ((p str) (i i64)) -> bool
+  (if (fx>= i (len p))
+    t
+    (let ((c (byte p i)))
+      (and (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 45) (fx<= c 57)) (fx= c 95))
+           (plain-from? p (fx+ i 1))))))
+
+;; True when p is one plain word that names an Alien file below tests/.
+(def- suite-path? ((p str)) -> bool
+  (and (s/starts-with p "tests/") (s/ends-with p ".aln") (plain-from? p 0)))
+
+;; Path of the suite that the shell command cmd runs, or "" when cmd is anything but a plain run of one suite.
+(def- suite-of ((cmd str)) -> str
+  (let* ((env "ALIEN_HOME=\"$ah\" ")
+         (run "\"$ah/build/alien-run\" --lib-dir \"$ah/lib\" --lib-dir . ")
+         (c (if (s/starts-with cmd env) (sub cmd (len env) (len cmd)) cmd))
+         (p (if (s/starts-with c run) (sub c (len run) (len c)) "")))
+    (if (suite-path? p) p "")))
+
+;; Read the printed recipe lines for toolchain ah. pos says which line comes next: 0 is `set -eu`, 1 is the `ah=` line and
+;; 2 is a run. Returns #(suites refused-lines), both reversed.
+(def- read-recipe ((ah str) (lines (list str)) (pos i64) (suites (list str)) (bad (list str))) -> (vec (list str))
+  (if (null lines)
+    (vec suites bad)
+    (let* ((line (car lines))
+           (more (s/ends-with line "; \\"))
+           (cmd (if more (sub line 0 (fx- (len line) 3)) line))
+           (suite (if (fx= pos 2) (suite-of cmd) ""))
+           (ok (cond
+                 ((fx= pos 0) (and more (equal cmd "set -eu")))
+                 ((fx= pos 1) (and more (equal cmd (cat "ah=\"$(cd \"" ah "\" && pwd -P)\""))))
+                 (t (not (equal suite "")))))
+           (next (cond ((not (s/ends-with line "\\")) 0) ((fx= pos 0) 1) (t 2))))
+      (read-recipe ah (cdr lines) next
+                   (if (equal suite "") suites (cons suite suites))
+                   (if ok bad (cons line bad))))))
+
+;; Arguments of a run with only the toolchain library ahead of the program words.
+(def- argv-of ((ah str) (words (list str))) -> (list str)
+  (append (list "--lib-dir" (cat ah "/lib")) words))
+
+;; Path of the suite that a recorded run executes, or "" when it is anything but a plain run of one suite.
+(def- run-suite ((ah str) (run (list str))) -> str
+  (if (and (fx= (len run) 5) (suite-path? (nth 4 run)) (equal run (argv-of ah (list "--lib-dir" "." (nth 4 run)))))
+    (nth 4 run)
+    ""))
+
+;; Suites that the runs execute, reversed. Runs of anything else are left out.
+(def- run-suites ((ah str) (runs (list (list str))) (acc (list str))) -> (list str)
+  (if (null runs)
+    acc
+    (let ((p (run-suite ah (car runs))))
+      (run-suites ah (cdr runs) (if (equal p "") acc (cons p acc))))))
+
+;; Number that the 1 to 9 digits of s from byte i on add to the value n of those before, or -1 when s is anything else.
+(def- count-of ((s str) (i i64) (n i64)) -> i64
+  (cond
+    ((or (equal s "") (fx> (len s) 9)) -1)
+    ((fx= i (len s)) n)
+    ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (count-of s (fx+ i 1) (fx+ (fx* n 10) (fx- (byte s i) 48))))
+    (t -1)))
+
+;; Read the records of RECORDER from the fields of its log. left is the number of arguments still to come for the record
+;; in argv, or -1 when a number has to come next. Both argv and runs are reversed. Returns #(whole runs), where whole says
+;; that the log ends behind a complete record and holds nothing else.
+(def- read-records ((fields (list str)) (left i64) (argv (list str)) (runs (list (list str)))) -> (vec any)
+  (cond
+    ((fx= left 0) (read-records fields -1 nil (cons (reverse argv) runs)))
+    ((null fields) (vec nil nil))
+    ((fx> left 0) (read-records (cdr fields) (fx- left 1) (cons (car fields) argv) runs))
+    ((and (null (cdr fields)) (equal (car fields) "")) (vec t (reverse runs)))
+    (t (let ((n (count-of (car fields) 0 0)))
+         (if (fx< n 0) (vec nil nil) (read-records (cdr fields) n nil runs))))))
+
+;; Outcome for the exit status rc of make and the text of the log. A log that is not made of whole records gives no runs.
+(def- outcome ((rc i64) (log str)) -> Outcome
+  (let ((v (read-records (s/split-char log 0) -1 nil nil)))
+    (if (at v 0) (make-Outcome rc (at v 1)) (make-Outcome 127 nil))))
+
+;; Run a target with the recorder, which fails its run number fail; 0 lets every run pass.
+(def- trace-run ((ah str) (fail i64) (opts (list str))) -> Outcome (!exec !fs !fs-ro !try)
+  (let ((log (cat ah "/log")))
+    (if (and (sh/write-atomic log "" nil) (sh/write-atomic (cat ah "/count") "0\n" nil)
+             (sh/write-atomic (cat ah "/fail") (cat (str fail) "\n") nil))
+      (let ((r (run-make ah opts)))
+        (outcome (at r 0) (sh/read-file-or log "")))
+      (make-Outcome 127 nil))))
+
+;; Name for run number i in a message: its first plain word that ends in .aln.
+(def- run-name ((words (list str)) (i i64)) -> str
+  (cond
+    ((null words) (cat "run number " (str i)))
+    ((and (s/ends-with (car words) ".aln") (plain-from? (car words) 0)) (car words))
+    (t (run-name (cdr words) i))))
+
+;; One problem for each run, from number i on, whose failure does not stop the target what at once. runs holds the runs
+;; from number i on that the target makes when all of them pass. Every one is tried, also a second run of the same suite.
+;; The problems come sorted and without repeats.
+(def- ignored-failures ((ah str) (what str) (i i64) (runs (list (list str))) (opts (list str)) (acc (list str))) -> (list str) (!exec !fs !fs-ro !try)
+  (if (null runs)
+    (s/uniq-sorted (s/sort-strings acc))
+    (let* ((tr (trace-run ah i opts))
+           (ok (and (not (fx= (Outcome-rc tr) 0)) (fx= (len (Outcome-runs tr)) i)
+                    (equal (nth (fx- i 1) (Outcome-runs tr)) (car runs)))))
+      (ignored-failures ah what (fx+ i 1) (cdr runs) opts
+                        (if ok acc (cons (cat what " ignores a failure of " (run-name (car runs) i)) acc))))))
+
+;; One problem for each path in files, saying why it counts as an orphan.
+(def- orphans ((files (list str)) (why str)) -> (list str)
+  (if (null files)
+    nil
+    (cons (cat "orphan suite " (car files) ": " why) (orphans (cdr files) why))))
+
+;; One problem for each refused recipe line.
+(def- refused ((lines (list str))) -> (list str)
+  (if (null lines)
+    nil
+    (cons (cat "make test-root-suites: not a plain run of one suite: " (car lines)) (refused (cdr lines)))))
+
+;; Check 1: the printed recipe of test-root-suites is plain and names every suite in roots.
+(def- check-recipe ((ah str) (roots (list str))) -> (list str) !exec
+  (let ((r (run-make ah (list "-n" "test-root-suites"))))
+    (if (not (fx= (at r 0) 0))
+      (list (cat "make -n test-root-suites failed: " (s/trim (at r 2))))
+      (let ((v (read-recipe ah (s/split-lines (at r 1)) 0 nil nil)))
+        (append (refused (reverse (at v 1)))
+                (orphans (absent roots (at v 0)) "make test-root-suites does not run it"))))))
+
+;; Check 3 for the product suites: `make test-suite` reaches every suite in roots and subs and stops at each failing run.
+(def- check-suites ((ah str) (roots (list str)) (subs (list str))) -> (list str) (!exec !fs !fs-ro !try)
+  (let* ((tr (trace-run ah 0 '("test-suite")))
+         (got (run-suites ah (Outcome-runs tr) nil))
+         (lost (append (orphans (absent roots got) "make test-suite does not reach it")
+                       (orphans (absent subs got) "make test-suite does not run it"))))
+    (cond
+      ((pairp lost) lost)
+      ((not (fx= (Outcome-rc tr) 0)) '("make test-suite fails although every suite passes"))
+      (t (ignored-failures ah "make test-suite" 1 (Outcome-runs tr) '("test-suite") nil)))))
+
+;; Make arguments for shard k of n.
+(def- shard-args ((k i64) (n i64)) -> (list str)
+  (list "test-gate" (cat "GATE_SHARD=" (str k) "/" (str n))))
+
+;; True when one of the runs, those of one shard, has exactly the arguments argv.
+(def- has-run? ((argv (list str)) (runs (list (list str)))) -> bool
+  (cond
+    ((null runs) nil)
+    ((equal argv (car runs)) t)
+    (t (has-run? argv (cdr runs)))))
+
+;; Check 3 for the gate: every shard from k to n runs this check and stops at each failing run, and together the shards run
+;; every suite in files. seen holds the suites that the shards before k run.
+(def- check-shards ((ah str) (k i64) (n i64) (files (list str)) (seen (list str))) -> (list str) (!exec !fs !fs-ro !try)
+  (if (fx> k n)
+    (orphans (absent files seen) "no shard of make test-gate runs it")
+    (let* ((opts (shard-args k n))
+           (what (string-join (cons "make" opts) " "))
+           (tr (trace-run ah 0 opts))
+           (runs (Outcome-runs tr))
+           (errs (cond
+                   ((not (has-run? (argv-of ah (list (GUARD))) runs)) (list (cat what " does not run " (GUARD))))
+                   ((not (fx= (Outcome-rc tr) 0)) (list (cat what " fails although every test passes")))
+                   (t (ignored-failures ah what 1 runs opts nil)))))
+      (append errs (check-shards ah (fx+ k 1) n files (run-suites ah runs seen))))))
+
+;; Number of spaces ahead of the first word of line.
+(def- indent ((line str)) -> i64
+  (fx- (len line) (len (s/trim-left line))))
+
+;; line from byte i on without its comment, which starts at a # that is first or behind a space, and without spaces at its
+;; end. This also cuts a quoted text that holds such a #; the open quote that is left then makes value? refuse it.
+(def- no-comment ((line str) (i i64)) -> str
+  (cond
+    ((fx>= i (len line)) (s/trim-right line))
+    ((and (fx= (byte line i) 35) (or (fx= i 0) (fx= (byte line (fx- i 1)) 32))) (s/trim-right (sub line 0 i)))
+    (t (no-comment line (fx+ i 1)))))
+
+;; Drop comments and then blank lines. What this does to the lines of a script does not matter here.
+(def- yaml-lines ((lines (list str))) -> (list str)
+  (if (null lines)
+    nil
+    (let ((line (no-comment (car lines) 0)) (more (yaml-lines (cdr lines))))
+      (if (equal line "") more (cons line more)))))
+
+;; Split lines into nodes: each starts at a line that is indented by at most base and takes the deeper lines below it, so a
+;; line of a script never starts one. cur is the node so far and acc the nodes before it, both reversed.
+(def- split-nodes ((lines (list str)) (base i64) (cur (list str)) (acc (list (list str)))) -> (list (list str))
+  (cond
+    ((null lines) (reverse (if (null cur) acc (cons (reverse cur) acc))))
+    ((and (pairp cur) (fx<= (indent (car lines)) base))
+     (split-nodes (cdr lines) base (list (car lines)) (cons (reverse cur) acc)))
+    (t (split-nodes (cdr lines) base (cons (car lines) cur) acc))))
+
+;; The keys or list items at the top of lines, each as a node.
+(def- nodes ((lines (list str))) -> (list (list str))
+  (if (null lines) nil (split-nodes lines (indent (car lines)) nil nil)))
+
+;; Nodes below the key line key, such as "steps:", or nil when ns has no such node.
+(def- below ((ns (list (list str))) (key str)) -> (list (list str))
+  (cond
+    ((null ns) nil)
+    ((equal (s/trim (car (car ns))) key) (nodes (cdr (car ns))))
+    (t (below (cdr ns) key))))
+
+;; True when ns has a node that is only the line text.
+(def- has-line? ((ns (list (list str))) (text str)) -> bool
+  (cond
+    ((null ns) nil)
+    ((and (null (cdr (car ns))) (equal (s/trim (car (car ns))) text)) t)
+    (t (has-line? (cdr ns) text))))
+
+;; Keys of a step: its node with the dash of the list item blanked out.
+(def- item-keys ((item (list str))) -> (list (list str))
+  (let* ((head (car item)) (i (indent head)))
+    (if (s/starts-with (s/trim head) "- ")
+      (nodes (cons (cat (sub head 0 i) "  " (sub head (fx+ i 2) (len head))) (cdr item)))
+      nil)))
+
+;; Add to acc each step in items, which belong to job, that has the line cmd.
+(def- steps-with ((job (list (list str))) (items (list (list str))) (cmd str) (acc (list Step))) -> (list Step)
+  (if (null items)
+    acc
+    (let ((keys (item-keys (car items))))
+      (steps-with job (cdr items) cmd (if (has-line? keys cmd) (cons (make-Step job keys) acc) acc)))))
+
+;; True when text from byte i on holds only printable ASCII and newlines. YAML can end a line at other bytes too.
+(def- ascii-from? ((text str) (i i64)) -> bool
+  (cond
+    ((fx>= i (len text)) t)
+    ((or (fx= (byte text i) 10) (and (fx>= (byte text i) 32) (fx<= (byte text i) 126))) (ascii-from? text (fx+ i 1)))
+    (t nil)))
+
+;; The key that text starts with, or "" when text is not a plain word and a colon with nothing or a space behind it.
+(def- key-of ((text str)) -> str
+  (let* ((key (car (s/split-char text 58))) (rest (sub text (len key) (len text))))
+    (if (and (not (equal key "")) (plain-from? key 0) (or (equal rest ":") (s/starts-with rest ": "))) key "")))
+
+;; Spelling policy, not YAML syntax: true when v is a whole value on one line: a text in quotes without quotes or escapes inside, a list of plain words in
+;; brackets, or a text that starts with a letter, a digit or one of $ . / _ and holds no key.
+(def- value? ((v str)) -> bool
+  (cond
+    ((s/starts-with v "\"") (and (fx= (len (s/split-char v 34)) 3) (s/ends-with v "\"") (not (s/contains v "\\"))))
+    ((s/starts-with v "'") (and (fx= (len (s/split-char v 39)) 3) (s/ends-with v "'")))
+    ((s/starts-with v "[") (and (s/ends-with v "]") (plain-from? (s/replace-all (sub v 1 (fx- (len v) 1)) ", " "") 0)))
+    (t (and (not (equal v "")) (not (s/starts-with v "-")) (or (s/starts-with v "$") (plain-from? (sub v 0 1) 0))
+            (not (s/contains v ": ")) (not (s/ends-with v ":"))))))
+
+;; The problem of a line text at path whose value v this check does not read.
+(def- bad-form ((path str) (text str) (v str)) -> (list str)
+  (list (cat (WORKFLOW) ": " (if (or (s/starts-with v "{") (s/starts-with v "[{")) "flow mapping" "YAML form")
+             " not supported in " path ": `" text "`")))
+
+;; Problems of one key of the mapping at path, with all that is below it. The text of a script is not looked at.
+(def- bad-key ((path str) (node (list str))) -> (list str)
+  (let* ((text (s/trim (car node)))
+         (key (key-of text))
+         (v (if (equal key "") text (s/trim (sub text (fx+ (len key) 1) (len text))))))
+    (cond
+      ((equal key "") (bad-form path text v))
+      ((equal v "") (bad-block (cat path " > " key) (nodes (cdr node))))
+      ((in-list? key (BLOCK-KEYS)) (bad-form path text v))
+      ((in-list? v '("|" "|-" "|+" ">" ">-" ">+")) nil)
+      ((and (null (cdr node)) (value? v)) nil)
+      (t (bad-form path text v)))))
+
+;; Problems of one item of the list at path: it has to be a value on one line or a mapping.
+(def- bad-item ((path str) (node (list str))) -> (list str)
+  (let* ((keys (item-keys node))
+         (text (if (null keys) (s/trim (car node)) (s/trim (car (car keys))))))
+    (cond
+      ((and (pairp keys) (not (equal (key-of text) ""))) (bad-block (cat path "[]") keys))
+      ((and (pairp keys) (null (cdr node)) (value? text)) nil)
+      (t (bad-form path text text)))))
+
+;; Problems of the nodes ns of one block, which all have to be items when item is true and else keys, indented by base.
+(def- bad-nodes ((path str) (ns (list (list str))) (base i64) (item bool)) -> (list str)
+  (if (null ns)
+    nil
+    (let ((line (car (car ns))))
+      (append (cond
+                ((not (fx= (indent line) base)) (bad-form path (s/trim line) ""))
+                (item (bad-item path (car ns)))
+                (t (bad-key path (car ns))))
+              (bad-nodes path (cdr ns) base item)))))
+
+;; Problems of the block ns at path and of all blocks below it. A block is a list or a mapping of plain keys; every value
+;; is a deeper block, a script or one that value? accepts. All other spellings are refused, also those that are YAML.
+(def- bad-block ((path str) (ns (list (list str)))) -> (list str)
+  (if (null ns)
+    nil
+    (let ((line (car (car ns))))
+      (bad-nodes path ns (indent line) (s/starts-with (s/trim line) "- ")))))
+
+;; Every step of jobs that has the line cmd. A job that is a text and not a mapping has no steps.
+(def- find-steps ((jobs (list (list str))) (cmd str) (acc (list Step))) -> (list Step)
+  (if (null jobs)
+    acc
+    (let ((job (if (s/ends-with (car (car jobs)) ":") (nodes (cdr (car jobs))) nil)))
+      (find-steps (cdr jobs) cmd (steps-with job (below job "steps:") cmd acc)))))
+
+;; One problem for each node in ns whose key is not in known. where names their parent.
+(def- unknown-keys ((where str) (ns (list (list str))) (known (list str))) -> (list str)
+  (if (null ns)
+    nil
+    (let ((key (car (s/split-char (s/trim (car (car ns))) 58))) (more (unknown-keys where (cdr ns) known)))
+      (if (in-list? key known) more (cons (cat (WORKFLOW) ": this check does not know the key `" key "` in " where) more)))))
+
+;; Problems of the step that has to run the line cmd, in a job that may have the keys job-keys.
+(def- check-step ((steps (list Step)) (cmd str) (job-keys (list str))) -> (list str)
+  (if (not (fx= (len steps) 1))
+    (list (cat (WORKFLOW) " has " (str (len steps)) " steps `" cmd "` and needs one"))
+    (let ((st (car steps)))
+      (append (unknown-keys "the job of a test step" (Step-job st) job-keys)
+              (unknown-keys "a test step" (Step-keys st) '("name" "env" "run"))
+              (unknown-keys "the env of a test step" (below (Step-keys st) "env:") (STEP-ENV))))))
+
+;; One problem for each line in want that is not in the env of the gate step.
+(def- lost-env ((want (list str)) (env (list (list str)))) -> (list str)
+  (cond
+    ((null want) nil)
+    ((has-line? env (car want)) (lost-env (cdr want) env))
+    (t (cons (cat (WORKFLOW) ": the env of the gate step has no line `" (car want) "`") (lost-env (cdr want) env)))))
+
+;; "1, 2, ..., n", the shards that n jobs need.
+(def- shard-list ((n i64)) -> str
+  (if (fx<= n 1) "1" (cat (shard-list (fx- n 1)) ", " (str n))))
+
+;; Number of shards when the matrix holds only the line `shard: [1, ..., n]` for an n of at most 64, else 0.
+(def- shard-count ((matrix (list (list str))) (n i64)) -> i64
+  (cond
+    ((or (fx> n 64) (not (fx= (len matrix) 1))) 0)
+    ((has-line? matrix (cat "shard: [" (shard-list n) "]")) n)
+    (t (shard-count matrix (fx+ n 1)))))
+
+;; Number of shards in the matrix of the only step in steps, else 0.
+(def- step-shards ((steps (list Step))) -> i64
+  (if (fx= (len steps) 1)
+    (shard-count (below (below (Step-job (car steps)) "strategy:") "matrix:") 1)
+    0))
+
+;; The problem that the YAML parser of the toolchain finds in text, such as an empty list item or a repeated key.
+(def- bad-yaml ((text str)) -> (list str)
+  (match (yaml/yaml-parse text)
+    ((res/Ok _) nil)
+    ((res/Err why) (list (cat (WORKFLOW) ": " why)))))
+
+;; Problems of the form of the workflow text, whose nodes are top: first its syntax, then the narrower spelling policy of
+;; this check. The other checks rely on what both accept.
+(def- check-form ((text str) (top (list (list str)))) -> (list str)
+  (if (ascii-from? text 0)
+    (append (bad-yaml text) (bad-block "the workflow" top))
+    (list (cat (WORKFLOW) " holds a byte that is neither printable ASCII nor a newline"))))
+
+;; Check 2: the workflow top runs the product suites once, and the gate once for each shard of a matrix without gaps.
+(def- check-workflow ((top (list (list str)))) -> (list str)
+  (let* ((jobs (below top "jobs:"))
+         (suite (find-steps jobs (SUITE-RUN) nil))
+         (gate (find-steps jobs (GATE-RUN) nil)))
+    (append
+      (unknown-keys "the top level" top '("name" "on" "concurrency" "permissions" "jobs"))
+      (check-step suite (SUITE-RUN) '("name" "runs-on" "timeout-minutes" "steps"))
+      (check-step gate (GATE-RUN) '("name" "runs-on" "timeout-minutes" "strategy" "steps"))
+      (if (fx= (len gate) 1) (lost-env (SHARD-ENV) (below (Step-keys (car gate)) "env:")) nil)
+      (if (and (fx= (len gate) 1) (fx= (step-shards gate) 0))
+        (list (cat (WORKFLOW) ": the matrix of the gate job is not one list `shard: [1, 2, ...]` without gaps"))
+        nil))))
+
+;; Keep the suites in files that are directly below tests/ when root is true, or else those that are deeper.
+(def- by-depth ((files (list str)) (root bool)) -> (list str)
+  (cond
+    ((null files) nil)
+    ((equal (fx= (len (s/split-char (car files) 47)) 2) root) (cons (car files) (by-depth (cdr files) root)))
+    (t (by-depth (cdr files) root))))
+
+;; Keep the paths in files whose membership in GATE-SUITES is gate.
+(def- by-gate ((files (list str)) (gate bool)) -> (list str)
+  (cond
+    ((null files) nil)
+    ((equal (in-list? (car files) (GATE-SUITES)) gate) (cons (car files) (by-gate (cdr files) gate)))
+    (t (by-gate (cdr files) gate))))
+
+;; Drop the empty field behind the last NUL of a find listing.
+(def- non-empty ((xs (list str))) -> (list str)
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) "") (non-empty (cdr xs)))
+    (t (cons (car xs) (non-empty (cdr xs))))))
+
+;; Every suite in the tree in bytewise order, or nil when they cannot be listed.
+(def- list-suites () -> (list str) !exec
+  (let ((r (sh/exec-in-dir "." (CLEAN-ENV) '("find" "tests" "-name" "test_*.aln" "!" "-type" "d" "-print0") "")))
+    (if (fx= (at r 0) 0) (s/sort-strings (non-empty (s/split-char (at r 1) 0))) nil)))
+
+;; Put the stand-in toolchain into dir and return its real path, or "" when that fails.
+(def- mk-toolchain ((dir str)) -> str (!exec !fs !fs-ro !try)
+  (let ((ah (sh/realpath-existing dir)))
+    (if (and (stringp ah) (sh/mkdir-p (cat dir "/build")) (sh/mkdir-p (cat dir "/lib"))
+             (sh/write-atomic (cat dir "/build/alien-run") (RECORDER) 493))
+      (cat ah "")
+      "")))
+
+;; All problems for the suites in files, with the stand-in toolchain in dir. A recipe that is not plain is never run.
+(def- problems ((dir str) (files (list str))) -> (list str) (!exec !fs !fs-ro !try)
+  (let* ((ah (mk-toolchain dir))
+         (all-roots (by-depth files t))
+         (roots (by-gate all-roots nil))
+         (text (sh/read-file-or (WORKFLOW) ""))
+         (top (nodes (yaml-lines (s/split-lines text))))
+         (form (check-form text top)))
+    (cond
+      ((equal ah "") '("cannot set up the stand-in toolchain"))
+      ((null roots) '("cannot list tests/test_*.aln; run this from the repository root"))
+      (t (let ((errs (append (check-recipe ah roots) (if (pairp form) form (check-workflow top)))))
+           (if (pairp errs)
+             errs
+             (let* ((shards (step-shards (find-steps (below top "jobs:") (GATE-RUN) nil)))
+                    (gate (check-shards ah 1 shards (by-gate all-roots t) nil)))
+               (if (pairp gate) gate (check-suites ah roots (by-depth files nil))))))))))
+
+;; Print each problem on one line and return their number.
+(def- report ((errs (list str)) (n i64)) -> i64 !io
+  (if (null errs)
+    n
+    (progn
+      (print (cat "[FAIL] " (car errs)))
+      (report (cdr errs) (fx+ n 1)))))
+
+;; Judge the repository in the working directory.
+(def- judge () -> i64 (!io !exec !fs !fs-ro !try)
+  (let* ((files (list-suites))
+         (n (report (sh/with-temp-dir "no-orphan-tests-" (lambda ((dir str)) (problems dir files))) 0)))
+    (if (fx= n 0)
+      (progn (print (cat "[PASS] check_no_orphan_tests: make runs all " (str (len files)) " test suites")) 0)
+      (progn (print (cat "[FAIL] check_no_orphan_tests: " (str n) " problems")) 1))))
+
+;; Path number i of the self-test.
+(def- fake-path ((i i64)) -> str
+  (cat "tests/test_scale_" (str (fx+ 100000 i)) ".aln"))
+
+;; Paths number i to n-1. With step 1 they are in order; another step that shares no factor with n mixes them.
+(def- fake-paths ((i i64) (n i64) (step i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) acc (fake-paths (fx+ i 1) n step (cons (fake-path (fxmod (fx* i step) n)) acc))))
+
+;; What the recorder writes for one run with the arguments argv.
+(def- record ((argv (list str))) -> str
+  (cat (string-join (cons (str (len argv)) argv) (bytes-byte 0)) (bytes-byte 0)))
+
+;; Records of a plain run of each suite in paths.
+(def- fake-log ((ah str) (paths (list str)) (acc (list str))) -> str
+  (if (null paths)
+    (string-join acc "")
+    (fake-log ah (cdr paths) (cons (record (argv-of ah (list "--lib-dir" "." (car paths)))) acc))))
+
+;; Suites in want that the runs in log leave out: all the work of this check that grows with the number of suites.
+(def- lost-in ((want (list str)) (log str)) -> (list str)
+  (absent want (run-suites "/ah" (Outcome-runs (outcome 0 log)) nil)))
+
+;; Least time in ns of tries calls of lost-in, or -1 when one of them does not find exactly the suites in lost.
+(def- best-ns ((want (list str)) (log str) (lost (list str)) (tries i64) (best i64)) -> i64 !io
+  (if (fx= tries 0)
+    best
+    (let* ((t0 (sys-time-ns))
+           (got (lost-in want log))
+           (ns (fx- (sys-time-ns) t0)))
+      (if (equal got lost)
+        (best-ns want log lost (fx- tries 1) (if (or (fx= best 0) (fx< ns best)) ns best))
+        -1))))
+
+;; Time for n suites that all ran, in mixed order, next to one that did not and sorts behind them.
+(def- scale-ns ((n i64)) -> i64 !io
+  (let ((lost (list (fake-path n))))
+    (best-ns (append (fake-paths 0 n 1 nil) lost) (fake-log "/ah" (fake-paths 0 n 7919 nil) nil) lost 5 0)))
+
+;; True when 8,000 suites take less than 3 times as long as 4,000. O(N log N) gives about 2.2 and a scan per suite gives 4.
+;; A busy machine gets up to tries attempts; a wrong answer gets none.
+(def- scales? ((tries i64)) -> bool !io
+  (let* ((small (scale-ns 4000)) (large (scale-ns 8000)))
+    (cond
+      ((or (fx<= small 0) (fx<= large 0)) nil)
+      ((fx< large (fx* 3 small)) t)
+      (t (and (fx> tries 1) (scales? (fx- tries 1)))))))
+
+;; True when log is refused as a whole.
+(def- refused-log? ((log str)) -> bool
+  (let ((o (outcome 0 log)))
+    (and (null (Outcome-runs o)) (fx= (Outcome-rc o) 127))))
+
+;; Print one result of the self-test and return the number of failures.
+(def- chk ((name str) (ok bool)) -> i64 !io
+  (progn (print (cat (if ok "[PASS] self-test: " "[FAIL] self-test: ") name)) (if ok 0 1)))
+
+;; Check the record reader and the growth of the lookups.
+(def- self-test () -> i64 !io
+  (let* ((nul (bytes-byte 0))
+         (plain (argv-of "/ah" '("--lib-dir" "." "tests/test_a.aln")))
+         (hostile (list "" "--build-only" "5" (cat "x\n" (string-join plain (bytes-byte 31)) (bytes-byte 31) "\r\n") ""))
+         (log (cat (record plain) (record hostile) (record nil))))
+    (fx+ (fx+ (chk "records keep every argument as it is" (equal (Outcome-runs (outcome 0 log)) (list plain hostile nil)))
+              (chk "a run is a suite run only when all its arguments match"
+                   (equal (run-suites "/ah" (list plain hostile (cons "--build-only" plain) nil) nil) '("tests/test_a.aln"))))
+         (fx+ (chk "a damaged log gives no runs"
+                   (and (refused-log? (sub log 0 (fx- (len log) 1))) (refused-log? (cat log "2" nul "x" nul))
+                        (refused-log? (cat "x" nul log)) (refused-log? (cat "-1" nul log))))
+              (chk "8,000 suites take less than 3 times as long as 4,000" (scales? 5))))))
+
+;; Without arguments judge the repository; with --self-test check this script.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((null args) (judge))
+      ((equal args '("--self-test")) (if (fx= (self-test) 0) 0 1))
+      (t (progn (print "[FAIL] usage: check_no_orphan_tests.aln [--self-test]") 1)))))

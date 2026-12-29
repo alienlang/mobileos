@@ -166,6 +166,8 @@ test-suite: test-root-suites
 
 # Run P1-P4 verification gates, P1 frame-cost check, native-vs-Wasm32 RGBA parity, and app/HAL tests. The P5 harness
 # runs only its in-process half here; its live QEMU half reports SKIP, so gate P5 itself has not passed.
+# tools/scripts/check_no_orphan_tests.aln reads this recipe: list every tests/test_*.aln here, one plain run per line,
+# except tests/test_anti_vendor.aln, which only test-gate runs.
 test-root-suites: check-toolchain build-web
 	@set -eu; \
 	ah="$$(cd "$(ALIEN_HOME)" && pwd -P)"; \
@@ -189,6 +191,9 @@ test-root-suites: check-toolchain build-web
 	ALIEN_HOME="$$ah" "$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_shell_a11y.aln; \
 	ALIEN_HOME="$$ah" "$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_short_screens.aln; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_settings_notifications.aln; \
+	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_settings_app.aln; \
+	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_app_store.aln; \
+	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_starter_apps.aln; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_media.aln; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_hal_a64.aln; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_hal_a64_drivers.aln; \
@@ -206,6 +211,7 @@ test-root-suites: check-toolchain build-web
 	ALIEN_HOME="$$ah" "$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_comms_recipient.aln; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_browser.aln; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_browser_bom.aln; \
+	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_browser_lock.aln; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_hal_linux.aln; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_linux_init.aln; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_linux_drivers.aln; \
@@ -217,10 +223,12 @@ test-root-suites: check-toolchain build-web
 
 # Run integration regressions for the hygiene gate in isolated temporary clones. Passing GATE_SHARD=K/N to make
 # runs one slice. Slice 1 also runs the review rule and anti-vendor tests, so a full set of slices runs them once.
+# Every slice first checks that no test suite is left out of the recipes above, of this one, or of CI.
 GATE_SHARD = 1/1
 test-gate: check-toolchain
 	@set -eu; \
 	ah="$$(cd "$(ALIEN_HOME)" && pwd -P)"; \
+	"$$ah/build/alien-run" --lib-dir "$$ah/lib" tools/scripts/check_no_orphan_tests.aln; \
 	case "$(GATE_SHARD)" in \
 		1/*) "$$ah/build/alien-run" --lib-dir "$$ah/lib" tools/test_review_rule.aln "$$ah"; \
 			ALIEN_HOME="$$ah" "$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_anti_vendor.aln ;; \
