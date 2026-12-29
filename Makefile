@@ -24,7 +24,7 @@ PRE_PUSH_REVIEW_FLAG ?= $(if $(filter main,$(PRE_PUSH_BRANCH)),,--skip-review-tr
 PRE_PUSH_FF_FLAG ?= $(if $(filter main,$(PRE_PUSH_BRANCH)),$(if $(filter root,$(PRE_PUSH_BASE)),,--require-ff),)
 INSTALL_HOOKS_REF ?= HEAD
 
-.PHONY: check check-quick check-pre-push check-clean check-toolchain check-sources build-web serve clean test test-suite test-gate install-hooks
+.PHONY: check check-quick check-pre-push check-clean check-toolchain check-sources build-web serve clean test test-suite test-root-suites test-gate install-hooks
 
 PORT ?= 8080
 
@@ -153,9 +153,20 @@ clean:
 test: test-suite
 	@$(MAKE) test-gate GATE_SHARD=1/1
 
+# Run the root suites first, then discover suites one directory below tests/ in bytewise path order.
+# A glob with no matches is harmless; any failing suite stops the recipe.
+test-suite: test-root-suites
+	@set -eu; \
+	ah="$$(cd "$(ALIEN_HOME)" && pwd -P)"; \
+	export LC_ALL=C; \
+	for suite in tests/*/test_*.aln; do \
+		[ -f "$$suite" ] || continue; \
+		ALIEN_HOME="$$ah" "$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . "$$suite"; \
+	done
+
 # Run P1-P4 verification gates, P1 frame-cost check, native-vs-Wasm32 RGBA parity, and app/HAL tests. The P5 harness
 # runs only its in-process half here; its live QEMU half reports SKIP, so gate P5 itself has not passed.
-test-suite: check-toolchain build-web
+test-root-suites: check-toolchain build-web
 	@set -eu; \
 	ah="$$(cd "$(ALIEN_HOME)" && pwd -P)"; \
 	"$$ah/build/alien-run" --lib-dir "$$ah/lib" --lib-dir . tests/test_p1_frame_cost.aln; \
