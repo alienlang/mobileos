@@ -519,6 +519,23 @@ Camera and microphone capture on V4L2 and ALSA belongs to a `camera_mic_privacy_
 to a `location_privacy_policy`. Neither sibling exists in the tree yet, and the sensor policy isn't a
 substitute for either. Upstream `os.hal_sensor` covers a different job, capture permits and power rails
 for AlienOS endpoints, so the Linux policy doesn't copy it.
+
+`hal/linux/power_button.aln` is the pure (`--caps none`) `KEY_POWER` policy. Every press on an unlocked screen asks for
+a lock at once, also with a bad time or inside a damaged packet, and the HAL locks on the press by itself too. (Its raw
+reader still rejects a malformed time before it looks at the key; a separate evdev change fixes that.) The policy then
+measures the hold in exact microseconds, and 1.5 s asks for an orderly shutdown. Rules for the compositor that will
+use it:
+
+- **Lock order:** it feeds each record to the policy before the HAL, carries out the lock, and then sends `init` the one
+  packet that `power-button-control-packet` names. `init` is also told when the HAL locked by itself.
+- **Tick order:** it takes the tick time before it reads the queues empty, so a release that is still queued can never be
+  missed and turn a short press into a shutdown.
+- **Several key devices:** each has its own hold, clock and `SYN_DROPPED` state. They share one shutdown request, which
+  comes once in the life of a compositor. After a compositor restart, `init` ignores a second one once it is stopping.
+- **Bad times:** a press whose time is malformed, stale or later than the read starts no hold. A release or repeat
+  without a press never moves the clock.
+
+It is host-tested only: no compositor program feeds it events and ticks yet.
 The design below describes the target.
 
 `hal/linux/nfc_tap_privacy_policy.aln` is an unwired pure Backend B policy, and no NFC service calls it yet. It owns NFC

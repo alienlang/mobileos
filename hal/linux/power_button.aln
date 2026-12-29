@@ -1,0 +1,285 @@
+;;; hal/linux/power_button.aln -- Backend B KEY_POWER policy: a press locks, a long hold asks for shutdown.
+;;; Pure and capability-free (--caps none). The caller owns the clock, the lock state and the effects.
+;;;
+;;; Lock rule. Every KEY_POWER press that arrives while `locked?` is false returns POWER-ACT-LOCK, whatever else is
+;;; wrong: a bad time, a damaged packet, a doubled press, or a shutdown that was already requested. The one exception is
+;;; a doubled press at the end of a long hold. It returns POWER-ACT-SHUTDOWN, which also locks. A bad time only stops
+;;; the press from starting a timed hold, so it can never cause a shutdown. A short release and lost input also lock if
+;;; the screen is unlocked then, for example after a PIN was entered during the hold. Nothing here unlocks or wakes a
+;;; display. Shutdown needs no PIN.
+;;;
+;;; hal_linux also locks by itself on a press, so both layers fail closed on a bad time. For its raw reader this holds
+;;; once change w166 has landed: before that, evdev-decode-event rejects a malformed time before the key is looked at,
+;;; and only this policy locks. Decode each whole record for this policy with evdev-decode-event-lp64, which keeps a
+;;; bad time.
+;;;
+;;; Who tells init. The compositor is the only one that does, in this order for each record:
+;;;   1. Read the HAL lock state. That is `locked?`, the state before this record.
+;;;   2. Feed the record to this policy, before the HAL sees it.
+;;;   3. On POWER-ACT-LOCK or POWER-ACT-SHUTDOWN lock the HAL now.
+;;;   4. Give the record to the HAL.
+;;;   5. Send init the packet from `power-button-control-packet`, given the action and the lock state before and after.
+;;; Step 5 also covers a HAL that locked without an action from here, for example on an oversized read. If the HAL went
+;;; first, `locked?` would already be true, no action would come back, and init might never hear of the lock.
+;;; After a read that is torn, oversized or failed, call `power-button-cancel` for that device instead of step 2.
+;;;
+;;; Clock and tick order. All times are CLOCK_MONOTONIC microseconds (set EVIOCSCLOCKID on each device). Never round an
+;;; event time to ms: that can add almost 1 ms to a hold. While `power-button-held?` is true, repeat this round:
+;;;   1. Take the time T.
+;;;   2. Read every device until it is empty, and feed each record with `read-us`, a time taken after its read returned.
+;;;   3. Tick with T, never with a later time.
+;;; A release that was not read in step 2 came after T, so the button really was down at T. A time taken after the last
+;;; read would not prove that: a release could arrive in between, and the tick would shut down after a short press. When
+;;; a poll on all devices timed out with no event at all, the deadline it waited for is also a good T. The kernel stamps
+;;; a record just before it can be read, so a tick can be early by that small gap.
+;;;
+;;; Devices. init can pass several key devices (keys0, keys1, ...). `dev` is any number the caller gives to one device
+;;; and never to another. Each device has its own hold, clock and discarding, so records of one never end, extend or
+;;; cancel anything on another. A tick is for all devices. The shutdown request is shared by all of them.
+;;;
+;;; Shutdown latch. It is part of the state the caller carries; this module keeps no memory. Keep only the newest state
+;;; and call `power-button-init` once when the compositor starts. The request then comes once in the life of that
+;;; compositor. A restarted compositor has a new state and can ask again, so "once per boot" also needs init to ignore
+;;; requests after stopping has begun. init_linux does that: it drops every message once it has left PH-RUN. A caller
+;;; whose "poweroff" packet could not be sent may send it again while `powerbuttonstate-shutdown` is true.
+;;;
+;;; A bad time is malformed, negative, later than `read-us`, or below the last time used on that device. It never
+;;; measures a hold and never moves the clock:
+;;;   press    locks, but starts no hold
+;;;   release  ends a hold with a lock: no earlier good time reached the limit, so it cannot be shown to be long
+;;;   repeat, tick    change nothing
+;;; Only a press, and a repeat, release or tick during a hold, move the clock. A release or repeat without a press does
+;;; not even have its time checked, so it cannot block a later hold.
+;;;
+;;; SYN_DROPPED means that the kernel lost records of one device. It ends a hold there with a lock. Later records of that
+;;; device then start and end nothing until a SYN_REPORT closes the damaged packet.
+;;;
+;;; There is no debounce time. The kernel driver debounces, and a filter here could drop a real lock press. Each
+;;; press and release pair counts on its own, so bounces never add up to a long hold.
+
+(module hal.linux.power_button
+  (export
+    LONG-PRESS-US
+    POWER-ACT-NONE POWER-ACT-LOCK POWER-ACT-SHUTDOWN
+    POWER-OK POWER-IGNORED POWER-ERR-VALUE POWER-ERR-CLOCK POWER-LATCHED
+    PowerDevice powerdevice-p
+    powerdevice-id powerdevice-pressed-at-us powerdevice-last-us powerdevice-dropping
+    PowerButtonState powerbuttonstate-p powerbuttonstate-devices powerbuttonstate-shutdown
+    PowerButtonStep powerbuttonstep-p
+    powerbuttonstep-state powerbuttonstep-action powerbuttonstep-status
+    power-button-init power-button-device power-button-held? power-button-hold-permille
+    power-button-feed-event power-button-tick power-button-cancel
+    power-button-control-packet)
+
+  (import hal.linux.evdev_input :as ev)
+
+  ;; Hold time in microseconds (1.5 s) at which a press becomes a shutdown request.
+  (def LONG-PRESS-US () -> i64 1500000)
+
+  ;; Action: nothing to do.
+  (def POWER-ACT-NONE () -> i64 0)
+  ;; Action: lock the HAL now and tell init.
+  (def POWER-ACT-LOCK () -> i64 1)
+  ;; Action: lock the HAL now and ask init for an orderly shutdown. Returned at most once along one chain of states from
+  ;; `power-button-init`, whichever device it came from.
+  (def POWER-ACT-SHUTDOWN () -> i64 2)
+
+  ;; Status: the input was used.
+  (def POWER-OK () -> i64 0)
+  ;; Status: input that means nothing here: a release or repeat without a press, another key, or a record discarded
+  ;; after SYN_DROPPED. A discarded press still locks.
+  (def POWER-IGNORED () -> i64 1)
+  ;; Status: the key value is not 0, 1 or 2; the state is unchanged.
+  (def POWER-ERR-VALUE () -> i64 2)
+  ;; Status: the time was bad and was not used. A press with such a time locks but starts no hold. A tick gives this
+  ;; when at least one held device already has a newer time.
+  (def POWER-ERR-CLOCK () -> i64 3)
+  ;; Status: shutdown was already requested; the state is unchanged. A press still locks.
+  (def POWER-LATCHED () -> i64 4)
+
+  ;; State of one key device. `pressed-at-us` is the start of its hold, or -1 when its button is up. `last-us` is the last
+  ;; time used for a hold. `dropping` is true from SYN_DROPPED to the next SYN_REPORT, and only while the button is up.
+  (struct PowerDevice (id i64) (pressed-at-us i64) (last-us i64) (dropping bool))
+
+  ;; Policy state: one entry for each device that has been used, and the shutdown latch that all of them share.
+  (struct PowerButtonState (devices (list PowerDevice)) (shutdown bool))
+
+  ;; One step: next state, the action to carry out now, and what happened to the input.
+  (struct PowerButtonStep (state PowerButtonState) (action i64) (status i64))
+
+  ;; State for a new compositor. A button still held from switching the phone on has no press event here, so its repeats
+  ;; and release are ignored.
+  (def power-button-init () -> PowerButtonState
+    (make-PowerButtonState nil nil))
+
+  ;; Find device `dev` in ds, or give a new one with its button up.
+  (def- find ((ds (list PowerDevice)) (dev i64)) -> PowerDevice
+    (cond ((null ds) (make-PowerDevice dev -1 0 nil))
+          ((fx= (powerdevice-id (car ds)) dev) (car ds))
+          (t (find (cdr ds) dev))))
+
+  ;; State of device `dev`; a device that was never used has its button up.
+  (def power-button-device ((st PowerButtonState) (dev i64)) -> PowerDevice
+    (find (powerbuttonstate-devices st) dev))
+
+  ;; Replace the entry with the same id as d, or add d at the end.
+  (def- store ((ds (list PowerDevice)) (d PowerDevice)) -> (list PowerDevice)
+    (cond ((null ds) (list d))
+          ((fx= (powerdevice-id (car ds)) (powerdevice-id d)) (cons d (cdr ds)))
+          (t (cons (car ds) (store (cdr ds) d)))))
+
+  ;; True while the button of d is down.
+  (def- down? ((d PowerDevice)) -> bool
+    (fx>= (powerdevice-pressed-at-us d) 0))
+
+  ;; True when a button in ds is down.
+  (def- any-down? ((ds (list PowerDevice))) -> bool
+    (and (not (null ds)) (or (down? (car ds)) (any-down? (cdr ds)))))
+
+  ;; True while the caller should send ticks. A shutdown request forgets every hold, so it is false from then on.
+  (def power-button-held? ((st PowerButtonState)) -> bool
+    (any-down? (powerbuttonstate-devices st)))
+
+  ;; Longest hold in ds in microseconds, or 0. Always less than LONG-PRESS-US, because a longer one latches at once.
+  (def- longest ((ds (list PowerDevice)) (acc i64)) -> i64
+    (if (null ds) acc
+      (let* ((d (car ds)) (n (if (down? d) (fx- (powerdevice-last-us d) (powerdevice-pressed-at-us d)) 0)))
+        (longest (cdr ds) (if (fx> n acc) n acc)))))
+
+  ;; Hold progress for the screen: 0 when every button is up, up to 999 for the longest hold, 1000 once shutdown was
+  ;; requested.
+  (def power-button-hold-permille ((st PowerButtonState)) -> i64
+    (if (powerbuttonstate-shutdown st) 1000
+      (/ (fx* (longest (powerbuttonstate-devices st) 0) 1000) (LONG-PRESS-US))))
+
+  ;; Report an input that leaves the state as it was.
+  (def- keep ((st PowerButtonState) (action i64) (status i64)) -> PowerButtonStep
+    (make-PowerButtonStep st action status))
+
+  ;; Report an input that changed only device d. Never used after shutdown was requested.
+  (def- update ((st PowerButtonState) (d PowerDevice) (action i64) (status i64)) -> PowerButtonStep
+    (make-PowerButtonStep (make-PowerButtonState (store (powerbuttonstate-devices st) d) nil) action status))
+
+  ;; Lock action, or none when the screen is already locked.
+  (def- lock-action ((locked? bool)) -> i64
+    (if locked? (POWER-ACT-NONE) (POWER-ACT-LOCK)))
+
+  ;; Request shutdown, latch it for all devices and forget their holds.
+  (def- latch () -> PowerButtonStep
+    (make-PowerButtonStep (make-PowerButtonState nil t) (POWER-ACT-SHUTDOWN) (POWER-OK)))
+
+  ;; True when d is held and has been down for at least LONG-PRESS-US at time `at-us`, which is not negative. Both
+  ;; operands are then in 0..2^60, so the difference cannot wrap.
+  (def- long? ((d PowerDevice) (at-us i64)) -> bool
+    (and (down? d) (fx>= (fx- at-us (powerdevice-pressed-at-us d)) (LONG-PRESS-US))))
+
+  ;; d with a hold that started at `from` (-1 for none) and the last used time `last`.
+  (def- timed ((d PowerDevice) (from i64) (last i64)) -> PowerDevice
+    (make-PowerDevice (powerdevice-id d) from last nil))
+
+  ;; Device d is held and its key was seen at `at-us`: down when `up?` is false, just released when it is true.
+  (def- during-hold ((st PowerButtonState) (d PowerDevice) (up? bool) (at-us i64) (good? bool) (action i64)) -> PowerButtonStep
+    (let ((from (if up? -1 (powerdevice-pressed-at-us d))))
+      (cond
+        ((not good?) (update st (timed d from (powerdevice-last-us d)) action (POWER-ERR-CLOCK)))
+        ((long? d at-us) (latch))
+        (t (update st (timed d from at-us) action (POWER-OK))))))
+
+  ;; KEY_POWER with `value` 0 (release), 1 (press) or 2 (repeat) on device d at `at-us`. A press asks for the lock in every
+  ;; branch it can reach, except the one that asks for shutdown.
+  (def- on-key ((st PowerButtonState) (d PowerDevice) (value i64) (at-us i64) (read-us i64) (locked? bool)) -> PowerButtonStep
+    (let ((press-act (if (fx= value 1) (lock-action locked?) (POWER-ACT-NONE)))
+          (good? (and (fx>= at-us 0) (fx>= at-us (powerdevice-last-us d)) (fx<= at-us read-us))))
+      (cond
+        ((powerbuttonstate-shutdown st) (keep st press-act (POWER-LATCHED)))
+        ((powerdevice-dropping d) (keep st press-act (POWER-IGNORED)))
+        ((or (fx< value 0) (fx> value 2)) (keep st (POWER-ACT-NONE) (POWER-ERR-VALUE)))
+        ((down? d) (during-hold st d (fx= value 0) at-us good? (if (fx= value 0) (lock-action locked?) press-act)))
+        ((not (fx= value 1)) (keep st (POWER-ACT-NONE) (POWER-IGNORED)))
+        (good? (update st (timed d at-us at-us) press-act (POWER-OK)))
+        (t (keep st press-act (POWER-ERR-CLOCK))))))
+
+  ;; True when a held device in ds already has a time after `at-us`.
+  (def- any-newer? ((ds (list PowerDevice)) (at-us i64)) -> bool
+    (and (not (null ds))
+         (or (and (down? (car ds)) (fx> (powerdevice-last-us (car ds)) at-us)) (any-newer? (cdr ds) at-us))))
+
+  ;; True when a hold in ds has reached the limit at `at-us`.
+  (def- any-long? ((ds (list PowerDevice)) (at-us i64)) -> bool
+    (and (not (null ds)) (or (long? (car ds) at-us) (any-long? (cdr ds) at-us))))
+
+  ;; Record the tick time on each held device that has no newer one.
+  (def- advance ((ds (list PowerDevice)) (at-us i64)) -> (list PowerDevice)
+    (if (null ds) nil
+      (let ((d (car ds)))
+        (cons (if (and (down? d) (fx>= at-us (powerdevice-last-us d))) (timed d (powerdevice-pressed-at-us d) at-us) d)
+              (advance (cdr ds) at-us)))))
+
+  ;; One tick for all devices, so a hold reaches shutdown without waiting for the release. `before-drain-us` must have
+  ;; been taken before every device was read until empty; see "Clock and tick order" above.
+  (def power-button-tick ((st PowerButtonState) (before-drain-us i64)) -> PowerButtonStep
+    (let ((ds (powerbuttonstate-devices st)))
+      (cond
+        ((powerbuttonstate-shutdown st) (keep st (POWER-ACT-NONE) (POWER-LATCHED)))
+        ((fx< before-drain-us 0) (keep st (POWER-ACT-NONE) (POWER-ERR-CLOCK)))
+        ((any-long? ds before-drain-us) (latch))
+        (t (make-PowerButtonStep (make-PowerButtonState (advance ds before-drain-us) nil) (POWER-ACT-NONE)
+                                 (if (any-newer? ds before-drain-us) (POWER-ERR-CLOCK) (POWER-OK)))))))
+
+  ;; Input of device `dev` was lost, so its button may be up already. End its hold with a lock: ticks must not turn a
+  ;; release that was never seen into a shutdown. A button that is really still down has to be pressed again.
+  (def power-button-cancel ((st PowerButtonState) (dev i64) (locked? bool)) -> PowerButtonStep
+    (let ((d (power-button-device st dev)))
+      (cond
+        ((powerbuttonstate-shutdown st) (keep st (POWER-ACT-NONE) (POWER-LATCHED)))
+        ((down? d) (update st (timed d -1 (powerdevice-last-us d)) (lock-action locked?) (POWER-OK)))
+        (t (keep st (POWER-ACT-NONE) (POWER-IGNORED))))))
+
+  ;; Exact monotonic microseconds of an evdev timestamp, or -1 when it is malformed or too large. The limit of 10^12
+  ;; seconds (over 31,000 years) keeps the result below 2^60, the end of the fixnum range.
+  (def- event-us ((e ev/EvdevEvent)) -> i64
+    (match (ev/evdevevent-tv-sec e)
+      ((: sec i64)
+       (match (ev/evdevevent-tv-usec e)
+         ((: usec i64)
+          (if (or (fx< sec 0) (fx> sec 1000000000000) (fx< usec 0) (fx>= usec 1000000)) -1
+            (fx+ (fx* sec 1000000) usec)))
+         (_ -1)))
+      (_ -1)))
+
+  ;; Records of device d were lost: end its hold, and discard its records up to the next good SYN_REPORT. The rest of the
+  ;; damaged packet could otherwise start a hold whose release is already gone.
+  (def- start-dropping ((st PowerButtonState) (d PowerDevice) (locked? bool)) -> PowerButtonStep
+    (cond
+      ((powerbuttonstate-shutdown st) (keep st (POWER-ACT-NONE) (POWER-LATCHED)))
+      ((powerdevice-dropping d) (keep st (POWER-ACT-NONE) (POWER-IGNORED)))
+      (t (update st (make-PowerDevice (powerdevice-id d) -1 (powerdevice-last-us d) t)
+                 (if (down? d) (lock-action locked?) (POWER-ACT-NONE)) (POWER-OK)))))
+
+  ;; A SYN_REPORT that is not negative and has a well formed time ends the discarding on device d. The kernel sends 0, or 1
+  ;; with key repeats; any other count also marks the end of a packet. Its time is not used, so it may be old.
+  (def- on-report ((st PowerButtonState) (d PowerDevice) (e ev/EvdevEvent)) -> PowerButtonStep
+    (cond
+      ((powerbuttonstate-shutdown st) (keep st (POWER-ACT-NONE) (POWER-LATCHED)))
+      ((and (powerdevice-dropping d) (fx>= (ev/evdevevent-value e) 0) (fx>= (event-us e) 0))
+       (update st (timed d -1 (powerdevice-last-us d)) (POWER-ACT-NONE) (POWER-OK)))
+      (t (keep st (POWER-ACT-NONE) (POWER-IGNORED)))))
+
+  ;; Feed one decoded evdev record of device `dev`. `read-us` is a time taken after the read that returned the record, so
+  ;; no true event time is later. `locked?` is the screen lock state before the HAL gets this record.
+  (def power-button-feed-event ((st PowerButtonState) (dev i64) (e ev/EvdevEvent) (read-us i64) (locked? bool)) -> PowerButtonStep
+    (let ((type (ev/evdevevent-type e)) (code (ev/evdevevent-code e)) (d (power-button-device st dev)))
+      (cond
+        ((and (fx= type (ev/EV-KEY)) (fx= code (ev/KEY-POWER)))
+         (on-key st d (ev/evdevevent-value e) (event-us e) read-us locked?))
+        ((and (fx= type (ev/EV-SYN)) (fx= code (ev/SYN-DROPPED))) (start-dropping st d locked?))
+        ((and (fx= type (ev/EV-SYN)) (fx= code (ev/SYN-REPORT))) (on-report st d e))
+        (t (keep st (POWER-ACT-NONE) (if (powerbuttonstate-shutdown st) (POWER-LATCHED) (POWER-IGNORED)))))))
+
+  ;; The one control packet the compositor sends init after an input, or "" for none. `was-locked?` and `now-locked?` are
+  ;; the HAL lock state before the input and after all of its effects. When the HAL locked by itself, init is told too.
+  ;; role_wire decodes both packets, and init accepts them from the compositor. "poweroff" also locks in init.
+  (def power-button-control-packet ((action i64) (was-locked? bool) (now-locked? bool)) -> str
+    (cond ((fx= action (POWER-ACT-SHUTDOWN)) "poweroff")
+          ((or (fx= action (POWER-ACT-LOCK)) (and now-locked? (not was-locked?))) "lock")
+          (t ""))))

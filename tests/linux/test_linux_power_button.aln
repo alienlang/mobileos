@@ -1,0 +1,1090 @@
+#!/usr/bin/env alien-run
+;;; Backend B KEY_POWER policy tests (hal/linux/power_button.aln).
+;;; Each case checks one cause. Fixed cases give times in ms and scale them exactly; cases about the limit itself use
+;;; microseconds. All input goes in as evdev records, so the timestamp conversion is always part of what is tested.
+;;; The fuzz walk replays random input on three devices against an oracle that recomputes each hold, clock and packet
+;;; state from the whole input history. The oracle carries one bit from input to input: that it expected a shutdown
+;;; before. The policy keeps the same latch in the state its caller carries, not in the module. The trace digest is
+;;; pinned, so native x86-64 and qemu-aarch64 runs must agree byte for byte. The seed and all counts are printed.
+
+(import core.amhal :as amhal)
+(import core.authority :as auth)
+(import core.shell :as sh)
+(import hal.linux.evdev_input :as ev)
+(import hal.linux.hal_linux :as hal)
+(import hal.linux.init_linux :as li)
+(import hal.linux.power_button :as pb)
+(import hal.linux.role_wire :as rw)
+(import os.init :as oi)
+(import str :as s)
+
+;; Fixed PRNG seed, printed with every run so any failure reproduces exactly.
+(def- SEED () -> i64 20261229)
+
+;; Largest and smallest fixnum, the extreme values an i64 parameter can hold.
+(def- I-MAX () -> i64 1152921504606846975)
+(def- I-MIN () -> i64 -1152921504606846976)
+
+;; Largest event time in microseconds that the policy accepts: 10^12 seconds and 999999 microseconds.
+(def- E-MAX () -> i64 1000000000000999999)
+
+;; SHA-256 of the whole fuzz trace. A change of policy behavior changes it.
+(def- GOLDEN () -> str "0c6fe6aea388bd336009f0acf1606160fb3ef49aa73e512a7da21b297fc94030")
+
+;; Failure and case counts.
+(struct Tally (fails i64) (cases i64))
+
+;; One executed case; only a failure prints, so passing output stays short.
+(def- check ((name str) (ok bool)) -> Tally !io
+  (if ok (make-tally 0 1) (progn (print (cat "[FAIL] " name)) (make-tally 1 1))))
+
+;; Add up a list of tallies.
+(def- total ((xs (list Tally)) (acc Tally)) -> Tally
+  (if (null xs) acc
+    (total (cdr xs) (make-tally (fx+ (tally-fails acc) (tally-fails (car xs)))
+                                (fx+ (tally-cases acc) (tally-cases (car xs)))))))
+
+;; Report one group with its case count and pass the tally up.
+(def- group ((label str) (xs (list Tally))) -> Tally !io
+  (let ((r (total xs (make-tally 0 0))))
+    (print (cat (if (fx= (tally-fails r) 0) "[PASS] " "[FAIL] ") label " (" (str (tally-cases r)) " cases)"))
+    r))
+
+;; Boolean equality.
+(def- same? ((a bool) (b bool)) -> bool (if a b (not b)))
+
+;; ---------------------------------------------------------------------------
+;; Short drivers and expectations
+;; ---------------------------------------------------------------------------
+
+;; Microseconds of a fixed-case time in ms. A negative time is a sentinel or a bad time and stays as it is.
+(def- us ((ms i64)) -> i64 (if (fx< ms 0) ms (fx* ms 1000)))
+
+;; One evdev record at ms plus usec extra microseconds.
+(def- record ((ms i64) (usec i64) (type i64) (code i64) (value i64)) -> ev/EvdevEvent
+  (ev/evdev-event (/ ms 1000) (fx+ (fx* (mod ms 1000) 1000) usec) type code value))
+
+;; One EV_SYN record at ms.
+(def- syn ((ms i64) (code i64) (value i64)) -> ev/EvdevEvent (record ms 0 (ev/EV-SYN) code value))
+
+;; One KEY_POWER record with an exact timestamp.
+(def- power-at ((sec int) (usec int) (value i64)) -> ev/EvdevEvent
+  (ev/evdev-event sec usec (ev/EV-KEY) (ev/KEY-POWER) value))
+
+;; One KEY_POWER record at an exact time in microseconds. A negative time becomes negative seconds.
+(def- power-us ((at-us i64) (value i64)) -> ev/EvdevEvent
+  (if (fx< at-us 0) (power-at at-us 0 value) (power-at (/ at-us 1000000) (mod at-us 1000000) value)))
+
+;; One KEY_POWER record at ms.
+(def- power ((ms i64) (value i64)) -> ev/EvdevEvent (record ms 0 (ev/EV-KEY) (ev/KEY-POWER) value))
+
+;; Feed one record of device dev, read at the end of time, so its own time is never later than the read.
+(def- feed-dev ((st pb/PowerButtonState) (dev i64) (e ev/EvdevEvent) (locked bool)) -> pb/PowerButtonStep
+  (pb/power-button-feed-event st dev e (I-MAX) locked))
+
+;; Feed one record of device 0.
+(def- feed ((st pb/PowerButtonState) (e ev/EvdevEvent) (locked bool)) -> pb/PowerButtonStep (feed-dev st 0 e locked))
+
+;; Feed key value v of device 0 at an exact time, read in that same microsecond.
+(def- key-us ((st pb/PowerButtonState) (v i64) (at-us i64) (locked bool)) -> pb/PowerButtonStep
+  (pb/power-button-feed-event st 0 (power-us at-us v) at-us locked))
+
+;; Feed key value v at time ms.
+(def- key-step ((st pb/PowerButtonState) (v i64) (ms i64) (locked bool)) -> pb/PowerButtonStep
+  (key-us st v (us ms) locked))
+
+;; Feed a tick at time ms.
+(def- tick-step ((st pb/PowerButtonState) (ms i64)) -> pb/PowerButtonStep (pb/power-button-tick st (us ms)))
+
+;; State after key value v at time ms on an unlocked screen.
+(def- key ((st pb/PowerButtonState) (v i64) (ms i64)) -> pb/PowerButtonState
+  (pb/powerbuttonstep-state (key-step st v ms nil)))
+
+;; State after a tick.
+(def- tick ((st pb/PowerButtonState) (ms i64)) -> pb/PowerButtonState
+  (pb/powerbuttonstep-state (tick-step st ms)))
+
+;; State after one evdev record of device dev on an unlocked screen.
+(def- fed-dev ((st pb/PowerButtonState) (dev i64) (e ev/EvdevEvent)) -> pb/PowerButtonState
+  (pb/powerbuttonstep-state (feed-dev st dev e nil)))
+
+;; State after one evdev record of device 0 on an unlocked screen.
+(def- fed ((st pb/PowerButtonState) (e ev/EvdevEvent)) -> pb/PowerButtonState (fed-dev st 0 e))
+
+;; Button pressed at time ms after boot.
+(def- down ((ms i64)) -> pb/PowerButtonState (key (pb/power-button-init) 1 ms))
+
+;; Button pressed at an exact time in microseconds after boot.
+(def- down-us ((at-us i64)) -> pb/PowerButtonState
+  (pb/powerbuttonstep-state (key-us (pb/power-button-init) 1 at-us nil)))
+
+;; Button up again after a short hold that ended at time ms, so ms is the last time used.
+(def- idle-at ((ms i64)) -> pb/PowerButtonState (key (down (fx- ms 100)) 0 ms))
+
+;; Shutdown already requested at time ms + 1500.
+(def- latched ((ms i64)) -> pb/PowerButtonState (tick (down ms) (fx+ ms 1500)))
+
+;; True when a step has exactly this action and status.
+(def- step-is? ((r pb/PowerButtonStep) (action i64) (status i64)) -> bool
+  (and (fx= (pb/powerbuttonstep-action r) action) (fx= (pb/powerbuttonstep-status r) status)))
+
+;; True when device dev has exactly this start and clock (both in ms, start -1 when it is up) and packet state, and no
+;; shutdown was requested.
+(def- dev-is? ((st pb/PowerButtonState) (dev i64) (from i64) (last i64) (dropping bool)) -> bool
+  (let ((d (pb/power-button-device st dev)))
+    (and (fx= (pb/powerdevice-id d) dev) (fx= (pb/powerdevice-pressed-at-us d) (us from))
+         (fx= (pb/powerdevice-last-us d) (us last)) (same? (pb/powerdevice-dropping d) dropping)
+         (not (pb/powerbuttonstate-shutdown st)))))
+
+;; True when device 0 is held since `from` with clock `last`, both in ms.
+(def- held-is? ((st pb/PowerButtonState) (from i64) (last i64)) -> bool
+  (and (dev-is? st 0 from last nil) (pb/power-button-held? st)))
+
+;; True when every button is up, device 0 has clock `last` in ms and discards nothing.
+(def- idle-is? ((st pb/PowerButtonState) (last i64)) -> bool
+  (and (dev-is? st 0 -1 last nil) (not (pb/power-button-held? st))))
+
+;; True when two devices agree in every field.
+(def- dev=? ((a pb/PowerDevice) (b pb/PowerDevice)) -> bool
+  (and (fx= (pb/powerdevice-id a) (pb/powerdevice-id b))
+       (fx= (pb/powerdevice-pressed-at-us a) (pb/powerdevice-pressed-at-us b))
+       (fx= (pb/powerdevice-last-us a) (pb/powerdevice-last-us b))
+       (same? (pb/powerdevice-dropping a) (pb/powerdevice-dropping b))))
+
+;; True when two device lists agree in length, order and every field.
+(def- devs=? ((a (list pb/PowerDevice)) (b (list pb/PowerDevice))) -> bool
+  (if (or (null a) (null b)) (and (null a) (null b)) (and (dev=? (car a) (car b)) (devs=? (cdr a) (cdr b)))))
+
+;; True when two states agree in every field.
+(def- state=? ((a pb/PowerButtonState) (b pb/PowerButtonState)) -> bool
+  (and (devs=? (pb/powerbuttonstate-devices a) (pb/powerbuttonstate-devices b))
+       (same? (pb/powerbuttonstate-shutdown a) (pb/powerbuttonstate-shutdown b))))
+
+;; True when step r gave this action and status and left the state exactly as before.
+(def- unmoved? ((r pb/PowerButtonStep) (before pb/PowerButtonState) (action i64) (status i64)) -> bool
+  (and (step-is? r action status) (state=? (pb/powerbuttonstep-state r) before)))
+
+;; True when step r did nothing but report status.
+(def- refused? ((r pb/PowerButtonStep) (before pb/PowerButtonState) (status i64)) -> bool (unmoved? r before 0 status))
+
+;; True when step r requests shutdown, latches it and forgets every hold.
+(def- shuts? ((r pb/PowerButtonStep)) -> bool
+  (let ((st (pb/powerbuttonstep-state r)))
+    (and (step-is? r (pb/POWER-ACT-SHUTDOWN) (pb/POWER-OK)) (pb/powerbuttonstate-shutdown st)
+         (not (pb/power-button-held? st)) (fx= (pb/power-button-hold-permille st) 1000))))
+
+;; ---------------------------------------------------------------------------
+;; Fixed cases
+;; ---------------------------------------------------------------------------
+
+;; The encodings are part of the contract with the caller.
+(def- test-constants () -> (list Tally) !io
+  (list (check "limit is 1.5 s in microseconds" (fx= (pb/LONG-PRESS-US) 1500000))
+        (check "actions" (and (fx= (pb/POWER-ACT-NONE) 0) (fx= (pb/POWER-ACT-LOCK) 1) (fx= (pb/POWER-ACT-SHUTDOWN) 2)))
+        (check "statuses" (and (fx= (pb/POWER-OK) 0) (fx= (pb/POWER-IGNORED) 1) (fx= (pb/POWER-ERR-VALUE) 2)
+                               (fx= (pb/POWER-ERR-CLOCK) 3) (fx= (pb/POWER-LATCHED) 4)))
+        (check "boot state" (idle-is? (pb/power-button-init) 0))
+        (check "press sets the start" (held-is? (down 700) 700 700))
+        (check "a press locks at once" (step-is? (key-step (pb/power-button-init) 1 700 nil) 1 0))
+        (check "a press on a locked screen does nothing but start the hold"
+               (let ((r (key-step (pb/power-button-init) 1 700 t)))
+                 (and (step-is? r 0 0) (held-is? (pb/powerbuttonstep-state r) 700 700))))))
+
+;; A press at t0 released after d ms: lock when still unlocked then, nothing when locked, idle afterwards.
+(def- short-case ((t0 i64) (d i64)) -> (list Tally) !io
+  (let* ((tag (cat "short " (str d) " ms from " (str t0) ": ")) (st (down t0)) (up (fx+ t0 d))
+         (r (key-step st 0 up nil)) (l (key-step st 0 up t)))
+    (list (check (cat tag "locks") (step-is? r 1 0))
+          (check (cat tag "idle after") (idle-is? (pb/powerbuttonstep-state r) up))
+          (check (cat tag "locked does nothing") (step-is? l 0 0))
+          (check (cat tag "locked idle after") (idle-is? (pb/powerbuttonstep-state l) up)))))
+
+;; Every short duration at a boot-time, an ordinary and a very large start time.
+(def- test-short () -> (list Tally) !io
+  (append (short-case 0 0) (append (short-case 0 1) (append (short-case 0 500) (append (short-case 0 1499)
+    (append (short-case 86400000 0) (append (short-case 86400000 1) (append (short-case 86400000 500)
+      (append (short-case 86400000 1499)
+          (append (short-case 999999999998000 0) (short-case 999999999998000 1499)))))))))))
+
+;; 1499 ms is short and 1500 ms is long, through each kind of input that proves the button was down.
+(def- test-threshold () -> (list Tally) !io
+  (let* ((st (down 1000)) (t9 (tick-step st 2499)) (held (pb/powerbuttonstep-state t9)))
+    (list (check "tick 1499 does nothing" (step-is? t9 0 0))
+          (check "tick 1499 keeps holding" (held-is? held 1000 2499))
+          (check "release 1499 after tick 1499 locks" (step-is? (key-step held 0 2499 nil) 1 0))
+          (check "tick 1500 shuts down" (shuts? (tick-step st 2500)))
+          (check "tick 1500 after tick 1499 shuts down" (shuts? (tick-step held 2500)))
+          (check "release 1500 shuts down" (shuts? (key-step st 0 2500 nil)))
+          (check "release 1500 after tick 1499 shuts down" (shuts? (key-step held 0 2500 nil)))
+          (check "release 1500 on a locked screen shuts down" (shuts? (key-step st 0 2500 t)))
+          (check "late release shuts down" (shuts? (key-step st 0 99000 nil)))
+          (check "late tick shuts down" (shuts? (tick-step st 99000)))
+          (check "repeat 1499 does nothing" (step-is? (key-step st 2 2499 nil) 0 0))
+          (check "repeat 1500 shuts down" (shuts? (key-step st 2 2500 nil)))
+          (check "duplicate press 1499 only locks" (step-is? (key-step st 1 2499 nil) 1 0))
+          (check "duplicate press 1499 on a locked screen does nothing" (step-is? (key-step st 1 2499 t) 0 0))
+          (check "duplicate press 1500 shuts down" (shuts? (key-step st 1 2500 nil))))))
+
+;; The hold is measured in whole microseconds, from press at `from` to a tick, release, repeat or second press after
+;; `d` more.
+(def- exact-case ((from i64) (d i64) (long bool)) -> (list Tally) !io
+  (let* ((end (fx+ from d)) (sec (/ end 1000000)) (usec (mod end 1000000))
+         (st (fed (pb/power-button-init) (power-at (/ from 1000000) (mod from 1000000) 1)))
+         (tag (cat "press at " (str from) " us, " (str d) " us later: ")) (tk (pb/power-button-tick st end))
+         (up (feed st (power-at sec usec 0) nil))
+         (rep (feed st (power-at sec usec 2) nil))
+         (dup (feed st (power-at sec usec 1) nil)))
+    (list (check (cat tag "start is exact") (state=? st (down-us from)))
+          (check (cat tag "tick") (if long (shuts? tk) (step-is? tk 0 0)))
+          (check (cat tag "release") (if long (shuts? up) (step-is? up 1 0)))
+          (check (cat tag "repeat") (if long (shuts? rep) (step-is? rep 0 0)))
+          (check (cat tag "second press") (if long (shuts? dup) (step-is? dup 1 0)))
+          (check (cat tag "release after the tick")
+                 (let ((r (key-us (pb/powerbuttonstep-state tk) 0 end nil)))
+                   (if long (step-is? r 0 4) (step-is? r 1 0)))))))
+
+;; 1499001 us must stay short although both times rounded down to ms differ by 1500, and 1500000 us must be long
+;; although a start that is rounded up would make it 1499.
+(def- test-exact () -> (list Tally) !io
+  (append (exact-case 2000999 1499001 nil) (append (exact-case 2000999 1499999 nil)
+    (append (exact-case 2000999 1500000 t) (append (exact-case 2000999 1500001 t)
+      (append (exact-case 2000000 1499999 nil) (append (exact-case 2000000 1500000 t)
+        (append (exact-case 2000001 1499999 nil) (append (exact-case 2999999 1499001 nil)
+          (append (exact-case 2999999 1500000 t) (append (exact-case 0 1499999 nil)
+            (append (exact-case 0 1500000 t) (append (exact-case 999999998000000000 1499999 nil)
+              (exact-case 999999998000000000 1500000 t))))))))))))))
+
+;; Tick through every ms of a hold: progress is exact and never falls.
+(def- progress-loop ((st pb/PowerButtonState) (ms i64) (prev i64)) -> bool
+  (if (fx> ms 1500) t
+    (let* ((s1 (tick st (fx+ 4000 ms))) (p (pb/power-button-hold-permille s1)))
+      (and (fx>= p prev) (fx= p (/ (fx* ms 2) 3)) (progress-loop s1 (fx+ ms 1) p)))))
+
+;; Hold progress in thousandths of the limit.
+(def- test-progress () -> (list Tally) !io
+  (let ((st (down 4000)))
+    (list (check "0 when idle" (fx= (pb/power-button-hold-permille (tick (pb/power-button-init) 9999)) 0))
+          (check "0 at the press" (fx= (pb/power-button-hold-permille st) 0))
+          (check "500 at 750 ms" (fx= (pb/power-button-hold-permille (tick st 4750)) 500))
+          (check "999 at 1499 ms" (fx= (pb/power-button-hold-permille (tick st 5499)) 999))
+          (check "1000 at 1500 ms" (fx= (pb/power-button-hold-permille (tick st 5500)) 1000))
+          (check "1000 long after the latch" (fx= (pb/power-button-hold-permille (tick (tick st 5500) 90000)) 1000))
+          (check "0 after a short release" (fx= (pb/power-button-hold-permille (key (tick st 5000) 0 5001)) 0))
+          (check "a refused stale tick keeps progress" (fx= (pb/power-button-hold-permille (tick (tick st 4750) 4100)) 500))
+          (check "every ms from 0 to 1500 is exact and never falls" (progress-loop st 0 0)))))
+
+;; Repeats and duplicate presses keep the first start, so the hold ends on schedule.
+(def- test-repeat () -> (list Tally) !io
+  (let* ((r1 (key (down 100) 2 600)) (r2 (key r1 2 1100)) (d1 (key (down 100) 1 600)) (d2 (key d1 1 1599))
+         (idle (key-step (pb/power-button-init) 2 50 nil)))
+    (list (check "repeat keeps the start" (held-is? r1 100 600))
+          (check "second repeat keeps the start" (held-is? r2 100 1100))
+          (check "after repeats 1499 holds" (held-is? (tick r2 1599) 100 1599))
+          (check "after repeats 1500 shuts down" (shuts? (tick-step r2 1600)))
+          (check "after a repeat a short release locks" (step-is? (key-step r1 0 700 nil) 1 0))
+          (check "duplicate press keeps the start" (held-is? d1 100 600))
+          (check "second duplicate keeps the start" (held-is? d2 100 1599))
+          (check "after duplicates 1500 shuts down" (shuts? (tick-step d2 1600)))
+          (check "after a duplicate a short release locks once" (step-is? (key-step d1 0 700 nil) 1 0))
+          (check "one release ends a doubled press" (idle-is? (key d1 0 700) 700))
+          (check "repeat without a press is ignored" (step-is? idle 0 1))
+          (check "repeat without a press starts no hold" (idle-is? (pb/powerbuttonstep-state idle) 0))
+          (check "ticks after an orphan repeat never shut down"
+                 (step-is? (tick-step (pb/powerbuttonstep-state idle) 50000) 0 0)))))
+
+;; A release without a press does nothing, however late it comes.
+(def- test-orphan () -> (list Tally) !io
+  (let* ((st (idle-at 1000)) (r (key-step st 0 1001 nil))
+         (late (key-step st 0 99999 nil)) (done (key (down 100) 0 200)))
+    (list (check "orphan release is ignored" (step-is? r 0 1))
+          (check "orphan release changes nothing" (refused? r st 1))
+          (check "stale orphan release changes nothing" (refused? (key-step st 0 1 nil) st 1))
+          (check "orphan release with a malformed time changes nothing" (refused? (key-step st 0 -1 nil) st 1))
+          (check "late orphan release is ignored" (step-is? late 0 1))
+          (check "orphan release at boot is ignored" (step-is? (key-step (pb/power-button-init) 0 0 nil) 0 1))
+          (check "second release is ignored" (step-is? (key-step done 0 201 nil) 0 1))
+          (check "second release after the limit is ignored" (step-is? (key-step done 0 5000 nil) 0 1))
+          (check "a press after an orphan release starts fresh"
+                 (held-is? (key (pb/powerbuttonstep-state late) 1 100000) 100000 100000)))))
+
+;; One bad key value in each phase, with a time that would end the hold if it were used.
+(def- bad-value ((v i64)) -> (list Tally) !io
+  (let ((idle (idle-at 1000)) (held (tick (down 1000) 1200)) (tag (cat "value " (str v) ": ")))
+    (list (check (cat tag "idle unchanged") (refused? (key-step idle v 9000 nil) idle 2))
+          (check (cat tag "hold unchanged") (refused? (key-step held v 9000 nil) held 2))
+          (check (cat tag "hold still locks when short")
+                 (step-is? (key-step (key held v 9000) 0 2499 nil) 1 0))
+          (check (cat tag "hold still shuts down on time") (shuts? (tick-step (key held v 9000) 2500))))))
+
+;; Values just outside 0..2, the extremes, and values that match only after a cut to 32 bits.
+(def- test-values () -> (list Tally) !io
+  (append (bad-value -1) (append (bad-value 3) (append (bad-value 99) (append (bad-value (I-MIN))
+    (append (bad-value (I-MAX)) (append (bad-value 4294967296) (bad-value 4294967297))))))))
+
+;; Press p has a bad time and meets the idle state st, whose last used time is 5000 ms. It must give `action` and change
+;; nothing, and nothing that follows it may shut down until a good press starts a hold of its own.
+(def- bad-press ((name str) (st pb/PowerButtonState) (p pb/PowerButtonStep) (action i64)) -> (list Tally) !io
+  (let* ((s (pb/powerbuttonstep-state p)) (tag (cat name ": ")) (rep (key (key s 2 5100) 2 6700)) (new (key s 1 6000)))
+    (list (check (cat tag "locks only an unlocked screen, starts no hold") (and (unmoved? p st action 3) (idle-is? s 5000)))
+          (check (cat tag "no progress") (fx= (pb/power-button-hold-permille s) 0))
+          (check (cat tag "ticks 2 s and 94 s later do nothing")
+                 (and (refused? (tick-step s 7000) s 0) (step-is? (tick-step (tick s 7000) 99000) 0 0)))
+          (check (cat tag "a short release is an orphan") (refused? (key-step s 0 5100 nil) s 1))
+          (check (cat tag "a late release is an orphan") (refused? (key-step (tick s 7000) 0 9000 nil) s 1))
+          (check (cat tag "repeats start no hold") (and (idle-is? rep 5000) (step-is? (tick-step rep 9000) 0 0)))
+          (check (cat tag "a second bad press locks too") (unmoved? (key-step s 1 4999 nil) s 1 3))
+          (check (cat tag "the next good press starts at its own time") (held-is? new 6000 6000))
+          (check (cat tag "that press is short below 1.5 s") (step-is? (key-us new 0 7499999 nil) 1 0))
+          (check (cat tag "that press is long at 1.5 s") (shuts? (tick-step new 7500))))))
+
+;; A bad press on an unlocked and on a locked screen.
+(def- bad-record ((name str) (sec int) (usec int)) -> (list Tally) !io
+  (append (bad-press name (idle-at 5000) (feed (idle-at 5000) (power-at sec usec 1) nil) 1)
+          (bad-press (cat name ", locked") (idle-at 5000) (feed (idle-at 5000) (power-at sec usec 1) t) 0)))
+
+;; Every way a press time can be stale, malformed, too large, or later than the read that returned it.
+(def- test-bad-press () -> (list Tally) !io
+  (let ((late (pb/power-button-feed-event (idle-at 5000) 0 (power-at 7 1 1) 7000000 nil)))
+    (append (bad-record "1 us back" 4 999999)
+      (append (bad-record "at 0" 0 0)
+        (append (bad-record "negative seconds" -1 0)
+          (append (bad-record "negative microseconds" 9 -1)
+            (append (bad-record "1000000 microseconds" 9 1000000)
+              (append (bad-record "past the seconds limit" 1000000000001 0)
+                (append (bad-record "past the fixnum range when scaled" 1152921504607 0)
+                  (append (bad-record "would wrap when scaled" (I-MAX) 0)
+                    (append (bad-record "seconds past the fixnum range" 9223372036854775807 0)
+                      (append (bad-record "microseconds past the fixnum range" 9 9223372036854775807)
+                        (bad-press "1 us after the read" (idle-at 5000) late 1)))))))))))))
+
+;; A clock that runs back, and times that are not times.
+(def- test-clock () -> (list Tally) !io
+  (let* ((idle (idle-at 5000)) (held (tick (down 5000) 5600))
+         (rel (key-step held 0 5599 nil)))
+    (list (check "a tick while idle changes nothing, old or new"
+                 (and (refused? (tick-step idle 4999) idle 0) (refused? (tick-step idle 9999) idle 0)))
+          (check "negative tick while idle" (refused? (tick-step idle -1) idle 3))
+          (check "stale tick in a hold" (refused? (tick-step held 5599) held 3))
+          (check "stale repeat in a hold" (refused? (key-step held 2 5599 nil) held 3))
+          (check "stale duplicate press in a hold only locks" (unmoved? (key-step held 1 5599 nil) held 1 3))
+          (check "stale duplicate press on a locked screen" (refused? (key-step held 1 5599 t) held 3))
+          (check "stale orphan repeat" (refused? (key-step idle 2 4999 nil) idle 1))
+          (check "tick before the press time" (refused? (tick-step held 100) held 3))
+          (check "negative tick" (refused? (tick-step held -1) held 3))
+          (check "most negative tick" (refused? (tick-step held (I-MIN)) held 3))
+          (check "most negative tick at boot"
+                 (refused? (tick-step (pb/power-button-init) (I-MIN)) (pb/power-button-init) 3))
+          (check "an equal time is good" (step-is? (tick-step held 5600) 0 0))
+          (check "after stale ticks the hold ends on schedule" (shuts? (tick-step (tick held 1) 6500)))
+          (check "stale release locks" (step-is? rel 1 3))
+          (check "stale release ends the hold, clock kept" (idle-is? (pb/powerbuttonstep-state rel) 5600))
+          (check "negative release locks" (step-is? (key-step held 0 -7 nil) 1 3))
+          (check "most negative release locks" (step-is? (key-step held 0 (I-MIN) nil) 1 3))
+          (check "stale release on a locked screen does nothing" (step-is? (key-step held 0 5599 t) 0 3))
+          (check "ticks after a stale release never shut down"
+                 (step-is? (tick-step (pb/powerbuttonstep-state rel) 99000) 0 0))
+          (check "a negative press at boot starts no hold" (idle-is? (down -1) 0))
+          (check "a tick far after a negative press at boot does nothing"
+                 (step-is? (tick-step (down -1) 5000000) 0 0)))))
+
+;; Times at the end of the range: no difference or product may wrap.
+(def- test-huge () -> (list Tally) !io
+  (let* ((m (E-MAX)) (dm (down-us m)) (near (down-us (fx- m 1499999)))
+         (end (pb/power-button-tick near m)) (es (pb/powerbuttonstep-state end)))
+    (list (check "press at 0, tick at the largest fixnum shuts down" (shuts? (pb/power-button-tick (down 0) (I-MAX))))
+          (check "press at 0, release at the largest event time shuts down" (shuts? (key-us (down 0) 0 m nil)))
+          (check "1499999 us before the largest event time holds"
+                 (and (step-is? end 0 0) (fx= (pb/powerdevice-last-us (pb/power-button-device es 0)) m)))
+          (check "999 permille there" (fx= (pb/power-button-hold-permille es) 999))
+          (check "1500000 us before it shuts down" (shuts? (pb/power-button-tick (down-us (fx- m 1500000)) m)))
+          (check "press and release at the largest event time lock" (step-is? (key-us dm 0 m nil) 1 0))
+          (check "the smallest fixnum after it is no tick time" (refused? (pb/power-button-tick dm (I-MIN)) dm 3))
+          (check "a release at 0 after it locks" (step-is? (key-us dm 0 0 nil) 1 3)))))
+
+;; After the one shutdown request every input is refused and the state never moves.
+(def- test-latch () -> (list Tally) !io
+  (let* ((l (latched 100)) (a (key (key (key l 0 1700) 1 1800) 0 1900)))
+    (list (check "latched state" (and (pb/powerbuttonstate-shutdown l) (null (pb/powerbuttonstate-devices l))))
+          (check "latched: not held" (not (pb/power-button-held? l)))
+          (check "latched: release" (refused? (key-step l 0 1601 nil) l 4))
+          (check "latched: short press" (refused? (key-step a 0 2000 nil) l 4))
+          (check "latched: press on a locked screen" (refused? (key-step l 1 1700 t) l 4))
+          (check "latched: a press only locks" (unmoved? (key-step l 1 1700 nil) l 1 4))
+          (check "latched: repeat" (refused? (key-step l 2 1700 nil) l 4))
+          (check "latched: bad value" (refused? (key-step l 3 1700 nil) l 4))
+          (check "latched: tick" (refused? (tick-step l 1600) l 4))
+          (check "latched: tick after another limit" (refused? (tick-step l 99000) l 4))
+          (check "latched: stale tick" (refused? (tick-step l 1) l 4))
+          (check "latched: cancel" (refused? (pb/power-button-cancel l 0 nil) l 4))
+          (check "latched: SYN_DROPPED" (refused? (feed l (syn 1700 (ev/SYN-DROPPED) 0) nil) l 4))
+          (check "latched: SYN_REPORT" (refused? (feed l (syn 1700 (ev/SYN-REPORT) 0) nil) l 4))
+          (check "latched: another key" (refused? (feed l (record 1700 0 1 30 1) nil) l 4))
+          (check "latched: second long press" (refused? (tick-step (key l 1 2000) 9000) l 4))
+          (check "release latch from a release" (pb/powerbuttonstate-shutdown (key (key (down 0) 0 1500) 0 1501)))
+          (check "the latch is in the state: the state before it can still shut down"
+                 (shuts? (tick-step (down 100) 1600)))
+          (check "a new boot starts idle" (step-is? (key-step (down 10) 0 20 nil) 1 0)))))
+
+;; No debounce time: each pair counts alone, so two presses lock twice and bounces never add up.
+(def- test-double () -> (list Tally) !io
+  (let* ((p1 (key-step (down 100) 0 101 nil)) (s1 (pb/powerbuttonstep-state p1)) (d2 (key s1 1 102))
+         (b1 (key (key (down 0) 0 1000) 1 1001)))
+    (list (check "first press locks" (step-is? p1 1 0))
+          (check "second press 1 ms later starts a new hold" (held-is? d2 102 102))
+          (check "second press locks again when still unlocked" (step-is? (key-step d2 0 103 nil) 1 0))
+          (check "second press on a locked screen never unlocks" (step-is? (key-step d2 0 103 t) 0 0))
+          (check "a bounce at the same ms locks" (step-is? (key-step (key s1 1 101) 0 101 nil) 1 0))
+          (check "a bounce restarts the hold" (held-is? (tick b1 1500) 1001 1500))
+          (check "1499 after the bounce holds" (step-is? (tick-step b1 2500) 0 0))
+          (check "1500 after the bounce shuts down" (shuts? (tick-step b1 2501))))))
+
+;; Lost input ends a hold with a lock, because the release may be among what was lost.
+(def- test-cancel () -> (list Tally) !io
+  (let* ((held (tick (down 100) 900)) (c (pb/power-button-cancel held 0 nil)) (cs (pb/powerbuttonstep-state c))
+         (idle (idle-at 900)))
+    (list (check "cancel locks" (step-is? c 1 0))
+          (check "cancel on a locked screen does nothing" (step-is? (pb/power-button-cancel held 0 t) 0 0))
+          (check "cancel ends the hold" (idle-is? cs 900))
+          (check "ticks after a cancel never shut down" (step-is? (tick-step cs 99000) 0 0))
+          (check "the late release is an orphan" (step-is? (key-step cs 0 1000 nil) 0 1))
+          (check "repeats after a cancel start no hold" (idle-is? (key cs 2 1000) 900))
+          (check "cancel while idle does nothing" (refused? (pb/power-button-cancel idle 0 nil) idle 1))
+          (check "a new press after a cancel holds at once" (held-is? (key cs 1 1000) 1000 1000)))))
+
+;; State that discards records of device 0, with its last used time at 900 ms.
+(def- lossy-state () -> pb/PowerButtonState (fed (idle-at 900) (syn 1000 (ev/SYN-DROPPED) 0)))
+
+;; Record e is discarded on a locked screen, and so is a press after it: a tick 2 s later finds no hold.
+(def- stays ((name str) (e ev/EvdevEvent)) -> Tally !io
+  (let ((s (lossy-state)))
+    (check (cat "discarding goes on after " name)
+           (and (refused? (feed s e t) s 1) (step-is? (tick-step (fed (fed s e) (power 1000 1)) 3000) 0 0)))))
+
+;; A SYN_REPORT with value v ends discarding, and the next press starts a hold.
+(def- ends ((v i64)) -> Tally !io
+  (let ((r (feed (lossy-state) (syn 1000 (ev/SYN-REPORT) v) nil)))
+    (check (cat "a SYN_REPORT with value " (str v) " ends discarding")
+           (and (step-is? r 0 0) (idle-is? (pb/powerbuttonstep-state r) 900)
+                (held-is? (fed (pb/powerbuttonstep-state r) (power 1000 1)) 1000 1000)))))
+
+;; Which records end discarding and which do not.
+(def- test-discard () -> (list Tally) !io
+  (list (ends 0) (ends 1) (ends 2) (ends 3) (ends 2147483647)
+        (stays "a press" (power 1000 1))
+        (stays "a repeat" (power 1100 2))
+        (stays "a short release" (power 1100 0))
+        (stays "a late release" (power 9000 0))
+        (stays "a bad key value" (power 1100 7))
+        (stays "a press with a bad time" (power-at -1 0 1))
+        (stays "a second SYN_DROPPED" (syn 1000 (ev/SYN-DROPPED) 0))
+        (stays "another key" (record 1000 0 (ev/EV-KEY) (ev/KEY-ESC) 1))
+        (stays "SYN_CONFIG" (syn 1000 (ev/SYN-CONFIG) 0))
+        (stays "SYN_MT_REPORT" (syn 1000 (ev/SYN-MT-REPORT) 0))
+        (stays "code 0 of another type" (record 1000 0 (ev/EV-ABS) 0 0))
+        (stays "SYN_REPORT with value -1" (syn 1000 (ev/SYN-REPORT) -1))
+        (stays "SYN_REPORT with negative seconds" (ev/evdev-event -1 0 0 0 0))
+        (stays "SYN_REPORT with 1000000 microseconds" (ev/evdev-event 1 1000000 0 0 0))))
+
+;; SYN_DROPPED ends a hold, then every record is discarded up to a good SYN_REPORT. A discarded press still locks.
+(def- test-dropped () -> (list Tally) !io
+  (let* ((held (tick (down 100) 900)) (idle (idle-at 900)) (drop (syn 1000 (ev/SYN-DROPPED) 0))
+         (d (feed held drop nil)) (i (feed idle drop nil)) (s (pb/powerbuttonstep-state i)) (in (feed s (power 1000 1) nil))
+         (s1 (pb/powerbuttonstep-state in)) (ok (feed s1 (syn 3000 (ev/SYN-REPORT) 0) nil)) (s3 (pb/powerbuttonstep-state ok))
+         (new (fed s3 (power 4000 1))))
+    (list (check "SYN_DROPPED in a hold locks" (step-is? d 1 0))
+          (check "SYN_DROPPED on a locked screen does nothing" (step-is? (feed held drop t) 0 0))
+          (check "SYN_DROPPED ends the hold and starts discarding" (dev-is? (pb/powerbuttonstep-state d) 0 -1 900 t))
+          (check "SYN_DROPPED while idle starts discarding" (and (step-is? i 0 0) (dev-is? s 0 -1 900 t)))
+          (check "ticks after a dropped hold never shut down"
+                 (step-is? (tick-step (pb/powerbuttonstep-state d) 99000) 0 0))
+          (check "a press in the damaged packet locks and starts no hold" (unmoved? in s 1 1))
+          (check "with a bad time it locks too" (unmoved? (feed s (power-at -1 0 1) nil) s 1 1))
+          (check "a tick 2 s after it changes nothing" (refused? (tick-step s1 3000) s1 0))
+          (check "a cancel keeps discarding" (refused? (pb/power-button-cancel s 0 nil) s 1))
+          (check "a good SYN_REPORT ends discarding" (and (step-is? ok 0 0) (idle-is? s3 900)))
+          (check "a SYN_REPORT older than the last used time ends discarding" (idle-is? (fed s (syn 1 0 0)) 900))
+          (check "the discarded press stays forgotten" (step-is? (tick-step s3 9000) 0 0))
+          (check "its release and repeats are orphans"
+                 (and (refused? (key-step s3 0 3100 nil) s3 1) (refused? (key-step s3 2 3100 nil) s3 1)))
+          (check "a fresh press holds normally" (held-is? new 4000 4000))
+          (check "a fresh short press locks" (step-is? (feed new (record 5499 999 1 116 0) nil) 1 0))
+          (check "a fresh long hold shuts down" (shuts? (tick-step new 5500))))))
+
+;; ---------------------------------------------------------------------------
+;; Several devices
+;; ---------------------------------------------------------------------------
+
+;; Device 0 discards records after its SYN_DROPPED while device 1 goes on normally.
+(def- test-two-packets () -> (list Tally) !io
+  (let* ((s (lossy-state)) (r1 (feed-dev s 1 (syn 1001 (ev/SYN-REPORT) 0) nil)) (s1 (pb/powerbuttonstep-state r1))
+         (p0 (feed-dev s1 0 (power 1002 1) nil)) (s2 (pb/powerbuttonstep-state p0)) (h1 (fed-dev s2 1 (power 1100 1)))
+         (d1 (feed-dev h1 1 (syn 1200 (ev/SYN-DROPPED) 0) nil)) (s3 (pb/powerbuttonstep-state d1))
+         (e0 (fed-dev s3 0 (syn 1300 (ev/SYN-REPORT) 0))) (h0 (fed-dev e0 0 (power 1400 1))))
+    (list (check "SYN_REPORT on keys1 does not end the discarding on keys0" (refused? r1 s 1))
+          (check "so a press on keys0 locks but starts no hold" (unmoved? p0 s1 1 1))
+          (check "and a tick 2 s later does nothing" (step-is? (tick-step s2 3100) 0 0))
+          (check "keys1 is not discarding and can hold" (and (dev-is? h1 1 1100 1100 nil) (dev-is? h1 0 -1 900 t)))
+          (check "that hold on keys1 shuts down" (shuts? (tick-step h1 2600)))
+          (check "SYN_DROPPED on keys1 ends its own hold" (and (step-is? d1 1 0) (dev-is? s3 1 -1 1100 t)))
+          (check "SYN_REPORT on keys0 ends only its own discarding" (and (dev-is? e0 0 -1 900 nil) (dev-is? e0 1 -1 1100 t)))
+          (check "keys0 can hold again while keys1 still discards" (and (dev-is? h0 0 1400 1400 nil) (dev-is? h0 1 -1 1100 t)))
+          (check "SYN_DROPPED on keys1 leaves a hold on keys0"
+                 (dev-is? (fed-dev (down 1000) 1 (syn 1200 (ev/SYN-DROPPED) 0)) 0 1000 1000 nil))
+          (check "a cancel on keys1 leaves a hold on keys0"
+                 (refused? (pb/power-button-cancel (down 1000) 1 nil) (down 1000) 1)))))
+
+;; Presses on two devices at the same time: neither hold may extend, shorten or end the other.
+(def- test-two-holds () -> (list Tally) !io
+  (let* ((a (down 1000)) (b (fed-dev a 1 (power 1200 1))) (r (feed-dev b 1 (power 1300 0) nil)) (s (pb/powerbuttonstep-state r))
+         (c (fed-dev a 1 (power 1300 1))) (x (feed-dev c 0 (power 1400 0) nil)) (y (pb/powerbuttonstep-state x))
+         (late (fed-dev (down 6000) 1 (power 9000 1))) (tk (tick-step (fed-dev a 1 (power 1300 1)) 1200))
+         (old (fed-dev (fed-dev (pb/power-button-init) 1 (power 5000 1)) 0 (power 4000 1))))
+    (list (check "a short press on keys1 locks" (step-is? r 1 0))
+          (check "and leaves the hold on keys0 as it was" (and (dev-is? s 0 1000 1000 nil) (dev-is? s 1 -1 1300 nil)))
+          (check "keys0 is still short at 1499" (step-is? (feed s (power 2499 0) nil) 1 0))
+          (check "a hold on keys1 alone still asks for ticks"
+                 (and (pb/power-button-held? y) (not (pb/power-button-held? (fed-dev y 1 (power 1500 0))))))
+          (check "keys0 shuts down at 1500" (and (step-is? (tick-step s 2499) 0 0) (shuts? (tick-step s 2500))))
+          (check "a release on keys0 leaves the hold on keys1" (and (step-is? x 1 0) (dev-is? y 1 1300 1300 nil)))
+          (check "overlapping short holds do not add up" (step-is? (tick-step y 2799) 0 0))
+          (check "a release on keys1 after 1499 only locks" (step-is? (feed-dev y 1 (power 2799 0) nil) 1 0))
+          (check "keys1 shuts down 1500 after its own press" (shuts? (tick-step y 2800)))
+          (check "an earlier press on keys0 that was read later is good"
+                 (and (dev-is? old 0 4000 4000 nil) (dev-is? old 1 5000 5000 nil)))
+          (check "a tick older than the press on keys1 still counts for keys0" (shuts? (tick-step late 8000)))
+          (check "below the limit it moves keys0 only"
+                 (and (step-is? tk 0 3) (dev-is? (pb/powerbuttonstep-state tk) 0 1000 1200 nil)
+                      (dev-is? (pb/powerbuttonstep-state tk) 1 1300 1300 nil)))
+          (check "progress shows the longest hold"
+                 (and (fx= (pb/power-button-hold-permille (tick c 1750)) 500)
+                      (fx= (pb/power-button-hold-permille (tick old 5500)) 1000)
+                      (fx= (pb/power-button-hold-permille (tick old 5200)) 800)))
+          (check "any numbers tell devices apart"
+                 (let ((z (fed-dev (fed-dev (down 1) (I-MIN) (power 2 1)) (I-MAX) (power 3 1))))
+                   (and (dev-is? z 0 1 1 nil) (dev-is? z (I-MIN) 2 2 nil) (dev-is? z (I-MAX) 3 3 nil)
+                        (fx= (len (pb/powerbuttonstate-devices z)) 3)))))))
+
+;; One device asked for shutdown: no other device can ask again.
+(def- test-shared-latch () -> (list Tally) !io
+  (let* ((both (fed-dev (down 1000) 1 (power 1001 1))) (r (feed-dev both 0 (power 2500 0) nil)) (l (pb/powerbuttonstep-state r)))
+    (list (check "a long hold on keys0 shuts down while keys1 is held" (shuts? r))
+          (check "the long release on keys1 asks for nothing" (refused? (feed-dev l 1 (power 2501 0) nil) l 4))
+          (check "a tick past the limit of keys1 asks for nothing" (refused? (tick-step l 9000) l 4))
+          (check "a new long hold on keys1 asks for nothing"
+                 (refused? (tick-step (fed-dev l 1 (power 3000 1)) 9000) l 4))
+          (check "a new device asks for nothing"
+                 (refused? (feed-dev (fed-dev l 7 (power 3000 1)) 7 (power 9000 0) nil) l 4))
+          (check "a press on keys1 still locks" (unmoved? (feed-dev l 1 (power 3000 1) nil) l 1 4))
+          (check "two holds that end in one tick ask once"
+                 (let ((k (tick-step both 9000))) (and (shuts? k) (refused? (tick-step (pb/powerbuttonstep-state k) 9001)
+                                                                            (pb/powerbuttonstep-state k) 4)))))))
+
+;; ---------------------------------------------------------------------------
+;; Times that must not poison the clock, and the order of read and tick
+;; ---------------------------------------------------------------------------
+
+;; Record e at 10^12 s comes in at 2000 ms and must give action and status. Then a normal hold of 1.5 s from 3000 ms must
+;; still shut down, through its release and through a tick, and 1.499999 s must not.
+(def- poison ((name str) (st pb/PowerButtonState) (e ev/EvdevEvent) (action i64) (status i64)) -> (list Tally) !io
+  (let* ((r (pb/power-button-feed-event st 0 e 2000000 nil)) (s0 (pb/powerbuttonstep-state r))
+         (s1 (if (pb/power-button-held? s0) (key s0 0 2100) s0)) (p (key s1 1 3000)))
+    (list (check (cat name " at 10^12 s: result") (step-is? r action status))
+          (check (cat name " at 10^12 s: the clock stays") (fx< (pb/powerdevice-last-us (pb/power-button-device s0 0)) 2000001))
+          (check (cat name " at 10^12 s: a later hold starts") (held-is? p 3000 3000))
+          (check (cat name " at 10^12 s: its release at 1.5 s shuts down") (shuts? (key-step p 0 4500 nil)))
+          (check (cat name " at 10^12 s: its tick at 1.5 s shuts down") (shuts? (tick-step p 4500)))
+          (check (cat name " at 10^12 s: 1 us less only locks") (step-is? (key-us p 0 4499999 nil) 1 0)))))
+
+;; No record with a time far in the future may block later holds or look like a long hold itself.
+(def- test-poison () -> (list Tally) !io
+  (let* ((far 1000000000000) (i0 (pb/power-button-init)) (i (idle-at 1000)) (h (tick (down 1000) 1500)))
+    (append (poison "orphan release at boot" i0 (power-at far 0 0) 0 1)
+      (append (poison "orphan release" i (power-at far 0 0) 0 1)
+        (append (poison "orphan repeat" i (power-at far 0 2) 0 1)
+          (append (poison "press" i (power-at far 0 1) 1 3)
+            (append (poison "repeat in a hold" h (power-at far 0 2) 0 3)
+              (append (poison "second press in a hold" h (power-at far 0 1) 1 3)
+                (append (poison "release in a hold" h (power-at far 0 0) 1 3)
+                  (append (poison "SYN_REPORT" i (ev/evdev-event far 0 0 0 0) 0 1)
+                    (list (check "an orphan release moves no clock even when the read is as late"
+                                 (refused? (feed i (power-at far 0 0) nil) i 1))
+                          (check "nor does an orphan repeat" (refused? (feed i (power-at far 0 2) nil) i 1))
+                          (check "nor does an idle tick" (refused? (pb/power-button-tick i (I-MAX)) i 0))
+                          (check "an event in the microsecond of the read is good"
+                                 (step-is? (pb/power-button-feed-event h 0 (power 1600 0) 1600000 nil) 1 0))
+                          (check "an event 1 us after the read is not"
+                                 (step-is? (pb/power-button-feed-event h 0 (power 1600 0) 1599999 nil) 1 3))
+                          (check "a release after the read cannot make a hold long"
+                                 (step-is? (pb/power-button-feed-event h 0 (power 2500 0) 2499999 nil) 1 3)))))))))))))
+
+;; Play the caller's loop for a button pressed at 0 and released at `rel` microseconds. Each round takes its time at
+;; `at-us`, finishes reading `gap` later, and ticks. With `late` above 0 the tick time is instead taken that much after
+;; the last read, which is the mistake the contract forbids. True when shutdown was requested.
+(def- play ((st pb/PowerButtonState) (rel i64) (at-us i64) (gap i64) (late i64)) -> bool
+  (let ((read (fx+ at-us gap)))
+    (if (fx<= rel read) (shuts? (pb/power-button-feed-event st 0 (power-us rel 0) read nil))
+      (let ((r (pb/power-button-tick st (if (fx> late 0) (fx+ read late) at-us))))
+        (or (shuts? r) (play (pb/powerbuttonstep-state r) rel (fx+ at-us 1000) gap late))))))
+
+;; Count the releases from `rel` on, in steps of 137 us, for which the loop is wrong: shutdown before 1.5 s or none after.
+(def- wrong ((rel i64) (from i64) (gap i64) (late i64)) -> i64
+  (if (fx> rel 1503000) 0
+    (fx+ (if (same? (play (down 0) rel from gap late) (fx>= rel 1500000)) 0 1) (wrong (fx+ rel 137) from gap late))))
+
+;; `wrong` for every start of the loop in steps of 90 us, for releases that hit both sides of the limit exactly.
+(def- wrong-all ((from i64) (gap i64) (late i64)) -> i64
+  (if (fx>= from 1000) 0
+    (fx+ (fx+ (wrong 1497123 from gap late) (wrong 1499999 from gap late)) (wrong-all (fx+ from 90) gap late))))
+
+;; A time taken before the reads never turns a short press into a shutdown, whenever the release arrives.
+(def- test-order () -> (list Tally) !io
+  (let* ((h (tick (down 0) 1400)) (early (tick-step h 1498)))
+    (list (check "release at 1499 arrives after the last read: a tick with the earlier time waits" (step-is? early 0 0))
+          (check "the next round reads that release and locks"
+                 (step-is? (pb/power-button-feed-event (pb/powerbuttonstep-state early) 0 (power 1499 0) 1600000 nil) 1 0))
+          (check "a tick time taken after the last read would shut down" (shuts? (tick-step h 1500)))
+          (check "time before the reads: right for every release" (fx= (wrong-all 0 700 0) 0))
+          (check "the same when the reads take no time, as after a poll that timed out" (fx= (wrong-all 0 0 0) 0))
+          (check "time after the reads: wrong for some" (fx> (wrong-all 0 300 400) 0)))))
+
+;; Evdev records: only KEY_POWER counts, and a release with a bad time locks.
+(def- test-events () -> (list Tally) !io
+  (let* ((st (fed (pb/power-button-init) (power 2000 1)))
+         (one (lambda ((e ev/EvdevEvent)) -> pb/PowerButtonStep (feed st e nil)))
+         (raw (ev/evdev-decode-event (ev/evdev-encode-event (power 3500 0)) 0)))
+    (list (check "press record" (held-is? st 2000 2000))
+          (check "short release record locks" (step-is? (one (power 2100 0)) 1 0))
+          (check "release on a locked screen" (step-is? (feed st (power 2100 0) t) 0 0))
+          (check "3499.999 ms is still short" (step-is? (one (record 3499 999 1 116 0)) 1 0))
+          (check "3500.000 ms is long" (shuts? (one (power 3500 0))))
+          (check "the same record after a round trip through bytes" (and (not (null raw)) (shuts? (one raw))))
+          (check "repeat record at 1500 shuts down" (shuts? (one (power 3500 2))))
+          (check "bad value record" (refused? (one (power 9000 3)) st 2))
+          (check "another key" (refused? (one (record 9000 0 (ev/EV-KEY) (ev/KEY-ESC) 0)) st 1))
+          (check "neighbor key 115" (refused? (one (record 9000 0 (ev/EV-KEY) 115 0)) st 1))
+          (check "neighbor key 117" (refused? (one (record 9000 0 (ev/EV-KEY) 117 1)) st 1))
+          (check "code 116 of another type" (refused? (one (record 9000 0 (ev/EV-ABS) 116 0)) st 1))
+          (check "SYN_REPORT" (refused? (one (record 9000 0 (ev/EV-SYN) (ev/SYN-REPORT) 0)) st 1))
+          (check "EV_KEY code 3 is not SYN_DROPPED" (refused? (one (record 9000 0 (ev/EV-KEY) 3 0)) st 1))
+          (check "negative seconds lock" (step-is? (one (ev/evdev-event -1 0 1 116 0)) 1 3))
+          (check "negative microseconds lock" (step-is? (one (ev/evdev-event 9 -1 1 116 0)) 1 3))
+          (check "too many microseconds lock" (step-is? (one (ev/evdev-event 9 1000000 1 116 0)) 1 3))
+          (check "largest accepted time" (shuts? (one (ev/evdev-event 1000000000000 999999 1 116 0))))
+          (check "seconds past the limit lock" (step-is? (one (ev/evdev-event 1000000000001 0 1 116 0)) 1 3))
+          (check "seconds that would wrap when scaled lock" (step-is? (one (ev/evdev-event (I-MAX) 0 1 116 0)) 1 3))
+          (check "seconds past the fixnum range lock"
+                 (step-is? (one (ev/evdev-event 9223372036854775807 0 1 116 0)) 1 3)))))
+
+;; ---------------------------------------------------------------------------
+;; The HAL, the packets and the real init state machine
+;; ---------------------------------------------------------------------------
+
+;; True when the HAL's screen is locked.
+(def- hal-locked? ((h hal/HalLinuxState)) -> bool
+  (auth/authoritystate-locked (sh/shellstate-auth (hal/hallinuxstate-shell h))))
+
+;; A HAL unlocked by typing the demo PIN on the evdev keyboard.
+(def- hal-open () -> hal/HalLinuxState
+  (hal/hal-linux-feed-evdev (hal/hal-linux-init)
+    (list (record 1500 0 1 (ev/KEY-1) 1) (record 1520 0 1 (ev/KEY-2) 1) (record 1540 0 1 (ev/KEY-3) 1)
+          (record 1560 0 1 (ev/KEY-4) 1))))
+
+;; The parts of a compositor that matter here: its HAL, its policy state, and the packets it sent init, newest first.
+(struct Comp (hal hal/HalLinuxState) (st pb/PowerButtonState) (sent (list str)))
+
+;; Finish one input as the contract says: act on the policy step, let the HAL do its part, send the packet if any.
+(def- finish ((c Comp) (r pb/PowerButtonStep) (rest (fn (hal/HalLinuxState) hal/HalLinuxState !pure))) -> Comp
+  (let* ((h0 (comp-hal c)) (a (pb/powerbuttonstep-action r))
+         (h1 (if (fx= a (pb/POWER-ACT-NONE)) h0 (hal/hal-linux-lock-now h0 0)))
+         (h2 (funcall rest h1)) (p (pb/power-button-control-packet a (hal-locked? h0) (hal-locked? h2))))
+    (make-comp h2 (pb/powerbuttonstep-state r) (if (equal p "") (comp-sent c) (cons p (comp-sent c))))))
+
+;; Handle records of device 0 in order: the policy first, then the HAL.
+(def- serve ((c Comp) (es (list ev/EvdevEvent))) -> Comp
+  (if (null es) c
+    (serve (finish c (feed (comp-st c) (car es) (hal-locked? (comp-hal c)))
+                   (lambda ((h hal/HalLinuxState)) -> hal/HalLinuxState (hal/hal-linux-feed-evdev h (list (car es)))))
+           (cdr es))))
+
+;; Handle a read of device 0 that cannot be split into records: cancel, then the HAL fails closed on the raw bytes.
+(def- serve-bad-read ((c Comp) (raw str)) -> Comp
+  (finish c (pb/power-button-cancel (comp-st c) 0 (hal-locked? (comp-hal c)))
+          (lambda ((h hal/HalLinuxState)) -> hal/HalLinuxState (hal/hal-linux-feed-evdev-raw h raw))))
+
+;; An unlocked compositor that has sent nothing yet.
+(def- comp-open () -> Comp (make-comp (hal-open) (pb/power-button-init) nil))
+
+;; True when c has sent exactly these packets, newest first, and its HAL is locked.
+(def- sent? ((c Comp) (want (list str))) -> bool
+  (and (equal (comp-sent c) want) (hal-locked? (comp-hal c))))
+
+;; The policy next to the HAL: whoever locks first, the HAL ends up locked and init is told exactly once.
+(def- test-hal () -> (list Tally) !io
+  (let* ((h0 (hal-open)) (press (feed (pb/power-button-init) (power 2000 1) (hal-locked? h0)))
+         (h1 (if (fx= (pb/powerbuttonstep-action press) (pb/POWER-ACT-LOCK)) (hal/hal-linux-lock-now h0 0) h0))
+         (short (serve (comp-open) (list (power 2000 1) (power 2100 0)))) (raw (ev/evdev-encode-event (power-at 2 1000000 1)))
+         (e (ev/evdev-decode-event-lp64 raw 0)))
+    (list (check "the PIN opened the HAL" (not (hal-locked? h0)))
+          (check "the lock action of a press, carried out alone, locks the HAL" (hal-locked? h1))
+          (check "the HAL also locks by itself on the press" (hal-locked? (hal/hal-linux-feed-evdev h0 (list (power 2000 1)))))
+          (check "a short press locks and tells init once" (sent? short (list "lock")))
+          (check "a second short press on the locked screen tells init nothing"
+                 (sent? (serve short (list (power 2200 1) (power 2300 0))) (list "lock")))
+          (check "a press with a bad time locks and tells init once"
+                 (and (sent? (serve (comp-open) (list (power-at -1 0 1))) (list "lock"))
+                      (sent? (serve (comp-open) (list (power-at 2 1000000 1))) (list "lock"))))
+          (check "a press with a stale time locks and tells init once"
+                 (sent? (serve (comp-open) (list (power 1000 1))) (list "lock")))
+          (check "a press inside a damaged packet locks and tells init once"
+                 (sent? (serve (comp-open) (list (syn 1900 (ev/SYN-DROPPED) 0) (power 2000 1))) (list "lock")))
+          (check "a malformed time survives the lp64 decoder, and the policy locks on it"
+                 (and (null (ev/evdev-decode-event raw 0)) (not (null e)) (step-is? (feed (pb/power-button-init) e nil) 1 3)))
+          (check "a long hold locks first and then asks for shutdown"
+                 (sent? (serve (comp-open) (list (power 2000 1) (power 3500 0))) (list "poweroff" "lock")))
+          (check "an oversized read locks only through the HAL, and init is told once"
+                 (sent? (serve-bad-read (comp-open) (s/repeat (bytes-byte 0) (fx* 257 24))) (list "lock")))
+          (check "the same read on a locked screen tells init nothing"
+                 (sent? (serve-bad-read short (s/repeat (bytes-byte 0) (fx* 257 24))) (list "lock")))
+          (check "a torn read in a hold tells init nothing new"
+                 (sent? (serve-bad-read (serve (comp-open) (list (power 2000 1))) "torn") (list "lock"))))))
+
+;; Every combination of action and HAL lock state before and after an input.
+(def- test-packets () -> (list Tally) !io
+  (list (check "lock action"
+               (and (equal (pb/power-button-control-packet 1 nil t) "lock") (equal (pb/power-button-control-packet 1 nil nil) "lock")))
+        (check "shutdown action in every lock state"
+               (and (equal (pb/power-button-control-packet 2 nil t) "poweroff")
+                    (equal (pb/power-button-control-packet 2 t t) "poweroff")
+                    (equal (pb/power-button-control-packet 2 nil nil) "poweroff")))
+        (check "no action, but the HAL locked" (equal (pb/power-button-control-packet 0 nil t) "lock"))
+        (check "no action, no new lock"
+               (and (equal (pb/power-button-control-packet 0 t t) "") (equal (pb/power-button-control-packet 0 nil nil) "")
+                    (equal (pb/power-button-control-packet 0 t nil) "")))
+        (check "an unknown action is no action"
+               (and (equal (pb/power-button-control-packet 3 t t) "") (equal (pb/power-button-control-packet -1 nil nil) "")))))
+
+;; Devices for a small boot of the real init: display, touch, one key device and the data volume.
+(def- init-devs () -> (list li/DevNode)
+  (list (li/make-devnode (li/DEV-NULL) "/dev/null" nil) (li/make-devnode (li/DEV-LOG) "/dev/kmsg" nil)
+        (li/make-devnode (li/DEV-CARD) "/dev/dri/card0" nil) (li/make-devnode (li/DEV-TOUCH) "/dev/input/event1" nil)
+        (li/make-devnode (li/DEV-KEYS) "/dev/input/event0" nil) (li/make-devnode (li/DEV-DATA) "/dev/vda2" nil)))
+
+;; Answer every request of init with success until it waits or ends. Role r runs as pid 100 + r; n is a fresh descriptor.
+(def- init-run ((st li/InitState) (n i64) (now i64)) -> li/InitState
+  (let* ((x (li/init-next st)) (q (cdr x)))
+    (if (or (null q) (fx= (li/sysreq-op q) (li/OP-WAIT))) (car x)
+      (let* ((op (li/sysreq-op q)) (fd? (or (fx= op (li/OP-OPEN)) (fx= op (li/OP-PAIR))))
+             (rc (cond (fd? n) ((fx= op (li/OP-SPAWN)) (fx+ 100 (li/sysreq-role q))) (t 0))))
+        (init-run (li/init-result (car x) q (li/make-sysres rc (if fd? (fx+ n 1) -1) now (init-devs) nil)) (fx+ n 2) now)))))
+
+;; Let 10 ms pass and deliver events, which are the messages init read from the sockets of its children.
+(def- init-tell ((st li/InitState) (es (list li/InitEvent))) -> li/InitState
+  (let* ((x (li/init-next st)) (q (cdr x)) (now (fx+ (li/initstate-now st) 10)))
+    (if (null q) st (init-run (li/init-result (car x) q (li/make-sysres 0 -1 now nil es)) (fx* now 100) now))))
+
+;; Ready message from role r with the version init expects.
+(def- init-ready ((st li/InitState) (r i64)) -> li/InitEvent
+  (let ((rt (oi/init-rt-of (li/initstate-sup st) r)))
+    (li/make-initevent (li/EV-READY) (fx+ 100 r) (if (null rt) 0 (oi/svcrt-ready-ver rt)))))
+
+;; The real init, booted, with compositor, authority and store ready and the screen unlocked by authority.
+(def- init-open () -> li/InitState
+  (let* ((s0 (init-run (li/init-new 1000) 1000 1000))
+         (s1 (init-tell s0 (list (init-ready s0 2) (init-ready s0 3) (init-ready s0 4))))
+         (s2 (init-tell s1 (list (init-ready s1 4)))))
+    (init-tell s2 (list (li/make-initevent (li/EV-UNLOCK) 103 (li/initstate-epoch s2))))))
+
+;; Send packets, oldest first, from the process with this pid through the real decoder and the real init.
+(def- init-send ((st li/InitState) (pid i64) (packets (list str))) -> li/InitState
+  (if (null packets) st
+    (let ((e (rw/role-event (car packets) pid)))
+      (init-send (if (null e) st (init-tell st (list e))) pid (cdr packets)))))
+
+;; True when init is in this phase, with this lock state and lock epoch.
+(def- init-is? ((st li/InitState) (phase i64) (locked bool) (epoch i64)) -> bool
+  (and (fx= (li/initstate-phase st) phase) (same? (li/initstate-locked st) locked) (fx= (li/initstate-epoch st) epoch)))
+
+;; What the compositor sends is accepted by the real init, and a second shutdown request changes nothing there.
+(def- test-init () -> (list Tally) !io
+  (let* ((s (init-open)) (ep (li/initstate-epoch s)) (short (comp-sent (serve (comp-open) (list (power 2000 1) (power 2100 0)))))
+         (long (reverse (comp-sent (serve (comp-open) (list (power 2000 1) (power 3500 0))))))
+         (off (init-send s 102 long)) (alone (init-send s 102 (list (pb/power-button-control-packet 2 t t)))))
+    (list (check "init runs and is unlocked" (init-is? s (li/PH-RUN) nil ep))
+          (check "the packets of a short press lock init once" (init-is? (init-send s 102 short) (li/PH-RUN) t (fx+ ep 1)))
+          (check "the packet of a HAL lock without an action locks init"
+                 (init-is? (init-send s 102 (list (pb/power-button-control-packet 0 nil t))) (li/PH-RUN) t (fx+ ep 1)))
+          (check "the packets of a long hold lock init and start the stop" (init-is? off (li/PH-STOP) t (fx+ ep 2)))
+          (check "the shutdown packet alone locks too" (init-is? alone (li/PH-STOP) t (fx+ ep 1)))
+          (check "a second request, as from a restarted compositor, is ignored"
+                 (init-is? (init-send off 102 (list "poweroff" "lock" "poweroff")) (li/PH-STOP) t (fx+ ep 2)))
+          (check "init refuses the shutdown packet from another role"
+                 (init-is? (init-send s 103 (list (pb/power-button-control-packet 2 t t))) (li/PH-RUN) nil ep))
+          (check "no packet is no message" (null (rw/role-event (pb/power-button-control-packet 0 t t) 102))))))
+
+;; ---------------------------------------------------------------------------
+;; Fuzz walk against a history oracle
+;; ---------------------------------------------------------------------------
+
+;; One input. kind: 0 key, 1 tick, 2 cancel, 3 unrelated record, 4 SYN_DROPPED, 5 good SYN_REPORT, 6 bad SYN_REPORT.
+;; `dev` is its device, which a tick does not use, and `read` the time after the read that returned a key.
+(struct Op (kind i64) (dev i64) (value i64) (us i64) (read i64) (locked bool))
+
+;; What the oracle expects from one input.
+(struct Want (action i64) (status i64))
+
+;; What a history says about one device: start of the hold or -1, last time used for a hold, and whether records are
+;; being discarded.
+(struct Fact (from i64) (high i64) (lossy bool))
+
+;; True for a key input with exactly value v.
+(def- key-op? ((o Op) (v i64)) -> bool (and (fx= (op-kind o) 0) (fx= (op-value o) v)))
+
+;; True when the time of key input o may be used on a device with fact f.
+(def- usable? ((o Op) (f Fact)) -> bool
+  (and (fx>= (op-us o) 0) (fx<= (op-us o) (E-MAX)) (fx<= (op-us o) (op-read o)) (fx>= (op-us o) (fact-high f))))
+
+;; Facts about device dev from a newest-first history that asked for no shutdown.
+(def- facts ((h (list Op)) (dev i64)) -> Fact
+  (if (null h) (make-fact -1 0 nil)
+    (let* ((o (car h)) (k (op-kind o)) (f (facts (cdr h) dev)) (from (fact-from f)) (high (fact-high f)) (lossy (fact-lossy f)))
+      (cond
+        ((fx= k 1) (if (and (fx>= from 0) (fx> (op-us o) high)) (make-fact from (op-us o) lossy) f))
+        ((not (fx= (op-dev o) dev)) f)
+        ((fx= k 2) (make-fact -1 high lossy))
+        ((fx= k 4) (make-fact -1 high t))
+        ((fx= k 5) (make-fact from high nil))
+        ((or lossy (not (fx= k 0)) (fx< (op-value o) 0) (fx> (op-value o) 2)) f)
+        ((and (fx< from 0) (not (fx= (op-value o) 1))) f)
+        ((not (usable? o f)) (if (fx= (op-value o) 0) (make-fact -1 high nil) f))
+        ((fx= (op-value o) 0) (make-fact -1 (op-us o) nil))
+        (t (make-fact (if (fx< from 0) (op-us o) from) (op-us o) nil))))))
+
+;; Facts about the three devices of the walk.
+(def- facts3 ((h (list Op))) -> (list Fact) (list (facts h 0) (facts h 1) (facts h 2)))
+
+;; Number of devices that hold a button.
+(def- holds ((fs (list Fact))) -> i64
+  (if (null fs) 0 (fx+ (if (fx>= (fact-from (car fs)) 0) 1 0) (holds (cdr fs)))))
+
+;; True when a hold in fs is 1.5 s long at time us.
+(def- ripe? ((fs (list Fact)) (us i64)) -> bool
+  (and (not (null fs)) (or (and (fx>= (fact-from (car fs)) 0) (fx> (fx- us (fact-from (car fs))) 1499999)) (ripe? (cdr fs) us))))
+
+;; True when a held device in fs has a time after us.
+(def- newer? ((fs (list Fact)) (us i64)) -> bool
+  (and (not (null fs)) (or (and (fx>= (fact-from (car fs)) 0) (fx> (fact-high (car fs)) us)) (newer? (cdr fs) us))))
+
+;; Longest hold in fs in thousandths of the limit.
+(def- mille ((fs (list Fact)) (acc i64)) -> i64
+  (if (null fs) acc
+    (let ((m (if (fx< (fact-from (car fs)) 0) 0 (/ (fx- (fact-high (car fs)) (fact-from (car fs))) 1500))))
+      (mille (cdr fs) (if (fx> m acc) m acc)))))
+
+;; Expected result of the newest input in history h. `dead` tells whether shutdown was expected earlier.
+(def- oracle ((h (list Op)) (dead bool)) -> Want
+  (let* ((o (car h)) (k (op-kind o)) (v (op-value o)) (fs (facts3 (cdr h))) (f (facts (cdr h) (op-dev o)))
+         (was (fx>= (fact-from f) 0)) (lock (if (op-locked o) 0 1)) (press (if (key-op? o 1) lock 0)) (ok (usable? o f)))
+    (cond
+      (dead (make-want press 4))
+      ((fx= k 1) (cond ((fx< (op-us o) 0) (make-want 0 3)) ((ripe? fs (op-us o)) (make-want 2 0))
+                     (t (make-want 0 (if (newer? fs (op-us o)) 3 0)))))
+      ((fx= k 2) (if was (make-want lock 0) (make-want 0 1)))
+      ((fx= k 4) (if (fact-lossy f) (make-want 0 1) (make-want (if was lock 0) 0)))
+      ((fx= k 5) (make-want 0 (if (fact-lossy f) 0 1)))
+      ((not (fx= k 0)) (make-want 0 1))
+      ((fact-lossy f) (make-want press 1))
+      ((or (fx< v 0) (fx> v 2)) (make-want 0 2))
+      ((and was ok (ripe? (list f) (op-us o))) (make-want 2 0))
+      (was (make-want (if (fx= v 0) lock press) (if ok 0 3)))
+      ((fx= v 1) (make-want press (if ok 0 3)))
+      (t (make-want 0 1)))))
+
+;; glibc-style LCG kept in 31 bits; the product of two sub-2^31 values fits i64.
+(def- lcg ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; A draw in 0..n-1 from the high bits of s, because the low bits of this generator have short cycles.
+(def- draw ((s i64) (n i64)) -> i64 (mod (fxshr s 9) n))
+
+;; Next input time from three separate draws: mostly small steps, sometimes the exact limit around the last press, less
+;; than 1 ms below it, a step back, a negative time, 10^12 s, or a time near the end of the range.
+(def- draw-us ((pick i64) (size i64) (now i64) (press i64)) -> i64
+  (cond ((fx< pick 56) (fx+ now (mod size 120000)))
+        ((fx< pick 72) (fx+ now (mod size 900000)))
+        ((fx< pick 77) (fx+ press 1499999))
+        ((fx< pick 82) (fx+ press 1500000))
+        ((fx< pick 88) (fx+ press (fx+ 1499001 (mod size 999))))
+        ((fx< pick 95) (fx- now (fx+ 1 (mod size 2000000))))
+        ((fx< pick 97) (fx- -1 (mod size 5000)))
+        ((fx< pick 99) 1000000000000000000)
+        (t (fx- (I-MAX) (mod size 3000000)))))
+
+;; Time after the read of an input at `at-us`: mostly a little later, sometimes the same microsecond, sometimes 1 us
+;; earlier, which makes the event time impossible.
+(def- draw-read ((pick i64) (at-us i64)) -> i64
+  (cond ((fx< pick 10) (fx- at-us 1)) ((fx< pick 30) at-us) ((fx> at-us 1000000000000000) (if (fx< pick 80) 5000000 (I-MAX)))
+        (t (fx+ at-us (fx* pick 50)))))
+
+;; Input kind and value from one draw in 0..99, as kind * 1000 + value + 500.
+(def- draw-kind ((k i64) (v i64)) -> i64
+  (cond ((fx< k 28) 501) ((fx< k 41) 500) ((fx< k 51) 502) ((fx< k 73) 1500)
+        ((fx< k 76) (fx+ 500 (at (vec -1 3 99 -400) (mod v 4)))) ((fx< k 78) 2500) ((fx< k 81) 3500)
+        ((fx< k 86) 4500) ((fx< k 98) (fx+ 5500 (mod v 4))) (t (fx+ 6500 (at (vec -1 0 1 2) (mod v 4))))))
+
+;; A record whose time is malformed in one of five ways.
+(def- broken ((path i64) (type i64) (code i64) (value i64)) -> ev/EvdevEvent
+  (let ((w (mod path 5)))
+    (ev/evdev-event (at (vec -1 7 7 1000000000001 (I-MAX)) w) (at (vec 0 -1 1000000 0 0) w) type code value)))
+
+;; The record of a non-tick input. A SYN_REPORT is bad by its value, or by its time when its value is good.
+(def- op-record ((o Op) (path i64) (extra i64)) -> ev/EvdevEvent
+  (let ((k (op-kind o)) (v (op-value o)))
+    (cond
+      ((fx= k 3) (record 0 extra 1 (fx+ 117 (mod path 99)) 1))
+      ((fx= k 4) (if (fx= (mod extra 2) 0) (syn 0 3 0) (broken path 0 3 0)))
+      ((fx= k 5) (record path extra 0 0 v))
+      ((fx= k 6) (if (fx< v 0) (record path extra 0 0 v) (broken path 0 0 v)))
+      ((fx< (op-us o) 0) (broken path 1 116 v))
+      (t (power-us (op-us o) v)))))
+
+;; Feed one input.
+(def- apply-op ((st pb/PowerButtonState) (o Op) (path i64) (extra i64)) -> pb/PowerButtonStep
+  (cond ((fx= (op-kind o) 1) (pb/power-button-tick st (op-us o)))
+        ((fx= (op-kind o) 2) (pb/power-button-cancel st (op-dev o) (op-locked o)))
+        (t (pb/power-button-feed-event st (op-dev o) (op-record o path extra) (op-read o) (op-locked o)))))
+
+;; Counts of what the walk really reached: locks, shutdowns, latched inputs, shutdowns at exactly 1500000 us, locks at
+;; exactly 1499999 us, locks less than 1 ms below the limit, locks by presses with a bad time, locks by presses in a
+;; damaged packet, ends of discarding, orphans at 10^12 s or later, inputs that left two holds at once, and ends of
+;; discarding while another device went on discarding.
+(struct Seen (lock i64) (shut i64) (latch i64) (at-limit i64) (below i64) (sub-ms i64) (bad-press i64) (discard i64)
+             (recover i64) (far i64) (two i64) (cross i64))
+
+;; Fuzz result: tally, coverage, seed for the next episode, and running digest.
+(struct Fuzz (tally Tally) (seen Seen) (seed i64) (digest str))
+
+;; n plus one when ok.
+(def- bump ((n i64) (ok bool)) -> i64 (if ok (fx+ n 1) n))
+
+;; Number of devices that discard records.
+(def- lossy-count ((fs (list Fact))) -> i64
+  (if (null fs) 0 (fx+ (if (fact-lossy (car fs)) 1 0) (lossy-count (cdr fs)))))
+
+;; Update the coverage counts from the oracle's answer, never from the code under test.
+(def- note ((c Seen) (w Want) (h (list Op)) (dead bool)) -> Seen
+  (let* ((o (car h)) (f (facts (cdr h) (op-dev o))) (from (fact-from f)) (span (if (fx< from 0) -1 (fx- (op-us o) from)))
+         (a (want-action w)) (s (want-status w)) (short (and (fx= a 1) (key-op? o 0) (fx= s 0)))
+         (recover (and (fx= (op-kind o) 5) (fx= s 0))))
+    (make-seen (bump (seen-lock c) (fx= a 1)) (bump (seen-shut c) (fx= a 2)) (bump (seen-latch c) (fx= s 4))
+               (bump (seen-at-limit c) (and (fx= a 2) (fx= span 1500000)))
+               (bump (seen-below c) (and short (fx= span 1499999)))
+               (bump (seen-sub-ms c) (and short (fx> span 1499000)))
+               (bump (seen-bad-press c) (and (key-op? o 1) (fx= a 1) (fx= s 3)))
+               (bump (seen-discard c) (and (key-op? o 1) (fx= a 1) (fx= s 1)))
+               (bump (seen-recover c) recover)
+               (bump (seen-far c) (and (or (key-op? o 0) (key-op? o 2)) (fx= s 1) (fx>= (op-us o) 1000000000000000000)))
+               (bump (seen-two c) (and (not dead) (not (fx= a 2)) (fx>= (holds (facts3 h)) 2)))
+               (bump (seen-cross c) (and recover (fx>= (lossy-count (facts3 h)) 1))))))
+
+;; True when device dev of st is exactly as fact f says.
+(def- dev-ok? ((st pb/PowerButtonState) (dev i64) (f Fact)) -> bool
+  (let ((d (pb/power-button-device st dev)))
+    (and (fx= (pb/powerdevice-pressed-at-us d) (fact-from f)) (fx= (pb/powerdevice-last-us d) (fact-high f))
+         (same? (pb/powerdevice-dropping d) (fact-lossy f)))))
+
+;; True when the whole state is as history h says, or latched and empty when `dead`.
+(def- state-ok? ((st pb/PowerButtonState) (h (list Op)) (dead bool)) -> bool
+  (if dead (and (pb/powerbuttonstate-shutdown st) (null (pb/powerbuttonstate-devices st)) (not (pb/power-button-held? st))
+                (fx= (pb/power-button-hold-permille st) 1000))
+    (let ((fs (facts3 h)))
+      (and (not (pb/powerbuttonstate-shutdown st)) (dev-ok? st 0 (at fs 0)) (dev-ok? st 1 (at fs 1))
+           (dev-ok? st 2 (at fs 2))
+           (same? (pb/power-button-held? st) (fx> (holds fs) 0)) (fx= (pb/power-button-hold-permille st) (mille fs 0))))))
+
+;; Render device dev of st for the trace.
+(def- dev-str ((st pb/PowerButtonState) (dev i64)) -> str
+  (let ((d (pb/power-button-device st dev)))
+    (cat (str (pb/powerdevice-pressed-at-us d)) "," (str (pb/powerdevice-last-us d)) "," (if (pb/powerdevice-dropping d) "1" "0"))))
+
+;; One episode from a fresh boot. Every field of every input has its own draw. After shutdown it ends soon, so most
+;; inputs meet a live state.
+(def- episode ((id i64) (left i64) (st pb/PowerButtonState) (h (list Op)) (now i64) (dead bool) (acc Fuzz) (trace str)) -> Fuzz !io
+  (if (fx<= left 0) (fuzz-with-digest acc (amhal/sha256-hex (cat (fuzz-digest acc) trace)))
+    (let* ((s1 (lcg (fuzz-seed acc))) (s2 (lcg s1)) (s3 (lcg s2)) (s4 (lcg s3)) (s5 (lcg s4)) (s6 (lcg s5)) (s7 (lcg s6))
+           (s8 (lcg s7)) (s9 (lcg s8)) (kv (draw-kind (draw s1 100) (draw s2 4))) (dev (at (vec 0 0 0 1 1 2) (draw s8 6)))
+           (from (fact-from (facts h dev))) (at-us (draw-us (draw s3 100) (draw s4 4000000) now (if (fx< from 0) now from)))
+           (o (make-op (/ kv 1000) dev (fx- (mod kv 1000) 500) at-us (draw-read (draw s9 100) at-us) (fx< (draw s5 100) 35)))
+           (h1 (cons o h)) (r (apply-op st o (draw s6 1000) (draw s7 1000))) (s (pb/powerbuttonstep-state r)) (w (oracle h1 dead))
+           (dead1 (or dead (fx= (want-action w) 2)))
+           (c (check (cat "fuzz episode " (str id) " input " (str (len h1)) " kind " (str (op-kind o)) " dev " (str dev) " value "
+                          (str (op-value o)) " us " (str at-us) " read " (str (op-read o)))
+                     (and (step-is? r (want-action w) (want-status w)) (state-ok? s h1 dead1))))
+           (now1 (if (and (fx<= (op-kind o) 1) (fx> at-us now) (fx< at-us 1000000000000000)) at-us now)))
+      (episode id (fx- left (if dead 5 1)) s h1 now1 dead1
+        (make-fuzz (total (list c) (fuzz-tally acc)) (note (fuzz-seen acc) w h1 dead) s9 (fuzz-digest acc))
+        (cat trace (str (pb/powerbuttonstep-action r)) "," (str (pb/powerbuttonstep-status r)) ","
+             (str (pb/power-button-hold-permille s)) "," (dev-str s 0) "," (dev-str s 1) "," (dev-str s 2) ","
+             (if (pb/powerbuttonstate-shutdown s) "1" "0") ";")))))
+
+;; Run n episodes of up to 40 inputs, each from a fresh boot.
+(def- walk ((n i64) (acc Fuzz)) -> Fuzz !io
+  (if (fx= n 0) acc (walk (fx- n 1) (episode n 40 (pb/power-button-init) nil 0 nil acc ""))))
+
+;; The walk must agree with the oracle, reach every kind of outcome often, and give the pinned digest.
+(def- test-fuzz () -> (list Tally) !io
+  (let* ((f (walk 800 (make-fuzz (make-tally 0 0) (make-seen 0 0 0 0 0 0 0 0 0 0 0 0) (SEED) ""))) (c (fuzz-seen f)))
+    (print (cat "[INFO] fuzz locks=" (str (seen-lock c)) " shutdowns=" (str (seen-shut c))
+                " latched=" (str (seen-latch c)) " shutdown-at-1500000us=" (str (seen-at-limit c))
+                " lock-at-1499999us=" (str (seen-below c))
+                " lock-under-1ms-below=" (str (seen-sub-ms c))))
+    (print (cat "[INFO] fuzz bad-time-press-locks=" (str (seen-bad-press c)) " discarded-press-locks=" (str (seen-discard c))
+                " recoveries=" (str (seen-recover c)) " far-orphans=" (str (seen-far c)) " two-holds=" (str (seen-two c))
+                " cross-recoveries=" (str (seen-cross c))))
+    (print (cat "[INFO] fuzz digest=" (fuzz-digest f)))
+    (list (fuzz-tally f)
+          (check "fuzz reaches locks" (fx>= (seen-lock c) 1000))
+          (check "fuzz reaches shutdowns" (fx>= (seen-shut c) 100))
+          (check "fuzz reaches latched inputs" (fx>= (seen-latch c) 300))
+          (check "fuzz reaches shutdowns at exactly 1500000 us" (fx>= (seen-at-limit c) 10))
+          (check "fuzz reaches locks at exactly 1499999 us" (fx>= (seen-below c) 5))
+          (check "fuzz reaches locks less than 1 ms below the limit" (fx>= (seen-sub-ms c) 10))
+          (check "fuzz reaches locks by presses with a bad time" (fx>= (seen-bad-press c) 100))
+          (check "fuzz reaches locks by presses in a damaged packet" (fx>= (seen-discard c) 100))
+          (check "fuzz reaches ends of discarding" (fx>= (seen-recover c) 100))
+          (check "fuzz reaches orphans far in the future" (fx>= (seen-far c) 20))
+          (check "fuzz reaches two holds at once" (fx>= (seen-two c) 300))
+          (check "fuzz reaches ends of discarding next to a device that goes on" (fx>= (seen-cross c) 20))
+          (check "fuzz digest matches the pinned one" (equal (fuzz-digest f) (GOLDEN))))))
+
+;; Run every group, print the seed and the case total, and fail on any failed case.
+(def xa-cli-main () -> i64 !io
+  (print (cat "[SEED] test_linux_power_button seed=" (str (SEED))))
+  (let ((r (total (list (group "encodings and boot state" (test-constants))
+                        (group "a short press locks and never shuts down" (test-short))
+                        (group "1499 ms is short and 1500 ms is long" (test-threshold))
+                        (group "the limit is exact to the microsecond" (test-exact))
+                        (group "hold progress is exact and never falls" (test-progress))
+                        (group "repeats and duplicate presses keep the start" (test-repeat))
+                        (group "a release without a press does nothing" (test-orphan))
+                        (group "bad key values change nothing" (test-values))
+                        (group "a clock that runs back never measures a hold" (test-clock))
+                        (group "a press with a bad time locks but starts no hold" (test-bad-press))
+                        (group "times at the end of the range never wrap" (test-huge))
+                        (group "shutdown is requested once and stays latched" (test-latch))
+                        (group "double presses and bounces count alone" (test-double))
+                        (group "lost input ends a hold with a lock" (test-cancel))
+                        (group "SYN_DROPPED discards records until SYN_REPORT" (test-dropped))
+                        (group "only a good SYN_REPORT ends discarding" (test-discard))
+                        (group "SYN_DROPPED and SYN_REPORT count for their own device" (test-two-packets))
+                        (group "holds on two devices never mix" (test-two-holds))
+                        (group "all devices share one shutdown request" (test-shared-latch))
+                        (group "a time far in the future never blocks a later hold" (test-poison))
+                        (group "a tick uses the time from before the reads" (test-order))
+                        (group "only KEY_POWER records count" (test-events))
+                        (group "the HAL locks and init is told once, whoever locks first" (test-hal))
+                        (group "each action and HAL lock has one packet" (test-packets))
+                        (group "the real init accepts the packets" (test-init))
+                        (group "fuzz walk agrees with the history oracle" (test-fuzz)))
+                  (make-tally 0 0))))
+    (print (cat "[CASES] test_linux_power_button total=" (str (tally-cases r)) " failures=" (str (tally-fails r))))
+    (if (fx= (tally-fails r) 0) (progn (print "[PASS] test_linux_power_button") 0) 1)))
