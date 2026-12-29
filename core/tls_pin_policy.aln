@@ -1,0 +1,722 @@
+;;; core/tls_pin_policy.aln -- Which TLS connections are good enough, which keys a host must show, and when http:// must
+;;; become https://.
+;;;
+;;; Status: standalone candidate. Nothing calls it yet. It opens no connection, parses no certificate and computes no
+;;; fingerprint: the caller passes in what the TLS stack found, and gets back a result code or an action.
+;;;
+;;; Why this is in mobileos/core and not upstream: it is the policy of this phone, not a TLS engine. It binds
+;;;   - the build pins and HSTS preloads of the MobileOS update and store hosts,
+;;;   - pins, HSTS and quotas to the app ids of core/pkg_sandbox.aln, separately for each app, and
+;;;   - the http:// decision, which the app broker must ask besides core/net_policy.aln. That one decides whether an app
+;;;     may reach a host at all, and doesn't look at the scheme.
+;;; Parsing and verifying X.509, the TLS handshake, OCSP and SHA-256 are general. They belong upstream in
+;;; alienlang/alien, and none of them is written here. Host and app id syntax comes from os.net_url and os.pkg_sandbox.
+;;;
+;;; Connections (tls-check). Everything is a list of what is allowed, so an unknown number is refused:
+;;;   - TLS 1.2 and 1.3 with the nine AEAD cipher suites in modern-suite?.
+;;;   - A new key exchange on every connection, resumed ones too, with X25519, P-256, P-384 or, in TLS 1.3,
+;;;     X25519MLKEM768. This refuses psk_ke in TLS 1.3 and every resumption in TLS 1.2, which have no forward secrecy.
+;;;   - A handshake signature with ECDSA on P-256 or P-384, Ed25519 or RSA-PSS. Certificates may also be signed with RSA
+;;;     PKCS#1 v1.5 and SHA-2, as TLS 1.3 allows (RFC 8446, 4.2.3) and most public CAs do. MD5 and SHA-1 are refused.
+;;;   - A resumed connection signs nothing. Its server was authenticated by the signature of the full handshake that the
+;;;     PSK comes from, which must be on the same list. The two signature fields are exclusive:
+;;;       full handshake: sig-scheme is its own signature, prior-sig-scheme is SIG-NONE;
+;;;       resumption:     sig-scheme is SIG-NONE, prior-sig-scheme is the signature of that full handshake.
+;;;     Anything else is ERR-WEAK-SIGNATURE, so a resumption without a record of the full handshake is refused.
+;;;   - RSA keys of 2048 bits or more, or P-256, P-384 and Ed25519 keys, for every certificate of the chain.
+;;;   - The extended master secret (RFC 7627) in TLS 1.2. TLS 1.3 binds its keys to the handshake anyway.
+;;;   - The certificate must be valid at trusted-utc-sec, both ends included, come from a verified CA, not be revoked,
+;;;     and match the host.
+;;;   - A revocation check without an answer is refused for system hosts, for system services and for hosts with an
+;;;     active pin. Other connections pass, because many public CAs don't answer reliably.
+;;;   - When the host has an active pin entry, the verified chain must also hold one of its keys. A CA that signs a
+;;;     wrong certificate does not get past this.
+;;;
+;;; Pins (pin-register, pin-remove, pin-of):
+;;;   - An entry has 2 to MAX-SPKIS-PER-PIN different SHA-256 fingerprints of public keys (SPKI), so that one lost key
+;;;     does not lock an app out of its server. It ends at its expiry time, at most MAX-PIN-LIFE-SEC from now, and from
+;;;     then on the CA rules alone apply.
+;;;   - An app pins at most MAX-PINS-PER-APP hosts, for itself only. Another app isn't bound by the entry.
+;;;   - The two system hosts have their own places and bind every app. No app can replace or remove them. Build data
+;;;     that is malformed or already expired at boot refuses every connection to the host, and so does an entry that
+;;;     expires later. A phone past that date can't update over the network, so new build data must ship well before it.
+;;;
+;;; HSTS (hsts-note, http-action, hsts-of):
+;;;   - A host that asked an app for it gets no http:// request of that app until max-age has passed, and with
+;;;     includeSubDomains neither do the hosts below it. The answer is ACTION-UPGRADE-HTTPS, also when https:// fails.
+;;;   - Only a header that came over a good TLS connection counts. Otherwise anyone on the network could send max-age=0.
+;;;   - The two system hosts and all hosts below them are preloaded. No header changes that, and it never expires.
+;;;   - Each app has MAX-HSTS-PER-APP entries of its own, and there is no limit that apps share. So nothing that one app
+;;;     does, and no number of other apps, changes what another app gets.
+;;;   - An entry that doesn't fit never leads to http://. Expired entries make room first. If that isn't enough, the
+;;;     header is refused with ERR-HSTS-TABLE-FULL, and until it would have ended this app, and no other, gets
+;;;     ACTION-UPGRADE-HTTPS for every host.
+;;;
+;;; Separate apps: each app has its own pins, HSTS entries and limits. Every call names one app, only that app's entries
+;;; and the system's are used, and no call changes those of another app. No function lists apps or returns the entries of
+;;; all of them. One limit is shared: MAX-APPS apps can hold pin entries, which is every app that can be installed and a
+;;; few more. An expired entry still holds its app's place, so a time that goes back never binds more apps. A pin beyond
+;;; that is refused with ERR-PIN-TABLE-FULL. HSTS never counts against it.
+;;;
+;;; Hosts are compared in lowercase and without the final dot, so "OTA.MobileOS.invalid." is the system host. IP
+;;; addresses, malformed names and names of one label, such as "localhost" or "com", are refused everywhere.
+;;;
+;;; Requirements on the caller:
+;;;   - Take trusted-utc-sec from a source that an app or the network can't set, also for tls-init. An old time revives
+;;;     expired certificates and pins, and a late time ends pins and HSTS early.
+;;;   - Pass as chain only the path that was verified up to the CA, the server's certificate first. A server can send
+;;;     any other certificate along, also a copy of the pinned one. SIG-ANCHOR is only for a trust anchor at the end.
+;;;   - For a resumed connection, pass the certificate facts of the full handshake it began with, checked again now, and
+;;;     its signature as prior-sig-scheme. Store both with the ticket, and only after tls-check returned TLS-OK for that
+;;;     handshake, for the same app and host. Never fill them in from a default: this module can't check that the full
+;;;     handshake happened. A PSK without such a record, such as an external PSK, can't be used.
+;;;   - A connection is resumed only when the server took the PSK. When it did not, also when it answered with an older
+;;;     version, pass RESUME-NONE with the certificate and signature of this handshake, never the stored ones.
+;;;   - Check the host that the app asked for, and take the app id from the transport, never from the app. The state
+;;;     holds the entries of every app, so never hand it to one.
+;;;   - Pass over-tls? as true only for the first Strict-Transport-Security header of a response whose connection passed
+;;;     tls-check. A max-age above MAX-HSTS-AGE-SEC is refused here, so lower a longer one first.
+;;;   - Check every new connection and every http:// request, also after a redirect, and keep the state of every result,
+;;;     also of a refused one: ERR-HSTS-TABLE-FULL changes it. Call app-forget when an app is uninstalled.
+;;;   - Pass only ids of installed apps and system services. The state keeps up to MAX-PINS-PER-APP pins and
+;;;     MAX-HSTS-PER-APP HSTS entries for each id, so the caller bounds its size.
+;;;
+;;; Limits: a pin does not cover hosts below its own and does not forbid http://.
+;;;
+;;; 100% pure (--caps none): zero I/O, filesystem, network, exec, or FFI effects.
+
+(module core.tls_pin_policy
+  (export
+    MAX-APPS MAX-PINS-PER-APP MAX-HSTS-PER-APP MIN-SPKIS-PER-PIN MAX-SPKIS-PER-PIN MAX-PIN-LIFE-SEC MAX-HSTS-AGE-SEC
+    MAX-UTC-SEC MIN-RSA-BITS OTA-HOST STORE-HOST
+    TLS-OK ERR-BAD-TIME ERR-BAD-APP ERR-BAD-HOST ERR-TLS-VERSION-FORBIDDEN ERR-WEAK-CIPHER ERR-NO-FORWARD-SECRECY
+    ERR-WEAK-GROUP ERR-WEAK-SIGNATURE ERR-WEAK-KEY ERR-NO-EXTENDED-MASTER-SECRET ERR-CERT-NOT-YET-VALID
+    ERR-CERT-EXPIRED ERR-UNTRUSTED-CA ERR-CERT-REVOKED ERR-REVOCATION-UNKNOWN ERR-HOST-MISMATCH ERR-SYSTEM-PIN-UNUSABLE
+    ERR-PIN-MISMATCH ERR-SYSTEM-PIN-IMMUTABLE ERR-BAD-SPKI ERR-BACKUP-PIN-REQUIRED ERR-BAD-PIN-EXPIRY ERR-PIN-QUOTA
+    ERR-PIN-TABLE-FULL ERR-PIN-NOT-FOUND ERR-HSTS-INSECURE ERR-HSTS-PRELOADED ERR-BAD-MAX-AGE ERR-HSTS-TABLE-FULL
+    ACTION-ALLOW-HTTP ACTION-UPGRADE-HTTPS ACTION-REFUSE
+    RESUME-NONE RESUME-PSK-DHE RESUME-PSK-ONLY SIG-NONE SIG-ANCHOR KEY-RSA KEY-P256 KEY-P384 KEY-ED25519
+    REVOCATION-UNKNOWN REVOCATION-GOOD REVOCATION-REVOKED REVOCATION-SOFT-FAIL
+    ChainCert make-chaincert chaincert-p chaincert-spki chaincert-key-kind chaincert-rsa-bits chaincert-sig-scheme
+    TlsHandshake make-tlshandshake tlshandshake-p tlshandshake-host tlshandshake-version tlshandshake-cipher
+    tlshandshake-resumption tlshandshake-group tlshandshake-sig-scheme tlshandshake-prior-sig-scheme
+    tlshandshake-extended-ms tlshandshake-not-before tlshandshake-not-after tlshandshake-ca-verified tlshandshake-revocation
+    tlshandshake-host-matched tlshandshake-chain
+    ;; Read-only types: their constructors stay private, so nobody outside can forge an entry or a state. An entry comes
+    ;; only from pin-of and hsts-of, for the app that is named there. The parts of the state have no accessor.
+    PinEntry pinentry-p pinentry-host pinentry-spkis pinentry-expires-utc-sec
+    HstsEntry hstsentry-p hstsentry-host hstsentry-include-subdomains hstsentry-expires-utc-sec
+    TlsPolicy tlspolicy-p
+    TlsStep tlsstep-p tlsstep-state tlsstep-code
+    tls-init tls-check pin-register pin-remove pin-of hsts-note hsts-of hsts-overflow-strict? http-action app-forget
+    tls-code-name http-action-name)
+
+  (import os.net_url :as url)
+  (import os.pkg_sandbox :as pkg)
+  (import str :as s)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Limits
+  ;; ---------------------------------------------------------------------------
+
+  ;; Most apps with pin entries, expired or not: all that can be installed, and 32 more for bundled apps.
+  (def MAX-APPS () -> i64 (fx+ (pkg/PKG-MAX-INSTALLED-APPS) 32))
+
+  ;; Most active pin entries of one app. Those of the system hosts don't count.
+  (def MAX-PINS-PER-APP () -> i64 4)
+
+  ;; Most HSTS entries in force of one app. With the two preloaded hosts this makes 64.
+  (def MAX-HSTS-PER-APP () -> i64 62)
+
+  ;; Fewest different fingerprints in a pin entry: one in use and one in reserve.
+  (def MIN-SPKIS-PER-PIN () -> i64 2)
+
+  ;; Most fingerprints in a pin entry, which bounds the work of a check.
+  (def MAX-SPKIS-PER-PIN () -> i64 8)
+
+  ;; Longest life of a pin that an app registers, 365 days.
+  (def MAX-PIN-LIFE-SEC () -> i64 31536000)
+
+  ;; Longest max-age of an HSTS header, 365 days.
+  (def MAX-HSTS-AGE-SEC () -> i64 31536000)
+
+  ;; Latest time, the end of the year 9999. No sum here can overflow.
+  (def MAX-UTC-SEC () -> i64 253402300799)
+
+  ;; Shortest RSA key.
+  (def MIN-RSA-BITS () -> i64 2048)
+
+  ;; System host for updates. It is a placeholder, as is the next one.
+  (def OTA-HOST () -> str "ota.mobileos.invalid")
+
+  ;; System host for the app store.
+  (def STORE-HOST () -> str "store.mobileos.invalid")
+
+  ;; ---------------------------------------------------------------------------
+  ;; Result codes. When several refusals apply, the one with the lowest code is reported.
+  ;; ---------------------------------------------------------------------------
+
+  ;; The connection is good, or the change was made.
+  (def TLS-OK () -> i64 0)
+
+  ;; trusted-utc-sec is below 0 or above MAX-UTC-SEC.
+  (def ERR-BAD-TIME () -> i64 1)
+
+  ;; The app id is malformed, or a system service tried to register or remove a pin.
+  (def ERR-BAD-APP () -> i64 2)
+
+  ;; The host is not a DNS name of two labels or more.
+  (def ERR-BAD-HOST () -> i64 3)
+
+  ;; The version is not TLS 1.2 or 1.3.
+  (def ERR-TLS-VERSION-FORBIDDEN () -> i64 4)
+
+  ;; The cipher suite is not on the list for this version.
+  (def ERR-WEAK-CIPHER () -> i64 5)
+
+  ;; The connection was resumed without a new key exchange.
+  (def ERR-NO-FORWARD-SECRECY () -> i64 6)
+
+  ;; The group of the key exchange is not on the list for this version.
+  (def ERR-WEAK-GROUP () -> i64 7)
+
+  ;; The signature of the handshake or of a certificate is not on its list, or the handshake fields don't fit.
+  (def ERR-WEAK-SIGNATURE () -> i64 8)
+
+  ;; A certificate has a short RSA key or a key of a kind that is not on the list.
+  (def ERR-WEAK-KEY () -> i64 9)
+
+  ;; TLS 1.2 was used without the extended master secret.
+  (def ERR-NO-EXTENDED-MASTER-SECRET () -> i64 10)
+
+  ;; The time is before not-before.
+  (def ERR-CERT-NOT-YET-VALID () -> i64 11)
+
+  ;; The time is after not-after.
+  (def ERR-CERT-EXPIRED () -> i64 12)
+
+  ;; The certificate is self-signed, its CA is not trusted, or the chain is empty.
+  (def ERR-UNTRUSTED-CA () -> i64 13)
+
+  ;; OCSP or a CRL says that the certificate is revoked.
+  (def ERR-CERT-REVOKED () -> i64 14)
+
+  ;; The revocation check has no answer, and this connection needs one.
+  (def ERR-REVOCATION-UNKNOWN () -> i64 15)
+
+  ;; The certificate is for another host.
+  (def ERR-HOST-MISMATCH () -> i64 16)
+
+  ;; The pins of this system host have expired or were refused at boot, so no key is good.
+  (def ERR-SYSTEM-PIN-UNUSABLE () -> i64 17)
+
+  ;; The verified chain has none of the pinned keys.
+  (def ERR-PIN-MISMATCH () -> i64 18)
+
+  ;; The pins of a system host can't be changed.
+  (def ERR-SYSTEM-PIN-IMMUTABLE () -> i64 19)
+
+  ;; A fingerprint is not 64 lowercase hex digits, or there are more than MAX-SPKIS-PER-PIN.
+  (def ERR-BAD-SPKI () -> i64 20)
+
+  ;; There are fewer than MIN-SPKIS-PER-PIN different fingerprints.
+  (def ERR-BACKUP-PIN-REQUIRED () -> i64 21)
+
+  ;; The pin expiry is not after now or is too late.
+  (def ERR-BAD-PIN-EXPIRY () -> i64 22)
+
+  ;; The app has MAX-PINS-PER-APP active pins for other hosts.
+  (def ERR-PIN-QUOTA () -> i64 23)
+
+  ;; MAX-APPS other apps hold pin entries, expired or not.
+  (def ERR-PIN-TABLE-FULL () -> i64 24)
+
+  ;; The app has no pin entry for the host.
+  (def ERR-PIN-NOT-FOUND () -> i64 25)
+
+  ;; The HSTS header did not come over a good TLS connection.
+  (def ERR-HSTS-INSECURE () -> i64 26)
+
+  ;; The HSTS entry of a system host can't be changed.
+  (def ERR-HSTS-PRELOADED () -> i64 27)
+
+  ;; max-age is below 0 or above MAX-HSTS-AGE-SEC.
+  (def ERR-BAD-MAX-AGE () -> i64 28)
+
+  ;; The app has MAX-HSTS-PER-APP other entries in force. It now gets https:// only, see hsts-note.
+  (def ERR-HSTS-TABLE-FULL () -> i64 29)
+
+  ;; Action: HSTS does not cover the host. Whether http:// is allowed at all is up to other rules.
+  (def ACTION-ALLOW-HTTP () -> i64 0)
+
+  ;; Action: send the request over https:// or not at all.
+  (def ACTION-UPGRADE-HTTPS () -> i64 1)
+
+  ;; Action: the app, the host or the time is unusable, so send nothing.
+  (def ACTION-REFUSE () -> i64 2)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Values of a connection that have no number in the protocol
+  ;; ---------------------------------------------------------------------------
+
+  ;; Resumption: a full handshake.
+  (def RESUME-NONE () -> i64 0)
+
+  ;; Resumption: TLS 1.3 with psk_dhe_ke, so with a new key exchange.
+  (def RESUME-PSK-DHE () -> i64 1)
+
+  ;; Resumption: without a new key exchange. This is psk_ke in TLS 1.3 and every ticket or session id in TLS 1.2.
+  (def RESUME-PSK-ONLY () -> i64 2)
+
+  ;; No signature: sig-scheme of a resumption, and prior-sig-scheme of a full handshake.
+  (def SIG-NONE () -> i64 0)
+
+  ;; Signature of a trust anchor at the end of the chain. Nobody relies on it, so its algorithm doesn't matter.
+  (def SIG-ANCHOR () -> i64 0)
+
+  ;; Kinds of public keys. Give any other kind another number, such as 0.
+  (def KEY-RSA () -> i64 1)
+  ;; ECDSA on P-256.
+  (def KEY-P256 () -> i64 2)
+  ;; ECDSA on P-384.
+  (def KEY-P384 () -> i64 3)
+  ;; Ed25519.
+  (def KEY-ED25519 () -> i64 4)
+
+  ;; Revocation: nothing was checked.
+  (def REVOCATION-UNKNOWN () -> i64 0)
+
+  ;; Revocation: a fresh signed answer says that no certificate of the chain is revoked.
+  (def REVOCATION-GOOD () -> i64 1)
+
+  ;; Revocation: a certificate of the chain is revoked.
+  (def REVOCATION-REVOKED () -> i64 2)
+
+  ;; Revocation: a check was tried and got no usable answer.
+  (def REVOCATION-SOFT-FAIL () -> i64 3)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Records
+  ;; ---------------------------------------------------------------------------
+
+  ;; One certificate of the verified path: fingerprint and kind of its key, the size of an RSA key, and the TLS
+  ;; SignatureScheme number of the signature on it, such as 1025 for RSA PKCS#1 v1.5 with SHA-256.
+  (struct ChainCert (spki str) (key-kind i64) (rsa-bits i64) (sig-scheme i64))
+
+  ;; What the TLS stack found. version, cipher, group and sig-scheme are the numbers from the protocol, such as 771 for
+  ;; TLS 1.2, 29 for X25519 and 2052 for RSA-PSS with SHA-256. ca-verified is false for a self-signed certificate.
+  ;; sig-scheme signs this handshake. prior-sig-scheme signed the full handshake that a resumption comes from.
+  (struct TlsHandshake
+    (host str)
+    (version i64)
+    (cipher i64)
+    (resumption i64)
+    (group i64)
+    (sig-scheme i64)
+    (prior-sig-scheme i64)
+    (extended-ms bool)
+    (not-before i64)
+    (not-after i64)
+    (ca-verified bool)
+    (revocation i64)
+    (host-matched bool)
+    (chain (list ChainCert)))
+
+  ;; Pinned keys of a host. Active before expires-utc-sec.
+  (struct PinEntry (host str) (spkis (list str)) (expires-utc-sec i64))
+
+  ;; HSTS of one host. In force before expires-utc-sec.
+  (struct HstsEntry (host str) (include-subdomains bool) (expires-utc-sec i64))
+
+  ;; Everything that belongs to one app, with at most one entry of each kind for a host. Before strict-until the app
+  ;; gets https:// only, because one of its HSTS entries did not fit.
+  (struct AppState (app str) (pins (list PinEntry)) (hsts (list HstsEntry)) (strict-until i64))
+
+  ;; Complete state. apps has at most one entry for each app, and one without has no pins and no HSTS. Nothing about
+  ;; HSTS is stored for all apps together, so that no app can change what another one gets.
+  (struct TlsPolicy (system-pins (list PinEntry)) (apps (list AppState)))
+
+  ;; Result of a change. A refusal leaves the state as it was, except that ERR-HSTS-TABLE-FULL makes the app strict.
+  (struct TlsStep (state TlsPolicy) (code i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Checks of single values
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when the time is usable.
+  (def- time-ok? ((now i64)) -> bool (and (fx>= now 0) (fx<= now (MAX-UTC-SEC))))
+
+  ;; The larger of two times.
+  (def- later ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Copy bytes i to n of host in lowercase.
+  (def- lower-loop ((host str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (byte host i)))
+        (lower-loop host (fx+ i 1) n (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
+
+  ;; The one spelling under which a host is stored: lowercase and without a final dot, or "" when it is no DNS name of
+  ;; two labels or more. The length is checked before anything is copied.
+  (def- canonical-host ((host str)) -> str
+    (let* ((n (len host)) (end (if (and (fx> n 0) (fx= (byte host (fx- n 1)) 46)) (fx- n 1) n)))
+      (if (fx> end 253) ""
+        (let ((name (lower-loop host 0 end (strbuf-new 256))))
+          (if (and (url/os-net-canonical-dns-name-p name) (s/contains name ".")) name "")))))
+
+  ;; True for the two hosts that every app must reach safely.
+  (def- system-host? ((name str)) -> bool (or (equal name (OTA-HOST)) (equal name (STORE-HOST))))
+
+  ;; True when name is host or below it. The dot keeps "mybank.example" apart from "bank.example".
+  (def- at-or-below? ((name str) (host str)) -> bool (or (equal name host) (s/ends-with name (cat "." host))))
+
+  ;; True for a system service. "sys." is reserved for them.
+  (def- service? ((app str)) -> bool (s/starts-with app "sys."))
+
+  ;; True for an app that may have pins of its own. System services use the built-in entries.
+  (def- user-app? ((app str)) -> bool (and (pkg/pkg-valid-app-id? app) (not (service? app))))
+
+  ;; True for TLS 1.2 (771) and TLS 1.3 (772). SSL 3.0 is 768, TLS 1.0 is 769 and TLS 1.1 is 770.
+  (def- modern-version? ((version i64)) -> bool (or (fx= version 771) (fx= version 772)))
+
+  ;; True for an AEAD suite with forward secrecy that belongs to the version, by its IANA number. TLS 1.3 has
+  ;; AES-128-GCM, AES-256-GCM and CHACHA20-POLY1305. TLS 1.2 has the same three with ECDHE, each for ECDSA and for RSA
+  ;; certificates.
+  (def- modern-suite? ((version i64) (cipher i64)) -> bool
+    (if (fx= version 772)
+      (or (fx= cipher 4865) (fx= cipher 4866) (fx= cipher 4867))
+      (or (fx= cipher 49195) (fx= cipher 49199)
+          (fx= cipher 49196) (fx= cipher 49200)
+          (fx= cipher 52393) (fx= cipher 52392))))
+
+  ;; True when the connection has a key exchange of its own. A TLS 1.3 suite does not promise that, because psk_ke uses
+  ;; the same suites.
+  (def- fresh-keys? ((version i64) (resumption i64)) -> bool
+    (or (fx= resumption (RESUME-NONE)) (and (fx= version 772) (fx= resumption (RESUME-PSK-DHE)))))
+
+  ;; True for a group that is good enough: P-256 (23), P-384 (24), X25519 (29) and in TLS 1.3 also X25519MLKEM768
+  ;; (4588). The finite field groups are not on the list.
+  (def- strong-group? ((version i64) (group i64)) -> bool
+    (or (fx= group 29) (fx= group 23) (fx= group 24) (and (fx= version 772) (fx= group 4588))))
+
+  ;; True for a signature scheme that a handshake may use: ECDSA with P-256 (1027) and P-384 (1283), Ed25519 (2055), and
+  ;; RSA-PSS with SHA-256, SHA-384 and SHA-512, for ordinary RSA keys (2052 to 2054) and for PSS keys (2057 to 2059).
+  (def- strong-sig? ((scheme i64)) -> bool
+    (or (fx= scheme 1027) (fx= scheme 1283) (fx= scheme 2055)
+        (and (fx>= scheme 2052) (fx<= scheme 2054)) (and (fx>= scheme 2057) (fx<= scheme 2059))))
+
+  ;; True when the two signature fields fit the resumption. A full handshake signs itself and has no prior one. A
+  ;; resumption signs nothing, so only the signature of the full handshake behind its PSK can vouch for the server.
+  (def- server-signed? ((resumption i64) (own i64) (prior i64)) -> bool
+    (if (fx= resumption (RESUME-NONE))
+      (and (strong-sig? own) (fx= prior (SIG-NONE)))
+      (and (fx= own (SIG-NONE)) (strong-sig? prior))))
+
+  ;; True for a scheme that a CA may use: the same, and RSA PKCS#1 v1.5 with SHA-256, SHA-384 and SHA-512.
+  (def- strong-cert-sig? ((scheme i64)) -> bool
+    (or (strong-sig? scheme) (fx= scheme 1025) (fx= scheme 1281) (fx= scheme 1537)))
+
+  ;; True when every certificate has a good signature. SIG-ANCHOR counts only at the end of the chain, and never for the
+  ;; server's own certificate, for which first? is true.
+  (def- chain-signed? ((cs (list ChainCert)) (first? bool)) -> bool
+    (cond
+      ((null cs) t)
+      ((strong-cert-sig? (chaincert-sig-scheme (car cs))) (chain-signed? (cdr cs) nil))
+      (t (and (fx= (chaincert-sig-scheme (car cs)) (SIG-ANCHOR)) (not first?) (null (cdr cs))))))
+
+  ;; True for a key that is good enough.
+  (def- strong-key? ((c ChainCert)) -> bool
+    (let ((kind (chaincert-key-kind c)))
+      (if (fx= kind (KEY-RSA)) (fx>= (chaincert-rsa-bits c) (MIN-RSA-BITS))
+        (or (fx= kind (KEY-P256)) (fx= kind (KEY-P384)) (fx= kind (KEY-ED25519))))))
+
+  ;; True when every certificate has a good key.
+  (def- chain-keyed? ((cs (list ChainCert))) -> bool (or (null cs) (and (strong-key? (car cs)) (chain-keyed? (cdr cs)))))
+
+  ;; True when the revocation check allows the connection. hard? is true for one that needs a clear answer.
+  (def- revocation-met? ((r i64) (hard? bool)) -> bool
+    (or (fx= r (REVOCATION-GOOD)) (and (not hard?) (or (fx= r (REVOCATION-UNKNOWN)) (fx= r (REVOCATION-SOFT-FAIL))))))
+
+  ;; True when x is in xs.
+  (def- has-str? ((xs (list str)) (x str)) -> bool
+    (cond ((null xs) nil) ((equal (car xs) x) t) (t (has-str? (cdr xs) x))))
+
+  ;; True when the chain has one of these keys.
+  (def- chain-has? ((cs (list ChainCert)) (spkis (list str))) -> bool
+    (cond ((null cs) nil) ((has-str? spkis (chaincert-spki (car cs))) t) (t (chain-has? (cdr cs) spkis))))
+
+  ;; xs without repeats, in the same order.
+  (def- distinct ((xs (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null xs) (reverse acc))
+      ((has-str? acc (car xs)) (distinct (cdr xs) acc))
+      (t (distinct (cdr xs) (cons (car xs) acc)))))
+
+  ;; True when every item is a fingerprint and there are at most `room` of them.
+  (def- spkis-ok? ((xs (list str)) (room i64)) -> bool
+    (cond
+      ((null xs) t)
+      ((fx<= room 0) nil)
+      ((pkg/pkg-digest-hex-valid? (car xs)) (spkis-ok? (cdr xs) (fx- room 1)))
+      (t nil)))
+
+  ;; TLS-OK when a pin entry may have these fingerprints and this expiry, after now and not after latest, or the first
+  ;; reason why not.
+  (def- pin-set-code ((spkis (list str)) (expires i64) (now i64) (latest i64)) -> i64
+    (cond
+      ((not (spkis-ok? spkis (MAX-SPKIS-PER-PIN))) (ERR-BAD-SPKI))
+      ((fx< (len (distinct spkis nil)) (MIN-SPKIS-PER-PIN)) (ERR-BACKUP-PIN-REQUIRED))
+      ((or (fx<= expires now) (fx> expires latest)) (ERR-BAD-PIN-EXPIRY))
+      (t (TLS-OK))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Entries of one app
+  ;; ---------------------------------------------------------------------------
+
+  ;; True while the entry binds.
+  (def- pin-active? ((p PinEntry) (now i64)) -> bool (fx< now (pinentry-expires-utc-sec p)))
+
+  ;; Entry for this host, or nil.
+  (def- find-pin ((ps (list PinEntry)) (name str)) -> (? PinEntry)
+    (cond ((null ps) nil) ((equal (pinentry-host (car ps)) name) (car ps)) (t (find-pin (cdr ps) name))))
+
+  ;; Entries without the one for this host.
+  (def- drop-pin ((ps (list PinEntry)) (name str)) -> (list PinEntry)
+    (cond ((null ps) nil) ((equal (pinentry-host (car ps)) name) (cdr ps)) (t (cons (car ps) (drop-pin (cdr ps) name)))))
+
+  ;; Entries that are active.
+  (def- live-pins ((ps (list PinEntry)) (now i64)) -> (list PinEntry)
+    (cond ((null ps) nil) ((pin-active? (car ps) now) (cons (car ps) (live-pins (cdr ps) now))) (t (live-pins (cdr ps) now))))
+
+  ;; True while the entry is in force.
+  (def- hsts-active? ((e HstsEntry) (now i64)) -> bool (fx< now (hstsentry-expires-utc-sec e)))
+
+  ;; Entry for this host, or nil.
+  (def- find-hsts ((es (list HstsEntry)) (name str)) -> (? HstsEntry)
+    (cond ((null es) nil) ((equal (hstsentry-host (car es)) name) (car es)) (t (find-hsts (cdr es) name))))
+
+  ;; Entries without the one for this host.
+  (def- drop-hsts ((es (list HstsEntry)) (name str)) -> (list HstsEntry)
+    (cond ((null es) nil) ((equal (hstsentry-host (car es)) name) (cdr es)) (t (cons (car es) (drop-hsts (cdr es) name)))))
+
+  ;; Entries that are in force.
+  (def- live-hsts ((es (list HstsEntry)) (now i64)) -> (list HstsEntry)
+    (cond ((null es) nil) ((hsts-active? (car es) now) (cons (car es) (live-hsts (cdr es) now))) (t (live-hsts (cdr es) now))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Table of apps
+  ;; ---------------------------------------------------------------------------
+
+  ;; Entry of the app in the table, or nil.
+  (def- find-app ((xs (list AppState)) (app str)) -> (? AppState)
+    (cond ((null xs) nil) ((equal (appstate-app (car xs)) app) (car xs)) (t (find-app (cdr xs) app))))
+
+  ;; Table without this app.
+  (def- drop-app ((xs (list AppState)) (app str)) -> (list AppState)
+    (cond ((null xs) nil) ((equal (appstate-app (car xs)) app) (cdr xs)) (t (cons (car xs) (drop-app (cdr xs) app)))))
+
+  ;; Table with a in place of the entry that its app had, or at the end.
+  (def- set-app ((xs (list AppState)) (a AppState)) -> (list AppState)
+    (cond
+      ((null xs) (list a))
+      ((equal (appstate-app (car xs)) (appstate-app a)) (cons a (cdr xs)))
+      (t (cons (car xs) (set-app (cdr xs) a)))))
+
+  ;; What belongs to the app now.
+  (def- app-state ((st TlsPolicy) (app str)) -> AppState
+    (let ((a (find-app (tlspolicy-apps st) app))) (if (null a) (make-AppState app nil nil 0) a)))
+
+  ;; State with a as the entry of its app. An empty one is left out.
+  (def- put-app ((st TlsPolicy) (a AppState)) -> TlsPolicy
+    (let ((xs (tlspolicy-apps st)))
+      (tlspolicy-with-apps st
+        (if (and (null (appstate-pins a)) (null (appstate-hsts a)) (fx= (appstate-strict-until a) 0))
+          (drop-app xs (appstate-app a)) (set-app xs a)))))
+
+  ;; acc plus the number of apps that hold a pin entry. Expired ones count: an earlier time would bring them back.
+  (def- pinned-apps ((xs (list AppState)) (acc i64)) -> i64
+    (if (null xs) acc (pinned-apps (cdr xs) (if (pairp (appstate-pins (car xs))) (fx+ acc 1) acc))))
+
+  ;; True when a may pin: it holds a pin entry already, or fewer than MAX-APPS apps do.
+  (def- pin-place? ((st TlsPolicy) (a AppState)) -> bool
+    (or (pairp (appstate-pins a)) (fx< (pinned-apps (tlspolicy-apps st) 0) (MAX-APPS))))
+
+  ;; Forget everything about an app that was uninstalled, so that a later app with the same id starts without it.
+  (def app-forget ((st TlsPolicy) (app str)) -> TlsStep
+    (if (pkg/pkg-valid-app-id? app)
+      (make-TlsStep (tlspolicy-with-apps st (drop-app (tlspolicy-apps st) app)) (TLS-OK))
+      (make-TlsStep st (ERR-BAD-APP))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pins
+  ;; ---------------------------------------------------------------------------
+
+  ;; The lower of two codes, where TLS-OK counts only when both are.
+  (def- first-code ((a i64) (b i64)) -> i64
+    (cond ((fx= a (TLS-OK)) b) ((fx= b (TLS-OK)) a) ((fx< a b) a) (t b)))
+
+  ;; System entry for a host at boot. A set that was refused becomes one without keys that is never active.
+  (def- system-pin ((name str) (spkis (list str)) (expires i64) (code i64)) -> PinEntry
+    (if (fx= code (TLS-OK)) (make-PinEntry name (distinct spkis nil) expires) (make-PinEntry name nil 0)))
+
+  ;; State at boot, from the fingerprints for the two system hosts and their common expiry in this build. The expiry
+  ;; must be after trusted-utc-sec and may be years away. The code is the lowest one that applies to either host, and
+  ;; the state is safe to use in any case: a host whose data was refused gets no connection until the next boot.
+  (def tls-init ((ota-spkis (list str)) (store-spkis (list str)) (expires-utc-sec i64) (trusted-utc-sec i64)) -> TlsStep
+    (let* ((now trusted-utc-sec) (clock (if (time-ok? now) (TLS-OK) (ERR-BAD-TIME)))
+           (ota (first-code clock (pin-set-code ota-spkis expires-utc-sec now (MAX-UTC-SEC))))
+           (store (first-code clock (pin-set-code store-spkis expires-utc-sec now (MAX-UTC-SEC)))))
+      (make-TlsStep
+        (make-TlsPolicy
+          (list (system-pin (OTA-HOST) ota-spkis expires-utc-sec ota) (system-pin (STORE-HOST) store-spkis expires-utc-sec store))
+          nil)
+        (first-code ota store))))
+
+  ;; TLS-OK when app may change its pin for the host name, or the first reason why not.
+  (def- pin-change-code ((app str) (name str)) -> i64
+    (cond
+      ((not (user-app? app)) (ERR-BAD-APP))
+      ((equal name "") (ERR-BAD-HOST))
+      ((system-host? name) (ERR-SYSTEM-PIN-IMMUTABLE))
+      (t (TLS-OK))))
+
+  ;; Pin host to spkis for app until expires-utc-sec. This replaces the entry that app had for the host, and drops those
+  ;; of its entries that have expired.
+  (def pin-register ((st TlsPolicy) (app str) (host str) (spkis (list str)) (expires-utc-sec i64)
+                     (trusted-utc-sec i64)) -> TlsStep
+    (let* ((now trusted-utc-sec) (name (canonical-host host)) (may (pin-change-code app name)) (a (app-state st app))
+           (set (pin-set-code spkis expires-utc-sec now (fx+ now (MAX-PIN-LIFE-SEC))))
+           (others (live-pins (drop-pin (appstate-pins a) name) now)))
+      (cond
+        ((not (time-ok? now)) (make-TlsStep st (ERR-BAD-TIME)))
+        ((not (fx= may (TLS-OK))) (make-TlsStep st may))
+        ((not (fx= set (TLS-OK))) (make-TlsStep st set))
+        ((fx>= (len others) (MAX-PINS-PER-APP)) (make-TlsStep st (ERR-PIN-QUOTA)))
+        ((not (pin-place? st a)) (make-TlsStep st (ERR-PIN-TABLE-FULL)))
+        (t (let ((p (make-PinEntry name (distinct spkis nil) expires-utc-sec)))
+             (make-TlsStep (put-app st (appstate-with-pins a (append others (list p)))) (TLS-OK)))))))
+
+  ;; Remove the pin that app has for host, active or not.
+  (def pin-remove ((st TlsPolicy) (app str) (host str)) -> TlsStep
+    (let* ((name (canonical-host host)) (may (pin-change-code app name)) (a (app-state st app)) (ps (appstate-pins a)))
+      (cond
+        ((not (fx= may (TLS-OK))) (make-TlsStep st may))
+        ((null (find-pin ps name)) (make-TlsStep st (ERR-PIN-NOT-FOUND)))
+        (t (make-TlsStep (put-app st (appstate-with-pins a (drop-pin ps name))) (TLS-OK))))))
+
+  ;; The pin that caller-app-id itself has for host, active or not, or nil. The entries of the system are not shown.
+  (def pin-of ((st TlsPolicy) (caller-app-id str) (host str)) -> (? PinEntry)
+    (find-pin (appstate-pins (app-state st caller-app-id)) (canonical-host host)))
+
+  ;; TLS-OK when the protocol part of the connection is good enough, or the first reason why not.
+  (def- wire-code ((hs TlsHandshake)) -> i64
+    (let ((version (tlshandshake-version hs)) (chain (tlshandshake-chain hs)))
+      (cond
+        ((not (modern-version? version)) (ERR-TLS-VERSION-FORBIDDEN))
+        ((not (modern-suite? version (tlshandshake-cipher hs))) (ERR-WEAK-CIPHER))
+        ((not (fresh-keys? version (tlshandshake-resumption hs))) (ERR-NO-FORWARD-SECRECY))
+        ((not (strong-group? version (tlshandshake-group hs))) (ERR-WEAK-GROUP))
+        ((not (server-signed? (tlshandshake-resumption hs) (tlshandshake-sig-scheme hs) (tlshandshake-prior-sig-scheme hs)))
+         (ERR-WEAK-SIGNATURE))
+        ((not (chain-signed? chain t)) (ERR-WEAK-SIGNATURE))
+        ((not (chain-keyed? chain)) (ERR-WEAK-KEY))
+        ((and (fx= version 771) (not (tlshandshake-extended-ms hs))) (ERR-NO-EXTENDED-MASTER-SECRET))
+        (t (TLS-OK)))))
+
+  ;; TLS-OK when the connection of app is good enough, or the first reason why not. Only TLS-OK allows any data.
+  (def tls-check ((st TlsPolicy) (app str) (hs TlsHandshake) (trusted-utc-sec i64)) -> i64
+    (let* ((now trusted-utc-sec) (name (canonical-host (tlshandshake-host hs))) (chain (tlshandshake-chain hs))
+           (wire (wire-code hs)) (system? (system-host? name))
+           (p (find-pin (if system? (tlspolicy-system-pins st) (appstate-pins (app-state st app))) name))
+           (keys (if (or (null p) (not (pin-active? p now))) nil (pinentry-spkis p))))
+      (cond
+        ((not (time-ok? now)) (ERR-BAD-TIME))
+        ((not (pkg/pkg-valid-app-id? app)) (ERR-BAD-APP))
+        ((equal name "") (ERR-BAD-HOST))
+        ((not (fx= wire (TLS-OK))) wire)
+        ((fx< now (tlshandshake-not-before hs)) (ERR-CERT-NOT-YET-VALID))
+        ((fx> now (tlshandshake-not-after hs)) (ERR-CERT-EXPIRED))
+        ((or (null chain) (not (tlshandshake-ca-verified hs))) (ERR-UNTRUSTED-CA))
+        ((fx= (tlshandshake-revocation hs) (REVOCATION-REVOKED)) (ERR-CERT-REVOKED))
+        ((not (revocation-met? (tlshandshake-revocation hs) (or system? (service? app) (pairp keys)))) (ERR-REVOCATION-UNKNOWN))
+        ((not (tlshandshake-host-matched hs)) (ERR-HOST-MISMATCH))
+        ((and system? (null keys)) (ERR-SYSTEM-PIN-UNUSABLE))
+        ((and (pairp keys) (not (chain-has? chain keys))) (ERR-PIN-MISMATCH))
+        (t (TLS-OK)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; HSTS
+  ;; ---------------------------------------------------------------------------
+
+  ;; Refusal of an entry that would have ended at `end`. This app, and no other, is strict until then, so the host never
+  ;; gets http:// while the entry would have been in force.
+  (def- hsts-overflow ((st TlsPolicy) (a AppState) (end i64)) -> TlsStep
+    (make-TlsStep (put-app st (appstate-with-strict-until a (later end (appstate-strict-until a)))) (ERR-HSTS-TABLE-FULL)))
+
+  ;; Apply the header "max-age; includeSubDomains" that host sent to app. A max-age of 0 removes the entry of the host
+  ;; itself. One of a host above it stays in force. When the app's entries are full, hsts-overflow notes the refusal.
+  (def hsts-note ((st TlsPolicy) (app str) (host str) (max-age i64) (include-subdomains? bool) (over-tls? bool)
+                  (trusted-utc-sec i64)) -> TlsStep
+    (let* ((now trusted-utc-sec) (name (canonical-host host)) (a (app-state st app)) (end (fx+ now max-age))
+           (others (live-hsts (drop-hsts (appstate-hsts a) name) now)))
+      (cond
+        ((not (time-ok? now)) (make-TlsStep st (ERR-BAD-TIME)))
+        ((not (pkg/pkg-valid-app-id? app)) (make-TlsStep st (ERR-BAD-APP)))
+        ((equal name "") (make-TlsStep st (ERR-BAD-HOST)))
+        ((not over-tls?) (make-TlsStep st (ERR-HSTS-INSECURE)))
+        ((system-host? name) (make-TlsStep st (ERR-HSTS-PRELOADED)))
+        ((or (fx< max-age 0) (fx> max-age (MAX-HSTS-AGE-SEC))) (make-TlsStep st (ERR-BAD-MAX-AGE)))
+        ((fx= max-age 0) (make-TlsStep (put-app st (appstate-with-hsts a others)) (TLS-OK)))
+        ((fx>= (len others) (MAX-HSTS-PER-APP)) (hsts-overflow st a end))
+        (t (let ((e (make-HstsEntry name include-subdomains? end)))
+             (make-TlsStep (put-app st (appstate-with-hsts a (append others (list e)))) (TLS-OK)))))))
+
+  ;; The HSTS entry that caller-app-id itself has for host, in force or not, or nil.
+  (def hsts-of ((st TlsPolicy) (caller-app-id str) (host str)) -> (? HstsEntry)
+    (find-hsts (appstate-hsts (app-state st caller-app-id)) (canonical-host host)))
+
+  ;; True while the app gets https:// only, because an HSTS entry did not fit, or when the time is unusable.
+  (def hsts-overflow-strict? ((st TlsPolicy) (app str) (trusted-utc-sec i64)) -> bool
+    (or (not (time-ok? trusted-utc-sec)) (fx< trusted-utc-sec (appstate-strict-until (app-state st app)))))
+
+  ;; True when an entry in force is for this host, or for one above it with includeSubDomains.
+  (def- covered? ((es (list HstsEntry)) (name str) (now i64)) -> bool
+    (if (null es) nil
+      (let ((e (car es)))
+        (or (and (hsts-active? e now)
+                 (if (hstsentry-include-subdomains e) (at-or-below? name (hstsentry-host e)) (equal name (hstsentry-host e))))
+            (covered? (cdr es) name now)))))
+
+  ;; What to do with an http:// request of app to host.
+  (def http-action ((st TlsPolicy) (app str) (host str) (trusted-utc-sec i64)) -> i64
+    (let ((name (canonical-host host)) (now trusted-utc-sec))
+      (cond
+        ((or (equal name "") (not (time-ok? now)) (not (pkg/pkg-valid-app-id? app))) (ACTION-REFUSE))
+        ((or (at-or-below? name (OTA-HOST)) (at-or-below? name (STORE-HOST))) (ACTION-UPGRADE-HTTPS))
+        ((covered? (appstate-hsts (app-state st app)) name now) (ACTION-UPGRADE-HTTPS))
+        ((hsts-overflow-strict? st app now) (ACTION-UPGRADE-HTTPS))
+        (t (ACTION-ALLOW-HTTP)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Names
+  ;; ---------------------------------------------------------------------------
+
+  ;; Name of a result code for logs, in the order of the codes.
+  (def tls-code-name ((code i64)) -> str
+    (if (or (fx< code 0) (fx> code 29)) "UNKNOWN"
+      (at (vec "TLS_OK" "ERR_BAD_TIME" "ERR_BAD_APP" "ERR_BAD_HOST" "ERR_TLS_VERSION_FORBIDDEN" "ERR_WEAK_CIPHER"
+               "ERR_NO_FORWARD_SECRECY" "ERR_WEAK_GROUP" "ERR_WEAK_SIGNATURE" "ERR_WEAK_KEY"
+               "ERR_NO_EXTENDED_MASTER_SECRET" "ERR_CERT_NOT_YET_VALID" "ERR_CERT_EXPIRED" "ERR_UNTRUSTED_CA"
+               "ERR_CERT_REVOKED" "ERR_REVOCATION_UNKNOWN" "ERR_HOST_MISMATCH" "ERR_SYSTEM_PIN_UNUSABLE"
+               "ERR_PIN_MISMATCH" "ERR_SYSTEM_PIN_IMMUTABLE" "ERR_BAD_SPKI" "ERR_BACKUP_PIN_REQUIRED"
+               "ERR_BAD_PIN_EXPIRY" "ERR_PIN_QUOTA" "ERR_PIN_TABLE_FULL" "ERR_PIN_NOT_FOUND" "ERR_HSTS_INSECURE"
+               "ERR_HSTS_PRELOADED" "ERR_BAD_MAX_AGE" "ERR_HSTS_TABLE_FULL")
+          code)))
+
+  ;; Name of an action for logs.
+  (def http-action-name ((action i64)) -> str
+    (cond
+      ((fx= action (ACTION-ALLOW-HTTP)) "ACTION_ALLOW_HTTP")
+      ((fx= action (ACTION-UPGRADE-HTTPS)) "ACTION_UPGRADE_HTTPS")
+      ((fx= action (ACTION-REFUSE)) "ACTION_REFUSE")
+      (t "UNKNOWN"))))

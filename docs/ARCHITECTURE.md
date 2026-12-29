@@ -82,6 +82,17 @@ Most general modules in `core/` are adapters. Each one imports an upstream libra
 - **`core/raster.aln`** uses `os.raster_2d` and the glyphs in `os.ui_font`. Local: the replay mask color binding,
   text and stroke rules, and DisplayList execution.
 - **`core/shell.aln`** reads display lock state through `os.consent_state`.
+- **`core/tls_pin_policy.aln`** uses `os.net_url` for host names and `os.pkg_sandbox` for app ids and digest syntax.
+  Local, because each part is bound to this phone: the key (SPKI) pins and HSTS preloads of the MobileOS update and
+  store hosts, which are build data; pins and HSTS that are separate for each `app.*` or installed app, with at most 4
+  pins and 62 HSTS entries each, no HSTS limit that apps share and no view of another app's entries; the floor for TLS
+  connections of apps and services; and the `http://` decision, which comes on top of `core/net_policy.aln`, because
+  that module does not look at the scheme. A host whose HSTS entry does not fit never gets `http://` while the entry
+  would be in force. The update and store hosts refuse every connection once their build pins have expired, so new pins
+  must ship well before.
+  The module parses no certificate and runs no handshake. Such general X.509, TLS, OCSP and fingerprint code belongs
+  upstream in `alienlang/alien`. Nothing calls the module yet: connecting it to the TLS stack and the app broker is
+  pending.
 - **`core/vfs.aln`** uses the path rules in `os.vfs` (canonical form, containment, join, immutable prefixes). Local: the
   file tree, capabilities, quotas and tighter path limits.
 - **`core/window_mgr.aln`** uses `os.widget_host`. Local: the authority adapter and the MobileOS state hash.
