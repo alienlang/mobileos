@@ -1,0 +1,542 @@
+#!/usr/bin/env alien-run
+;;; tests/linux/test_linux_panic_screen.aln -- Tests for the emergency screen in hal/linux/panic_screen.aln.
+;;;   - Reads the drawn text back glyph by glyph for all seven reasons, on a phone and on the smallest screen.
+;;;   - Pins SHA-256 digests of whole RGBA frames. Native and Wasm32 must both produce them, and so must an
+;;;     AArch64 build of this file under qemu-aarch64.
+;;;   - Draws over 0xAA, over 0x55, over real unlocked Notes pixels and over a half-typed PIN, and requires the same
+;;;     bytes each time, so nothing of the earlier frame is left. Spare bytes behind the frame must become zero.
+;;;   - Refused sizes and short buffers must come back with every byte zero, without a trap.
+;;;   - Every errno, defined role and reason gives its own frame. Every value out of range gives the same frame as any other.
+;;;   - Steady redrawing on Wasm32 must not move an allocation counter, and must really draw the screen.
+;;;   - Plants bugs in /tmp copies of the module and requires this suite to fail on each one with exit 1.
+;;; With MOBILEOS_PANIC_CORE=1 only the checks without subprocesses run. The planted-bug runs use that.
+
+(import sh :as shcmd)
+(import str :as s)
+(import os.consent_state :as cs)
+(import os.ui_font :as font)
+(import core.amhal :as amhal)
+(import core.authority :as auth)
+(import core.raster :as r)
+(import core.shell :as sh)
+(import hal.linux.init_linux :as li)
+(import hal.linux.panic_screen :as p)
+
+;; Print one result line and return the number of failures, 0 or 1.
+(def- check ((name str) (ok bool)) -> i64 !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") name))
+    (if ok 0 1)))
+
+;; ---------------------------------------------------------------------------
+;; Frames and byte helpers
+;; ---------------------------------------------------------------------------
+
+;; Byte length of a w x h frame.
+(def- frame-bytes ((w i64) (h i64)) -> i64 (fx* 4 (fx* w h)))
+
+;; Draw one screen into a new buffer that held only the byte fill, with spare bytes after the frame.
+(def- drawn ((w i64) (h i64) (spare i64) (fill i64) (reason i64) (role i64) (errno i64) (gen i64)) -> u8-vec
+  (p/render-panic-screen! (u8-vec-make (fx+ (frame-bytes w h) spare) fill) w h reason role errno gen))
+
+;; Digest of one screen drawn over 0xAA.
+(def- digest ((w i64) (h i64) (reason i64) (role i64) (errno i64) (gen i64)) -> str
+  (amhal/rgba-sha256-hex (drawn w h 0 170 reason role errno gen)))
+
+;; True when two buffers have the same length and bytes.
+(def- same? ((a u8-vec) (b u8-vec)) -> bool
+  (and (fx= (u8-vec-len a) (u8-vec-len b)) (u8-vec-eq-range a 0 b 0 (u8-vec-len a))))
+
+;; True when bytes i..n-1 of px all equal v.
+(def- all-bytes? ((px u8-vec) (i i64) (n i64) (v i64)) -> bool
+  (or (fx>= i n) (and (fx= (u8-vec-ref px i) v) (all-bytes? px (fx+ i 1) n v))))
+
+;; True when no two strings in xs are equal.
+(def- distinct? ((xs (list str))) -> bool
+  (or (null xs) (and (not (member? (car xs) (cdr xs))) (distinct? (cdr xs)))))
+
+;; True when x is in xs.
+(def- member? ((x str) (xs (list str))) -> bool
+  (and (not (null xs)) (or (equal x (car xs)) (member? x (cdr xs)))))
+
+;; True when every string in xs equals x.
+(def- all-equal? ((x str) (xs (list str))) -> bool
+  (or (null xs) (and (equal x (car xs)) (all-equal? x (cdr xs)))))
+
+;; Values that a careless caller could pass: neighbors of every limit, PIN-like numbers and values that turn into
+;; valid ones when they are cut to 8, 16 or 32 bits.
+(def- hostile-values () -> (list i64)
+  (list -1 -5 -4096 4294967296 4294967297 4294967301 -4294967291 1152921504606846975 (fx- -1 1152921504606846975)))
+
+;; ---------------------------------------------------------------------------
+;; Reading text back
+;; ---------------------------------------------------------------------------
+
+;; Background, banner, text and label colors as little-endian pixels, written here again on purpose.
+(def- BG () -> i64 (r/color-le-u32 (r/rgba 12 14 18 255)))
+;; Banner color.
+(def- RED () -> i64 (r/color-le-u32 (r/rgba 178 28 28 255)))
+;; Title and value color.
+(def- WHITE () -> i64 (r/color-le-u32 (r/rgba 255 255 255 255)))
+;; Label and advice color.
+(def- GRAY () -> i64 (r/color-le-u32 (r/rgba 176 184 196 255)))
+
+;; True when pixels i.. of an 8*scale x 16*scale cell at (x, y) show exactly glyph ch in color fg on bg.
+(def- glyph-at? ((px u8-vec) (w i64) (x i64) (y i64) (ch i64) (scale i64) (fg i64) (bg i64) (i i64)) -> bool
+  (let ((cw (fx* 8 scale)))
+    (if (fx>= i (fx* cw (fx* 16 scale)))
+      t
+      (let* ((dx (fxmod i cw)) (dy (fx/ i cw))
+             (want (if (fx= (font/os-ui-font-pixel ch (fx/ dx scale) (fx/ dy scale)) 1) fg bg)))
+        (and (fx= (u8-vec-u32-at px (fx* 4 (fx+ (fx* (fx+ y dy) w) (fx+ x dx)))) want)
+             (glyph-at? px w x y ch scale fg bg (fx+ i 1)))))))
+
+;; True when text from character i on is drawn exactly at (x, y).
+(def- text-at? ((px u8-vec) (w i64) (x i64) (y i64) (text str) (i i64) (scale i64) (fg i64) (bg i64)) -> bool
+  (or (fx>= i (len text))
+      (and (glyph-at? px w (fx+ x (fx* i (fx* 8 scale))) y (byte text i) scale fg bg 0)
+           (text-at? px w x y text (fx+ i 1) scale fg bg))))
+
+;; True when text is drawn centered across the screen at height y.
+(def- centered? ((px u8-vec) (w i64) (y i64) (text str) (scale i64) (fg i64) (bg i64)) -> bool
+  (text-at? px w (fx/ (fx- w (fx* (len text) (fx* 8 scale))) 2) y text 0 scale fg bg))
+
+;; True when a number row at height y reads label, spaces and value in 14 characters.
+(def- row-is? ((px u8-vec) (w i64) (y i64) (scale i64) (label str) (value str)) -> bool
+  (let* ((cw (fx* 8 scale)) (x (fx/ (fx- w (fx* 14 cw)) 2)) (gap (fx- 14 (fx+ (len label) (len value)))))
+    (and (text-at? px w x y label 0 scale (GRAY) (BG))
+         (text-at? px w (fx+ x (fx* cw (len label))) y (sub "              " 0 gap) 0 scale (GRAY) (BG))
+         (text-at? px w (fx+ x (fx* cw (fx- 14 (len value)))) y value 0 scale (WHITE) (BG)))))
+
+;; True when the four number rows start at height y and read these values.
+(def- rows-are? ((px u8-vec) (w i64) (y i64) (scale i64) (code str) (role str) (errno str) (gen str)) -> bool
+  (let ((row (fx* 16 scale)))
+    (and (row-is? px w y scale "CODE" code) (row-is? px w (fx+ y row) scale "ROLE" role)
+         (row-is? px w (fx+ y (fx* 2 row)) scale "ERRNO" errno) (row-is? px w (fx+ y (fx* 3 row)) scale "GEN" gen))))
+
+;; True when pixels from byte offset i on are all one of the four colors, so no other color shows anywhere.
+(def- four-colors? ((px u8-vec) (i i64)) -> bool
+  (if (fx>= i (u8-vec-len px))
+    t
+    (let ((v (u8-vec-u32-at px i)))
+      (and (or (fx= v (BG)) (fx= v (RED)) (fx= v (WHITE)) (fx= v (GRAY))) (four-colors? px (fx+ i 4))))))
+
+;; What a reason must say: title lines and advice.
+(struct Words (reason i64) (name str) (a str) (b str) (advice str))
+
+;; The whole catalog.
+(def- catalog () -> (list Words)
+  (list (make-Words (p/PANIC-BOOT-VERIFY-FAILED) "PANIC-BOOT-VERIFY-FAILED" "VERIFIED BOOT" "CHECK FAILED" "USE RECOVERY")
+        (make-Words (p/PANIC-AB-SLOTS-EXHAUSTED) "PANIC-AB-SLOTS-EXHAUSTED" "NO BOOTABLE" "SYSTEM SLOT" "USE RECOVERY")
+        (make-Words (p/PANIC-DATA-CORRUPT) "PANIC-DATA-CORRUPT" "DATA STORE" "DAMAGED" "USE RECOVERY")
+        (make-Words (p/PANIC-THERMAL-CRITICAL) "PANIC-THERMAL-CRITICAL" "DEVICE TOO HOT" "SHUTTING DOWN" "LET IT COOL")
+        (make-Words (p/PANIC-BATTERY-CRITICAL) "PANIC-BATTERY-CRITICAL" "BATTERY EMPTY" "SHUTTING DOWN" "CHARGE DEVICE")
+        (make-Words (p/PANIC-ROLE-CRASH-LOOP) "PANIC-ROLE-CRASH-LOOP" "SYSTEM SERVICE" "KEEPS CRASHING" "RESTART DEVICE")
+        (make-Words (p/PANIC-UNKNOWN) "PANIC-UNKNOWN" "UNKNOWN" "SYSTEM FAULT" "RESTART DEVICE")))
+
+;; Check every catalog reason on a phone screen, where all rows fit, and on the smallest screen without advice.
+(def- test-words ((ws (list Words))) -> i64 !io
+  (if (null ws)
+    0
+    (let* ((c (car ws)) (code (str (words-reason c)))
+           (px (drawn 360 800 0 170 (words-reason c) 3 5 42))
+           (tiny (drawn 120 120 0 170 (words-reason c) 100 133 4294967295)))
+      (+ (check (cat (words-name c) " reads correctly at 360x800")
+                (and (centered? px 360 34 "SYSTEM STOPPED" 2 (WHITE) (RED))
+                     (centered? px 360 306 (words-a c) 2 (WHITE) (BG)) (centered? px 360 338 (words-b c) 2 (WHITE) (BG))
+                     (centered? px 360 402 (words-advice c) 2 (GRAY) (BG))
+                     (rows-are? px 360 466 2 code "3" "5" "42") (four-colors? px 0)))
+         (check (cat (words-name c) " reads correctly at 120x120")
+                (and (centered? tiny 120 2 "SYSTEM STOPPED" 1 (WHITE) (RED))
+                     (centered? tiny 120 22 (words-a c) 1 (WHITE) (BG)) (centered? tiny 120 38 (words-b c) 1 (WHITE) (BG))
+                     (rows-are? tiny 120 54 1 code "100" "133" "4294967295") (four-colors? tiny 0)))
+         (test-words (cdr ws))))))
+
+;; ---------------------------------------------------------------------------
+;; Pinned frames
+;; ---------------------------------------------------------------------------
+
+;; One pinned frame: its size, the four inputs and the SHA-256 of all RGBA bytes.
+(struct Shot (w i64) (h i64) (reason i64) (role i64) (errno i64) (gen i64) (sha str))
+
+;; Every reason on a phone, then the smallest and largest screens, both sides of the scale change, a landscape phone,
+;; and an unknown reason with every number out of range. After an intended visual change, look at the new frames
+;; before recording the digests that a failure prints.
+(def- shots () -> (list Shot)
+  (list
+    (make-Shot 360 800 0 3 5 42 "3bc963b6e1abf1a24edec2be3a88542e01e7f30928c5d2344959adc65a40b9d6")
+    (make-Shot 360 800 1 3 5 42 "825b9d2cf47024b5e4b8cfa8711c527fa485a544ffb2578d18934116a02929d4")
+    (make-Shot 360 800 2 3 5 42 "5e1891338e4e97cd5681867515e4e431584dccd92584a90d5a8bd58bace1a506")
+    (make-Shot 360 800 3 3 5 42 "6494811cef072f556fc48c65b9dc0e909c76255ebbdee7dbd6c410aad49c7924")
+    (make-Shot 360 800 4 3 5 42 "0a54ab52d9af8fe3b80c28cc5511f35e2f4877987724d4a3bd237baf3602c0ef")
+    (make-Shot 360 800 5 3 5 42 "d10431ab5b123703b2e730bf8a7bc6b9897ff0b4ba914689b78b0f4001130d66")
+    (make-Shot 360 800 6 3 5 42 "525498752468debca7a1cfdc6e27900e96a4542f0886f9d982a1366343224e49")
+    (make-Shot 120 120 1 100 133 4294967295 "aa1ea32508508d32e97c9a2bf9c161aae0e813659c3e88f4f5f12f7a52087c9a")
+    (make-Shot 1080 2400 2 0 0 0 "8a4b9bbc32037550e4bc42830cc0e36ea06f41441f16058f775a099c6216d7f6")
+    (make-Shot 239 240 3 4 30 1 "e42e69df207b3d8d9b50e76e1e95c529798047e86366a800638eb2da08d574fc")
+    (make-Shot 240 240 3 4 30 1 "b3b84b3b67471cf735c9929e0223930666d0fb7944bfe0c5b733097c1da4fb0f")
+    (make-Shot 800 360 4 6 110 7 "a6ea0cfefb93c3aa0f3ad3f6365743697ff39bf6e21c0216755beb21ac087d06")
+    (make-Shot 4096 120 5 2 19 8 "50ee7a2f207b08b2dc7254335ca68ad302779396ffca11b119e01a3e9cef226c")
+    (make-Shot 120 4096 6 5 11 9 "f3085ec52ea64dbbdb78a8ef5f90b394eb3e90206a3e54147c24aeb7792b0d65")
+    (make-Shot 360 800 99 101 1234 -1 "3aa967e8fe9652b202467f99d884d7f3f7eb6d7f7a54b871aa48c7ce250dc953")))
+
+;; Name of a pinned frame for a result line.
+(def- shot-name ((c Shot)) -> str
+  (cat (str (shot-w c)) "x" (str (shot-h c)) " reason " (str (shot-reason c)) " role " (str (shot-role c))
+       " errno " (str (shot-errno c)) " gen " (str (shot-gen c))))
+
+;; Compare every pinned frame with its digest.
+(def- test-shots ((xs (list Shot))) -> i64 !io
+  (if (null xs)
+    0
+    (let* ((c (car xs)) (got (digest (shot-w c) (shot-h c) (shot-reason c) (shot-role c) (shot-errno c) (shot-gen c))))
+      (+ (check (cat "pinned frame " (shot-name c) " sha256 " got) (equal got (shot-sha c)))
+         (test-shots (cdr xs))))))
+
+;; ---------------------------------------------------------------------------
+;; Limits and refusals
+;; ---------------------------------------------------------------------------
+
+;; True when a refused target full of nonzero canary bytes, which stand for a secret frame, comes back all zero.
+(def- refused? ((size i64) (w i64) (h i64)) -> bool
+  (let ((px (p/render-panic-screen! (u8-vec-make size 170) w h 1 2 3 4)))
+    (and (not (p/panic-target-ok? size w h)) (fx= (u8-vec-len px) size) (all-bytes? px 0 size 0))))
+
+;; Sizes outside 120..4096, including products that wrap to a small number, and buffers that are too short.
+(def- test-refusals () -> i64 !io
+  (let ((big 1152921504606846975))
+    (+ (check "0x0 is refused without a trap and every canary byte becomes zero" (and (refused? 57600 0 0) (refused? 0 0 0)))
+       (check "4097x800 and 800x4097 are refused" (and (refused? 13110400 4097 800) (refused? 13110400 800 4097)))
+       (check "119x800, 800x119, 0x800 and 800x0 are refused"
+              (and (refused? 380800 119 800) (refused? 380800 800 119) (refused? 57600 0 800) (refused? 57600 800 0)))
+       (check "negative sizes are refused, also when their product is positive"
+              (and (refused? 57600 -120 -120) (refused? 57600 -1 120) (refused? 57600 120 -1)))
+       (check "sizes whose product wraps are refused"
+              (and (refused? 57600 big big) (refused? 57600 1073741824 1073741824) (refused? 57600 (fx- -1 big) 2)))
+       (check "a buffer one byte short, one pixel short, nearly empty or empty is refused"
+              (and (refused? 57599 120 120) (refused? 1151996 360 800) (refused? 3 360 800) (refused? 0 360 800)))
+       (check "an exact buffer and a larger one are accepted at both ends of the range"
+              (and (p/panic-target-ok? 57600 120 120) (p/panic-target-ok? 57601 120 120)
+                   (p/panic-target-ok? 67108864 4096 4096) (not (p/panic-target-ok? 67108863 4096 4096)))))))
+
+;; ---------------------------------------------------------------------------
+;; Erasing the earlier frame
+;; ---------------------------------------------------------------------------
+
+;; Keep the state of one shell step.
+(def- step1 ((st sh/ShellState) (ev sh/ShellEvent)) -> sh/ShellState
+  (sh/stepresult-state (sh/shell-step st ev)))
+
+;; Report the lock (1) or handoff (2) frame as displayed.
+(def- shown ((st sh/ShellState) (kind i64) (tms i64) (sq i64)) -> sh/ShellState
+  (let ((sa (auth/authoritystate-scanout (sh/shellstate-auth st))))
+    (sh/stepresult-state
+      (sh/shell-step-presented-frame st kind
+        (if (fx= kind 1) (cs/scanoutauthority-fence-gen sa) (cs/scanoutauthority-handoff-token sa))
+        (cs/scanoutauthority-scanout-gen sa) tms sq tms))))
+
+;; Tap at (x, y).
+(def- tap ((st sh/ShellState) (x i64) (y i64) (tms i64) (sq i64)) -> sh/ShellState
+  (let ((fx (amhal/fp256-from-px x)) (fy (amhal/fp256-from-px y)))
+    (step1 (step1 st (sh/ev-touch 1 fx fy 1 tms sq 1)) (sh/ev-touch 1 fx fy 3 (fx+ tms 20) (fx+ sq 1) 1))))
+
+;; Lock screen with three PIN digits typed.
+(def- pin-state () -> sh/ShellState
+  (step1 (step1 (step1 (shown (sh/shell-init) 1 10 1) (sh/ev-key 49 100 2 1)) (sh/ev-key 50 120 3 1))
+         (sh/ev-key 51 140 4 1)))
+
+;; Unlocked shell with Notes open.
+(def- notes-state () -> sh/ShellState
+  (tap (shown (step1 (pin-state) (sh/ev-key 52 160 5 1)) 2 170 6) 80 380 200 7))
+
+;; A 360x800 frame of the real shell, with a panic screen drawn over it.
+(def- over-shell ((st sh/ShellState) (reason i64)) -> u8-vec
+  (p/render-panic-screen! (sh/shell-render-into! (u8-vec-make 1152000 0) st 360 800) 360 800 reason 3 5 42))
+
+;; True when every reason from reason on gives the same bytes over 0xAA, 0x55, Notes and a half-typed PIN.
+(def- erases-all? ((notes sh/ShellState) (pin sh/ShellState) (reason i64)) -> bool
+  (or (fx> reason 6)
+      (let ((a (drawn 360 800 0 170 reason 3 5 42)))
+        (and (same? a (drawn 360 800 0 85 reason 3 5 42)) (same? a (over-shell notes reason))
+             (same? a (over-shell pin reason)) (erases-all? notes pin (fx+ reason 1))))))
+
+;; True when 0xAA and 0x55 give the same bytes at this size.
+(def- erases-size? ((w i64) (h i64)) -> bool
+  (same? (drawn w h 0 170 6 5 11 9) (drawn w h 0 85 6 5 11 9)))
+
+;; True when a buffer with spare bytes gets the exact-size frame, followed by zeros only.
+(def- erases-spare? ((spare i64)) -> bool
+  (let ((exact (drawn 120 120 0 170 2 3 4 5)) (px (drawn 120 120 spare 170 2 3 4 5)))
+    (and (fx= (u8-vec-len px) (fx+ 57600 spare)) (u8-vec-eq-range exact 0 px 0 57600)
+         (all-bytes? px 57600 (fx+ 57600 spare) 0))))
+
+;; True when a refused w x h over a real 360x800 shell frame returns 1152000 zero bytes.
+(def- refusal-erases? ((st sh/ShellState) (w i64) (h i64)) -> bool
+  (let ((px (p/render-panic-screen! (sh/shell-render-into! (u8-vec-make 1152000 0) st 360 800) w h 1 3 5 42)))
+    (and (fx= (u8-vec-len px) 1152000) (all-bytes? px 0 1152000 0))))
+
+;; Prove that nothing of the earlier frame survives.
+(def- test-erasure () -> i64 !io
+  (let* ((notes (notes-state)) (pin (pin-state))
+         (npx (r/surface-pixels (sh/shell-render notes 360 800))) (ppx (r/surface-pixels (sh/shell-render pin 360 800))))
+    (+ (check "the earlier frames are real: Notes is open and unlocked, and the lock screen holds three PIN digits"
+              (and (fx= (sh/shellstate-view notes) (sh/VIEW-NOTES))
+                   (not (auth/authoritystate-locked (sh/shellstate-auth notes)))
+                   (auth/authoritystate-locked (sh/shellstate-auth pin)) (equal (sh/shellstate-pin-buf pin) "123")
+                   (not (four-colors? npx 0)) (not (four-colors? ppx 0)) (not (same? npx ppx))))
+       (check "all 7 screens are bit-identical over 0xAA, 0x55, Notes and a half-typed PIN" (erases-all? notes pin 0))
+       (check "a refused size or short buffer leaves nothing of Notes or a half-typed PIN"
+              (and (refusal-erases? notes 360 801) (refusal-erases? pin 360 801)
+                   (refusal-erases? notes 119 800) (refusal-erases? pin 0 0)))
+       (check "nothing survives at 120x120, 121x123, 1080x2400, 4096x120, 120x4096 and 4096x4096"
+              (and (erases-size? 120 120) (erases-size? 121 123) (erases-size? 1080 2400) (erases-size? 4096 120)
+                   (erases-size? 120 4096) (erases-size? 4096 4096)))
+       (check "spare bytes behind the frame become zero, for 1, 3, 480 and 60000 of them"
+              (and (erases-spare? 1) (erases-spare? 3) (erases-spare? 480) (erases-spare? 60000)))
+       (check "a second screen in the same buffer leaves nothing of the first"
+              (same? (drawn 360 800 0 170 1 0 0 7)
+                     (p/render-panic-screen!
+                       (p/render-panic-screen! (u8-vec-make 1152000 85) 360 800 6 100 133 4294967295) 360 800 1 0 0 7))))))
+
+;; ---------------------------------------------------------------------------
+;; One frame per meaning
+;; ---------------------------------------------------------------------------
+
+;; Digests of the 120x120 screens for n, n-1 .. 0 in one of the inputs: 0 reason, 1 role, 2 errno.
+(def- sweep ((field i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx< n 0)
+    acc
+    (sweep field (fx- n 1)
+           (cons (digest 120 120 (if (fx= field 0) n 1) (if (fx= field 1) n 0) (if (fx= field 2) n 0) 7) acc))))
+
+;; Digests of the 120x120 screens for these boot generations.
+(def- gen-sweep ((xs (list i64))) -> (list str)
+  (if (null xs) nil (cons (digest 120 120 1 0 0 (car xs)) (gen-sweep (cdr xs)))))
+
+;; Digests of the 120x120 screens for these values of one input, as in sweep; 3 is the boot generation.
+(def- each-value ((field i64) (xs (list i64))) -> (list str)
+  (if (null xs)
+    nil
+    (let ((v (car xs)))
+      (cons (digest 120 120 (if (fx= field 0) v 1) (if (fx= field 1) v 0) (if (fx= field 2) v 0) (if (fx= field 3) v 7))
+            (each-value field (cdr xs))))))
+
+;; Every role that hal.linux.init_linux defines, after 0 for no role.
+(def- known-roles () -> (list i64)
+  (list 0 (li/ROLE-COMPOSITOR) (li/ROLE-AUTHORITY) (li/ROLE-STORE) (li/ROLE-NET) (li/ROLE-AUDIO) (li/ROLE-APP)))
+
+;; True when x is in xs.
+(def- known? ((x i64) (xs (list i64))) -> bool
+  (and (not (null xs)) (or (fx= x (car xs)) (known? x (cdr xs)))))
+
+;; The numbers from n down to 0 that are no role, in front of acc.
+(def- undefined-roles ((n i64) (acc (list i64))) -> (list i64)
+  (cond ((fx< n 0) acc) ((known? n (known-roles)) (undefined-roles (fx- n 1) acc))
+        (t (undefined-roles (fx- n 1) (cons n acc)))))
+
+;; Different meanings give different frames, and rejected values cannot be told apart.
+(def- test-meaning () -> i64 !io
+  (let* ((reasons (sweep 0 6 nil)) (roles (each-value 1 (known-roles))) (errnos (sweep 2 133 nil))
+         (gens (gen-sweep (list 0 1 9 10 11 99 100 1234567890 4294967294 4294967295)))
+         (blank (amhal/rgba-sha256-hex (r/surface-alloc 120 120 (r/rgba 12 14 18 255))))
+         (unknown (each-value 0 (append (list 7 8 99 255 256 257 1234 65537) (hostile-values))))
+         (bad-roles (each-value 1 (undefined-roles 300 (append (list 1234 65539) (hostile-values)))))
+         (bad-errnos (each-value 2 (append (list 134 256 261 1234 4095 9999 65541) (hostile-values))))
+         (bad-gens (each-value 3 (append (list -2 -7) (hostile-values)))))
+    (+ (check "the 7 reasons give 7 different frames, none of them blank" (distinct? (cons blank reasons)))
+       (check "errno 0..133 and the rejected errno give 135 different frames"
+              (and (fx= (len errnos) 134) (distinct? (cons (car bad-errnos) errnos))))
+       (check "no role, the 6 roles of init_linux and a rejected role give 8 different frames"
+              (and (fx= (len roles) 7) (distinct? (cons (car bad-roles) roles))))
+       (check "the 294 numbers in 0..300 that init_linux does not define are all rejected, 1 and 7..99 included"
+              (and (fx= (len (undefined-roles 300 nil)) 294) (all-equal? (car bad-roles) bad-roles)))
+       (check "10 boot generations and the rejected one give 11 different frames" (distinct? (cons (car bad-gens) gens)))
+       (check "17 unknown reasons all give exactly the PANIC-UNKNOWN frame" (all-equal? (car reasons) unknown))
+       (check "rejected roles, errnos and boot generations never show their value"
+              (and (all-equal? (car bad-roles) bad-roles) (all-equal? (car bad-errnos) bad-errnos)
+                   (all-equal? (car bad-gens) bad-gens)))
+       (check "rejected numbers read ---"
+              (rows-are? (drawn 120 120 0 170 1234 1234 1234 -1) 120 54 1 "0" "---" "---" "---"))
+       (check "the reason codes are 0..6 and the largest role is ROLE-APP"
+              (and (fx= (p/PANIC-UNKNOWN) 0) (fx= (p/PANIC-BOOT-VERIFY-FAILED) 1) (fx= (p/PANIC-AB-SLOTS-EXHAUSTED) 2)
+                   (fx= (p/PANIC-DATA-CORRUPT) 3) (fx= (p/PANIC-THERMAL-CRITICAL) 4) (fx= (p/PANIC-BATTERY-CRITICAL) 5)
+                   (fx= (p/PANIC-ROLE-CRASH-LOOP) 6) (fx= (p/PANIC-ROLE-MAX) (li/ROLE-APP)))))))
+
+;; Every check that needs no subprocess.
+(def- test-core () -> i64 !io
+  (+ (test-words (catalog)) (test-shots (shots)) (test-refusals) (test-erasure) (test-meaning)))
+
+;; ---------------------------------------------------------------------------
+;; Compile targets, Wasm32 pixels and allocation
+;; ---------------------------------------------------------------------------
+
+;; Path of the module under test.
+(def- SOURCE-PATH () -> str "hal/linux/panic_screen.aln")
+
+;; Wasm32 driver. frame copies one screen to linear memory for Node to hash. steady redraws one buffer n times with
+;; changing inputs and returns the byte sum of the last frame; with waste set it also allocates on every draw, which proves that the counters see garbage.
+(def- driver-source () -> str
+  (cat
+    "(import hal.linux.panic_screen :as p)\n"
+    "(def- frame ((w i64) (h i64) (reason i64) (role i64) (errno i64) (gen i64)) -> i64 !ffi\n"
+    "  (let* ((n (fx* 4 (fx* w h))) (ptr (ffi-alloc-buf n)))\n"
+    "    (progn (ffi-write-bytes ptr n (p/render-panic-screen! (u8-vec-make n 85) w h reason role errno gen)) ptr)))\n"
+    "(def- redraw ((b !u8-vec) (i i64) (n i64) (waste i64)) -> i64\n"
+    "  (if (fx>= i n)\n"
+    "    (u8-vec-sum b)\n"
+    "    (let ((k (if (fx= waste 0) 0 (u8-vec-sum (u8-vec-make 4096 (fxmod i 7))))))\n"
+    "      (redraw (p/render-panic-screen! b 360 800 (fxmod (fx+ i k) 9) i (fx* i 3) (fx- (fx* i 99999999) 1))\n"
+    "              (fx+ i 1) n waste))))\n"
+    "(def- steady ((n i64) (waste i64)) -> i64 (redraw (u8-vec-make 1152480 170) 0 n waste))\n"
+    "(export-c \"frame\" frame ((w i64) (h i64) (reason i64) (role i64) (errno i64) (gen i64)) -> i64)\n"
+    "(export-c \"steady\" steady ((n i64) (waste i64)) -> i64)\n"))
+
+;; Node runner: refuse any import, print the SHA-256 of each requested frame, then compare the memory counters of
+;; 0 and 64 redraws. The last frame of the 64 must have the byte sum given as the last argument, so a run that
+;; draws nothing cannot pass as one that allocates nothing. The last line shows that nothing was skipped.
+(def- node-script () -> str
+  (cat
+    "const mod = new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));\n"
+    "if (WebAssembly.Module.imports(mod).length !== 0) process.exit(11);\n"
+    "const open = () => { const w = new WebAssembly.Instance(mod, {}).exports; w.alien_lib_init(); return w; };\n"
+    "for (const c of JSON.parse(process.argv[2])) {\n"
+    "  const w = open(), ptr = Number(w.frame(...c.map(BigInt)));\n"
+    "  const px = new Uint8Array(w.memory.buffer, ptr, c[0] * c[1] * 4);\n"
+    "  console.log(require('crypto').createHash('sha256').update(px).digest('hex'));\n"
+    "}\n"
+    "const cost = (n, waste) => {\n"
+    "  const w = open(), sp = w.alien_wasm_alloc(64);\n"
+    "  const sum = w.steady(BigInt(n), BigInt(waste));\n"
+    "  if (n > 0 && waste === 0 && (sum <= 0n || sum !== BigInt(process.argv[3]))) process.exit(13);\n"
+    "  if (!sp || w.alien_gc_stats(sp) !== 0) process.exit(12);\n"
+    "  const dv = new DataView(w.memory.buffer);\n"
+    "  return [0, 8, 16, 24, 32].map((o) => dv.getBigInt64(sp + o, true)).join(',') + ',' + w.memory.buffer.byteLength;\n"
+    "};\n"
+    "console.log(`steady ${cost(0, 0) === cost(64, 0)} control ${cost(0, 1) !== cost(64, 1)}`);\n"))
+
+;; Inputs of the pinned frames as a JSON list.
+(def- shots-json ((xs (list Shot)) (acc str)) -> str
+  (if (null xs)
+    (cat "[" acc "]")
+    (let ((c (car xs)))
+      (shots-json (cdr xs)
+        (cat acc (if (equal acc "") "[" ",[") (str (shot-w c)) "," (str (shot-h c)) "," (str (shot-reason c)) ","
+             (str (shot-role c)) "," (str (shot-errno c)) "," (str (shot-gen c)) "]")))))
+
+;; The lines that Node must print: every pinned digest, then the result of the memory check.
+(def- want-lines ((xs (list Shot)) (acc str)) -> str
+  (if (null xs) (cat acc "steady true control true") (want-lines (cdr xs) (cat acc (shot-sha (car xs)) "\n"))))
+
+;; Byte sum of the last of 64 redraws in the Wasm32 driver, drawn here natively with the same inputs.
+(def- steady-sum () -> i64 (u8-vec-sum (drawn 360 800 480 170 0 63 189 6299999936)))
+
+;; Run the compiler on file with these options first.
+(def- compile ((ah str) (opts (list str)) (file str)) -> bool (!io !exec)
+  (let ((cc (shcmd/exec-cmd (cons (cat ah "/build/alien")
+                                  (append opts (list "--lib-dir" (cat ah "/lib") "--lib-dir" "." "--file" file))) nil)))
+    (progn
+      (if (= (at cc 0) 0) nil (print (cat "  compiler exited " (str (at cc 0)) ": " (s/trim (at cc 2)))))
+      (= (at cc 0) 0))))
+
+;; Check the module for every target, then compare Wasm32 pixels and memory counters.
+(def- test-targets ((ah str) (td str)) -> i64 (!io !exec !fs-rw)
+  (let* ((src (cat td "/driver.aln")) (wasm (cat td "/driver.wasm"))
+         (caps (compile ah (list "--caps" "none" "--check-only") (SOURCE-PATH)))
+         (a64 (compile ah (list "--caps" "none" "--target" "aarch64-alienos" "--lib" "-O2" "--check-only") (SOURCE-PATH)))
+         (web (list "--target" "wasm32-unknown-unknown" "--lib" "-O2"))
+         (wrote (write-file src (driver-source)))
+         (built (and wrote (compile ah (append web (list "--caps" "none" "--check-only")) (SOURCE-PATH))
+                     (compile ah (append web (list "--caps" "ffi" "--out-obj" wasm)) src)))
+         (res (if built (shcmd/exec-cmd (list "node" "-e" (node-script) "--" wasm (shots-json (shots) "")
+                                              (str (steady-sum))) nil) (vec 1 "" "not built")))
+         (ok (and (= (at res 0) 0) (equal (s/trim (at res 1)) (want-lines (shots) "")))))
+    (if ok nil (print (cat "  Node exited " (str (at res 0)) ": " (s/trim (at res 1)) " " (s/trim (at res 2)))))
+    (+ (check "the module passes --caps none" caps)
+       (check "the module passes --target aarch64-alienos --lib -O2" a64)
+       (check "the last steady frame is the pinned screen of an unknown reason with all numbers rejected"
+              (equal (digest 360 800 0 63 189 6299999936) (digest 360 800 99 101 1234 -1)))
+       (check "zero-import Wasm32 gives all 15 pinned digests, and 64 redraws there draw that frame and allocate nothing" ok))))
+
+;; ---------------------------------------------------------------------------
+;; Planted bugs
+;; ---------------------------------------------------------------------------
+
+;; One planted bug: its name, the source text it replaces, which must occur exactly once, and the new text.
+(struct Mutant (name str) (old str) (new str))
+
+;; The planted bugs.
+(def- mutants () -> (list Mutant)
+  (list
+    (make-Mutant "the last pixel of the earlier frame survives" "((b1 !u8-vec) (r/surface-clear-into! buf w h (COLOR-BG))))"
+      "(keep (u8-vec-u32-at buf (fx- used 4))) ((b1 !u8-vec) (u8-vec-set-u32 (r/surface-clear-into! buf w h (COLOR-BG)) (fx- used 4) keep)))")
+    (make-Mutant "the frame is not cleared" "(r/surface-clear-into! buf w h (COLOR-BG))" "buf")
+    (make-Mutant "spare bytes keep the earlier frame" "(u8-vec-fill b1 used spare 0)" "b1")
+    (make-Mutant "a refused target keeps the earlier frame" "(u8-vec-fill buf 0 (u8-vec-len buf) 0)" "buf")
+    (make-Mutant "a refused target keeps its last byte" "(u8-vec-fill buf 0 (u8-vec-len buf) 0)"
+      "(if (fx> (u8-vec-len buf) 0) (u8-vec-fill buf 0 (fx- (u8-vec-len buf) 1) 0) buf)")
+    (make-Mutant "an undefined role is drawn" "(if (panic-role-ok? role) role -1)" "role")
+    (make-Mutant "battery is reported as heat" "code (PANIC-UNKNOWN))" "(if (fx= code 5) 4 code) (PANIC-UNKNOWN))")
+    (make-Mutant "an unknown reason code passes through" "code (PANIC-UNKNOWN))" "code code)")
+    (make-Mutant "the reason code is cut to 8 bits" "(panic-reason reason-code)" "(panic-reason (fxand reason-code 255))")
+    (make-Mutant "a short buffer is accepted" "(fx>= blen (fxshl (fx* w h) 2))" "(fx>= blen 0)")
+    (make-Mutant "width 0 is accepted" "(fx>= w (PANIC-MIN-SIDE))" "(fx>= w 0)")
+    (make-Mutant "height 4097 is accepted" "(fx<= h (PANIC-MAX-SIDE))" "(fx<= h 8192)")
+    (make-Mutant "the errno is not drawn" "\"ERRNO\" errno" "\"ERRNO\" 0")
+    (make-Mutant "the role is not drawn" "\"ROLE\" known" "\"ROLE\" 0")
+    (make-Mutant "the boot generation is not drawn" "\"GEN\" boot-gen" "\"GEN\" 0")
+    (make-Mutant "a number out of range is drawn" "(fx<= value limit)" "t")
+    (make-Mutant "the banner is missing" "0 0 w banner (COLOR-BANNER)" "0 0 w 0 (COLOR-BANNER)")
+    (make-Mutant "the banner text is missing" "\"SYSTEM STOPPED\"" "\"\"")
+    (make-Mutant "all reasons share one second title line" "(title-b reason)" "(title-b 0)")))
+
+;; Run the core checks of this file against the module source text, placed in front of the real one.
+(def- run-with ((ah str) (td str) (text str)) -> (pair i64 str) (!io !exec !fs-rw)
+  (let ((wrote (write-file (cat td "/hal/linux/panic_screen.aln") text)))
+    (if (not wrote)
+      (cons -1 "module copy not written")
+      (let ((res (shcmd/exec-cmd (list "env" "MOBILEOS_PANIC_CORE=1" (cat ah "/build/alien-run") "--lib-dir" td
+                                       "--lib-dir" (cat ah "/lib") "--lib-dir" "." "tests/linux/test_linux_panic_screen.aln") nil)))
+        (cons (at res 0) (cat (at res 1) (at res 2)))))))
+
+;; Run every planted bug. Only exit 1 after the suite's own closing line counts, so a compile error or a trap cannot
+;; pass for a caught bug.
+(def- test-mutants ((ah str) (td str) (source str) (ms (list Mutant))) -> i64 (!io !exec !fs-rw)
+  (if (null ms)
+    0
+    (let* ((m (car ms)) (once (fx= (len (s/split-str source (mutant-old m))) 2))
+           (res (if once (run-with ah td (s/replace-all source (mutant-old m) (mutant-new m))) (cons -1 "text to replace not found once")))
+           (killed (and (= (car res) 1) (s/contains (cdr res) "[FAIL] test_linux_panic_screen core"))))
+      (if killed nil (print (cat "  exit " (str (car res)) ": " (s/trim (cdr res)))))
+      (+ (check (cat "planted bug fails the suite with exit 1: " (mutant-name m)) killed)
+         (test-mutants ah td source (cdr ms))))))
+
+;; Run everything that needs the toolchain, in a private directory. The unchanged module must pass there first.
+(def- test-toolchain ((ah str) (td str)) -> i64 (!io !exec !fs !fs-rw)
+  (let* ((source (read-file (SOURCE-PATH))) (made (shcmd/mkdir-p (cat td "/hal/linux")))
+         (clean (if made (run-with ah td source) (cons -1 "no module directory"))))
+    (if (= (car clean) 0) nil (print (cat "  exit " (str (car clean)) ": " (s/trim (cdr clean)))))
+    (+ (test-targets ah td)
+       (check "an unchanged copy of the module passes in the planted-bug setup"
+              (and (= (car clean) 0) (s/contains (cdr clean) "[PASS] test_linux_panic_screen core")))
+       (test-mutants ah td source (mutants)))))
+
+;; Create the private directory, run the toolchain checks and remove it, also after an exception.
+(def- test-subprocesses () -> i64 (!io !exec !fs !fs-ro !fs-rw !try)
+  (let* ((env (shcmd/getenv "ALIEN_HOME")) (ah (if (or (null env) (equal env "")) "../alien" env))
+         (td (shcmd/mktemp-dir "mobileos-panic")))
+    (if (or (null td) (not (shcmd/exec-p (cat ah "/build/alien"))))
+      (check (cat "Alien toolchain found at " ah " and private directory created") nil)
+      (let* ((outcome (xa-try (lambda () -> i64 (test-toolchain ah td)))) (removed (shcmd/rm-rf td)))
+        (+ (if (eq (at outcome 0) 'ok) (at outcome 1) (check (cat "toolchain checks: " (str (at outcome 1))) nil))
+           (check "private directory removed" removed))))))
+
+;; Run the core checks and, unless this is a planted-bug run, everything that needs a subprocess.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !fs-rw !try)
+  (let* ((only (shcmd/getenv "MOBILEOS_PANIC_CORE")) (core? (and (not (null only)) (equal only "1")))
+         (core (test-core))
+         (_ (print (cat (if (fx= core 0) "[PASS]" "[FAIL]") " test_linux_panic_screen core, failures: " (str core))))
+         (rest (if core? 0 (test-subprocesses))) (failures (fx+ core rest)))
+    (if core?
+      (print "[SKIP] MOBILEOS_PANIC_CORE=1: no compile, Wasm32 or planted-bug checks in this run")
+      (print (cat (if (fx= failures 0) "[PASS]" "[FAIL]") " test_linux_panic_screen, failures: " (str failures))))
+    (if (fx= failures 0) 0 1)))
