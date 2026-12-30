@@ -1,0 +1,1497 @@
+#!/usr/bin/env alien-run
+;;; tests/linux/test_linux_recovery_auth_policy.aln -- Tests for hal/linux/recovery_auth_policy.aln.
+;;;
+;;; 1. Clock origin: the adapter observes raw CLOCK_BOOTTIME readings against the clock it owns, and
+;;;    monotonic, clamped, invalid, and regressed readings fail closed. No ClockStep is ever accepted.
+;;; 2. The 3-step begin, submit, confirm flow for PIN, biometric, and recovery code, with durable and
+;;;    non-durable confirmations.
+;;; 3. The 72 hour PIN-first window, 3 wrong biometrics, 5 wrong recovery codes, and the 15 wrong PIN
+;;;    auto-wipe latch.
+;;; 4. Stale and rolled-back AuthorityState snapshots, revocation barriers, and quarantines fail closed.
+;;; 5. Corrupt and rolled-back durable envelopes restore with RAP-ACTION-RESTORE-REQUIRED and never wipe.
+;;; 6. A pinned state hash and a seeded walk, deterministic so x86-64, AArch64, and Wasm32 print the same.
+;;; Output has no host data, so native, AArch64, and Wasm32 runs must print the same bytes.
+
+(import os.consent_state :as cs)
+(import os.recovery_auth_engine :as ra)
+(import core.amhal :as amhal)
+(import core.authority :as auth)
+(import hal.linux.clock_base :as cb)
+(import hal.linux.recovery_auth_policy :as rap)
+
+;; Print one result line and return 0 on pass or 1 on failure.
+(def- check ((label str) (ok bool)) -> i64 !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") label))
+    (if ok 0 1)))
+
+;; One table row: what it shows, the result and the expected result.
+(struct Row (name str) (got i64) (want i64))
+
+;; Print each wrong row and return how many there are.
+(def- bad-rows ((rows (list Row)) (bad i64)) -> i64 !io
+  (if (null rows) bad
+    (let* ((r (car rows)) (ok (fx= (row-got r) (row-want r))))
+      (if ok nil
+        (print (cat "[FAIL]   " (row-name r) ": got " (str (row-got r)) ", want " (str (row-want r)))))
+      (bad-rows (cdr rows) (if ok bad (fx+ bad 1))))))
+
+;; Check a whole table as one named test.
+(def- table ((label str) (rows (list Row))) -> i64 !io
+  (check (cat label " (" (str (len rows)) " cases)") (fx= (bad-rows rows 0) 0)))
+
+;; 1 for true and 0 for false, so a table can hold a predicate.
+(def- b01 ((v bool)) -> i64 (if v 1 0))
+
+;; ---------------------------------------------------------------------------
+;; Fixtures: one fixed store key, code, and salt; one anchored BOOTTIME clock
+;; ---------------------------------------------------------------------------
+
+;; The fixed 32 byte host store key.
+(def- store-key () -> str "0123456789abcdef0123456789abcdef")
+
+;; The fixed recovery code, inside the legal 16 to 128 byte range.
+(def- rec-code () -> str "recovery-code-0123456789abcdef")
+
+;; The fixed recovery salt, inside the legal 16 to 128 byte range.
+(def- rec-salt () -> str "recovery-test-salt-0123456789")
+
+;; A freshly anchored CLOCK_BOOTTIME clock at absolute time 0.
+(def- fresh-clock () -> cb/ClockBase
+  (cb/clockstep-state (cb/clock-base-observe (cb/clock-base-init) (cb/CLOCK-BOOTTIME) 0 0)))
+
+;; One raw CLOCK_BOOTTIME reading at absolute time t, in milliseconds. The clock argument only tracks
+;; where the test has got to; the adapter observes the reading against its own clock.
+(def- obs-at ((c cb/ClockBase) (t i64)) -> rap/RapClockReading
+  (rap/make-rapclockreading (cb/CLOCK-BOOTTIME) (/ t 1000) (fx* (mod t 1000) 1000000)))
+
+;; One raw reading from clock id at absolute time t, in milliseconds.
+(def- reading-at ((id i64) (t i64)) -> rap/RapClockReading
+  (rap/make-rapclockreading id (/ t 1000) (fx* (mod t 1000) 1000000)))
+
+;; The test clock state after feeding one absolute time, for tracking batch times only.
+(def- advance ((c cb/ClockBase) (t i64)) -> cb/ClockBase
+  (cb/clockstep-state
+   (cb/clock-base-observe c (cb/CLOCK-BOOTTIME) (/ t 1000) (fx* (mod t 1000) 1000000))))
+
+;; A locked authority with session epoch 1 and barrier generation 0.
+(def- auth0 () -> auth/AuthorityState
+  (auth/auth-init "9876"))
+
+;; The same authority fully unlocked under the same epochs, through the lock frame, the PIN, and the
+;; neutral frame. core.authority has no biometric or recovery handoff yet, so this also stands in for
+;; the unlocked snapshot that integration must supply behind those sessions.
+(def- unlocked-auth () -> auth/AuthorityState (unlocked-pin "9876"))
+
+;; The authority for one PIN, fully unlocked through the same display latches.
+(def- unlocked-pin ((pin str)) -> auth/AuthorityState
+  (let* ((a (if (equal pin "9876") (auth/auth-init pin) (auth/auth-init-with-salt pin (cat "fresh-salt-" pin)))) (sa (auth/authoritystate-scanout a))
+         (a1 (auth/auth-on-lock-frame-presented a (cs/scanoutauthority-fence-gen sa)
+                                                (cs/scanoutauthority-scanout-gen sa) 1000 1))
+         (a2 (auth/authresult-state
+              (auth/auth-verify-pin (auth/auth-advance-trusted-ms a1 1001) pin 1001)))
+         (sb (auth/authoritystate-scanout a2)))
+    (auth/auth-on-neutral-frame-presented a2 (cs/scanoutauthority-handoff-token sb)
+                                          (cs/scanoutauthority-scanout-gen sb) 1002 2)))
+
+;; An unlocked authority for 5555 with a quarantined service and nothing pending: fenced, not lock-fenced.
+(def- quarantined-pin () -> auth/AuthorityState
+  (let* ((p (auth/auth-lock-immediate (auth/auth-init-with-salt "5555" "fresh-salt-5555") (list 1) 500))
+         (g (auth/authoritystate-barrier-gen p))
+         (q (auth/authresult-state (auth/auth-quarantine-service p 1 g)))
+         (a (auth/authresult-state (auth/auth-confirm-service-teardown q 1 g)))
+         (sa (auth/authoritystate-scanout a))
+         (a1 (auth/auth-on-lock-frame-presented a (cs/scanoutauthority-fence-gen sa)
+                                                (cs/scanoutauthority-scanout-gen sa) 1000 1))
+         (a2 (auth/authresult-state
+              (auth/auth-verify-pin (auth/auth-advance-trusted-ms a1 1001) "5555" 1001)))
+         (sb (auth/authoritystate-scanout a2)))
+    (auth/auth-on-neutral-frame-presented a2 (cs/scanoutauthority-handoff-token sb)
+                                          (cs/scanoutauthority-scanout-gen sb) 1002 2)))
+
+;; A locked authority with a revocation pending for service 1, epoch 2 and barrier 1.
+(def- pending-auth () -> auth/AuthorityState
+  (auth/auth-lock-immediate (auth/auth-init "9876") (list 1) 500))
+
+;; The barrier acked, so nothing is pending and the barrier stands at 1 with epoch 2.
+(def- acked-auth () -> auth/AuthorityState
+  (let ((p (pending-auth)))
+    (auth/auth-ack-revoke p 1 (auth/authoritystate-barrier-gen p))))
+
+;; A plain re-lock with no services, epoch 2 and barrier 0.
+(def- plain-locked-auth () -> auth/AuthorityState
+  (auth/auth-lock-immediate (auth/auth-init "9876") nil 500))
+
+;; The service quarantined and its teardown confirmed, so only the quarantine is left.
+(def- quarantined-auth () -> auth/AuthorityState
+  (let* ((p (pending-auth))
+         (q (auth/authresult-state
+             (auth/auth-quarantine-service p 1 (auth/authoritystate-barrier-gen p)))))
+    (auth/authresult-state
+     (auth/auth-confirm-service-teardown q 1 (auth/authoritystate-barrier-gen q)))))
+
+;; The open attempt id of an adapter state, or 0 for none.
+(def- attempt-of ((st rap/RapState)) -> i64
+  (rap/rapstate-attempt-id st))
+
+;; The record generation of an adapter state.
+(def- gen-of ((st rap/RapState)) -> i64
+  (rap/rapstate-record-gen st))
+
+;; The adapter state inside one result.
+(def- st-of ((r rap/RapResult)) -> rap/RapState
+  (rap/rapresult-state r))
+
+;; The result code of one result.
+(def- code-of ((r rap/RapResult)) -> i64
+  (rap/rapresult-code r))
+
+;; The HAL action of one result.
+(def- action-of ((r rap/RapResult)) -> i64
+  (rap/rapresult-action r))
+
+;; Flip the final hex digit of an envelope, keeping its length and hex spelling.
+(def- tamper ((s str)) -> str
+  (let ((n (len s)))
+    (if (fx<= n 0) "0"
+      (cat (sub s 0 (fx- n 1)) (if (fx= (byte s (fx- n 1)) 48) "1" "0")))))
+
+;; A result holding the same state for counting faults in batch helpers.
+(struct Batch (st rap/RapState) (clock cb/ClockBase) (last-code i64) (bad i64))
+
+;; ---------------------------------------------------------------------------
+;; 1. Constants and clock mapping
+;; ---------------------------------------------------------------------------
+
+;; The adapter constants hold their documented values.
+(def- test-constants () -> i64 !io
+  (table "adapter constants"
+    (list
+     (make-Row "RAP-OK" (rap/RAP-OK) 0)
+     (make-Row "stale authority code" (rap/RAP-ERR-STALE-AUTHORITY) 100)
+     (make-Row "authority fenced code" (rap/RAP-ERR-AUTHORITY-FENCED) 101)
+     (make-Row "authority identity code" (rap/RAP-ERR-AUTHORITY-IDENTITY) 102)
+     (make-Row "authority mismatch code" (rap/RAP-ERR-AUTHORITY-MISMATCH) 103)
+     (make-Row "action none" (rap/RAP-ACTION-NONE) 0)
+     (make-Row "action unlock" (rap/RAP-ACTION-UNLOCK-SESSION) 1)
+     (make-Row "action lockdown" (rap/RAP-ACTION-LOCKDOWN) 2)
+     (make-Row "action rotate" (rap/RAP-ACTION-ROTATE-PIN-REQUIRED) 3)
+     (make-Row "action wipe" (rap/RAP-ACTION-FACTORY-WIPE) 4)
+     (make-Row "action restore" (rap/RAP-ACTION-RESTORE-REQUIRED) 5)
+     (make-Row "upstream boottime id" (ra/RA-CLOCK-BOOTTIME) 7)
+     (make-Row "upstream strong window hours" (/ (ra/STRONG-AUTH-WINDOW-MS) 3600000) 72)
+     (make-Row "upstream biometric limit" (ra/MAX-BIOMETRIC-FAILS) 3)
+     (make-Row "upstream recovery limit" (ra/MAX-RECOVERY-FAILS) 5)
+     (make-Row "upstream wipe limit" (ra/MAX-TOTAL-PIN-FAILS) 15)
+     (make-Row "store key length" (len (store-key)) 32)
+     (make-Row "recovery code length" (len (rec-code)) 30)
+     (make-Row "recovery salt length" (len (rec-salt)) 29))))
+
+;; The adapter observes raw readings itself, so origin is proved by construction and an input event
+;; has no way in. Bad readings latch the upstream clock suspicion and never move the proven time.
+(def- test-clock-mapping () -> i64 !io
+  (let* ((c0 (fresh-clock)) (a (auth0))
+         (st1 (rap/rap-init c0 (reading-at (cb/CLOCK-BOOTTIME) 5000) t))
+         (mono (rap/rap-pin-gate st1 a (reading-at (cb/CLOCK-MONOTONIC) 6000)))
+         (clamped (rap/rap-pin-gate st1 a (reading-at (cb/CLOCK-BOOTTIME) 4000)))
+         (invalid (rap/rap-pin-gate st1 a (rap/make-rapclockreading (cb/CLOCK-BOOTTIME) -1 0)))
+         (event (cb/clock-base-event (advance c0 5000) 5 0))
+         (mstate (cb/clockstep-state
+                  (cb/clock-base-observe (cb/clock-base-init) (cb/CLOCK-MONOTONIC) 0 0)))
+         (wrong-seed (rap/rap-init mstate (reading-at (cb/CLOCK-BOOTTIME) 5000) nil))
+         (unanchored (rap/rap-init (cb/clock-base-init) (reading-at (cb/CLOCK-BOOTTIME) 5000) nil))
+         (late (rap/rap-tick st1 (reading-at (cb/CLOCK-BOOTTIME) 8000))))
+    (table "clock origin and readings"
+      (list
+       (make-Row "reading anchors the proven time" (rap/rapstate-last-ms st1) 5000)
+       (make-Row "owned clock carries the uptime" (rap/rapstate-clock-uptime-ms st1) 5000)
+       (make-Row "owned clock is boottime" (rap/rapstate-clock-id st1) 7)
+       (make-Row "monotonic reading refused" (code-of mono) (ra/RA-ERR-CLOCK))
+       (make-Row "monotonic reading never observed" (rap/rapstate-clock-uptime-ms (st-of mono)) 5000)
+       (make-Row "clamped reading refused" (code-of clamped) (ra/RA-ERR-CLOCK))
+       (make-Row "clamped reading keeps the time" (rap/rapstate-last-ms (st-of clamped)) 5000)
+       (make-Row "clamped reading latches suspicion" (b01 (rap/rapstate-clock-suspect (st-of clamped))) 1)
+       (make-Row "invalid reading refused" (code-of invalid) (ra/RA-ERR-CLOCK))
+       (make-Row "event step is clock ok outside" (cb/clockstep-status event) (cb/CLOCK-OK))
+       (make-Row "event never reaches the owned clock" (rap/rapstate-clock-event-floor-ms st1) 0)
+       (make-Row "monotonic seed cannot anchor boottime" (rap/rapstate-last-ms wrong-seed) 0)
+       (make-Row "monotonic seed leaves no baseline" (b01 (rap/rapstate-baseline-established wrong-seed)) 0)
+       (make-Row "unanchored seed takes the reading as origin" (rap/rapstate-last-ms unanchored) 0)
+       (make-Row "good reading advances to 8000" (rap/rapstate-last-ms late) 8000)))))
+
+;; ---------------------------------------------------------------------------
+;; 2. The 3-step flow for PIN, biometric, and recovery code
+;; ---------------------------------------------------------------------------
+
+;; One full PIN unlock: begin, right submit, durable confirm, with every intermediate verdict checked.
+(def- test-pin-flow () -> i64 !io
+  (let* ((a (auth0)) (c0 (fresh-clock))
+         (s0  (obs-at c0 1000)) (st1 (rap/rap-init (fresh-clock) s0 nil))
+         (c1 (advance c0 1000))
+         (b (rap/rap-begin-pin st1 a  (obs-at c1 2000)))
+         (aid (attempt-of (st-of b)))
+         (c2 (advance c1 2000))
+         (s (rap/rap-submit-pin (st-of b) a  (obs-at c2 3000) aid t))
+         (c3 (advance c2 3000))
+         (cf (rap/rap-confirm (st-of s) a  (obs-at c3 4000) aid t)))
+    (+ (table "PIN flow"
+         (list
+          (make-Row "begin opens with OK" (code-of b) (ra/RA-OK))
+          (make-Row "attempt is numbered" (b01 (fx> aid 0)) 1)
+          (make-Row "right submit stores pending only" (code-of s) (ra/RA-OK))
+          (make-Row "submit does not unlock" (b01 (rap/rapresult-unlocked s)) 0)
+          (make-Row "confirm durably unlocks" (b01 (rap/rapresult-unlocked cf)) 1)
+          (make-Row "confirm code is OK" (code-of cf) (ra/RA-OK))
+          (make-Row "confirm action unlocks" (action-of cf) (rap/RAP-ACTION-UNLOCK-SESSION))
+          (make-Row "session is PIN after confirm" (rap/rapstate-session (st-of cf)) (ra/RA-SESSION-PIN))
+          (make-Row "first unlock recorded" (b01 (rap/rapstate-first-unlock-done (st-of cf))) 1)
+          (make-Row "home allowed after PIN" (b01 (rap/rap-home-allowed? (st-of cf))) 1)))
+       (check "non durable confirm drops the unlock"
+         (let* ((c2b (advance c1 2000))
+                (sb (rap/rap-submit-pin (st-of b) a  (obs-at c2b 3000) aid t))
+                (cf2 (rap/rap-confirm (st-of sb) a  (obs-at (advance c2b 3000) 4000) aid nil)))
+           (and (fx= (code-of cf2) (ra/RA-OK)) (not (rap/rapresult-unlocked cf2))
+                (fx= (rap/rapstate-session (st-of cf2)) (ra/RA-SESSION-LOCKED))))))))
+
+;; A biometric unlock needs a PIN unlock first, then a lock, then a matched assertion.
+(def- test-biometric-flow () -> i64 !io
+  (let* ((a (auth0)) (c0 (fresh-clock))
+         (st0 (rap/rap-init (fresh-clock)  (obs-at c0 1000) nil)) (c1 (advance c0 1000))
+         (b0 (rap/rap-begin-pin st0 a  (obs-at c1 2000))) (a0 (attempt-of (st-of b0)))
+         (c2 (advance c1 2000))
+         (s0 (rap/rap-submit-pin (st-of b0) a  (obs-at c2 3000) a0 t))
+         (c3 (advance c2 3000))
+         (cf0 (rap/rap-confirm (st-of s0) a  (obs-at c3 4000) a0 t))
+         (c4 (advance c3 4000))
+         (lk (rap/rap-lock (st-of cf0)  (obs-at c4 5000))) (c5 (advance c4 5000))
+         (b1 (rap/rap-begin-biometric lk a  (obs-at c5 6000))) (a1 (attempt-of (st-of b1)))
+         (c6 (advance c5 6000))
+         (s1 (rap/rap-submit-biometric (st-of b1) a  (obs-at c6 7000) a1 t))
+         (c7 (advance c6 7000))
+         (cf1 (rap/rap-confirm (st-of s1) a  (obs-at c7 8000) a1 t)))
+    (+ (table "biometric flow"
+         (list
+          (make-Row "PIN confirm unlocks" (b01 (rap/rapresult-unlocked cf0)) 1)
+          (make-Row "lock closes the session" (rap/rapstate-session lk) (ra/RA-SESSION-LOCKED))
+          (make-Row "biometric begin opens with OK" (code-of b1) (ra/RA-OK))
+          (make-Row "matched submit is pending only" (code-of s1) (ra/RA-OK))
+          (make-Row "biometric confirm unlocks" (b01 (rap/rapresult-unlocked cf1)) 1)
+          (make-Row "session is biometric after confirm" (rap/rapstate-session (st-of cf1)) (ra/RA-SESSION-BIOMETRIC))
+          (make-Row "confirm action unlocks" (action-of cf1) (rap/RAP-ACTION-UNLOCK-SESSION))))
+       (check "biometric before any PIN unlock is refused"
+         (let* ((stb (rap/rap-init (fresh-clock)  (obs-at (fresh-clock) 1000) nil)))
+           (fx= (code-of (rap/rap-begin-biometric stb a  (obs-at (advance (fresh-clock) 1000) 2000)))
+                (ra/RA-ERR-STRONG-AUTH-REQUIRED)))))))
+
+;; A recovery unlock burns the code and owes a new PIN, which this test then rotates.
+(def- test-recovery-flow () -> i64 !io
+  (let* ((a (auth0)) (c0 (fresh-clock))
+         (st0 (rap/rap-init (fresh-clock)  (obs-at c0 1000) nil)) (c1 (advance c0 1000))
+         (b0 (rap/rap-begin-pin st0 a  (obs-at c1 2000))) (a0 (attempt-of (st-of b0)))
+         (c2 (advance c1 2000))
+         (s0 (rap/rap-submit-pin (st-of b0) a  (obs-at c2 3000) a0 t))
+         (c3 (advance c2 3000))
+         (cf0 (rap/rap-confirm (st-of s0) a  (obs-at c3 4000) a0 t))
+         (c4 (advance c3 4000))
+         (en (rap/rap-enroll-recovery (st-of cf0) (unlocked-auth) (rec-code) (rec-salt)))
+         (c5 (advance c4 5000))
+         (lk (rap/rap-lock (st-of en)  (obs-at c5 6000))) (c6 (advance c5 6000))
+         (b1 (rap/rap-begin-recovery lk a  (obs-at c6 7000))) (a1 (attempt-of (st-of b1)))
+         (c7 (advance c6 7000))
+         (s1 (rap/rap-submit-recovery (st-of b1) a  (obs-at c7 8000) a1 (rec-code)))
+         (c8 (advance c7 8000))
+         (cf1 (rap/rap-confirm (st-of s1) a  (obs-at c8 9000) a1 t)))
+    (+ (table "recovery flow"
+         (list
+          (make-Row "enroll under PIN session is OK" (code-of en) (ra/RA-OK))
+          (make-Row "recovery code is live" (b01 (rap/rapstate-recovery-live (st-of en))) 1)
+          (make-Row "recovery begin opens with OK" (code-of b1) (ra/RA-OK))
+          (make-Row "right code is pending only" (code-of s1) (ra/RA-MUST-ROTATE-PIN))
+          (make-Row "recovery confirm unlocks" (b01 (rap/rapresult-unlocked cf1)) 1)
+          (make-Row "confirm action rotates the PIN" (action-of cf1) (rap/RAP-ACTION-ROTATE-PIN-REQUIRED))
+          (make-Row "rotation is owed after recovery" (b01 (rap/rapstate-must-rotate-pin (st-of cf1))) 1)
+          (make-Row "home refused while rotation is owed" (b01 (rap/rap-home-allowed? (st-of cf1))) 0)
+          (make-Row "pin rotation clears the debt" (code-of (rap/rap-on-pin-rotated (st-of cf1) (unlocked-auth) (unlocked-pin "5555"))) (ra/RA-OK))
+          (make-Row "burned code never matches again" (b01 (rap/rapstate-recovery-live (st-of cf1))) 0)))
+       (check "recovery before enrollment is refused"
+         (let* ((stb (rap/rap-init (fresh-clock)  (obs-at (fresh-clock) 1000) nil)))
+           (fx= (code-of (rap/rap-begin-recovery stb a  (obs-at (advance (fresh-clock) 1000) 2000)))
+                (ra/RA-ERR-RECOVERY-NONE)))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. 72 hour window, retry ladders, and auto-wipe
+;; ---------------------------------------------------------------------------
+
+;; Wrong PIN attempts remaining, advancing 700000 per try so no lockout masks the count.
+(def- wrong-pin-batch ((b Batch) (n i64)) -> Batch
+  (if (fx<= n 0) b
+    (let* ((t (fx+ (cb/clockbase-uptime-ms (batch-clock b)) 700000))
+           (c1 (advance (batch-clock b) t))
+           (bg (rap/rap-begin-pin (batch-st b) (auth0)  (obs-at c1 t)))
+           (aid (attempt-of (st-of bg)))
+           (c2 (advance c1 (fx+ t 1000)))
+           (sb (rap/rap-submit-pin (st-of bg) (auth0)  (obs-at c2 (fx+ t 1000)) aid nil))
+           (c3 (advance c2 (fx+ t 1000))))
+      (wrong-pin-batch (make-Batch (st-of sb) c3 (code-of sb)
+                                   (if (or (fx= (code-of sb) (ra/RA-ERR-WRONG-PIN))
+                                           (fx= (code-of sb) (ra/RA-WIPE-TRIGGERED))) (batch-bad b)
+                                     (fx+ (batch-bad b) 1)))
+                       (fx- n 1)))))
+
+;; A PIN-unlocked, enrolled, auto-wipe state ready for retry ladders.
+(def- ready-state () -> Batch
+  (let* ((a (auth0)) (c0 (fresh-clock))
+         (st0 (rap/rap-init (fresh-clock)  (obs-at c0 1000) t)) (c1 (advance c0 1000))
+         (b0 (rap/rap-begin-pin st0 a  (obs-at c1 2000))) (a0 (attempt-of (st-of b0)))
+         (c2 (advance c1 2000))
+         (s0 (rap/rap-submit-pin (st-of b0) a  (obs-at c2 3000) a0 t))
+         (c3 (advance c2 3000))
+         (cf0 (rap/rap-confirm (st-of s0) a  (obs-at c3 4000) a0 t))
+         (c4 (advance c3 4000))
+         (en (rap/rap-enroll-recovery (st-of cf0) (unlocked-auth) (rec-code) (rec-salt)))
+         (c5 (advance c4 5000))
+         (aw (rap/rap-set-auto-wipe (st-of en) (unlocked-auth) t))
+         (c6 (advance c5 6000))
+         (lk (rap/rap-lock (st-of aw)  (obs-at c6 7000))))
+    (make-Batch lk (advance c6 7000) (code-of aw) 0)))
+
+;; Wrong biometric attempts remaining, advancing past any wait.
+(def- wrong-bio-batch ((b Batch) (n i64)) -> Batch
+  (if (fx<= n 0) b
+    (let* ((t (fx+ (cb/clockbase-uptime-ms (batch-clock b)) 700000))
+           (c1 (advance (batch-clock b) t))
+           (bg (rap/rap-begin-biometric (batch-st b) (auth0)  (obs-at c1 t)))
+           (aid (attempt-of (st-of bg)))
+           (c2 (advance c1 (fx+ t 1000)))
+           (sb (rap/rap-submit-biometric (st-of bg) (auth0)  (obs-at c2 (fx+ t 1000)) aid nil))
+           (c3 (advance c2 (fx+ t 1000))))
+      (wrong-bio-batch (make-Batch (st-of sb) c3 (code-of sb)
+                                   (if (fx= (code-of sb) (ra/RA-ERR-WRONG-BIOMETRIC)) (batch-bad b)
+                                     (fx+ (batch-bad b) 1)))
+                       (fx- n 1)))))
+
+;; Wrong recovery attempts remaining, advancing 3700000 per try past the hour wait.
+(def- wrong-rec-batch ((b Batch) (n i64)) -> Batch
+  (if (fx<= n 0) b
+    (let* ((t (fx+ (cb/clockbase-uptime-ms (batch-clock b)) 3700000))
+           (c1 (advance (batch-clock b) t))
+           (bg (rap/rap-begin-recovery (batch-st b) (auth0)  (obs-at c1 t)))
+           (aid (attempt-of (st-of bg)))
+           (c2 (advance c1 (fx+ t 1000)))
+           (sb (rap/rap-submit-recovery (st-of bg) (auth0)  (obs-at c2 (fx+ t 1000)) aid "wrong-code-0123456789"))
+           (c3 (advance c2 (fx+ t 1000))))
+      (wrong-rec-batch (make-Batch (st-of sb) c3 (code-of sb)
+                                   (if (fx= (code-of sb) (ra/RA-ERR-WRONG-RECOVERY)) (batch-bad b)
+                                     (fx+ (batch-bad b) 1)))
+                       (fx- n 1)))))
+
+;; The 72 hour window, the retry ladders, and the wipe latch.
+(def- test-ladders-wipe () -> i64 !io
+  (let* ((ready (ready-state))
+         (pin15 (wrong-pin-batch ready 15))
+         (bio3 (wrong-bio-batch ready 3))
+         (rec5 (wrong-rec-batch ready 5))
+         (reraise-state (ready-state))
+         (edge (fx+ 4000 (ra/STRONG-AUTH-WINDOW-MS)))
+         (inside (rap/rap-begin-biometric (batch-st reraise-state) (auth0)
+                                           (obs-at (batch-clock reraise-state) (fx- edge 1))))
+         (at-edge (rap/rap-begin-biometric (batch-st reraise-state) (auth0)
+                                            (obs-at (advance (batch-clock reraise-state) (fx- edge 1)) edge))))
+    (+ (table "retry ladders and wipe"
+         (list
+          (make-Row "15 wrong PINs all counted" (batch-bad pin15) 0)
+          (make-Row "last wrong PIN wipes" (batch-last-code pin15) (ra/RA-WIPE-TRIGGERED))
+          (make-Row "wipe latch is set" (b01 (rap/rapstate-wipe-triggered (batch-st pin15))) 1)
+          (make-Row "wipe action asks for factory wipe" (rap/rap-action (batch-st pin15)) (rap/RAP-ACTION-FACTORY-WIPE))
+          (make-Row "3 wrong biometrics all counted" (batch-bad bio3) 0)
+          (make-Row "biometric fails latched at 3" (rap/rapstate-biometric-fails (batch-st bio3)) 3)
+          (make-Row "gate refuses biometrics at 3 fails"
+                    (code-of (rap/rap-biometric-gate (batch-st bio3) (auth0)  (obs-at (advance (batch-clock bio3) (fx+ (cb/clockbase-uptime-ms (batch-clock bio3)) 1000)) (fx+ (cb/clockbase-uptime-ms (batch-clock bio3)) 1000))))
+                    (ra/RA-ERR-STRONG-AUTH-REQUIRED))
+          (make-Row "5 wrong recovery codes all counted" (batch-bad rec5) 0)
+          (make-Row "recovery fails latched at 5" (rap/rapstate-recovery-fails (batch-st rec5)) 5)
+          (make-Row "gate refuses recovery when exhausted"
+                    (code-of (rap/rap-recovery-gate (batch-st rec5) (auth0)  (obs-at (advance (batch-clock rec5) (fx+ (cb/clockbase-uptime-ms (batch-clock rec5)) 1000)) (fx+ (cb/clockbase-uptime-ms (batch-clock rec5)) 1000))))
+                    (ra/RA-ERR-RECOVERY-EXHAUSTED))
+          (make-Row "biometric opens 1ms inside 72 hours" (code-of inside) (ra/RA-OK))
+          (make-Row "biometric refused exactly at 72 hours" (code-of at-edge) (ra/RA-ERR-STRONG-AUTH-REQUIRED)))))))
+
+;; A wiped state never unlocks again on any flow.
+(def- test-wiped-state () -> i64 !io
+  (let* ((b (wrong-pin-batch (ready-state) 15))
+         (wiped (batch-st b)) (c (batch-clock b))
+         (tc (fx+ (cb/clockbase-uptime-ms c) 1000))
+         (bp (rap/rap-begin-pin wiped (auth0)  (obs-at c tc)))
+         (bb (rap/rap-begin-biometric wiped (auth0)  (obs-at (advance c tc) (fx+ tc 1000))))
+         (br (rap/rap-begin-recovery wiped (auth0)  (obs-at (advance c (fx+ tc 1000)) (fx+ tc 2000)))))
+    (table "wiped state stays closed"
+      (list
+       (make-Row "wiped PIN begin wipes" (code-of bp) (ra/RA-WIPE-TRIGGERED))
+       (make-Row "wiped biometric begin wipes" (code-of bb) (ra/RA-WIPE-TRIGGERED))
+       (make-Row "wiped recovery begin wipes" (code-of br) (ra/RA-WIPE-TRIGGERED))
+       (make-Row "wiped PIN asks for factory wipe" (action-of bp) (rap/RAP-ACTION-FACTORY-WIPE))
+       (make-Row "wiped home refused" (b01 (rap/rap-home-allowed? wiped)) 0)
+       (make-Row "wiped notifications refused" (b01 (rap/rap-notifications-allowed? wiped)) 0)
+       (make-Row "wiped session stays locked" (rap/rapstate-session wiped) (ra/RA-SESSION-LOCKED))))))
+
+;; Tick, lockdown, boot re-anchor, and the home and notification rules.
+(def- test-tick-boot () -> i64 !io
+  (let* ((a (auth0)) (c0 (fresh-clock))
+         (st0 (rap/rap-init (fresh-clock)  (obs-at c0 1000) nil)) (c1 (advance c0 1000))
+         (tk (rap/rap-tick st0  (obs-at c1 2000))) (c2 (advance c1 2000))
+         (badt (rap/rap-tick tk  (obs-at (fresh-clock) 1500)))
+         (ld (rap/rap-lockdown tk  (obs-at c2 3000))) (c3 (advance c2 3000))
+         (bio-ld (rap/rap-begin-biometric ld a  (obs-at c3 4000)))
+         (bt (rap/rap-on-boot tk (fresh-clock)  (obs-at (fresh-clock) 5000)))
+         (t1 (table "tick, lockdown, and boot"
+           (list
+            (make-Row "tick advances the proven time" (rap/rapstate-last-ms tk) 2000)
+            (make-Row "tick on a fresh valid clock keeps the floor" (rap/rapstate-last-ms badt) 2000)
+            (make-Row "lockdown latches" (b01 (rap/rapstate-lockdown ld)) 1)
+            (make-Row "lockeddown biometric begin refused" (code-of bio-ld) (ra/RA-ERR-STRONG-AUTH-REQUIRED))
+            (make-Row "boot state is locked" (rap/rapstate-session bt) (ra/RA-SESSION-LOCKED))
+            (make-Row "boot needs a fresh PIN unlock" (b01 (rap/rapstate-first-unlock-done bt)) 0)
+            (make-Row "boot clock anchors at the new origin" (rap/rapstate-last-ms bt) 5000))))
+         (c1 (check "lockdown state asks for the lockdown action"
+              (fx= (rap/rap-action ld) (rap/RAP-ACTION-LOCKDOWN))))
+         (c2 (check "locked boot state asks for nothing"
+              (fx= (rap/rap-action bt) (rap/RAP-ACTION-NONE))))
+         (c3 (check "notifications refused while locked before first unlock"
+              (fx= (b01 (rap/rap-notifications-allowed? st0)) 0))))
+    (+ t1 c1 c2 c3)))
+
+;; ---------------------------------------------------------------------------
+;; 4. Stale authority snapshots and fences
+;; ---------------------------------------------------------------------------
+
+;; Regressed epochs and active fences refuse begin, submit, and confirm fail-closed.
+(def- test-stale-fence () -> i64 !io
+  (let* ((a (auth0)) (c0 (fresh-clock))
+         (st0 (rap/rap-init (fresh-clock)  (obs-at c0 1000) nil)) (c1 (advance c0 1000))
+         (seen (rap/rap-begin-pin st0 (acked-auth)  (obs-at c1 2000)))
+         (st1 (st-of seen)) (c2 (advance c1 2000))
+         (stale-begin (rap/rap-begin-pin st1 a  (obs-at c2 3000)))
+         (pend (pending-auth))
+         (fenced-begin (rap/rap-begin-pin st1 pend  (obs-at (advance c2 3000) 4000)))
+         (quar-begin (rap/rap-begin-biometric st1 (quarantined-auth)  (obs-at (advance c2 4000) 5000)))
+         (rec-fenced (rap/rap-begin-recovery st1 pend  (obs-at (advance c2 5000) 6000)))
+         (session-only (rap/rap-begin-pin st0 (plain-locked-auth)  (obs-at c1 2000)))
+         (st1b (st-of session-only)) (c2b (advance c1 2000))
+         (sess-alone (rap/rap-begin-pin st1b a  (obs-at c2b 3000)))
+         (st1c (st-of (rap/rap-begin-pin st0 (acked-auth)  (obs-at c1 2000))))
+         (barr-alone (rap/rap-begin-pin st1c (plain-locked-auth)  (obs-at (advance c1 2500) 3500))))
+    (+ (table "stale and fenced authority"
+         (list
+          (make-Row "seen session epoch ratchets" (rap/rapstate-seen-session-epoch st1) 2)
+          (make-Row "seen barrier ratchets" (rap/rapstate-seen-barrier-gen st1) 1)
+          (make-Row "regressed session is stale" (code-of stale-begin) (rap/RAP-ERR-STALE-AUTHORITY))
+          (make-Row "session alone regressed is stale" (code-of sess-alone) (rap/RAP-ERR-STALE-AUTHORITY))
+          (make-Row "barrier alone regressed is stale" (code-of barr-alone) (rap/RAP-ERR-STALE-AUTHORITY))
+          (make-Row "pending revocation is fenced" (code-of fenced-begin) (rap/RAP-ERR-AUTHORITY-FENCED))
+          (make-Row "quarantine is fenced for biometrics" (code-of quar-begin) (rap/RAP-ERR-AUTHORITY-FENCED))
+          (make-Row "pending revocation is fenced for recovery" (code-of rec-fenced) (rap/RAP-ERR-AUTHORITY-FENCED))
+          (make-Row "stale asks for no HAL action" (action-of stale-begin) (rap/RAP-ACTION-NONE))
+          (make-Row "fenced asks for no HAL action" (action-of fenced-begin) (rap/RAP-ACTION-NONE))))
+       (check "stale submit is refused before counting"
+         (let* ((b (rap/rap-begin-pin (rap/rap-init (fresh-clock)  (obs-at (fresh-clock) 1000) nil) (acked-auth)
+                                      (obs-at (advance (fresh-clock) 1000) 2000)))
+                (aid (attempt-of (st-of b))))
+           (fx= (code-of (rap/rap-submit-pin (st-of b) a  (obs-at (advance (advance (fresh-clock) 1000) 2000) 3000) aid t))
+                (rap/RAP-ERR-STALE-AUTHORITY))))
+       (check "stale confirm is refused"
+         (let* ((b (rap/rap-begin-pin (rap/rap-init (fresh-clock)  (obs-at (fresh-clock) 1000) nil) (acked-auth)
+                                      (obs-at (advance (fresh-clock) 1000) 2000)))
+                (aid (attempt-of (st-of b)))
+                (cc (advance (advance (fresh-clock) 1000) 2000))
+                (s (rap/rap-submit-pin (st-of b) (acked-auth)  (obs-at cc 3000) aid t)))
+           (fx= (code-of (rap/rap-confirm (st-of s) a  (obs-at (advance cc 3000) 4000) aid t))
+                (rap/RAP-ERR-STALE-AUTHORITY)))))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Durable codec and the store floor
+;; ---------------------------------------------------------------------------
+
+;; Corrupt, key-mismatched, and rolled-back envelopes restore without ever wiping.
+(def- test-codec-floor () -> i64 !io
+  (let* ((a (auth0)) (c0 (fresh-clock))
+         (st0 (rap/rap-init (fresh-clock)  (obs-at c0 1000) nil)) (c1 (advance c0 1000))
+         (b0 (rap/rap-begin-pin st0 a  (obs-at c1 2000))) (a0 (attempt-of (st-of b0)))
+         (c2 (advance c1 2000))
+         (s0 (rap/rap-submit-pin (st-of b0) a  (obs-at c2 3000) a0 t))
+         (c3 (advance c2 3000))
+         (cf0 (rap/rap-confirm (st-of s0) a  (obs-at c3 4000) a0 t))
+         (c4 (advance c3 4000))
+         (en (rap/rap-enroll-recovery (st-of cf0) (unlocked-auth) (rec-code) (rec-salt)))
+         (c5 (advance c4 5000))
+         (lk (rap/rap-lock (st-of en)  (obs-at c5 6000)))
+         (c6 (advance c5 6000))
+         (env-old (rap/rap-encode (st-of en) (store-key)))
+         (gen-old (gen-of (st-of en)))
+         (env-new (rap/rap-encode lk (store-key)))
+         (floor-at-old (rap/rap-note-persisted (rap/rap-note-persisted lk gen-old) gen-old))
+         (raised (rap/rap-note-persisted floor-at-old (gen-of lk)))
+         (lowered (rap/rap-note-persisted raised 1))
+         (corrupt (rap/rap-decode lk (tamper env-new) (store-key)))
+         (bad-key (rap/rap-decode lk env-new "short"))
+         (rolled (rap/rap-decode raised env-old (store-key)))
+         (restored (rap/rap-decode raised env-new (store-key)))
+         (short-env (rap/rap-decode lk (rap/rap-encode lk "short") (store-key))))
+    (+ (table "durable codec and floor"
+         (list
+          (make-Row "encode makes an envelope" (b01 (fx> (len env-new) 32)) 1)
+          (make-Row "bad key encodes to empty" (len (rap/rap-encode lk "short")) 0)
+          (make-Row "floor never lowers" (rap/rap-store-floor lowered) (rap/rap-store-floor raised))
+          (make-Row "corrupt envelope refuses" (b01 (fx= (code-of corrupt) (ra/RA-ERR-BAD-STATE))) 1)
+          (make-Row "corrupt asks for restore" (action-of corrupt) (rap/RAP-ACTION-RESTORE-REQUIRED))
+          (make-Row "restore never wipes" (b01 (rap/rapstate-wipe-triggered (st-of corrupt))) 0)
+          (make-Row "restore blocks all authentication" (b01 (rap/rapstate-store-corrupt (st-of corrupt))) 1)
+          (make-Row "floor survives a corrupt restore" (rap/rap-store-floor (st-of corrupt)) (rap/rap-store-floor lk))
+          (make-Row "bad store key refuses the decode" (b01 (fx= (code-of bad-key) (ra/RA-ERR-BAD-AUTH))) 1)
+          (make-Row "short envelope refuses" (b01 (fx= (code-of short-env) (ra/RA-ERR-BAD-STATE))) 1)
+          (make-Row "rolled back envelope refuses the decode" (b01 (fx= (code-of rolled) (ra/RA-ERR-BAD-AUTH))) 1)
+          (make-Row "rolled back asks for restore" (action-of rolled) (rap/RAP-ACTION-RESTORE-REQUIRED))
+          (make-Row "rolled back never wipes" (b01 (rap/rapstate-wipe-triggered (st-of rolled))) 0)
+          (make-Row "fresh envelope decodes" (b01 (fx= (code-of restored) (ra/RA-OK))) 1)
+          (make-Row "restored state is locked" (rap/rapstate-session (st-of restored)) (ra/RA-SESSION-LOCKED))))
+       (check "a wiped live state survives a failed restore"
+         (let* ((wiped (batch-st (wrong-pin-batch (ready-state) 15)))
+                (bad (rap/rap-decode wiped (tamper (rap/rap-encode wiped (store-key))) (store-key))))
+           (and (fx= (action-of bad) (rap/RAP-ACTION-FACTORY-WIPE))
+                (rap/rapstate-wipe-triggered (st-of bad)))))
+       (check "init with gen starts above the floor"
+         (let* ((stg (rap/rap-init-with-gen (fresh-clock)  (obs-at (fresh-clock) 1000) nil 10)))
+           (and (fx= (rap/rap-store-floor stg) 10) (fx= (gen-of stg) 11)))))))
+
+;; ---------------------------------------------------------------------------
+;; 5b. Gates, stale attempt ids, and pending persistence
+;; ---------------------------------------------------------------------------
+
+;; The 3-step ownership rules: lockouts beat a bad clock, stale ids still count, pending blocks.
+(def- test-gates-pending () -> i64 !io
+  (let* ((a (auth0))
+         (c0 (fresh-clock))
+         (st0 (rap/rap-init (fresh-clock)  (obs-at c0 1000) nil))
+         (c1 (advance c0 1000))
+         (bad-gate (rap/rap-pin-gate st0 a (reading-at (cb/CLOCK-MONOTONIC) 2000)))
+         (b0 (rap/rap-begin-pin st0 a  (obs-at c1 2000)))
+         (a0 (attempt-of (st-of b0)))
+         (c2 (advance c1 2000))
+         (wrong (rap/rap-submit-pin (st-of b0) a  (obs-at c2 3000) (fx+ a0 100) t))
+         (c3 (advance c2 3000))
+         (ub (rap/rap-begin-pin st0 a  (obs-at c1 2000)))
+         (ua (attempt-of (st-of ub)))
+         (uc (advance c1 2000))
+         (us (rap/rap-submit-pin (st-of ub) a  (obs-at uc 3000) ua t))
+         (uc2 (advance uc 3000))
+         (blocked (rap/rap-begin-biometric (st-of us) a  (obs-at uc2 4000)))
+         (late (rap/rap-confirm (st-of us) a  (obs-at (advance uc2 4000) 5000) (fx+ ua 100) nil))
+         (k1 (check "bad clock pin gate is clock error" (fx= (code-of bad-gate) (ra/RA-ERR-CLOCK))))
+         (k2 (check "bad clock keeps the latch" (rap/rapstate-clock-suspect (st-of bad-gate))))
+         (k3 (check "stale attempt id counts as a wrong PIN" (fx= (code-of wrong) (ra/RA-ERR-STALE-EVIDENCE))))
+         (k4 (check "stale id charged one wrong PIN" (fx= (rap/rapstate-total-pin-fails (st-of wrong)) 1)))
+         (k5 (check "pending blocks a second attempt" (fx= (code-of blocked) (ra/RA-ERR-PENDING-PERSIST))))
+         (k6 (check "unlock submit carries the right code" (fx= (code-of us) (ra/RA-OK))))
+         (k7 (check "late confirm is stale" (fx= (code-of late) (ra/RA-ERR-STALE-EVIDENCE))))
+         (k8 (check "late confirm keeps the pending" (fx= (rap/rapstate-pending-session (st-of late)) (ra/RA-SESSION-PIN))))
+         (k9 (check "encode is deterministic for one state" (equal (rap/rap-encode (st-of us) (store-key)) (rap/rap-encode (st-of us) (store-key))))))
+    (+ k1 k2 k3 k4 k5 k6 k7 k8 k9)))
+
+;; ---------------------------------------------------------------------------
+;; 5c. Fatal verdicts and fences on every guarded entry point
+;; ---------------------------------------------------------------------------
+
+;; A pending revocation fences every guarded call, not just begin, and a stale
+;; snapshot is reported as stale even when it is fenced as well.
+(def- test-fenced-entries () -> i64 !io
+  (let* ((pend (pending-auth)) (c0 (fresh-clock))
+         (st0 (rap/rap-init (fresh-clock) (obs-at c0 1000) nil)) (c1 (advance c0 1000))
+         (clk (obs-at c1 2000))
+         (seen (st-of (rap/rap-begin-pin st0 (auth/auth-restart (acked-auth) 600) clk)))
+         (stale-fenced (rap/rap-begin-pin seen pend (obs-at (advance c1 2000) 3000))))
+    (table "fenced entry points"
+      (list
+       (make-Row "fenced PIN begin" (code-of (rap/rap-begin-pin st0 pend clk)) (rap/RAP-ERR-AUTHORITY-FENCED))
+       (make-Row "fenced biometric begin" (code-of (rap/rap-begin-biometric st0 pend clk)) (rap/RAP-ERR-AUTHORITY-FENCED))
+       (make-Row "fenced recovery begin" (code-of (rap/rap-begin-recovery st0 pend clk)) (rap/RAP-ERR-AUTHORITY-FENCED))
+       (make-Row "fenced PIN submit" (code-of (rap/rap-submit-pin st0 pend clk 1 t)) (rap/RAP-ERR-AUTHORITY-FENCED))
+       (make-Row "fenced biometric submit" (code-of (rap/rap-submit-biometric st0 pend clk 1 t)) (rap/RAP-ERR-AUTHORITY-FENCED))
+       (make-Row "fenced recovery submit" (code-of (rap/rap-submit-recovery st0 pend clk 1 (rec-code))) (rap/RAP-ERR-AUTHORITY-FENCED))
+       (make-Row "fenced confirm" (code-of (rap/rap-confirm st0 pend clk 1 t)) (rap/RAP-ERR-AUTHORITY-FENCED))
+       (make-Row "fenced PIN rotation" (code-of (rap/rap-on-pin-rotated st0 pend (unlocked-pin "5555"))) (rap/RAP-ERR-AUTHORITY-FENCED))
+       (make-Row "fenced enrollment" (code-of (rap/rap-enroll-recovery st0 pend (rec-code) (rec-salt))) (rap/RAP-ERR-AUTHORITY-FENCED))
+       (make-Row "fenced auto wipe change" (code-of (rap/rap-set-auto-wipe st0 pend t)) (rap/RAP-ERR-AUTHORITY-FENCED))
+       (make-Row "fenced PIN gate" (code-of (rap/rap-pin-gate st0 pend clk)) (rap/RAP-ERR-AUTHORITY-FENCED))
+       (make-Row "fenced biometric gate" (code-of (rap/rap-biometric-gate st0 pend clk)) (rap/RAP-ERR-AUTHORITY-FENCED))
+       (make-Row "fenced recovery gate" (code-of (rap/rap-recovery-gate st0 pend clk)) (rap/RAP-ERR-AUTHORITY-FENCED))
+       (make-Row "restarted authority ratchets to 3" (rap/rapstate-seen-session-epoch seen) 3)
+       (make-Row "stale beats the fence" (code-of stale-fenced) (rap/RAP-ERR-STALE-AUTHORITY))
+       (make-Row "stale fenced asks for no HAL action" (action-of stale-fenced) (rap/RAP-ACTION-NONE))))))
+
+;; Wipe, store corruption, and the generation ceiling all answer before the
+;; authority checks, so a fenced snapshot can never mask one of them. The call
+;; that sets the wipe latch also asks for the factory wipe itself.
+(def- test-fatal-precedence () -> i64 !io
+  (let* ((pend (pending-auth)) (c0 (fresh-clock))
+         (b14 (wrong-pin-batch (ready-state) 14))
+         (t15 (fx+ (cb/clockbase-uptime-ms (batch-clock b14)) 700000))
+         (c15 (advance (batch-clock b14) t15))
+         (bg15 (rap/rap-begin-pin (batch-st b14) (auth0) (obs-at c15 t15)))
+         (wiped (rap/rap-submit-pin (st-of bg15) (auth0)
+                                    (obs-at (advance c15 (fx+ t15 1000)) (fx+ t15 1000))
+                                    (attempt-of (st-of bg15)) nil))
+         (st0 (rap/rap-init (fresh-clock) (obs-at c0 1000) nil)) (c1 (advance c0 1000))
+         (corrupt (st-of (rap/rap-decode st0 (tamper (rap/rap-encode st0 (store-key))) (store-key))))
+         (ceil0 (rap/rap-init-with-gen (fresh-clock) (obs-at c0 1000) nil (fx- (ra/RA-RECORD-GEN-MAX) 2)))
+         (ceil (rap/rap-tick ceil0 (obs-at c1 2000)))
+         (clk (obs-at c1 2000))
+         (wiped-call (rap/rap-begin-pin (st-of wiped) pend clk))
+         (corrupt-call (rap/rap-begin-pin corrupt pend clk))
+         (ceil-call (rap/rap-begin-pin ceil pend (obs-at (advance c1 2000) 3000)))
+         (ceil-init (rap/rap-init-with-gen (fresh-clock) (obs-at c0 1000) nil (fx- (ra/RA-RECORD-GEN-MAX) 1)))
+         (ld (rap/rap-lockdown st0 clk))
+         (ld-call (rap/rap-begin-biometric ld (auth0) (obs-at (advance c1 2000) 3000))))
+    (table "fatal verdicts beat the fence"
+      (list
+       (make-Row "15th wrong PIN wipes" (code-of wiped) (ra/RA-WIPE-TRIGGERED))
+       (make-Row "15th wrong PIN asks for factory wipe" (action-of wiped) (rap/RAP-ACTION-FACTORY-WIPE))
+       (make-Row "wipe beats the fence" (code-of wiped-call) (ra/RA-WIPE-TRIGGERED))
+       (make-Row "wiped fenced call asks for factory wipe" (action-of wiped-call) (rap/RAP-ACTION-FACTORY-WIPE))
+       (make-Row "corruption beats the fence" (code-of corrupt-call) (ra/RA-ERR-STORE-CORRUPT))
+       (make-Row "corrupt fenced call asks for restore" (action-of corrupt-call) (rap/RAP-ACTION-RESTORE-REQUIRED))
+       (make-Row "corrupt state asks for restore" (rap/rap-action corrupt) (rap/RAP-ACTION-RESTORE-REQUIRED))
+       (make-Row "tick lands on the ceiling locked" (gen-of ceil) (ra/RA-RECORD-GEN-MAX))
+       (make-Row "ceiling state is not corrupt" (b01 (rap/rapstate-store-corrupt ceil)) 0)
+       (make-Row "ceiling beats the fence" (code-of ceil-call) (ra/RA-ERR-BAD-STATE))
+       (make-Row "ceiling call leaves the generation alone" (gen-of (st-of ceil-call)) (ra/RA-RECORD-GEN-MAX))
+       (make-Row "ceiling call asks for no HAL action" (action-of ceil-call) (rap/RAP-ACTION-NONE))
+       (make-Row "init at the ceiling fails closed" (b01 (rap/rapstate-store-corrupt ceil-init)) 1)
+       (make-Row "init at the ceiling never wipes" (b01 (rap/rapstate-wipe-triggered ceil-init)) 0)
+       (make-Row "init at the ceiling asks for restore" (rap/rap-action ceil-init) (rap/RAP-ACTION-RESTORE-REQUIRED))
+       (make-Row "lockdown refusal asks for lockdown" (action-of ld-call) (rap/RAP-ACTION-LOCKDOWN))))))
+
+;; Hand built clocks outside the verified shape have no time, the store floor
+;; clamps to the legal generation range, and a restored record raises it.
+(def- test-clock-floor-edges () -> i64 !io
+  (let* ((c0 (fresh-clock))
+         (counts (vec 0 0 0 0 0 0 0 0 0 0 0))
+         (floor-ahead (rap/rap-init (cb/make-clockbase (cb/CLOCK-BOOTTIME) 0 5000 6000 0 nil 0 0 counts)
+                                    (reading-at (cb/CLOCK-BOOTTIME) 5000) nil))
+         (huge (fx+ (fx* (cb/CLOCK-MAX-SEC) 1000) 1000))
+         (over-max (rap/rap-init (cb/make-clockbase (cb/CLOCK-BOOTTIME) 0 huge 0 0 nil 0 0 counts)
+                                 (reading-at (cb/CLOCK-BOOTTIME) 5000) nil))
+         (st0 (rap/rap-init (fresh-clock) (obs-at c0 1000) nil)) (c1 (advance c0 1000))
+         (st1 (rap/rap-tick st0 (obs-at c1 2000)))
+         (restored (rap/rap-decode st0 (rap/rap-encode st1 (store-key)) (store-key)))
+         (corrupt (st-of (rap/rap-decode st0 (tamper (rap/rap-encode st0 (store-key))) (store-key))))
+         (again (rap/rap-decode st0 (rap/rap-encode corrupt (store-key)) (store-key)))
+         (below (rap/rap-init-with-gen (fresh-clock) (obs-at c0 1000) nil -5)))
+    (table "clock and floor edges"
+      (list
+       (make-Row "session floor ahead of uptime refused" (b01 (rap/rapstate-baseline-established floor-ahead)) 0)
+       (make-Row "uptime past the clock range refused" (b01 (rap/rapstate-baseline-established over-max)) 0)
+       (make-Row "floor clamps at the ceiling"
+                 (rap/rap-store-floor (rap/rap-note-persisted st0 (fx+ (ra/RA-RECORD-GEN-MAX) 100)))
+                 (ra/RA-RECORD-GEN-MAX))
+       (make-Row "negative floor clamps to zero" (rap/rap-store-floor below) 0)
+       (make-Row "negative floor still starts at 1" (gen-of below) 1)
+       (make-Row "restored record raises the floor" (rap/rap-store-floor (st-of restored)) (gen-of st1))
+       (make-Row "restored generation is past the old floor" (b01 (fx> (gen-of st1) (rap/rap-store-floor st0))) 1)
+       (make-Row "re encoded corrupt record restores corrupt" (b01 (rap/rapstate-store-corrupt (st-of again))) 1)
+       (make-Row "re encoded corrupt record asks for restore" (action-of again) (rap/RAP-ACTION-RESTORE-REQUIRED))
+       (make-Row "re encoded corrupt record never wipes" (b01 (rap/rapstate-wipe-triggered (st-of again))) 0)))))
+
+;; ---------------------------------------------------------------------------
+;; 5d. The monotonicity rule: wipe, authority marks, bindings, and owners
+;; ---------------------------------------------------------------------------
+
+;; A different authority instance under the same epochs.
+(def- other-auth () -> auth/AuthorityState
+  (auth/auth-init "1234"))
+
+;; An authority with no usable PIN identity.
+(def- no-identity-auth () -> auth/AuthorityState
+  (auth/auth-init-with-salt "9876" ""))
+
+;; A confirmed PIN session with auto-wipe on, and the clock after its confirmation.
+(def- pin-session () -> Batch
+  (let* ((a (auth0)) (c0 (fresh-clock))
+         (st0 (rap/rap-init (fresh-clock) (obs-at c0 1000) t)) (c1 (advance c0 1000))
+         (b (rap/rap-begin-pin st0 a (obs-at c1 2000))) (aid (attempt-of (st-of b)))
+         (c2 (advance c1 2000))
+         (s (rap/rap-submit-pin (st-of b) a (obs-at c2 3000) aid t))
+         (c3 (advance c2 3000))
+         (cf (rap/rap-confirm (st-of s) a (obs-at c3 4000) aid t)))
+    (make-Batch (st-of cf) (advance c3 4000) aid (code-of cf))))
+
+;; A submitted recovery unlock waiting for confirmation, with its attempt id in last-code.
+(def- rec-pending () -> Batch
+  (let* ((r (ready-state)) (c (batch-clock r))
+         (mt (fx+ (cb/clockbase-uptime-ms c) 1000)) (c1 (advance c mt))
+         (b (rap/rap-begin-recovery (batch-st r) (auth0) (obs-at c1 mt)))
+         (aid (attempt-of (st-of b))) (c2 (advance c1 (fx+ mt 1000)))
+         (s (rap/rap-submit-recovery (st-of b) (auth0) (obs-at c2 (fx+ mt 1000)) aid (rec-code))))
+    (make-Batch (st-of s) (advance c2 (fx+ mt 1000)) aid (code-of s))))
+
+;; A live wipe latch is terminal. A valid pre-wipe record at the floor changes nothing, and every
+;; entry point keeps asking for the factory wipe.
+(def- test-wipe-terminal () -> i64 !io
+  (let* ((r (ready-state))
+         (saved (rap/rap-note-persisted (batch-st r) (gen-of (batch-st r))))
+         (env (rap/rap-encode saved (store-key)))
+         (w (wrong-pin-batch (make-Batch saved (batch-clock r) 0 0) 15))
+         (wiped (batch-st w)) (c (batch-clock w))
+         (wt (fx+ (cb/clockbase-uptime-ms c) 1000)) (clk (obs-at c wt))
+         (pend (pending-auth))
+         (back (rap/rap-decode wiped env (store-key))))
+    (table "wipe latch is terminal"
+      (list
+       (make-Row "pre wipe record is refused as wipe" (code-of back) (ra/RA-WIPE-TRIGGERED))
+       (make-Row "pre wipe record keeps the wipe action" (action-of back) (rap/RAP-ACTION-FACTORY-WIPE))
+       (make-Row "pre wipe code stays dead" (b01 (rap/rapstate-recovery-live (st-of back))) 0)
+       (make-Row "pre wipe record changes no generation" (gen-of (st-of back)) (gen-of wiped))
+       (make-Row "pre wipe record changes no floor" (rap/rap-store-floor (st-of back)) (rap/rap-store-floor wiped))
+       (make-Row "wiped PIN begin" (code-of (rap/rap-begin-pin wiped pend clk)) (ra/RA-WIPE-TRIGGERED))
+       (make-Row "wiped biometric begin" (code-of (rap/rap-begin-biometric wiped pend clk)) (ra/RA-WIPE-TRIGGERED))
+       (make-Row "wiped recovery begin" (code-of (rap/rap-begin-recovery wiped pend clk)) (ra/RA-WIPE-TRIGGERED))
+       (make-Row "wiped PIN submit" (code-of (rap/rap-submit-pin wiped pend clk 1 t)) (ra/RA-WIPE-TRIGGERED))
+       (make-Row "wiped biometric submit" (code-of (rap/rap-submit-biometric wiped pend clk 1 t)) (ra/RA-WIPE-TRIGGERED))
+       (make-Row "wiped recovery submit" (code-of (rap/rap-submit-recovery wiped pend clk 1 (rec-code))) (ra/RA-WIPE-TRIGGERED))
+       (make-Row "wiped confirm" (code-of (rap/rap-confirm wiped pend clk 1 t)) (ra/RA-WIPE-TRIGGERED))
+       (make-Row "wiped PIN gate" (code-of (rap/rap-pin-gate wiped pend clk)) (ra/RA-WIPE-TRIGGERED))
+       (make-Row "wiped biometric gate" (code-of (rap/rap-biometric-gate wiped pend clk)) (ra/RA-WIPE-TRIGGERED))
+       (make-Row "wiped recovery gate" (code-of (rap/rap-recovery-gate wiped pend clk)) (ra/RA-WIPE-TRIGGERED))
+       (make-Row "wiped rotation" (code-of (rap/rap-on-pin-rotated wiped pend (unlocked-pin "5555"))) (ra/RA-WIPE-TRIGGERED))
+       (make-Row "wiped enrollment" (code-of (rap/rap-enroll-recovery wiped pend (rec-code) (rec-salt))) (ra/RA-WIPE-TRIGGERED))
+       (make-Row "wiped auto wipe change" (code-of (rap/rap-set-auto-wipe wiped pend nil)) (ra/RA-WIPE-TRIGGERED))
+       (make-Row "wiped tick still wipes" (rap/rap-action (rap/rap-tick wiped clk)) (rap/RAP-ACTION-FACTORY-WIPE))
+       (make-Row "wiped lock still wipes" (rap/rap-action (rap/rap-lock wiped clk)) (rap/RAP-ACTION-FACTORY-WIPE))
+       (make-Row "wiped lockdown still wipes" (rap/rap-action (rap/rap-lockdown wiped clk)) (rap/RAP-ACTION-FACTORY-WIPE))
+       (make-Row "wiped boot still wipes"
+                 (rap/rap-action (rap/rap-on-boot wiped (fresh-clock) (reading-at (cb/CLOCK-BOOTTIME) 1000)))
+                 (rap/RAP-ACTION-FACTORY-WIPE))
+       (make-Row "wiped home refused" (b01 (rap/rap-home-allowed? wiped)) 0)
+       (make-Row "wiped notifications refused" (b01 (rap/rap-notifications-allowed? wiped)) 0)))))
+
+;; An attempt belongs to the exact identity, session, focus, and barrier that opened it, and every
+;; refusal that observed a newer snapshot leaves its mark behind.
+(def- test-authority-binding () -> i64 !io
+  (let* ((p (rec-pending)) (pc (batch-clock p)) (pt (fx+ (cb/clockbase-uptime-ms pc) 1000))
+         (aid (batch-last-code p)) (clk (obs-at pc pt))
+         (barrier (rap/rap-confirm (batch-st p) (auth/auth-revoke-all-grants (auth0)) clk aid t))
+         (barrier-old (rap/rap-confirm (st-of barrier) (auth0) (obs-at (advance pc pt) (fx+ pt 1000)) aid t))
+         (focus (rap/rap-confirm (batch-st p) (auth/auth-focus-change (auth0) "lockscreen" 9000 1) clk aid t))
+         (fenced (rap/rap-confirm (batch-st p) (pending-auth) clk aid t))
+         (fenced-old (rap/rap-confirm (st-of fenced) (auth0) (obs-at (advance pc pt) (fx+ pt 1000)) aid t))
+         (c0 (fresh-clock)) (st0 (rap/rap-init (fresh-clock) (obs-at c0 1000) nil))
+         (c1 (advance c0 1000))
+         (seen (st-of (rap/rap-begin-pin st0 (acked-auth) (obs-at c1 2000))))
+         (mixed-auth (auth/auth-revoke-all-grants
+                      (auth/auth-revoke-all-grants
+                       (auth/auth-revoke-all-grants
+                        (auth/auth-revoke-all-grants (auth/auth-revoke-all-grants (auth0)))))))
+         (mixed (rap/rap-pin-gate seen mixed-auth (obs-at (advance c1 2000) 3000)))
+         (mixed-old (rap/rap-pin-gate (st-of mixed) (acked-auth) (obs-at (advance c1 3000) 4000)))
+         (decoded (rap/rap-decode seen (rap/rap-encode seen (store-key)) (store-key)))
+         (decoded-old (rap/rap-begin-pin (st-of decoded) (auth0) (obs-at (advance c1 2000) 3000)))
+         (booted (rap/rap-on-boot seen (fresh-clock) (reading-at (cb/CLOCK-BOOTTIME) 1000)))
+         (booted-old (rap/rap-begin-pin booted (auth0) (reading-at (cb/CLOCK-BOOTTIME) 2000)))
+         (focus-seen (st-of (rap/rap-pin-gate st0 (auth/auth-focus-change (auth0) "lockscreen" 2000 1)
+                                              (obs-at c1 2000))))
+         (focus-old (rap/rap-pin-gate focus-seen (auth0) (obs-at (advance c1 2000) 3000))))
+    (table "attempt binding and retained marks"
+      (list
+       (make-Row "barrier advance spends the pending unlock" (code-of barrier) (rap/RAP-ERR-AUTHORITY-MISMATCH))
+       (make-Row "barrier confirm does not unlock" (b01 (rap/rapresult-unlocked barrier)) 0)
+       (make-Row "old snapshot after barrier is stale" (code-of barrier-old) (rap/RAP-ERR-STALE-AUTHORITY))
+       (make-Row "focus advance spends the pending unlock" (code-of focus) (rap/RAP-ERR-AUTHORITY-MISMATCH))
+       (make-Row "fenced confirm is fenced" (code-of fenced) (rap/RAP-ERR-AUTHORITY-FENCED))
+       (make-Row "fence leaves its session mark" (rap/rapstate-seen-session-epoch (st-of fenced)) 2)
+       (make-Row "old snapshot after fence is stale" (code-of fenced-old) (rap/RAP-ERR-STALE-AUTHORITY))
+       (make-Row "old snapshot after fence does not unlock" (b01 (rap/rapresult-unlocked fenced-old)) 0)
+       (make-Row "another identity cannot confirm" (code-of (rap/rap-confirm (batch-st p) (other-auth) clk aid t)) (rap/RAP-ERR-AUTHORITY-IDENTITY))
+       (make-Row "no identity cannot confirm" (code-of (rap/rap-confirm (batch-st p) (no-identity-auth) clk aid t)) (rap/RAP-ERR-AUTHORITY-IDENTITY))
+       (make-Row "another identity cannot begin after binding" (code-of (rap/rap-begin-pin seen (other-auth) (obs-at (advance c1 2000) 3000))) (rap/RAP-ERR-AUTHORITY-IDENTITY))
+       (make-Row "mixed snapshot is stale" (code-of mixed) (rap/RAP-ERR-STALE-AUTHORITY))
+       (make-Row "mixed snapshot still leaves its barrier" (rap/rapstate-seen-barrier-gen (st-of mixed)) 5)
+       (make-Row "once current snapshot is now stale" (code-of mixed-old) (rap/RAP-ERR-STALE-AUTHORITY))
+       (make-Row "decode keeps the session mark" (rap/rapstate-seen-session-epoch (st-of decoded)) 2)
+       (make-Row "old snapshot after decode is stale" (code-of decoded-old) (rap/RAP-ERR-STALE-AUTHORITY))
+       (make-Row "boot keeps the session mark" (rap/rapstate-seen-session-epoch booted) 2)
+       (make-Row "old snapshot after boot is stale" (code-of booted-old) (rap/RAP-ERR-STALE-AUTHORITY))
+       (make-Row "focus alone ratchets" (rap/rapstate-seen-focus-epoch focus-seen) 2)
+       (make-Row "older focus alone is stale" (code-of focus-old) (rap/RAP-ERR-STALE-AUTHORITY))))))
+
+;; Every guarded entry point refuses a stale snapshot, not just begin.
+(def- test-stale-entries () -> i64 !io
+  (let* ((c0 (fresh-clock)) (st0 (rap/rap-init (fresh-clock) (obs-at c0 1000) nil))
+         (c1 (advance c0 1000))
+         (seen (st-of (rap/rap-begin-pin st0 (acked-auth) (obs-at c1 2000))))
+         (a (auth0)) (clk (obs-at (advance c1 2000) 3000)))
+    (table "stale entry points"
+      (list
+       (make-Row "stale PIN begin" (code-of (rap/rap-begin-pin seen a clk)) (rap/RAP-ERR-STALE-AUTHORITY))
+       (make-Row "stale biometric begin" (code-of (rap/rap-begin-biometric seen a clk)) (rap/RAP-ERR-STALE-AUTHORITY))
+       (make-Row "stale recovery begin" (code-of (rap/rap-begin-recovery seen a clk)) (rap/RAP-ERR-STALE-AUTHORITY))
+       (make-Row "stale PIN submit" (code-of (rap/rap-submit-pin seen a clk 1 t)) (rap/RAP-ERR-STALE-AUTHORITY))
+       (make-Row "stale biometric submit" (code-of (rap/rap-submit-biometric seen a clk 1 t)) (rap/RAP-ERR-STALE-AUTHORITY))
+       (make-Row "stale recovery submit" (code-of (rap/rap-submit-recovery seen a clk 1 (rec-code))) (rap/RAP-ERR-STALE-AUTHORITY))
+       (make-Row "stale confirm" (code-of (rap/rap-confirm seen a clk 1 t)) (rap/RAP-ERR-STALE-AUTHORITY))
+       (make-Row "stale rotation" (code-of (rap/rap-on-pin-rotated seen a (unlocked-pin "5555"))) (rap/RAP-ERR-STALE-AUTHORITY))
+       (make-Row "stale enrollment" (code-of (rap/rap-enroll-recovery seen a (rec-code) (rec-salt))) (rap/RAP-ERR-STALE-AUTHORITY))
+       (make-Row "stale auto wipe change" (code-of (rap/rap-set-auto-wipe seen a t)) (rap/RAP-ERR-STALE-AUTHORITY))
+       (make-Row "stale PIN gate" (code-of (rap/rap-pin-gate seen a clk)) (rap/RAP-ERR-STALE-AUTHORITY))
+       (make-Row "stale biometric gate" (code-of (rap/rap-biometric-gate seen a clk)) (rap/RAP-ERR-STALE-AUTHORITY))
+       (make-Row "stale recovery gate" (code-of (rap/rap-recovery-gate seen a clk)) (rap/RAP-ERR-STALE-AUTHORITY))))))
+
+;; Settings need the exact session owner on a fully unlocked authority. A relock, a barrier advance,
+;; or a biometric over an open session cannot supply one, while focus and a PIN reauthentication can.
+(def- test-session-owner () -> i64 !io
+  (let* ((p (pin-session)) (st (batch-st p)) (c (batch-clock p))
+         (relocked (auth/auth-lock-immediate (unlocked-auth) nil 500))
+         (relock-call (rap/rap-set-auto-wipe st relocked nil))
+         (old-after (rap/rap-set-auto-wipe (st-of relock-call) (unlocked-auth) nil))
+         (barrier-auth (auth/auth-revoke-all-grants (unlocked-auth)))
+         (settings-focus (auth/auth-focus-change (unlocked-auth) "settings" 5000 3))
+         (mt (fx+ (cb/clockbase-uptime-ms c) 1000)) (c1 (advance c mt))
+         (bb (rap/rap-begin-biometric st barrier-auth (obs-at c1 mt)))
+         (baid (attempt-of (st-of bb))) (c2 (advance c1 (fx+ mt 1000)))
+         (bs (rap/rap-submit-biometric (st-of bb) barrier-auth (obs-at c2 (fx+ mt 1000)) baid t))
+         (bc (rap/rap-confirm (st-of bs) barrier-auth (obs-at (advance c2 (fx+ mt 1000)) (fx+ mt 2000)) baid t))
+         (pb (rap/rap-begin-pin st barrier-auth (obs-at c1 mt)))
+         (paid (attempt-of (st-of pb)))
+         (ps (rap/rap-submit-pin (st-of pb) barrier-auth (obs-at c2 (fx+ mt 1000)) paid t))
+         (pc (rap/rap-confirm (st-of ps) barrier-auth (obs-at (advance c2 (fx+ mt 1000)) (fx+ mt 2000)) paid t)))
+    (table "session owner and settings"
+      (list
+       (make-Row "relocked authority cannot disable auto wipe" (code-of relock-call) (ra/RA-ERR-NOT-AUTHORIZED))
+       (make-Row "auto wipe stays on after relock" (b01 (rap/rapstate-auto-wipe-enabled (st-of relock-call))) 1)
+       (make-Row "old unlocked snapshot is stale after relock" (code-of old-after) (rap/RAP-ERR-STALE-AUTHORITY))
+       (make-Row "closed session refuses home" (b01 (rap/rap-home-allowed? (st-of relock-call))) 0)
+       (make-Row "closed session asks for nothing" (rap/rap-action (st-of relock-call)) (rap/RAP-ACTION-NONE))
+       (make-Row "locked exact authority cannot change settings" (code-of (rap/rap-set-auto-wipe st (auth0) nil)) (rap/RAP-ERR-AUTHORITY-MISMATCH))
+       (make-Row "ordinary barrier advance keeps the session" (code-of (rap/rap-set-auto-wipe st barrier-auth nil)) (ra/RA-OK))
+       (make-Row "another identity cannot change settings" (code-of (rap/rap-set-auto-wipe st (other-auth) nil)) (rap/RAP-ERR-AUTHORITY-IDENTITY))
+       (make-Row "focus move keeps the owner" (code-of (rap/rap-set-auto-wipe st settings-focus nil)) (ra/RA-OK))
+       (make-Row "biometric keeps the PIN owner" (code-of (rap/rap-set-auto-wipe (st-of bc) barrier-auth nil)) (ra/RA-OK))
+       (make-Row "owned biometric asks to unlock" (action-of bc) (rap/RAP-ACTION-UNLOCK-SESSION))
+       (make-Row "PIN reauthentication refreshes the owner" (code-of (rap/rap-set-auto-wipe (st-of pc) barrier-auth nil)) (ra/RA-OK))
+       (make-Row "enrollment relocked refused" (code-of (rap/rap-enroll-recovery st relocked (rec-code) (rec-salt))) (ra/RA-ERR-NOT-AUTHORIZED))))))
+
+;; A confirmation with nothing pending still consumes the authority and the clock, because the relock it
+;; shows the adapter is itself the security-relevant fact.
+(def- test-confirm-noop () -> i64 !io
+  (let* ((c0 (fresh-clock)) (st0 (rap/rap-init (fresh-clock) (obs-at c0 1000) nil))
+         (c1 (advance c0 1000)) (clk (obs-at c1 2000))
+         (noop (rap/rap-confirm st0 (acked-auth) clk 99 t))
+         (zero (rap/rap-confirm st0 (acked-auth) clk 0 t))
+         (fenced (rap/rap-confirm st0 (pending-auth) clk 99 t))
+         (p (pin-session)) (c (batch-clock p))
+         (mt (fx+ (cb/clockbase-uptime-ms c) 1000))
+         (live (rap/rap-confirm (batch-st p) (auth/auth-lock-immediate (unlocked-auth) nil 500)
+                                (obs-at c mt) 99 t)))
+    (table "confirmation with nothing pending"
+      (list
+       (make-Row "nonzero attempt is stale evidence" (code-of noop) (ra/RA-ERR-STALE-EVIDENCE))
+       (make-Row "no pending confirm keeps the mark" (rap/rapstate-seen-session-epoch (st-of noop)) 2)
+       (make-Row "no pending confirm latches its clock tick" (gen-of (st-of noop)) (fx+ (gen-of st0) 1))
+       (make-Row "zero attempt still answers ok" (code-of zero) (ra/RA-OK))
+       (make-Row "zero attempt keeps the mark" (rap/rapstate-seen-session-epoch (st-of zero)) 2)
+       (make-Row "fence is still a security observation" (code-of fenced) (rap/RAP-ERR-AUTHORITY-FENCED))
+       (make-Row "fence leaves its mark without a pending" (rap/rapstate-seen-session-epoch (st-of fenced)) 2)
+       (make-Row "live owner makes a relock observable" (rap/rapstate-seen-session-epoch (st-of live)) 2)
+       (make-Row "observed relock spends the owner" (b01 (rap/rap-home-allowed? (st-of live))) 0)))))
+
+;; Submit mismatches, rotation behind a recovery session, clock retention across a fence, and the
+;; bindings lock and decode spend.
+(def- test-binding-edges () -> i64 !io
+  (let* ((r (ready-state)) (c (batch-clock r))
+         (mt (fx+ (cb/clockbase-uptime-ms c) 1000)) (c1 (advance c mt))
+         (b (rap/rap-begin-recovery (batch-st r) (auth0) (obs-at c1 mt)))
+         (aid (attempt-of (st-of b)))
+         (sub (rap/rap-submit-recovery (st-of b) (auth/auth-revoke-all-grants (auth0))
+                                       (obs-at (advance c1 (fx+ mt 1000)) (fx+ mt 1000)) aid (rec-code)))
+         (p (rec-pending)) (pc (batch-clock p)) (pt (fx+ (cb/clockbase-uptime-ms pc) 1000))
+         (cf (rap/rap-confirm (batch-st p) (auth0) (obs-at pc pt) (batch-last-code p) t))
+         (c0 (fresh-clock)) (st0 (rap/rap-init (fresh-clock) (obs-at c0 1000) nil))
+         (fenced (rap/rap-pin-gate st0 (pending-auth) (reading-at (cb/CLOCK-BOOTTIME) 9000)))
+         (after (rap/rap-pin-gate (st-of fenced) (acked-auth) (reading-at (cb/CLOCK-BOOTTIME) 8000)))
+         (ps (pin-session))
+         (locked (rap/rap-lock (batch-st ps) (obs-at (batch-clock ps) 5000)))
+         (decoded (rap/rap-decode (batch-st ps) (rap/rap-encode (batch-st ps) (store-key)) (store-key))))
+    (table "binding edges"
+      (list
+       (make-Row "barrier advance spends a recovery submit" (code-of sub) (rap/RAP-ERR-AUTHORITY-MISMATCH))
+       (make-Row "mismatched submit burns no code" (b01 (rap/rapstate-recovery-live (st-of sub))) 1)
+       (make-Row "rotation relocked refused"
+                 (code-of (rap/rap-on-pin-rotated (st-of cf) (auth/auth-lock-immediate (unlocked-auth) nil 500) (unlocked-pin "5555")))
+                 (ra/RA-ERR-NOT-AUTHORIZED))
+       (make-Row "rotation locked exact refused" (code-of (rap/rap-on-pin-rotated (st-of cf) (auth0) (unlocked-pin "5555"))) (rap/RAP-ERR-AUTHORITY-MISMATCH))
+       (make-Row "fenced call still observes its clock" (rap/rapstate-clock-uptime-ms (st-of fenced)) 9000)
+       (make-Row "earlier reading after a fence is clamped" (code-of after) (ra/RA-ERR-CLOCK))
+       (make-Row "lock spends the owner" (b01 (rap/rap-home-allowed? locked)) 0)
+       (make-Row "lock keeps lock screen notifications" (b01 (rap/rap-notifications-allowed? locked)) 1)
+       (make-Row "decode spends the session" (rap/rapstate-session (st-of decoded)) (ra/RA-SESSION-LOCKED))
+       (make-Row "decode refuses settings" (b01 (fx= (code-of (rap/rap-set-auto-wipe (st-of decoded) (unlocked-auth) nil)) (ra/RA-OK))) 0)
+       (make-Row "no identity cannot begin" (code-of (rap/rap-begin-pin st0 (no-identity-auth) (obs-at (advance c0 1000) 2000))) (rap/RAP-ERR-AUTHORITY-IDENTITY))))))
+
+;; ---------------------------------------------------------------------------
+;; 5e. Settlement, clock evidence, rotation, and the sealed surface
+;; ---------------------------------------------------------------------------
+
+;; A pending unlock a moved mark or a fence spends is abandoned upstream, so the pre-submit PIN count
+;; comes back, nothing wedges, and a fresh attempt can open right away.
+(def- test-pending-settlement () -> i64 !io
+  (let* ((r (ready-state)) (b14 (wrong-pin-batch r 14)) (c (batch-clock b14))
+         (mt (fx+ (cb/clockbase-uptime-ms c) 700000)) (c1 (advance c mt))
+         (b (rap/rap-begin-pin (batch-st b14) (auth0) (obs-at c1 mt))) (aid (attempt-of (st-of b)))
+         (c2 (advance c1 (fx+ mt 1000)))
+         (sub (rap/rap-submit-pin (st-of b) (auth0) (obs-at c2 (fx+ mt 1000)) aid t))
+         (moved (auth/auth-focus-change (auth0) "lockscreen" 9000 1))
+         (cf (rap/rap-confirm (st-of sub) moved
+                              (obs-at (advance c2 (fx+ mt 1000)) (fx+ mt 2000)) aid nil))
+         (retry (rap/rap-begin-pin (st-of cf) moved (reading-at (cb/CLOCK-BOOTTIME) (fx+ mt 1000000))))
+         (dec (rap/rap-decode (st-of cf) (rap/rap-encode (st-of cf) (store-key)) (store-key)))
+         (p (rec-pending)) (pc (batch-clock p)) (pt (fx+ (cb/clockbase-uptime-ms pc) 1000))
+         (fenced (rap/rap-confirm (batch-st p) (pending-auth) (obs-at pc pt) (batch-last-code p) t))
+         (again (rap/rap-begin-pin (st-of fenced) (acked-auth)
+                                   (reading-at (cb/CLOCK-BOOTTIME) (fx+ pt 700000)))))
+    (table "pending settlement"
+      (list
+       (make-Row "moved focus refuses the confirm" (code-of cf) (rap/RAP-ERR-AUTHORITY-MISMATCH))
+       (make-Row "pending unlock is abandoned" (rap/rapstate-pending-session (st-of cf)) (ra/RA-SESSION-LOCKED))
+       (make-Row "pre submit PIN fails come back" (rap/rapstate-total-pin-fails (st-of cf)) 14)
+       (make-Row "fresh attempt opens right away" (code-of retry) (ra/RA-OK))
+       (make-Row "decoded state keeps the PIN fails" (rap/rapstate-total-pin-fails (st-of dec)) 14)
+       (make-Row "fence abandons the pending unlock" (rap/rapstate-pending-session (st-of fenced)) (ra/RA-SESSION-LOCKED))
+       (make-Row "fenced recovery burn stays burned" (b01 (rap/rapstate-recovery-live (st-of fenced))) 0)
+       (make-Row "attempt opens after the fence clears" (b01 (fx= (code-of again) (ra/RA-ERR-PENDING-PERSIST))) 0)))))
+
+;; Every refused clock reading latches in the engine, whatever the authority did, and a reading past
+;; the engine horizon can't brick the rest of the boot.
+(def- test-clock-evidence () -> i64 !io
+  (let* ((ps (pin-session))
+         (locked (rap/rap-lock (batch-st ps) (reading-at (cb/CLOCK-BOOTTIME) 5000)))
+         (fenced (rap/rap-pin-gate locked (pending-auth) (reading-at (cb/CLOCK-BOOTTIME) 3000)))
+         (foreign (rap/rap-pin-gate locked (other-auth) (reading-at (cb/CLOCK-BOOTTIME) 3000)))
+         (noop (rap/rap-confirm locked (auth0) (reading-at (cb/CLOCK-BOOTTIME) 1000) 0 t))
+         (mono (rap/rap-pin-gate locked (auth0) (reading-at (cb/CLOCK-MONOTONIC) 6000)))
+         (bio (rap/rap-begin-biometric (st-of fenced) (acked-auth) (reading-at (cb/CLOCK-BOOTTIME) 6000)))
+         (c0 (fresh-clock)) (st0 (rap/rap-init (fresh-clock) (obs-at c0 1000) nil))
+         (horizon (rap/rap-tick st0 (rap/make-rapclockreading (cb/CLOCK-BOOTTIME) 2000000000000 0)))
+         (after (rap/rap-begin-pin horizon (auth0) (reading-at (cb/CLOCK-BOOTTIME) 2000)))
+         (booted (rap/rap-on-boot locked (fresh-clock) (reading-at (cb/CLOCK-BOOTTIME) 1000)))
+         (boot-gate (rap/rap-pin-gate booted (auth0) (reading-at (cb/CLOCK-BOOTTIME) 2000))))
+    (table "clock evidence and horizon"
+      (list
+       (make-Row "fenced rollback latches" (b01 (rap/rapstate-clock-suspect (st-of fenced))) 1)
+       (make-Row "foreign rollback latches" (b01 (rap/rapstate-clock-suspect (st-of foreign))) 1)
+       (make-Row "no pending rollback latches" (b01 (rap/rapstate-clock-suspect (st-of noop))) 1)
+       (make-Row "monotonic reading latches" (b01 (rap/rapstate-clock-suspect (st-of mono))) 1)
+       (make-Row "rollback count moves" (b01 (fx> (rap/rapstate-rollback-count (st-of fenced)) 0)) 1)
+       (make-Row "biometric refused after a fenced rollback" (code-of bio) (ra/RA-ERR-STRONG-AUTH-REQUIRED))
+       (make-Row "horizon reading is not adopted" (rap/rapstate-clock-uptime-ms horizon) 1000)
+       (make-Row "horizon reading latches suspicion" (b01 (rap/rapstate-clock-suspect horizon)) 1)
+       (make-Row "valid reading still works after the horizon" (code-of after) (ra/RA-OK))
+       (make-Row "boot adopts the fresh clock" (rap/rapstate-clock-uptime-ms booted) 1000)
+       (make-Row "PIN gate opens after boot" (code-of boot-gate) (ra/RA-OK))))))
+
+;; A stale snapshot spends nothing, a foreign one merges nothing, fatal states beat stale ones, and the
+;; seen mark never regresses however often an old snapshot comes back.
+(def- test-mark-edges () -> i64 !io
+  (let* ((c0 (fresh-clock)) (st0 (rap/rap-init (fresh-clock) (obs-at c0 1000) nil))
+         (c1 (advance c0 1000))
+         (seen (st-of (rap/rap-begin-pin st0 (acked-auth) (obs-at c1 2000))))
+         (stale1 (rap/rap-pin-gate seen (auth0) (obs-at (advance c1 2000) 3000)))
+         (stale2 (rap/rap-pin-gate (st-of stale1) (auth0) (obs-at (advance c1 3000) 4000)))
+         (foreign (rap/rap-pin-gate seen (auth/auth-lock-immediate (unlocked-pin "1234") (list 1) 500)
+                                    (obs-at (advance c1 2000) 3000)))
+         (mixed (auth/auth-revoke-all-grants
+                 (auth/auth-focus-change (auth/auth-focus-change (auth0) "lockscreen" 2000 1)
+                                         "lockscreen" 3000 2)))
+         (ps (pin-session))
+         (relocked (auth/auth-lock-immediate (unlocked-auth) nil 500))
+         (closed (st-of (rap/rap-pin-gate (batch-st ps) relocked (reading-at (cb/CLOCK-BOOTTIME) 5000))))
+         (b2 (rap/rap-begin-pin closed relocked (reading-at (cb/CLOCK-BOOTTIME) 6000)))
+         (aid2 (attempt-of (st-of b2)))
+         (s2 (rap/rap-submit-pin (st-of b2) relocked (reading-at (cb/CLOCK-BOOTTIME) 7000) aid2 t))
+         (cf2 (rap/rap-confirm (st-of s2) relocked (reading-at (cb/CLOCK-BOOTTIME) 8000) aid2 t))
+         (stale-gate (rap/rap-pin-gate (st-of cf2) (auth0) (reading-at (cb/CLOCK-BOOTTIME) 9000)))
+         (mixed-gate (rap/rap-pin-gate (st-of cf2) mixed (reading-at (cb/CLOCK-BOOTTIME) 9000)))
+         (w (wrong-pin-batch (ready-state) 15))
+         (wiped-seen (st-of (rap/rap-pin-gate (batch-st w) (acked-auth)
+                                              (reading-at (cb/CLOCK-BOOTTIME)
+                                                          (fx+ (cb/clockbase-uptime-ms (batch-clock w)) 1000))))))
+    (table "mark edges"
+      (list
+       (make-Row "stale snapshot refused" (code-of stale1) (rap/RAP-ERR-STALE-AUTHORITY))
+       (make-Row "stale snapshot lowers no session" (rap/rapstate-seen-session-epoch (st-of stale1)) 2)
+       (make-Row "stale snapshot lowers no focus" (rap/rapstate-seen-focus-epoch (st-of stale1)) 2)
+       (make-Row "stale snapshot lowers no barrier" (rap/rapstate-seen-barrier-gen (st-of stale1)) 1)
+       (make-Row "same stale snapshot stays refused" (code-of stale2) (rap/RAP-ERR-STALE-AUTHORITY))
+       (make-Row "foreign identity merges nothing" (rap/rapstate-seen-barrier-gen (st-of foreign)) 1)
+       (make-Row "stale snapshot keeps a valid session" (b01 (rap/rap-home-allowed? (st-of stale-gate))) 1)
+       (make-Row "older session with newer focus is stale" (code-of mixed-gate) (rap/RAP-ERR-STALE-AUTHORITY))
+       (make-Row "wipe beats a stale snapshot"
+                 (code-of (rap/rap-pin-gate wiped-seen (auth0)
+                                            (reading-at (cb/CLOCK-BOOTTIME)
+                                                        (fx+ (cb/clockbase-uptime-ms (batch-clock w)) 2000))))
+                 (ra/RA-WIPE-TRIGGERED))
+       (make-Row "lockdown PIN gate asks for nothing"
+                 (action-of (rap/rap-pin-gate (rap/rap-lockdown st0 (reading-at (cb/CLOCK-BOOTTIME) 2000))
+                                              (auth0) (reading-at (cb/CLOCK-BOOTTIME) 3000)))
+                 (rap/RAP-ACTION-NONE))))))
+
+;; The submit binding covers PIN and biometric too, an unowned biometric can't happen because a relock
+;; closes the engine first, and the public outputs agree.
+(def- test-submit-and-outputs () -> i64 !io
+  (let* ((c0 (fresh-clock)) (st0 (rap/rap-init (fresh-clock) (obs-at c0 1000) nil))
+         (c1 (advance c0 1000))
+         (b (rap/rap-begin-pin st0 (auth0) (obs-at c1 2000))) (aid (attempt-of (st-of b)))
+         (moved (auth/auth-revoke-all-grants (auth0)))
+         (sub (rap/rap-submit-pin (st-of b) moved (obs-at (advance c1 2000) 3000) aid t))
+         (ps (pin-session)) (rel (auth/auth-lock-immediate (unlocked-auth) nil 500))
+         (closed (st-of (rap/rap-pin-gate (batch-st ps) rel (reading-at (cb/CLOCK-BOOTTIME) 5000))))
+         (bb (rap/rap-begin-biometric closed rel (reading-at (cb/CLOCK-BOOTTIME) 6000)))
+         (baid (attempt-of (st-of bb)))
+         (bsub (rap/rap-submit-biometric (st-of bb) (auth/auth-revoke-all-grants rel)
+                                         (reading-at (cb/CLOCK-BOOTTIME) 7000) baid t))
+         (bs (rap/rap-submit-biometric (st-of bb) rel (reading-at (cb/CLOCK-BOOTTIME) 7000) baid t))
+         (bc (rap/rap-confirm (st-of bs) rel (reading-at (cb/CLOCK-BOOTTIME) 8000) baid t)))
+    (table "submit binding and public outputs"
+      (list
+       (make-Row "barrier advance spends a PIN submit" (code-of sub) (rap/RAP-ERR-AUTHORITY-MISMATCH))
+       (make-Row "barrier advance spends a biometric submit" (code-of bsub) (rap/RAP-ERR-AUTHORITY-MISMATCH))
+       (make-Row "relock closes the engine session" (rap/rapstate-session closed) (ra/RA-SESSION-LOCKED))
+       (make-Row "biometric after relock is owned" (code-of bc) (ra/RA-OK))
+       (make-Row "biometric unlocked agrees" (b01 (rap/rapresult-unlocked bc)) 1)
+       (make-Row "biometric action agrees" (action-of bc) (rap/RAP-ACTION-UNLOCK-SESSION))
+       (make-Row "biometric home agrees" (b01 (rap/rap-home-allowed? (st-of bc))) 1)))))
+
+;; A real PIN rotation rebinds the identity, an unchanged verifier can't clear the debt, the ceiling
+;; and live generation guard decode, and the state hash covers the whole adapter.
+(def- test-rotation-and-hash () -> i64 !io
+  (let* ((p (rec-pending)) (pc (batch-clock p)) (pt (fx+ (cb/clockbase-uptime-ms pc) 1000))
+         (cf (rap/rap-confirm (batch-st p) (auth0) (obs-at pc pt) (batch-last-code p) t))
+         (unchanged (rap/rap-on-pin-rotated (st-of cf) (unlocked-auth) (unlocked-auth)))
+         (real (rap/rap-on-pin-rotated (st-of cf) (unlocked-auth) (unlocked-pin "5555")))
+         (locked-new (rap/rap-lock (st-of real) (reading-at (cb/CLOCK-BOOTTIME) (fx+ pt 1000))))
+         (new-begin (rap/rap-begin-pin locked-new (auth/auth-init-with-salt "5555" "fresh-salt-5555")
+                                       (reading-at (cb/CLOCK-BOOTTIME) (fx+ pt 2000))))
+         (c0 (fresh-clock))
+         (ceil0 (rap/rap-init-with-gen (fresh-clock) (obs-at c0 1000) nil
+                                       (fx- (ra/RA-RECORD-GEN-MAX) 2)))
+         (ceil-env (rap/rap-encode ceil0 (store-key)))
+         (ceil-init (rap/rap-init-with-gen (fresh-clock) (obs-at c0 1000) nil
+                                           (fx- (ra/RA-RECORD-GEN-MAX) 1)))
+         (ceil-dec (rap/rap-decode ceil-init ceil-env (store-key)))
+         (st0 (rap/rap-init (fresh-clock) (obs-at c0 1000) t))
+         (old-env (rap/rap-encode st0 (store-key)))
+         (live (rap/rap-tick (rap/rap-tick st0 (reading-at (cb/CLOCK-BOOTTIME) 2000))
+                             (reading-at (cb/CLOCK-BOOTTIME) 3000)))
+         (old-dec (rap/rap-decode live old-env (store-key)))
+         (ps (pin-session))
+         (spent (st-of (rap/rap-pin-gate (batch-st ps) (auth/auth-lock-immediate (unlocked-auth) nil 500)
+                                         (reading-at (cb/CLOCK-BOOTTIME) 5000)))))
+    (table "rotation, decode floors, and hash"
+      (list
+       (make-Row "unchanged verifier cannot rotate" (code-of unchanged) (rap/RAP-ERR-AUTHORITY-IDENTITY))
+       (make-Row "unchanged verifier keeps the debt" (b01 (rap/rapstate-must-rotate-pin (st-of unchanged))) 1)
+       (make-Row "real rotation clears the debt" (code-of real) (ra/RA-OK))
+       (make-Row "real rotation owes nothing" (b01 (rap/rapstate-must-rotate-pin (st-of real))) 0)
+       (make-Row "old identity refused after rotation"
+                 (code-of (rap/rap-begin-pin locked-new (auth0) (reading-at (cb/CLOCK-BOOTTIME) (fx+ pt 2000))))
+                 (rap/RAP-ERR-AUTHORITY-IDENTITY))
+       (make-Row "new PIN can begin after rotation" (code-of new-begin) (ra/RA-OK))
+       (make-Row "ceiling init floors at the ceiling" (rap/rap-store-floor ceil-init) (ra/RA-RECORD-GEN-MAX))
+       (make-Row "ceiling decode stays corrupt" (b01 (rap/rapstate-store-corrupt (st-of ceil-dec))) 1)
+       (make-Row "record older than live generation refused" (b01 (rap/rapstate-store-corrupt (st-of old-dec))) 1)
+       (make-Row "hash tells owned from spent"
+                 (b01 (equal (rap/rap-state-hash (batch-st ps) (store-key))
+                             (rap/rap-state-hash spent (store-key)))) 0)
+       (make-Row "hash tells floors apart"
+                 (b01 (equal (rap/rap-state-hash (batch-st ps) (store-key))
+                             (rap/rap-state-hash (rap/rap-note-persisted (batch-st ps) 999) (store-key)))) 0)
+       (make-Row "invalid key hashes to nothing" (len (rap/rap-state-hash (batch-st ps) "short")) 0)))))
+
+;; ---------------------------------------------------------------------------
+;; 5f. Only current transitions settle, and spent attempts stay spent
+;; ---------------------------------------------------------------------------
+
+;; A relock, an explicit lock, or a stale fence can't turn a right PIN into a wrong try, and a stale
+;; snapshot leaves current pending work exactly where it found it.
+(def- test-current-only () -> i64 !io
+  (let* ((r (ready-state)) (b14 (wrong-pin-batch r 14)) (c (batch-clock b14))
+         (mt (fx+ (cb/clockbase-uptime-ms c) 700000)) (c1 (advance c mt))
+         (bio (rap/rap-begin-biometric (batch-st b14) (auth0) (obs-at c1 mt)))
+         (ps (pin-session))
+         (b (rap/rap-begin-pin (batch-st ps) (auth0) (obs-at (batch-clock ps) 5000)))
+         (aid (attempt-of (st-of b)))
+         (rel (auth/auth-lock-immediate (unlocked-auth) nil 500))
+         (sub (rap/rap-submit-pin (st-of b) rel (reading-at (cb/CLOCK-BOOTTIME) 6000) aid t))
+         (gated (st-of (rap/rap-pin-gate (st-of b) rel (reading-at (cb/CLOCK-BOOTTIME) 6000))))
+         (sub2 (rap/rap-submit-pin gated rel (reading-at (cb/CLOCK-BOOTTIME) 7000) aid t))
+         (locked (rap/rap-lock (st-of b) (reading-at (cb/CLOCK-BOOTTIME) 6000)))
+         (sub3 (rap/rap-submit-pin locked (auth0) (reading-at (cb/CLOCK-BOOTTIME) 7000) aid t))
+         (c0 (fresh-clock)) (st0 (rap/rap-init (fresh-clock) (obs-at c0 1000) nil))
+         (a2 (auth/auth-focus-change (acked-auth) "lockscreen" 2000 1))
+         (b2 (rap/rap-begin-pin st0 a2 (reading-at (cb/CLOCK-BOOTTIME) 2000)))
+         (aid2 (attempt-of (st-of b2)))
+         (s2 (rap/rap-submit-pin (st-of b2) a2 (reading-at (cb/CLOCK-BOOTTIME) 3000) aid2 t))
+         (stale (rap/rap-pin-gate (st-of s2) (pending-auth) (reading-at (cb/CLOCK-BOOTTIME) 4000)))
+         (cf (rap/rap-confirm (st-of stale) a2 (reading-at (cb/CLOCK-BOOTTIME) 5000) aid2 t))
+         (rb (rap/rap-pin-gate (batch-st ps) rel (reading-at (cb/CLOCK-BOOTTIME) 1000))))
+    (table "current transitions only"
+      (list
+       (make-Row "relocked right PIN is a mismatch" (code-of sub) (rap/RAP-ERR-AUTHORITY-MISMATCH))
+       (make-Row "relocked right PIN charges nothing" (rap/rapstate-total-pin-fails (st-of sub)) 0)
+       (make-Row "gate first relock still charges nothing" (rap/rapstate-total-pin-fails (st-of sub2)) 0)
+       (make-Row "explicit lock charges nothing" (rap/rapstate-total-pin-fails (st-of sub3)) 0)
+       (make-Row "explicit lock submit is a mismatch" (code-of sub3) (rap/RAP-ERR-AUTHORITY-MISMATCH))
+       (make-Row "stale fence is stale" (code-of stale) (rap/RAP-ERR-STALE-AUTHORITY))
+       (make-Row "stale fence keeps the pending unlock" (rap/rapstate-pending-session (st-of stale)) (ra/RA-SESSION-PIN))
+       (make-Row "current confirm still unlocks" (b01 (rap/rapresult-unlocked cf)) 1)
+       (make-Row "one rollback counts once" (rap/rapstate-rollback-count (st-of rb)) 1)
+       (make-Row "fourteen fails survive a biometric open" (rap/rapstate-total-pin-fails (batch-st b14)) 14)))))
+
+;; Rotation retires attempts and identities in both layers, ordinary changes work, and decode keeps its
+;; floor and restore signals honest.
+(def- test-rotation-edges () -> i64 !io
+  (let* ((p (rec-pending)) (pc (batch-clock p)) (pt (fx+ (cb/clockbase-uptime-ms pc) 1000))
+         (cf (rap/rap-confirm (batch-st p) (auth0) (obs-at pc pt) (batch-last-code p) t))
+         (b (rap/rap-begin-pin (st-of cf) (auth0) (reading-at (cb/CLOCK-BOOTTIME) (fx+ pt 1000))))
+         (aid (attempt-of (st-of b)))
+         (real (rap/rap-on-pin-rotated (st-of b) (unlocked-auth) (unlocked-pin "5555")))
+         (ticked (rap/rap-tick (st-of real) (reading-at (cb/CLOCK-BOOTTIME) (fx+ pt 2000))))
+         (sub (rap/rap-submit-pin ticked (auth/auth-revoke-all-grants
+                                         (auth/auth-focus-change (unlocked-pin "5555") "settings" 9000 3))
+                                  (reading-at (cb/CLOCK-BOOTTIME) (fx+ pt 3000)) aid t))
+         (back (rap/rap-on-pin-rotated (st-of real) (unlocked-pin "5555") (unlocked-auth)))
+         (ps (pin-session))
+         (ordinary (rap/rap-on-pin-rotated (batch-st ps) (unlocked-auth) (unlocked-pin "5555")))
+         (locked-new (rap/rap-on-pin-rotated (st-of cf) (unlocked-auth) (auth/auth-init-with-salt "5555" "fresh-salt-5555")))
+         (fenced-new (rap/rap-on-pin-rotated (st-of cf) (unlocked-auth)
+                                             (quarantined-pin)))
+         (moved-new (auth/auth-revoke-all-grants (auth/auth-focus-change (unlocked-pin "5555") "settings" 5000 3)))
+         (moved (rap/rap-on-pin-rotated (st-of cf) (unlocked-auth) moved-new))
+         (older-new (rap/rap-pin-gate (st-of moved) (unlocked-pin "5555")
+                                      (reading-at (cb/CLOCK-BOOTTIME) 6000)))
+         (c0 (fresh-clock)) (st0 (rap/rap-init (fresh-clock) (obs-at c0 1000) nil))
+         (good (rap/rap-note-persisted st0 (gen-of st0))) (env (rap/rap-encode good (store-key)))
+         (live (rap/rap-tick good (reading-at (cb/CLOCK-BOOTTIME) 2000)))
+         (bad (rap/rap-decode live (tamper env) (store-key)))
+         (again (rap/rap-decode (st-of bad) env (store-key)))
+         (noted (rap/rap-note-persisted st0 40))
+         (below (rap/rap-decode noted env (store-key)))
+         (ceil0 (rap/rap-init-with-gen (fresh-clock) (obs-at c0 1000) nil
+                                       (fx- (ra/RA-RECORD-GEN-MAX) 2)))
+         (ceil (rap/rap-tick ceil0 (reading-at (cb/CLOCK-BOOTTIME) 2000)))
+         (ceil-init (rap/rap-init-with-gen (fresh-clock) (obs-at c0 1000) nil
+                                           (fx- (ra/RA-RECORD-GEN-MAX) 1)))
+         (ceil-dec (rap/rap-decode ceil-init (rap/rap-encode ceil (store-key)) (store-key))))
+    (table "rotation and decode edges"
+      (list
+       (make-Row "tick cannot resurrect a rotated attempt" (code-of sub) (rap/RAP-ERR-AUTHORITY-MISMATCH))
+       (make-Row "ticked tombstone refuses exact new authority" (code-of (rap/rap-submit-pin ticked (unlocked-pin "5555") (reading-at (cb/CLOCK-BOOTTIME) (fx+ pt 3500)) aid t)) (rap/RAP-ERR-AUTHORITY-MISMATCH))
+       (make-Row "rotated attempt charges nothing" (rap/rapstate-total-pin-fails (st-of sub)) 0)
+       (make-Row "rotating back is refused" (code-of back) (rap/RAP-ERR-AUTHORITY-IDENTITY))
+       (make-Row "ordinary PIN change is unsupported" (code-of ordinary) (ra/RA-ERR-NOT-AUTHORIZED))
+       (make-Row "locked new authority refused" (code-of locked-new) (rap/RAP-ERR-AUTHORITY-IDENTITY))
+       (make-Row "fenced new authority refused" (code-of fenced-new) (rap/RAP-ERR-AUTHORITY-IDENTITY))
+       (make-Row "rotation moves the seen mark" (rap/rapstate-seen-barrier-gen (st-of moved)) 1)
+       (make-Row "older new snapshot is stale" (code-of older-new) (rap/RAP-ERR-STALE-AUTHORITY))
+       (make-Row "failed decode keeps the persisted floor" (rap/rap-store-floor (st-of bad)) (gen-of good))
+       (make-Row "good record still decodes" (code-of again) (ra/RA-OK))
+       (make-Row "noted floor still guards decode" (code-of below) (ra/RA-ERR-BAD-AUTH))
+       (make-Row "ceiling record keeps restore required" (action-of ceil-dec) (rap/RAP-ACTION-RESTORE-REQUIRED))
+       (make-Row "ceiling record stays corrupt" (b01 (rap/rapstate-store-corrupt (st-of ceil-dec))) 1)
+       (make-Row "wipe beats a foreign identity"
+                 (code-of (rap/rap-pin-gate (batch-st (wrong-pin-batch (ready-state) 15)) (other-auth)
+                                            (reading-at (cb/CLOCK-BOOTTIME) 20000000)))
+                 (ra/RA-WIPE-TRIGGERED))))))
+
+;; Same-mark fences abandon pending work, mismatch clocks latch, and zombie attempts don't break a
+;; no-pending confirmation.
+(def- test-settlement-edges () -> i64 !io
+  (let* ((c0 (fresh-clock)) (st0 (rap/rap-init (fresh-clock) (obs-at c0 1000) nil))
+         (b (rap/rap-begin-pin st0 (acked-auth) (reading-at (cb/CLOCK-BOOTTIME) 2000)))
+         (aid (attempt-of (st-of b)))
+         (s (rap/rap-submit-pin (st-of b) (acked-auth) (reading-at (cb/CLOCK-BOOTTIME) 3000) aid t))
+         (fenced (rap/rap-confirm (st-of s) (pending-auth) (reading-at (cb/CLOCK-BOOTTIME) 4000) aid t))
+         (ps (pin-session))
+         (rb-relock (rap/rap-pin-gate (batch-st ps) (auth/auth-lock-immediate (unlocked-auth) nil 500)
+                                      (reading-at (cb/CLOCK-BOOTTIME) 1000)))
+         (p (rec-pending)) (pc (batch-clock p))
+         (rb-pending (rap/rap-confirm (batch-st p) (auth/auth-revoke-all-grants (auth0))
+                                      (reading-at (cb/CLOCK-BOOTTIME) 1000) (batch-last-code p) t))
+         (b2 (rap/rap-begin-pin st0 (auth0) (reading-at (cb/CLOCK-BOOTTIME) 2000)))
+         (aid2 (attempt-of (st-of b2)))
+         (moved (auth/auth-revoke-all-grants (auth0)))
+         (sub (rap/rap-submit-pin (st-of b2) moved (reading-at (cb/CLOCK-BOOTTIME) 500) aid2 t))
+         (noop (rap/rap-confirm (st-of sub) moved (reading-at (cb/CLOCK-BOOTTIME) 3000) 0 t)))
+    (table "settlement edges"
+      (list
+       (make-Row "same mark fence abandons pending" (rap/rapstate-pending-session (st-of fenced)) (ra/RA-SESSION-LOCKED))
+       (make-Row "relock rollback latches once" (rap/rapstate-rollback-count (st-of rb-relock)) 1)
+       (make-Row "moved pending rollback latches" (b01 (rap/rapstate-clock-suspect (st-of rb-pending))) 1)
+       (make-Row "mismatch rollback latches" (b01 (rap/rapstate-clock-suspect (st-of sub))) 1)
+       (make-Row "zombie attempt does not break a no op confirm" (code-of noop) (ra/RA-OK))))))
+
+;; Late evidence after either kind of relock refuses alike before any credential is evaluated, so right
+;; and wrong PINs, biometrics, and recovery codes leave every counter and the code itself alone.
+(def- test-late-evidence () -> i64 !io
+  (let* ((ps (pin-session)) (rel (auth/auth-lock-immediate (unlocked-auth) nil 500))
+         (pb (rap/rap-begin-pin (batch-st ps) (auth0) (obs-at (batch-clock ps) 5000)))
+         (paid (attempt-of (st-of pb)))
+         (lk (rap/rap-lock (batch-st ps) (reading-at (cb/CLOCK-BOOTTIME) 5000)))
+         (bb (rap/rap-begin-biometric lk (auth0) (reading-at (cb/CLOCK-BOOTTIME) 6000)))
+         (baid (attempt-of (st-of bb)))
+         (r (ready-state)) (rc (batch-clock r)) (rt (fx+ (cb/clockbase-uptime-ms rc) 1000))
+         (rb (rap/rap-begin-recovery (batch-st r) (auth0) (obs-at (advance rc rt) rt)))
+         (raid (attempt-of (st-of rb)))
+         (clk (reading-at (cb/CLOCK-BOOTTIME) 9000))
+         (rclk (reading-at (cb/CLOCK-BOOTTIME) (fx+ rt 1000)))
+         (pl (rap/rap-lock (st-of pb) (reading-at (cb/CLOCK-BOOTTIME) 6000)))
+         (bl (rap/rap-lock (st-of bb) (reading-at (cb/CLOCK-BOOTTIME) 7000)))
+         (rl (rap/rap-lock (st-of rb) rclk)))
+    (table "late evidence carries no oracle"
+      (list
+       (make-Row "relocked right PIN" (code-of (rap/rap-submit-pin (st-of pb) rel clk paid t)) (rap/RAP-ERR-AUTHORITY-MISMATCH))
+       (make-Row "relocked wrong PIN" (code-of (rap/rap-submit-pin (st-of pb) rel clk paid nil)) (rap/RAP-ERR-AUTHORITY-MISMATCH))
+       (make-Row "locked right PIN" (code-of (rap/rap-submit-pin pl (auth0) clk paid t)) (rap/RAP-ERR-AUTHORITY-MISMATCH))
+       (make-Row "locked wrong PIN" (code-of (rap/rap-submit-pin pl (auth0) clk paid nil)) (rap/RAP-ERR-AUTHORITY-MISMATCH))
+       (make-Row "relocked matched biometric" (code-of (rap/rap-submit-biometric (st-of bb) rel clk baid t)) (rap/RAP-ERR-AUTHORITY-MISMATCH))
+       (make-Row "relocked unmatched biometric" (code-of (rap/rap-submit-biometric (st-of bb) rel clk baid nil)) (rap/RAP-ERR-AUTHORITY-MISMATCH))
+       (make-Row "locked matched biometric" (code-of (rap/rap-submit-biometric bl (auth0) clk baid t)) (rap/RAP-ERR-AUTHORITY-MISMATCH))
+       (make-Row "locked unmatched biometric" (code-of (rap/rap-submit-biometric bl (auth0) clk baid nil)) (rap/RAP-ERR-AUTHORITY-MISMATCH))
+       (make-Row "relocked right recovery" (code-of (rap/rap-submit-recovery (st-of rb) rel rclk raid (rec-code))) (rap/RAP-ERR-AUTHORITY-MISMATCH))
+       (make-Row "relocked wrong recovery" (code-of (rap/rap-submit-recovery (st-of rb) rel rclk raid "wrong-code-0123456789")) (rap/RAP-ERR-AUTHORITY-MISMATCH))
+       (make-Row "locked right recovery" (code-of (rap/rap-submit-recovery rl (auth0) rclk raid (rec-code))) (rap/RAP-ERR-AUTHORITY-MISMATCH))
+       (make-Row "locked wrong recovery" (code-of (rap/rap-submit-recovery rl (auth0) rclk raid "wrong-code-0123456789")) (rap/RAP-ERR-AUTHORITY-MISMATCH))
+       (make-Row "late PIN charges nothing" (rap/rapstate-total-pin-fails (st-of (rap/rap-submit-pin pl (auth0) clk paid nil))) 0)
+       (make-Row "late biometric charges nothing" (rap/rapstate-biometric-fails (st-of (rap/rap-submit-biometric bl (auth0) clk baid nil))) 0)
+       (make-Row "late recovery charges nothing" (rap/rapstate-recovery-fails (st-of (rap/rap-submit-recovery rl (auth0) rclk raid "wrong-code-0123456789"))) 0)
+       (make-Row "late recovery burns nothing" (b01 (rap/rapstate-recovery-live (st-of (rap/rap-submit-recovery rl (auth0) rclk raid (rec-code))))) 1)))))
+
+;; Fenced gates latch their clock on both settlement branches, the spent flag tells pending from
+;; no-pending relock confirms, and retired identities survive a full restart.
+(def- test-closeout () -> i64 !io
+  (let* ((ps (pin-session))
+         (fa (st-of (rap/rap-pin-gate (batch-st ps) (pending-auth) (reading-at (cb/CLOCK-BOOTTIME) 1000))))
+         (lk (rap/rap-lock (batch-st ps) (reading-at (cb/CLOCK-BOOTTIME) 5000)))
+         (bb (rap/rap-begin-biometric lk (auth0) (reading-at (cb/CLOCK-BOOTTIME) 6000)))
+         (baid (attempt-of (st-of bb)))
+         (bs (st-of (rap/rap-submit-biometric (st-of bb) (auth0) (reading-at (cb/CLOCK-BOOTTIME) 7000) baid t)))
+         (fb (st-of (rap/rap-pin-gate bs (pending-auth) (reading-at (cb/CLOCK-BOOTTIME) 1000))))
+         (pb (rap/rap-begin-pin (batch-st ps) (auth0) (obs-at (batch-clock ps) 5000)))
+         (paid (attempt-of (st-of pb)))
+         (pend (st-of (rap/rap-submit-pin (st-of pb) (auth0) (reading-at (cb/CLOCK-BOOTTIME) 6000) paid t)))
+         (rel (auth/auth-lock-immediate (unlocked-auth) nil 500))
+         (p13 (rap/rap-confirm pend rel (reading-at (cb/CLOCK-BOOTTIME) 7000) paid t))
+         (n13 (rap/rap-confirm (batch-st ps) rel (reading-at (cb/CLOCK-BOOTTIME) 5000) 99 t))
+         (z13 (rap/rap-confirm (batch-st ps) rel (reading-at (cb/CLOCK-BOOTTIME) 5000) 0 t))
+         (p (rec-pending)) (pc (batch-clock p)) (pt (fx+ (cb/clockbase-uptime-ms pc) 1000))
+         (cf (rap/rap-confirm (batch-st p) (auth0) (obs-at pc pt) (batch-last-code p) t))
+         (rot (rap/rap-on-pin-rotated (st-of cf) (unlocked-auth) (unlocked-pin "5555")))
+         (env (rap/rap-encode (st-of rot) (store-key)))
+         (dec (rap/rap-decode (rap/rap-init (fresh-clock) (obs-at (fresh-clock) 1000) t) env (store-key)))
+         (bt (rap/rap-on-boot (st-of dec) (fresh-clock) (obs-at (fresh-clock) 0)))
+         (bl (auth/auth-init-with-salt "5555" "fresh-salt-5555"))
+         (b2 (rap/rap-begin-pin bt bl (reading-at (cb/CLOCK-BOOTTIME) 1000)))
+         (aid2 (attempt-of (st-of b2)))
+         (s2 (rap/rap-submit-pin (st-of b2) bl (reading-at (cb/CLOCK-BOOTTIME) 2000) aid2 t))
+         (cf2 (rap/rap-confirm (st-of s2) bl (reading-at (cb/CLOCK-BOOTTIME) 3000) aid2 t))
+         (en (rap/rap-enroll-recovery (st-of cf2) (unlocked-pin "5555") "second-code-0123456789abcdef" "second-salt-0123456789"))
+         (lk2 (rap/rap-lock (st-of en) (reading-at (cb/CLOCK-BOOTTIME) 4000)))
+         (rb (rap/rap-begin-recovery lk2 bl (reading-at (cb/CLOCK-BOOTTIME) 5000)))
+         (raid (attempt-of (st-of rb)))
+         (rs (rap/rap-submit-recovery (st-of rb) bl (reading-at (cb/CLOCK-BOOTTIME) 6000) raid "second-code-0123456789abcdef"))
+         (rcf (rap/rap-confirm (st-of rs) bl (reading-at (cb/CLOCK-BOOTTIME) 7000) raid t))
+         (back (rap/rap-on-pin-rotated (st-of rcf) (unlocked-pin "5555") (unlocked-auth))))
+    (table "fenced gates spent flag and restart"
+      (list
+       (make-Row "fenced owner gate latches rollback" (b01 (rap/rapstate-clock-suspect fa)) 1)
+       (make-Row "fenced pending gate latches rollback" (b01 (rap/rapstate-clock-suspect fb)) 1)
+       (make-Row "pending relock confirm is spent" (code-of p13) (rap/RAP-ERR-AUTHORITY-MISMATCH))
+       (make-Row "no pending relock attempt is stale" (code-of n13) (ra/RA-ERR-STALE-EVIDENCE))
+       (make-Row "no pending relock zero is ok" (code-of z13) (ra/RA-OK))
+       (make-Row "restart record decodes" (code-of dec) (ra/RA-OK))
+       (make-Row "retired identity survives restart" (code-of back) (rap/RAP-ERR-AUTHORITY-IDENTITY))
+       (make-Row "record stays inside the upstream bound" (b01 (fx<= (len env) 8192)) 1)))))
+
+;; One owed rotation cycle from locked: recovery unlock, rotate, PIN unlock, enroll the next code, lock.
+(struct Rot (st rap/RapState) (t i64) (pin str) (code str) (last i64))
+
+;; Run one rotation to pin, enrolling code for the next cycle.
+(def- rotate-once ((r Rot) (pin str) (code str)) -> Rot
+  (let* ((tm (rot-t r)) (locked (if (equal (rot-pin r) "9876") (auth0)
+                                 (auth/auth-init-with-salt (rot-pin r) (cat "fresh-salt-" (rot-pin r)))))
+         (b (rap/rap-begin-recovery (rot-st r) locked (reading-at (cb/CLOCK-BOOTTIME) tm)))
+         (aid (attempt-of (st-of b)))
+         (s (rap/rap-submit-recovery (st-of b) locked (reading-at (cb/CLOCK-BOOTTIME) (fx+ tm 1000)) aid (rot-code r)))
+         (cf (rap/rap-confirm (st-of s) locked (reading-at (cb/CLOCK-BOOTTIME) (fx+ tm 2000)) aid t))
+         (rot (rap/rap-on-pin-rotated (st-of cf) (unlocked-pin (rot-pin r)) (unlocked-pin pin)))
+         (lk (rap/rap-lock (st-of rot) (reading-at (cb/CLOCK-BOOTTIME) (fx+ tm 3000))))
+         (bl (auth/auth-init-with-salt pin (cat "fresh-salt-" pin)))
+         (pb (rap/rap-begin-pin lk bl (reading-at (cb/CLOCK-BOOTTIME) (fx+ tm 4000))))
+         (paid (attempt-of (st-of pb)))
+         (ps (rap/rap-submit-pin (st-of pb) bl (reading-at (cb/CLOCK-BOOTTIME) (fx+ tm 5000)) paid t))
+         (pcf (rap/rap-confirm (st-of ps) bl (reading-at (cb/CLOCK-BOOTTIME) (fx+ tm 6000)) paid t))
+         (en (rap/rap-enroll-recovery (st-of pcf) (unlocked-pin pin) code "rotation-salt-0123456789"))
+         (lk2 (rap/rap-lock (st-of en) (reading-at (cb/CLOCK-BOOTTIME) (fx+ tm 7000)))))
+    (make-Rot lk2 (fx+ tm 8000) pin code (code-of rot))))
+
+;; Rotate through count PINs starting at base, from index i.
+(def- rotate-many ((r Rot) (base i64) (i i64) (count i64)) -> Rot
+  (if (fx>= i count) r
+    (rotate-many (rotate-once r (str (fx+ base i))
+                              (cat "code-0123456789abcdef-" (str (fx+ base i))))
+                 base (fx+ i 1) count)))
+
+;; The starting rotation state: ready, locked, initial recovery code live.
+(def- rot-start () -> Rot
+  (let ((r (ready-state)))
+    (make-Rot (batch-st r) (fx+ (cb/clockbase-uptime-ms (batch-clock r)) 1000) "9876" (rec-code) 0)))
+
+;; Retired history stays bounded through the 97th rotation and a 70 plus 70 decode merge, while tampered
+;; records refuse and restart revival stays blocked inside the retained window.
+(def- test-retired-window () -> i64 !io
+  (let* ((a70 (rotate-many (rot-start) 2000 0 70))
+         (b70 (rotate-many (rot-start) 3000 0 70))
+         (merged (rap/rap-decode (rot-st a70) (rap/rap-encode (rot-st b70) (store-key)) (store-key)))
+         (merged-env (rap/rap-encode (st-of merged) (store-key)))
+         (merged-again (rap/rap-decode (rap/rap-init (fresh-clock) (obs-at (fresh-clock) 1000) t)
+                                       merged-env (store-key)))
+         (a97 (rotate-many a70 2000 70 97))
+         (env97 (rap/rap-encode (rot-st a97) (store-key)))
+         (dec97 (rap/rap-decode (rap/rap-init (fresh-clock) (obs-at (fresh-clock) 1000) t)
+                                env97 (store-key)))
+         (bt (rap/rap-on-boot (st-of dec97) (fresh-clock) (obs-at (fresh-clock) 0)))
+         (bl (auth/auth-init-with-salt (rot-pin a97) (cat "fresh-salt-" (rot-pin a97))))
+         (b (rap/rap-begin-recovery bt bl (reading-at (cb/CLOCK-BOOTTIME) 1000)))
+         (aid (attempt-of (st-of b)))
+         (s (rap/rap-submit-recovery (st-of b) bl (reading-at (cb/CLOCK-BOOTTIME) 2000) aid (rot-code a97)))
+         (cf (rap/rap-confirm (st-of s) bl (reading-at (cb/CLOCK-BOOTTIME) 3000) aid t))
+         (back (rap/rap-on-pin-rotated (st-of cf) (unlocked-pin (rot-pin a97)) (unlocked-pin "2095"))))
+    (table "retired identity window"
+      (list
+       (make-Row "97th owed rotation completes" (rot-last a97) (ra/RA-OK))
+       (make-Row "97th rotation owes nothing" (b01 (rap/rapstate-must-rotate-pin (rot-st a97))) 0)
+       (make-Row "merged histories decode" (code-of merged) (ra/RA-OK))
+       (make-Row "merged record decodes again" (code-of merged-again) (ra/RA-OK))
+       (make-Row "merged record stays in bound" (b01 (fx<= (len merged-env) 8192)) 1)
+       (make-Row "97 record stays in bound" (b01 (fx<= (len env97) 8192)) 1)
+       (make-Row "tampered record refuses"
+                 (b01 (rap/rapstate-store-corrupt
+                       (st-of (rap/rap-decode (rap/rap-init (fresh-clock) (obs-at (fresh-clock) 1000) t)
+                                              (tamper env97) (store-key))))) 1)
+       (make-Row "restart revival inside window refused" (code-of back) (rap/RAP-ERR-AUTHORITY-IDENTITY))))))
+
+;; ---------------------------------------------------------------------------
+;; 6. Deterministic state hash and the seeded walk
+;; ---------------------------------------------------------------------------
+
+;; Encode, decode, boot, and re-encode: the envelope round trips and the floor tracks it.
+(def- test-encode-boot () -> i64 !io
+  (let* ((a (auth0)) (c0 (fresh-clock))
+         (st0 (rap/rap-init (fresh-clock)  (obs-at c0 1000) nil)) (c1 (advance c0 1000))
+         (st1 (rap/rap-note-persisted st0 (gen-of st0)))
+         (env (rap/rap-encode st1 (store-key)))
+         (dec (rap/rap-decode st1 env (store-key)))
+         (bt (rap/rap-on-boot (st-of dec) (fresh-clock)  (obs-at (fresh-clock) 6000)))
+         (bt2 (rap/rap-on-boot bt (fresh-clock)  (obs-at (advance (fresh-clock) 6000) 7000)))
+         (env2 (rap/rap-encode bt2 (store-key))))
+    (+ (table "encode and boot"
+         (list
+          (make-Row "floor starts at the first generation" (rap/rap-store-floor st1) 1)
+          (make-Row "fresh envelope decodes" (b01 (fx= (code-of dec) (ra/RA-OK))) 1)
+          (make-Row "decoded state is locked" (rap/rapstate-session (st-of dec)) (ra/RA-SESSION-LOCKED))
+          (make-Row "decoded state carries no attempt" (rap/rapstate-attempt-id (st-of dec)) 0)
+          (make-Row "boot state is locked" (rap/rapstate-session bt) (ra/RA-SESSION-LOCKED))
+          (make-Row "second boot still locks" (rap/rapstate-session bt2) (ra/RA-SESSION-LOCKED))
+          (make-Row "re encoded envelope is non empty" (b01 (fx> (len env2) 32)) 1)
+          (make-Row "state hash is 64 digits" (len (rap/rap-state-hash bt2 (store-key))) 64)
+          (make-Row "boot floor never lowers below the first" (rap/rap-store-floor bt2) 1)
+          (make-Row "encode key is fixed length" (len (store-key)) 32)
+          (make-Row "re encoded differs from fresh" (b01 (not (equal env env2))) 1)))
+       (check "floor survives the round trip" (fx>= (rap/rap-store-floor (st-of dec)) (rap/rap-store-floor st1))))))
+
+;; The state a fixed scenario leaves behind, for hash pins.
+(def- pinned-state () -> rap/RapState
+  (let* ((a (auth0)) (c0 (fresh-clock))
+         (st0 (rap/rap-init (fresh-clock)  (obs-at c0 1000) t)) (c1 (advance c0 1000))
+         (b0 (rap/rap-begin-pin st0 a  (obs-at c1 2000))) (a0 (attempt-of (st-of b0)))
+         (c2 (advance c1 2000))
+         (s0 (rap/rap-submit-pin (st-of b0) a  (obs-at c2 3000) a0 t))
+         (c3 (advance c2 3000))
+         (cf0 (rap/rap-confirm (st-of s0) a  (obs-at c3 4000) a0 t))
+         (c4 (advance c3 4000))
+         (en (rap/rap-enroll-recovery (st-of cf0) (unlocked-auth) (rec-code) (rec-salt)))
+         (c5 (advance c4 5000))
+         (lk (rap/rap-lock (st-of en)  (obs-at c5 6000))))
+    lk))
+
+;; Pinned SHA-256 of the durable envelope of the fixed scenario. All targets must reproduce it.
+(def- pinned-hash () -> str "e1c63c5bfafd847fe341fd242e820891253762aa51e982bee46a8add4340868b")
+
+;; One deterministic pseudo random step.
+(def- rnd ((x i64)) -> i64 (mod (fx+ (fx* x 1103515245) 12345) 2147483648))
+
+;; Pick a value in 0..n-1.
+(def- pick ((x i64) (n i64)) -> i64 (mod x n))
+
+;; One walk step: a begin, a submit, and a confirm on a rotating kind with seeded verdicts.
+(def- walk-step ((st rap/RapState) (c cb/ClockBase) (t i64) (r i64)) -> Batch
+  (let* ((kind (pick r 3)) (ok (fx= (pick (rnd r) 4) 0)) (durable (not (fx= (pick (rnd (rnd r)) 3) 0)))
+         (t1 (fx+ t 2000)) (c1 (advance c t1))
+         (b (cond ((fx= kind 0) (rap/rap-begin-pin st (auth0)  (obs-at c1 t1)))
+                  ((fx= kind 1) (rap/rap-begin-biometric st (auth0)  (obs-at c1 t1)))
+                  (t (rap/rap-begin-recovery st (auth0)  (obs-at c1 t1)))))
+         (aid (attempt-of (st-of b)))
+         (t2 (fx+ t1 2000)) (c2 (advance c1 t2))
+         (s (cond ((fx= kind 0) (rap/rap-submit-pin (st-of b) (auth0)  (obs-at c2 t2) aid ok))
+                  ((fx= kind 1) (rap/rap-submit-biometric (st-of b) (auth0)  (obs-at c2 t2) aid ok))
+                  (t (rap/rap-submit-recovery (st-of b) (auth0)  (obs-at c2 t2) aid (rec-code)))))
+         (t3 (fx+ t2 2000)) (c3 (advance c2 t3))
+         (cf (rap/rap-confirm (st-of s) (auth0)  (obs-at c3 t3) aid durable))
+         (c4 (advance c3 (fx+ t3 2000))))
+    (make-Batch (st-of cf) c4 (code-of cf) 0)))
+
+;; Run n walk steps, chaining every verdict into the digest, and return the final digest.
+(def- walk-digest ((st rap/RapState) (c cb/ClockBase) (t i64) (r i64) (n i64) (dig str)) -> str
+  (if (fx<= n 0) dig
+    (let* ((b (walk-step st c t r))
+           (dig1 (amhal/sha256-hex (cat dig (str (batch-last-code b)) " "
+                                     (str (gen-of (batch-st b))) " "
+                                     (str (rap/rapstate-total-pin-fails (batch-st b))) " "
+                                     (str (rap/rapstate-biometric-fails (batch-st b))) " "
+                                     (str (rap/rapstate-recovery-fails (batch-st b))) " "
+                                     (str (rap/rapstate-session (batch-st b))) "\n"))))
+      (walk-digest (batch-st b) (batch-clock b) (fx+ t 8000) (rnd r) (fx- n 1) dig1))))
+
+;; Digest of the fixed 400 step walk. Both architectures must reproduce it.
+(def- golden () -> str "1db3397fefa0ba55eb17d3a3260b9df259bc07e498595fd1555f8d90ece074e4")
+
+;; The state hash pin and the walk digest pin, plus the no-crash property of the walk.
+(def- test-hash-walk () -> i64 !io
+  (let* ((st (pinned-state)) (h (rap/rap-state-hash st (store-key)))
+         (dig (walk-digest (pinned-state) (fresh-clock) 10000 2654435769 400 "")))
+    (print (cat "[INFO] state hash " h))
+    (print (cat "[INFO] walk digest " dig))
+    (+ (check "state hash equals the pinned value" (equal h (pinned-hash)))
+       (check "state hash is 64 hex digits" (fx= (len h) 64))
+       (check "walk digest equals the pinned value" (equal dig (golden)))
+       (check "walk digest is 64 hex digits" (fx= (len dig) 64)))))
+
+;; Run every test; exit nonzero on any failure.
+(def xa-cli-main () -> i64 !io
+  (let ((failures (+ (test-constants) (test-clock-mapping) (test-pin-flow) (test-biometric-flow)
+                     (test-recovery-flow) (test-ladders-wipe) (test-wiped-state) (test-tick-boot)
+                     (test-gates-pending) (test-stale-fence) (test-codec-floor) (test-fenced-entries)
+                     (test-fatal-precedence) (test-clock-floor-edges) (test-wipe-terminal)
+                     (test-authority-binding) (test-stale-entries) (test-session-owner)
+                     (test-confirm-noop) (test-binding-edges) (test-pending-settlement) (test-clock-evidence)
+                     (test-mark-edges) (test-submit-and-outputs) (test-rotation-and-hash) (test-current-only) (test-rotation-edges)
+                     (test-settlement-edges) (test-late-evidence) (test-closeout) (test-retired-window) (test-encode-boot)
+                     (test-hash-walk))))
+    (if (fx= failures 0) (progn (print "[PASS] test_linux_recovery_auth_policy") 0)
+      (progn (print (cat "[FAIL] test_linux_recovery_auth_policy: " (str failures) " failed")) 1))))

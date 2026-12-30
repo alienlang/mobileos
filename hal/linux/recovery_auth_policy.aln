@@ -1,0 +1,996 @@
+;;; hal/linux/recovery_auth_policy.aln -- Thin MobileOS HAL adapter over os.recovery_auth_engine.
+;;;
+;;; The generic strong-auth, 72 hour PIN-first, recovery-code, auto-wipe, 3-step begin/submit/confirm-persist,
+;;; record-generation anti-rollback, and HMAC durable codec logic stays upstream in os.recovery_auth_engine.
+;;; This file adds only the MobileOS bindings: it observes raw clock_gettime readings itself, binds every
+;;; attempt and session to core.authority, turns confirm outcomes into HAL actions, and tracks the durable
+;;; store floor. It duplicates no timer, retry ladder, codec, or state machine.
+;;;
+;;; One monotonicity rule governs the whole adapter. Nothing security-relevant ever moves backward in a
+;;; RapState: the owned ClockBase, the authority mark, the store floor, and the wipe latch only advance,
+;;; while an attempt or session binding can only be spent, cleared, or replaced by a fresh confirmed
+;;; transition. Every guarded call first observes its clock reading and then merges the authority mark
+;;; component by component, before it judges anything. That ordering is what makes refusals safe, because
+;;; a fence, a relock, a barrier advance, or a mixed snapshot that is stale in one epoch and newer in
+;;; another still leaves its mark behind, and no older snapshot can authorize anything afterward. Decode
+;;; and boot keep the mark too. There is no carve-out for a confirmation with
+;;; nothing pending, because the relock it shows the adapter is itself the security-relevant fact. Every
+;;; clock reading reaches the engine too, through the delegated call when one runs and
+;;; through an explicit tick or settlement when the adapter refuses, so a rollback is never dropped.
+;;;
+;;; Bindings follow from that rule. An open attempt, and the pending unlock it becomes, belong to the
+;;; exact authority identity, session epoch, focus epoch, barrier generation, and attempt id that opened
+;;; them, so a moved focus or barrier spends the attempt even when the session epoch stands still. A moved mark abandons a pending unlock upstream, which
+;;; restores the pre-submit PIN count, and a moved session epoch locks the engine, so nothing wedges and
+;;; no unowned session stays unlocked underneath. A confirmed unlock gives the engine session an owner
+;;; made of the identity and session epoch; focus and barrier deliberately stay out of the owner, because
+;;; reaching Settings and revoking grants legitimately move both inside one valid session.
+;;; Settings, enrollment, and PIN rotation then need that exact owner on a fully unlocked authority. A
+;;; biometric confirmation over a session that was already open never refreshes the owner, since only a
+;;; PIN, or an unlock from locked, mints one.
+;;;
+;;; Trust boundary. One trusted HAL role owns the RapState and the AuthorityState, and it passes the
+;;; newest copy of each. The role hands a trusted ClockBase to rap-init or rap-on-boot, after which the
+;;; adapter owns it and calls clock-base-observe itself on raw RapClockReading values. No ClockStep is
+;;; ever accepted, so an input-event timestamp cannot pose as a clock observation; the role must still
+;;; never accept a ClockBase seed from a less trusted channel, because clock_base exports its constructor.
+;;; core.authority has no biometric or recovery unlock handoff yet, so the integration still needs one
+;;; that unlocks the authority under the same session epoch and barrier. Until it exists, settings behind
+;;; such a session fail closed here rather than trusting a locked snapshot.
+;;;
+;;; Precedence. A live wipe latch is terminal across decode, boot, and every entry point, and no stored
+;;; record, valid or not, can clear it or revive a recovery code. Wipe, store corruption, and the
+;;; generation ceiling beat identity, stale, and fence refusals, while lockouts and strong-auth policy
+;;; stay inside the delegated upstream gate and still beat a bad clock. Locking and lockdown take no
+;;; authority at all, because locking must never fail.
+;;;
+;;; Some guards are defense in depth for states the public authority calls don't produce today, and no
+;;; walk proves them equivalent. Teardown owed always implies pending services, and core.authority has
+;;; no transition that quarantines the scanout. The horizon check makes the boot-now limit unreachable,
+;;; the owned clock's clamp and the engine baseline cover the observe floor, and settlement makes an
+;;; unowned unlocked session unreachable, which covers the owner checks in settings, notifications, and
+;;; the result wrapper. The empty-identity rotation check stands only while the lock-fenced check does.
+;;; The biometric mint rule isn't fully equivalent even so, because refreshing the owner barrier would
+;;; change the state hash while changing no result.
+;;;
+;;; Ordinary PIN changes fall outside the supported boundary until core.authority grows a PIN-change
+;;; call that carries the identity transition itself. Only an owed rotation rebinds this adapter, and it
+;;; needs a fresh salt. Changing the PIN behind an ordinary session therefore leaves the adapter bound to
+;;; the old identity: calls under the new identity refuse with 102, including a relock, while home can
+;;; stay open on the session the adapter still owns. Boot and decode of the same state don't repair that
+;;; binding. The recovery path is a fresh rap-init, then decode of the durable record and boot, which
+;;; starts locked and unbound while keeping the retired identities the record carries.
+;;;
+;;; Retired PIN identities keep a finite rotate-back window. The adapter retains the newest 96 identity
+;;; hashes, which fits the upstream 8192 byte record bound, and a fresh salt stays mandatory for every
+;;; owed rotation. Rotation evicts its own oldest hash past that window, so the 97th owed rotation
+;;; still completes. Decode merging isn't age-based, because the two histories carry no common clock:
+;;; the live history keeps every slot it already holds, record-only identities fill only the slots that
+;;; remain in their recorded newest-first order, and the rest fall outside the retained window. A live
+;;; history at 96 therefore keeps none of the record-only identities, however recent they were in their
+;;; own branch. No merged record becomes one this decoder refuses, but an identity outside the retained
+;;; window isn't remembered, so its exact PIN and salt could rotate back in.
+;;;
+;;; 100% pure (--caps none): the caller makes the clock, PIN-check, and store calls.
+
+(module hal.linux.recovery_auth_policy
+  (export
+    RAP-OK RAP-ERR-STALE-AUTHORITY RAP-ERR-AUTHORITY-FENCED
+    RAP-ERR-AUTHORITY-IDENTITY RAP-ERR-AUTHORITY-MISMATCH
+    RAP-ACTION-NONE RAP-ACTION-UNLOCK-SESSION RAP-ACTION-LOCKDOWN
+    RAP-ACTION-ROTATE-PIN-REQUIRED RAP-ACTION-FACTORY-WIPE RAP-ACTION-RESTORE-REQUIRED
+    RapClockReading make-rapclockreading rapclockreading-p
+    rapclockreading-clock-id rapclockreading-sec rapclockreading-nsec
+    RapState rapstate-p rapstate-clock-uptime-ms rapstate-clock-id rapstate-clock-event-floor-ms
+    rapstate-session rapstate-first-unlock-done rapstate-lockdown rapstate-must-rotate-pin
+    rapstate-clock-suspect rapstate-auto-wipe-enabled rapstate-wipe-triggered rapstate-total-pin-fails
+    rapstate-biometric-fails rapstate-recovery-fails rapstate-recovery-live rapstate-attempt-id
+    rapstate-pending-session rapstate-record-gen rapstate-store-corrupt rapstate-baseline-established
+    rapstate-rollback-count
+    rapstate-seen-session-epoch rapstate-seen-focus-epoch rapstate-seen-barrier-gen
+    rapstate-last-ms rapstate-floor-gen
+    RapResult rapresult-p rapresult-state rapresult-code rapresult-unlocked rapresult-action
+    rap-init rap-init-with-gen rap-on-boot rap-tick rap-lock rap-lockdown
+    rap-begin-pin rap-begin-biometric rap-begin-recovery
+    rap-submit-pin rap-submit-biometric rap-submit-recovery rap-confirm
+    rap-on-pin-rotated rap-enroll-recovery rap-set-auto-wipe
+    rap-pin-gate rap-biometric-gate rap-recovery-gate
+    rap-action rap-home-allowed? rap-notifications-allowed?
+    rap-encode rap-decode rap-store-floor rap-note-persisted rap-state-hash)
+
+  (import os.recovery_auth_engine :as ra)
+  (import crypto :as cr)
+  (import ct)
+  (import os.consent_state :as cs)
+  (import core.amhal :as amhal)
+  (import core.authority :as auth)
+  (import hal.linux.clock_base :as cb)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Constants
+  ;; ---------------------------------------------------------------------------
+
+  ;; Adapter result code: the delegated upstream call produced the verdict in RapResult.code.
+  (def RAP-OK () -> i64 0)
+
+  ;; Adapter result code: the AuthorityState is older, in some epoch, than one this adapter already saw.
+  (def RAP-ERR-STALE-AUTHORITY () -> i64 100)
+
+  ;; Adapter result code: a revocation is pending or a quarantine is active, so no unlock may count.
+  (def RAP-ERR-AUTHORITY-FENCED () -> i64 101)
+
+  ;; Adapter result code: the authority has no usable PIN identity, or not the one this adapter bound.
+  (def RAP-ERR-AUTHORITY-IDENTITY () -> i64 102)
+
+  ;; Adapter result code: the authority does not own the live attempt, pending unlock, or engine session.
+  (def RAP-ERR-AUTHORITY-MISMATCH () -> i64 103)
+
+  ;; HAL action: nothing for the host to do.
+  (def RAP-ACTION-NONE () -> i64 0)
+
+  ;; HAL action: the 3-step flow confirmed an unlock; open the session.
+  (def RAP-ACTION-UNLOCK-SESSION () -> i64 1)
+
+  ;; HAL action: a pending biometric unlock was dropped behind lockdown; show lockdown.
+  (def RAP-ACTION-LOCKDOWN () -> i64 2)
+
+  ;; HAL action: an unlock confirmed but the user must choose a new PIN first.
+  (def RAP-ACTION-ROTATE-PIN-REQUIRED () -> i64 3)
+
+  ;; HAL action: the wipe latch is set; the host must run or resume hal/linux/factory_reset_wipe_policy.
+  (def RAP-ACTION-FACTORY-WIPE () -> i64 4)
+
+  ;; HAL action: the durable store is corrupt; repair it and re-init at the store floor, never wipe.
+  (def RAP-ACTION-RESTORE-REQUIRED () -> i64 5)
+
+  ;; ---------------------------------------------------------------------------
+  ;; State
+  ;; ---------------------------------------------------------------------------
+
+  ;; One raw clock_gettime reading: the clock id it came from and its timespec. This is the only clock
+  ;; input the adapter takes, and the adapter observes it against the ClockBase it owns, so a step that
+  ;; other code built, an input event included, can never enter here.
+  (struct RapClockReading (clock-id i64) (sec int) (nsec int))
+
+  ;; The authority epochs of one snapshot. The seen mark merges these component by component, an attempt
+  ;; keeps all three exactly, and a session owner keeps the session and barrier with focus left at 0.
+  (struct AuthMark (session i64) (focus i64) (barrier i64))
+
+  ;; Adapter state. The upstream RecoveryAuthState holds all auth policy; the rest is the MobileOS
+  ;; binding the monotonicity rule governs: the owned clock, the bound authority identity as a hash of
+  ;; its PIN verifier, the seen mark, the live attempt and its exact mark, the session owner, the latest
+  ;; proven time, and the store floor. No constructor is exported, so a state is never forged.
+  (struct RapState
+    (ra ra/RecoveryAuthState)
+    (clock cb/ClockBase)
+    (auth-id str)
+    (seen AuthMark)
+    (attempt-id i64)
+    (attempt-live bool)
+    (retired (list str))
+    (attempt AuthMark)
+    (owner AuthMark)
+    (last-ms i64)
+    (floor-gen i64))
+
+  ;; Result of an adapter call: the new adapter state, the upstream code (or an adapter code), whether
+  ;; this very call granted an unlock, and the HAL action the host must act on.
+  (struct RapResult
+    (state RapState)
+    (code i64)
+    (unlocked bool)
+    (action i64))
+
+  ;; One clock observation the adapter made itself: the clock it now owns and the upstream proof.
+  (struct Observed (clock cb/ClockBase) (proof ra/RaClock))
+
+  ;; One authority admission: the state after the snapshot was merged, and the refusal code or -1.
+  (struct Admission (state RapState) (code i64) (spent bool))
+
+  ;; The seen session epoch of st.
+  (def rapstate-seen-session-epoch ((st RapState)) -> i64 (authmark-session (rapstate-seen st)))
+
+  ;; The seen focus epoch of st.
+  (def rapstate-seen-focus-epoch ((st RapState)) -> i64 (authmark-focus (rapstate-seen st)))
+
+  ;; The seen barrier generation of st.
+  (def rapstate-seen-barrier-gen ((st RapState)) -> i64 (authmark-barrier (rapstate-seen st)))
+
+
+  ;; The uptime of the clock st owns. Scalar views like this are the whole public surface, because the
+  ;; raw engine and clock states would let a caller act around every binding in this file.
+  (def rapstate-clock-uptime-ms ((st RapState)) -> i64 (cb/clockbase-uptime-ms (rapstate-clock st)))
+
+  ;; The clock id the owned clock anchored to, or -1 before its first reading.
+  (def rapstate-clock-id ((st RapState)) -> i64 (cb/clockbase-clock-id (rapstate-clock st)))
+
+  ;; The input-event floor of the owned clock, which no adapter call ever moves.
+  (def rapstate-clock-event-floor-ms ((st RapState)) -> i64
+    (cb/clockbase-event-floor-ms (rapstate-clock st)))
+
+  ;; The session field of the engine state st owns, read without handing out that state.
+  (def rapstate-session ((st RapState)) -> i64 (ra/recoveryauthstate-session (rapstate-ra st)))
+
+  ;; The first-unlock-done field of the engine state st owns, read without handing out that state.
+  (def rapstate-first-unlock-done ((st RapState)) -> bool (ra/recoveryauthstate-first-unlock-done (rapstate-ra st)))
+
+  ;; The lockdown field of the engine state st owns, read without handing out that state.
+  (def rapstate-lockdown ((st RapState)) -> bool (ra/recoveryauthstate-lockdown (rapstate-ra st)))
+
+  ;; The must-rotate-pin field of the engine state st owns, read without handing out that state.
+  (def rapstate-must-rotate-pin ((st RapState)) -> bool (ra/recoveryauthstate-must-rotate-pin (rapstate-ra st)))
+
+  ;; The clock-suspect field of the engine state st owns, read without handing out that state.
+  (def rapstate-clock-suspect ((st RapState)) -> bool (ra/recoveryauthstate-clock-suspect (rapstate-ra st)))
+
+  ;; The auto-wipe-enabled field of the engine state st owns, read without handing out that state.
+  (def rapstate-auto-wipe-enabled ((st RapState)) -> bool (ra/recoveryauthstate-auto-wipe-enabled (rapstate-ra st)))
+
+  ;; The wipe-triggered field of the engine state st owns, read without handing out that state.
+  (def rapstate-wipe-triggered ((st RapState)) -> bool (ra/recoveryauthstate-wipe-triggered (rapstate-ra st)))
+
+  ;; The total-pin-fails field of the engine state st owns, read without handing out that state.
+  (def rapstate-total-pin-fails ((st RapState)) -> i64 (ra/recoveryauthstate-total-pin-fails (rapstate-ra st)))
+
+  ;; The biometric-fails field of the engine state st owns, read without handing out that state.
+  (def rapstate-biometric-fails ((st RapState)) -> i64 (ra/recoveryauthstate-biometric-fails (rapstate-ra st)))
+
+  ;; The recovery-fails field of the engine state st owns, read without handing out that state.
+  (def rapstate-recovery-fails ((st RapState)) -> i64 (ra/recoveryauthstate-recovery-fails (rapstate-ra st)))
+
+  ;; The recovery-live field of the engine state st owns, read without handing out that state.
+  (def rapstate-recovery-live ((st RapState)) -> bool (ra/recoveryauthstate-recovery-live (rapstate-ra st)))
+
+  ;; The pending-session field of the engine state st owns, read without handing out that state.
+  (def rapstate-pending-session ((st RapState)) -> i64 (ra/recoveryauthstate-pending-session (rapstate-ra st)))
+
+  ;; The record-gen field of the engine state st owns, read without handing out that state.
+  (def rapstate-record-gen ((st RapState)) -> i64 (ra/recoveryauthstate-record-gen (rapstate-ra st)))
+
+  ;; The store-corrupt field of the engine state st owns, read without handing out that state.
+  (def rapstate-store-corrupt ((st RapState)) -> bool (ra/recoveryauthstate-store-corrupt (rapstate-ra st)))
+
+  ;; The baseline-established field of the engine state st owns, read without handing out that state.
+  (def rapstate-baseline-established ((st RapState)) -> bool (ra/recoveryauthstate-baseline-established (rapstate-ra st)))
+
+  ;; The rollback-count field of the engine state st owns, read without handing out that state.
+  (def rapstate-rollback-count ((st RapState)) -> i64 (ra/recoveryauthstate-rollback-count (rapstate-ra st)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; The adapter observes raw readings itself, against the clock it owns
+  ;; ---------------------------------------------------------------------------
+
+  ;; CLOCK_BOOTTIME uptime of one step this module just observed, or -1. Only a CLOCK-OK step whose time
+  ;; matches its own anchored CLOCK_BOOTTIME uptime counts, and the shape checks still matter because a
+  ;; seeded ClockBase could carry fields no genuine reading produces.
+  (def- boot-now ((c cb/ClockStep)) -> i64
+    (let* ((s (cb/clockstep-state c)) (up (cb/clockbase-uptime-ms s)))
+      (if (and (fx= (cb/clockstep-status c) (cb/CLOCK-OK))
+               (fx= (cb/clockstep-ms c) up)
+               (fx= (cb/clockbase-clock-id s) (cb/CLOCK-BOOTTIME))
+               (cb/clock-base-anchored? s)
+               (fx>= up 0)
+               (fx<= up (ra/RA-MAX-TS-MS))
+               (fx<= (cb/clockbase-session-floor-ms s) up))
+        up -1)))
+
+  ;; A rejected proof that no gate ever accepts, so every bad reading fails closed downstream.
+  (def- invalid-raclock () -> ra/RaClock
+    (ra/ra-clock-from-ints -1 0 (ra/RA-CLOCK-ERR-INVALID)))
+
+  ;; True when a reading would land past the engine horizon. The clock base accepts far larger times
+  ;; than the engine does, so adopting such a step would brick every later valid reading in the boot;
+  ;; the reading still reaches the engine as an invalid proof and latches its suspicion there.
+  (def- past-horizon? ((clock cb/ClockBase) (r RapClockReading)) -> bool
+    (let ((raw (cb/timespec-to-ms (rapclockreading-sec r) (rapclockreading-nsec r))))
+      (and (cb/clock-base-anchored? clock) (fx>= raw 0)
+           (fx> (fx- raw (cb/clockbase-base-ms clock)) (ra/RA-MAX-TS-MS)))))
+
+  ;; Observe one raw reading against clock, at or after floor-ms. Only CLOCK_BOOTTIME is observed at all,
+  ;; since observing a monotonic reading first would anchor a fresh clock to the wrong clock for good,
+  ;; and a refused reading keeps the clock state clock-base-observe returned, clamp count included.
+  (def- observe ((clock cb/ClockBase) (r RapClockReading) (floor-ms i64)) -> Observed
+    (if (or (not (fx= (rapclockreading-clock-id r) (cb/CLOCK-BOOTTIME)))
+            (past-horizon? clock r))
+      (make-Observed clock (invalid-raclock))
+      (let* ((step (cb/clock-base-observe clock (cb/CLOCK-BOOTTIME)
+                                          (rapclockreading-sec r) (rapclockreading-nsec r)))
+             (now (boot-now step)))
+        (make-Observed (cb/clockstep-state step)
+                       (if (or (fx< now 0) (fx< now floor-ms))
+                         (invalid-raclock)
+                         (ra/ra-clock-from-ints now (ra/RA-CLOCK-BOOTTIME) (ra/RA-CLOCK-OK)))))))
+
+  ;; Observe one reading against the clock st owns, returning the state that owns the result and the proof.
+  (def- observe-in ((st RapState) (r RapClockReading)) -> Observed
+    (observe (rapstate-clock st) r (rapstate-last-ms st)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Authority admission: merge the mark first, then judge
+  ;; ---------------------------------------------------------------------------
+
+  ;; The larger of two epochs, so a mark can move forward but never back.
+  (def- max-i64 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; The epochs of one authority snapshot.
+  (def- mark-of ((a auth/AuthorityState)) -> AuthMark
+    (make-AuthMark (auth/authoritystate-session-epoch a) (auth/authoritystate-focus-epoch a)
+                   (auth/authoritystate-barrier-gen a)))
+
+  ;; The empty mark, for a binding nobody holds.
+  (def- no-mark () -> AuthMark (make-AuthMark 0 0 0))
+
+  ;; True when two marks name the exact same authority position.
+  (def- mark-eq? ((x AuthMark) (y AuthMark)) -> bool
+    (and (fx= (authmark-session x) (authmark-session y))
+         (fx= (authmark-focus x) (authmark-focus y))
+         (fx= (authmark-barrier x) (authmark-barrier y))))
+
+  ;; A hash naming the authority instance, from both halves of its PIN verifier, or "" when either half
+  ;; is missing. Lengths keep the halves apart, so no other pair gives the same text, and the verifier
+  ;; itself never has to sit in adapter state.
+  (def- identity-of ((a auth/AuthorityState)) -> str
+    (let ((salt (auth/authoritystate-pin-salt a)) (digest (auth/authoritystate-pin-digest a)))
+      (if (or (fx= (len salt) 0) (fx= (len digest) 0))
+        ""
+        (amhal/sha256-hex (cat "RAP-AUTH-ID-V1|" (str (len salt)) ":" salt "|"
+                               (str (len digest)) ":" digest)))))
+
+  ;; True when a is older than the seen mark in any epoch, focus included.
+  (def- stale? ((st RapState) (a auth/AuthorityState)) -> bool
+    (let ((seen (rapstate-seen st)) (m (mark-of a)))
+      (or (fx< (authmark-session m) (authmark-session seen))
+          (fx< (authmark-focus m) (authmark-focus seen))
+          (fx< (authmark-barrier m) (authmark-barrier seen)))))
+
+  ;; True while a revocation waits in any form, teardown included, or any quarantine is active.
+  (def- fenced? ((a auth/AuthorityState)) -> bool
+    (or (auth/authoritystate-revocation-pending a)
+        (not (null (auth/authoritystate-pending-services a)))
+        (not (null (auth/authoritystate-teardown-owed a)))
+        (not (null (auth/authoritystate-quarantined-services a)))
+        (cs/os-consent-quarantined-p (auth/authoritystate-scanout a))))
+
+  ;; True when mark m still owns the session owner of st. Focus and barrier stay out, because reaching
+  ;; Settings and revoking grants move both inside one valid session, while a relock always moves the session.
+  (def- owner-matches? ((st RapState) (m AuthMark)) -> bool
+    (let ((o (rapstate-owner st)))
+      (and (fx> (authmark-session o) 0)
+           (fx= (authmark-session o) (authmark-session m)))))
+
+  ;; Merge one usable, same-identity snapshot into st: bind the identity if nobody holds it yet, advance
+  ;; each seen epoch on its own. Nothing is spent here yet, because a stale snapshot must not destroy a
+  ;; valid session; settle decides from the merged mark whether anything actually moved.
+  (def- observe-auth ((st RapState) (a auth/AuthorityState) (id str)) -> RapState
+    (let* ((seen (rapstate-seen st)) (m (mark-of a))
+           (st1 (rapstate-with-seen
+                 (if (equal (rapstate-auth-id st) "") (rapstate-with-auth-id st id) st)
+                 (make-AuthMark (max-i64 (authmark-session seen) (authmark-session m))
+                                (max-i64 (authmark-focus seen) (authmark-focus m))
+                                (max-i64 (authmark-barrier seen) (authmark-barrier m))))))
+      st1))
+
+  ;; The wipe, corruption, and ceiling verdict that beats every authority refusal, or -1.
+  (def- fatal-code ((st RapState)) -> i64
+    (let ((r (rapstate-ra st)))
+      (cond
+        ((ra/recoveryauthstate-wipe-triggered r) (ra/RA-WIPE-TRIGGERED))
+        ((ra/recoveryauthstate-store-corrupt r) (ra/RA-ERR-STORE-CORRUPT))
+        ((fx>= (ra/recoveryauthstate-record-gen r) (ra/RA-RECORD-GEN-MAX)) (ra/RA-ERR-BAD-STATE))
+        (t -1))))
+
+  ;; The proof of the latest proven time, for settling state on a call that carries no clock reading.
+  (def- last-proof ((st RapState)) -> ra/RaClock
+    (ra/ra-clock-from-ints (rapstate-last-ms st) (ra/RA-CLOCK-BOOTTIME) (ra/RA-CLOCK-OK)))
+
+  ;; Settle whatever the merged mark has spent, and say whether a pending unlock went with it. A session
+  ;; epoch past the owner locks the engine, which abandons any pending unlock and restores the pre-submit
+  ;; PIN count; a pending unlock whose exact attempt mark the seen mark has left behind, or one behind a
+  ;; fence, is abandoned through the upstream durable-nil confirmation for the same reason. A stale
+  ;; snapshot that advanced nothing settles nothing. The proof reaches the engine here.
+  (def- settle ((st RapState) (proof ra/RaClock) (fenced bool)) -> Admission
+    (let* ((r (rapstate-ra st))
+           (pending (not (fx= (ra/recoveryauthstate-pending-session r) (ra/RA-SESSION-LOCKED))))
+           (owner-spent (and (fx> (authmark-session (rapstate-owner st)) 0)
+                             (fx> (authmark-session (rapstate-seen st))
+                                  (authmark-session (rapstate-owner st)))))
+           (pending-spent (and pending
+                               (or fenced
+                                   (not (mark-eq? (rapstate-seen st) (rapstate-attempt st)))))))
+      (cond
+        (owner-spent
+         (make-Admission (reconcile st (ra/ra-lock r proof) nil (no-mark)) -2 (or pending (rapstate-attempt-live st))))
+        (pending-spent
+         (make-Admission
+          (reconcile st
+                     (ra/raresult-state
+                      (ra/ra-confirm-persist r (ra/recoveryauthstate-pending-epoch r) nil
+                                             (ra/recoveryauthstate-pending-attempt r) proof))
+                     nil (no-mark))
+          -2 t))
+        (t (make-Admission st -1 nil)))))
+
+  ;; Admit one authority snapshot under the monotonicity rule. A usable snapshot of the bound identity is
+  ;; always merged and settled, even when the call then refuses as fatal, stale, or fenced, because
+  ;; forgetting a fence or a relock is exactly what would let an older snapshot authorize the same thing
+  ;; afterward. A different or unusable identity merges nothing, since its epochs belong to another
+  ;; authority. Either way a clock call's proof reaches the engine: settlement consumes it
+  ;; when something was spent, the delegated call consumes it when the call runs, and an explicit tick
+  ;; consumes it on every other refusal, so rollback evidence can't be dropped. Code -2 in a settlement
+  ;; means the proof is already spent; admit turns that back into an ordinary verdict.
+  (def- admit ((st RapState) (a auth/AuthorityState) (proof ra/RaClock) (clock-call bool)) -> Admission
+    (let* ((id (identity-of a)) (fatal (fatal-code st))
+           (same (and (not (equal id ""))
+                      (or (equal (rapstate-auth-id st) "") (equal (rapstate-auth-id st) id)))))
+      (if (not same)
+        (make-Admission (if clock-call (reconcile st (ra/ra-tick (rapstate-ra st) proof) nil (no-mark)) st)
+                        (if (fx>= fatal 0) fatal (RAP-ERR-AUTHORITY-IDENTITY)) nil)
+        (let* ((merged (observe-auth st a id))
+               (code (cond ((fx>= fatal 0) fatal)
+                           ((stale? st a) (RAP-ERR-STALE-AUTHORITY))
+                           ((fenced? a) (RAP-ERR-AUTHORITY-FENCED))
+                           (t -1)))
+               (done (if (stale? st a) (make-Admission merged -1 nil) (settle merged (last-proof merged) (fenced? a))))
+               (st1 (if (and clock-call (fx>= code 0))
+                      (reconcile (admission-state done)
+                                 (ra/ra-tick (rapstate-ra (admission-state done)) proof) nil (no-mark))
+                      (admission-state done))))
+          (make-Admission st1 code (admission-spent done))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Reconciling bindings after an upstream transition
+  ;; ---------------------------------------------------------------------------
+
+  ;; Clamp a store floor to the legal generation range.
+  (def- clamp-gen ((g i64)) -> i64
+    (cond ((fx< g 0) 0)
+          ((fx> g (ra/RA-RECORD-GEN-MAX)) (ra/RA-RECORD-GEN-MAX))
+          (t g)))
+
+  ;; The attempt id still live upstream, open or pending, or 0 for none.
+  (def- live-attempt ((r ra/RecoveryAuthState)) -> i64
+    (if (fx= (ra/recoveryauthstate-pending-session r) (ra/RA-SESSION-LOCKED))
+      (ra/recoveryauthstate-attempt-id r)
+      (ra/recoveryauthstate-pending-attempt r)))
+
+  ;; The session owner one attempt mark mints: the session and barrier, with focus left out.
+  (def- owner-of ((m AuthMark)) -> AuthMark
+    (make-AuthMark (authmark-session m) 0 (authmark-barrier m)))
+
+  ;; Reconcile the bindings of st with the upstream state r one transition returned. The adapter keeps
+  ;; the last attempt id as a tombstone after the engine drops it, and attempt-live says whether that
+  ;; attempt may still be submitted. A tick therefore can't resurrect a spent attempt, and a submission
+  ;; for one refuses here instead of reaching the engine as stale evidence and charging a wrong try. A
+  ;; locked session clears its owner, while a confirmation mints an owner only for a PIN or for an unlock
+  ;; from locked. fresh names the mark of an attempt this very transition opened, or the empty mark.
+  (def- reconcile ((st RapState) (r ra/RecoveryAuthState) (unlocked bool) (fresh AuthMark)) -> RapState
+    (let* ((prior (rapstate-ra st))
+           (live (live-attempt r))
+           (mint (and unlocked
+                      (or (fx= (ra/recoveryauthstate-pending-session prior) (ra/RA-SESSION-PIN))
+                          (fx= (ra/recoveryauthstate-session prior) (ra/RA-SESSION-LOCKED)))))
+           (owner (cond ((fx= (ra/recoveryauthstate-session r) (ra/RA-SESSION-LOCKED)) (no-mark))
+                        (mint (owner-of (rapstate-attempt st)))
+                        (t (rapstate-owner st)))))
+      (rapstate-with-owner
+       (rapstate-with-attempt
+        (rapstate-with-attempt-live
+         (rapstate-with-attempt-id
+          (rapstate-with-last-ms (rapstate-with-ra st r)
+                                 (max-i64 (rapstate-last-ms st) (ra/recoveryauthstate-last-ms r)))
+          (if (fx> live 0) live (rapstate-attempt-id st)))
+         (and (fx> live 0)
+              (or (fx> (authmark-session fresh) 0) (rapstate-attempt-live st))))
+        (if (fx> (authmark-session fresh) 0) fresh (rapstate-attempt st)))
+       owner)))
+
+  ;; The HAL action for one reconciled state and one call's verdict. An engine session whose owner a
+  ;; newer snapshot already spent asks for nothing, because nobody may open it any more.
+  (def- action-of ((st RapState) (code i64) (unlocked bool)) -> i64
+    (let ((r (rapstate-ra st)))
+      (cond
+        ((ra/recoveryauthstate-wipe-triggered r) (RAP-ACTION-FACTORY-WIPE))
+        ((ra/recoveryauthstate-store-corrupt r) (RAP-ACTION-RESTORE-REQUIRED))
+        ((and unlocked (owned? st) (ra/recoveryauthstate-must-rotate-pin r)) (RAP-ACTION-ROTATE-PIN-REQUIRED))
+        ((and unlocked (owned? st)) (RAP-ACTION-UNLOCK-SESSION))
+        ((and (ra/recoveryauthstate-lockdown r) (fx= code (ra/RA-ERR-STRONG-AUTH-REQUIRED)))
+         (RAP-ACTION-LOCKDOWN))
+        (t (RAP-ACTION-NONE)))))
+
+  ;; Wrap one verdict with the action its state asks for.
+  (def- res ((st RapState) (code i64) (unlocked bool)) -> RapResult
+    (make-RapResult st code unlocked (action-of st code unlocked)))
+
+  ;; Wrap an upstream result, reconciling the bindings it spent or minted. fresh names the mark of an
+  ;; attempt the call opened, or the empty mark. The public code, unlocked flag, and action can't
+  ;; disagree: an upstream unlock with no session owner reports a mismatch and grants nothing.
+  (def- wrap-ra ((st RapState) (rr ra/RaResult) (fresh AuthMark)) -> RapResult
+    (let ((st1 (reconcile st (ra/raresult-state rr) (ra/raresult-unlocked rr) fresh)))
+      (if (and (ra/raresult-unlocked rr) (not (owned? st1)))
+        (res st1 (RAP-ERR-AUTHORITY-MISMATCH) nil)
+        (res st1 (ra/raresult-code rr) (ra/raresult-unlocked rr)))))
+
+  ;; True when the engine session of st has an owner a snapshot may still act for.
+  (def- owned? ((st RapState)) -> bool
+    (and (fx> (authmark-session (rapstate-owner st)) 0)
+         (not (fx= (ra/recoveryauthstate-session (rapstate-ra st)) (ra/RA-SESSION-LOCKED)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Init, boot, tick, lock
+  ;; ---------------------------------------------------------------------------
+
+  ;; A new device on a trusted clock seed. The upstream init owns the policy state and the floor starts
+  ;; at its first generation, with no authority bound until the first guarded call.
+  (def rap-init ((clock cb/ClockBase) (r RapClockReading) (auto-wipe bool)) -> RapState
+    (let* ((o (observe clock r -1)) (st (ra/ra-init (observed-proof o) auto-wipe)))
+      (make-RapState st (observed-clock o) "" (no-mark) 0 nil nil (no-mark) (no-mark)
+                     (ra/recoveryauthstate-last-ms st) (ra/recoveryauthstate-record-gen st))))
+
+  ;; A fresh state strictly above the host floor, for a device whose factory wipe has finished.
+  (def rap-init-with-gen ((clock cb/ClockBase) (r RapClockReading) (auto-wipe bool)
+                          (min-gen i64)) -> RapState
+    (let* ((o (observe clock r -1))
+           (st (ra/ra-init-with-gen (observed-proof o) auto-wipe min-gen)))
+      (make-RapState st (observed-clock o) "" (no-mark) 0 nil nil (no-mark) (no-mark)
+                     (ra/recoveryauthstate-last-ms st)
+                     (if (ra/recoveryauthstate-store-corrupt st)
+                       (ra/recoveryauthstate-record-gen st)
+                       (clamp-gen min-gen)))))
+
+  ;; Start a new boot on a fresh trusted clock. Waits re-anchor from the fresh reading and no attempt,
+  ;; pending unlock, or session survives, while the authority mark, the identity, the store floor, and a
+  ;; wipe latch all carry over, so the owner must restart the authority rather than mint a new one under
+  ;; the same identity at epoch 1.
+  (def rap-on-boot ((st RapState) (clock cb/ClockBase) (r RapClockReading)) -> RapState
+    (let* ((o (observe clock r -1))
+           (st1 (rapstate-with-attempt (rapstate-with-attempt-live
+                                        (rapstate-with-owner
+                                         (rapstate-with-clock st (observed-clock o)) (no-mark)) nil)
+                                       (no-mark)))
+           (up (ra/ra-on-boot (rapstate-ra st) (observed-proof o))))
+      (rapstate-with-last-ms (rapstate-with-ra st1 up) (ra/recoveryauthstate-last-ms up))))
+
+  ;; Note the clock and return the latched state, so a clock that ran backwards is still seen.
+  (def rap-tick ((st RapState) (r RapClockReading)) -> RapState
+    (let ((o (observe-in st r)))
+      (reconcile (rapstate-with-clock st (observed-clock o))
+                 (ra/ra-tick (rapstate-ra st) (observed-proof o)) nil (no-mark))))
+
+  ;; Lock the phone. Locking takes no authority, because locking must never fail, and it spends the
+  ;; attempt and the session owner along with the engine session while still latching a bad clock.
+  (def rap-lock ((st RapState) (r RapClockReading)) -> RapState
+    (let ((o (observe-in st r)))
+      (reconcile (rapstate-with-clock st (observed-clock o))
+                 (ra/ra-lock (rapstate-ra st) (observed-proof o)) nil (no-mark))))
+
+  ;; Turn on lockdown and lock the phone, under the same rule as locking.
+  (def rap-lockdown ((st RapState) (r RapClockReading)) -> RapState
+    (let ((o (observe-in st r)))
+      (reconcile (rapstate-with-clock st (observed-clock o))
+                 (ra/ra-lockdown (rapstate-ra st) (observed-proof o)) nil (no-mark))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; The 3-step begin, submit, confirm flow
+  ;; ---------------------------------------------------------------------------
+
+  ;; Open one attempt of the given kind. The clock and the authority are observed first, and an attempt
+  ;; that opens binds the exact identity, session, focus, and barrier that opened it.
+  (def- begin-generic ((st RapState) (a auth/AuthorityState) (r RapClockReading)
+                       (kind i64)) -> RapResult
+    (let* ((o (observe-in st r))
+           (ad (admit (rapstate-with-clock st (observed-clock o)) a (observed-proof o) t)))
+      (if (fx>= (admission-code ad) 0)
+        (res (admission-state ad) (admission-code ad) nil)
+        (let ((rr (ra/ra-begin-attempt (rapstate-ra (admission-state ad))
+                                       (auth/authoritystate-session-epoch a)
+                                       (observed-proof o) kind)))
+          (wrap-ra (admission-state ad) rr
+                   (if (fx= (ra/raresult-code rr) (ra/RA-OK)) (mark-of a) (no-mark)))))))
+
+  ;; Open a PIN attempt, when the primary PIN may be compared at this clock.
+  (def rap-begin-pin ((st RapState) (a auth/AuthorityState) (r RapClockReading)) -> RapResult
+    (begin-generic st a r (ra/RA-ATTEMPT-PIN)))
+
+  ;; Open a biometric attempt, when biometrics are strong enough at this clock.
+  (def rap-begin-biometric ((st RapState) (a auth/AuthorityState) (r RapClockReading)) -> RapResult
+    (begin-generic st a r (ra/RA-ATTEMPT-BIOMETRIC)))
+
+  ;; Open a recovery-code attempt, bound to the exact active credential generation.
+  (def rap-begin-recovery ((st RapState) (a auth/AuthorityState) (r RapClockReading)) -> RapResult
+    (begin-generic st a r (ra/RA-ATTEMPT-RECOVERY)))
+
+  ;; True when a live attempt binding of st is not the exact position of a. A state with no binding has
+  ;; nothing to mismatch, and the upstream stale-evidence charge decides that call.
+  (def- attempt-mismatch? ((st RapState) (a auth/AuthorityState)) -> bool
+    (and (rapstate-attempt-live st)
+         (not (mark-eq? (rapstate-attempt st) (mark-of a)))))
+
+  ;; Submit a PIN verdict for the open attempt. A right try stores a pending unlock only; confirming the
+  ;; durable record is the sole step that sets unlocked.
+  (def rap-submit-pin ((st RapState) (a auth/AuthorityState) (r RapClockReading)
+                       (attempt-id i64) (pin-ok bool)) -> RapResult
+    (let* ((o (observe-in st r))
+           (ad (admit (rapstate-with-clock st (observed-clock o)) a (observed-proof o) t)) (st1 (admission-state ad)))
+      (cond
+        ((fx>= (admission-code ad) 0) (res st1 (admission-code ad) nil))
+        ((or (admission-spent ad) (not (rapstate-attempt-live st1)) (attempt-mismatch? st1 a))
+         (res (rapstate-with-attempt-live
+               (reconcile st1 (ra/ra-tick (rapstate-ra st1) (observed-proof o)) nil (no-mark)) nil)
+              (RAP-ERR-AUTHORITY-MISMATCH) nil))
+        (t (wrap-ra st1 (ra/ra-on-pin (rapstate-ra st1) (auth/authoritystate-session-epoch a)
+                                      (observed-proof o) attempt-id pin-ok) (no-mark))))))
+
+  ;; Submit a TEE biometric verdict for the open attempt, as a pending unlock when it matched.
+  (def rap-submit-biometric ((st RapState) (a auth/AuthorityState) (r RapClockReading)
+                             (attempt-id i64) (matched bool)) -> RapResult
+    (let* ((o (observe-in st r))
+           (ad (admit (rapstate-with-clock st (observed-clock o)) a (observed-proof o) t)) (st1 (admission-state ad)))
+      (cond
+        ((fx>= (admission-code ad) 0) (res st1 (admission-code ad) nil))
+        ((or (admission-spent ad) (not (rapstate-attempt-live st1)) (attempt-mismatch? st1 a))
+         (res (rapstate-with-attempt-live
+               (reconcile st1 (ra/ra-tick (rapstate-ra st1) (observed-proof o)) nil (no-mark)) nil)
+              (RAP-ERR-AUTHORITY-MISMATCH) nil))
+        (t (wrap-ra st1 (ra/ra-on-biometric (rapstate-ra st1) (auth/authoritystate-session-epoch a)
+                                            (observed-proof o) attempt-id matched) (no-mark))))))
+
+  ;; Submit a recovery code for the open attempt; a right one burns the code into the pending state.
+  (def rap-submit-recovery ((st RapState) (a auth/AuthorityState) (r RapClockReading)
+                            (attempt-id i64) (candidate str)) -> RapResult
+    (let* ((o (observe-in st r))
+           (ad (admit (rapstate-with-clock st (observed-clock o)) a (observed-proof o) t)) (st1 (admission-state ad)))
+      (cond
+        ((fx>= (admission-code ad) 0) (res st1 (admission-code ad) nil))
+        ((or (admission-spent ad) (not (rapstate-attempt-live st1)) (attempt-mismatch? st1 a))
+         (res (rapstate-with-attempt-live
+               (reconcile st1 (ra/ra-tick (rapstate-ra st1) (observed-proof o)) nil (no-mark)) nil)
+              (RAP-ERR-AUTHORITY-MISMATCH) nil))
+        (t (wrap-ra st1
+                    (ra/ra-on-recovery-code (rapstate-ra st1) (auth/authoritystate-session-epoch a)
+                                            (observed-proof o) attempt-id candidate)
+                    (no-mark))))))
+
+  ;; Confirm that the pending state is durable, applying the unlock only then. Admission has already
+  ;; abandoned a pending unlock whose mark moved or whose snapshot is fenced, restoring the pre-submit
+  ;; PIN count, so this call never finds a wedged transaction. With nothing pending it still keeps the
+  ;; authority mark and latches the clock reading, because the relock or rollback it was shown is the
+  ;; security-relevant fact, and then answers with the upstream stale verdict.
+  (def rap-confirm ((st RapState) (a auth/AuthorityState) (r RapClockReading)
+                    (attempt-id i64) (durable bool)) -> RapResult
+    (let* ((o (observe-in st r))
+           (ad (admit (rapstate-with-clock st (observed-clock o)) a (observed-proof o) t))
+           (st1 (admission-state ad))
+           (pending (not (fx= (ra/recoveryauthstate-pending-session (rapstate-ra st1))
+                              (ra/RA-SESSION-LOCKED)))))
+      (cond
+        ((fx>= (admission-code ad) 0) (res st1 (admission-code ad) nil))
+        ((or (admission-spent ad) (and pending (attempt-mismatch? st1 a)))
+         (res (rapstate-with-attempt-live
+               (reconcile st1 (ra/ra-tick (rapstate-ra st1) (observed-proof o)) nil (no-mark)) nil)
+              (RAP-ERR-AUTHORITY-MISMATCH) nil))
+        ((not pending)
+         (res (reconcile st1 (ra/ra-tick (rapstate-ra st1) (observed-proof o)) nil (no-mark))
+              (if (fx= attempt-id 0) (ra/RA-OK) (ra/RA-ERR-STALE-EVIDENCE)) nil))
+        (t (wrap-ra st1
+                    (ra/ra-confirm-persist (rapstate-ra st1) (auth/authoritystate-session-epoch a)
+                                           durable attempt-id (observed-proof o))
+                    (no-mark))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Changes from an owned, unlocked session
+  ;; ---------------------------------------------------------------------------
+
+  ;; The refusal a settings call has already earned, or -1 when the upstream call may run. An engine
+  ;; session with no owner, or one the snapshot does not name exactly, or a snapshot that is not fully
+  ;; unlocked through its display latch, all refuse here; a locked engine keeps its upstream verdict.
+  (def- session-code ((st RapState) (a auth/AuthorityState)) -> i64
+    (cond
+      ((fx= (ra/recoveryauthstate-session (rapstate-ra st)) (ra/RA-SESSION-LOCKED))
+       -1)
+      ((and (owner-matches? st (mark-of a)) (not (auth/lock-fenced? a))) -1)
+      (t (RAP-ERR-AUTHORITY-MISMATCH))))
+
+  ;; True when id names an identity this adapter already retired.
+  (def- retired? ((ids (list str)) (id str)) -> bool
+    (cond ((null ids) nil) ((equal (car ids) id) t) (t (retired? (cdr ids) id))))
+
+  ;; Record an explicit PIN change from the authority that owns the session to one carrying the new
+  ;; verifier, only when the engine owes that rotation. An ordinary PIN change isn't
+  ;; supported until core.authority grows a PIN-change call that carries the identity transition itself,
+  ;; and every rotation needs a fresh salt. The old snapshot must own the unlocked session, nothing may be pending, and the new one
+  ;; must carry a different usable identity that was never retired here, on a fully unlocked and
+  ;; unfenced authority, so rotating back to an old PIN and salt can't revive its snapshots. The attempt
+  ;; tombstone stays while its liveness ends in both layers the adapter controls: the engine may still
+  ;; carry the old attempt fields, but no adapter call will ever submit them, and a tick can't resurrect
+  ;; them. Only after the engine accepts an owed rotation does the identity, mark, and owner rebind.
+  (def rap-on-pin-rotated ((st RapState) (a auth/AuthorityState)
+                           (new-a auth/AuthorityState)) -> RapResult
+    (let* ((ad (admit st a (last-proof st) nil)) (st1 (admission-state ad))
+           (code (session-code st1 a)) (new-id (identity-of new-a))
+           (r (rapstate-ra st1))
+           (pending (not (fx= (ra/recoveryauthstate-pending-session r) (ra/RA-SESSION-LOCKED)))))
+      (cond
+        ((fx>= (admission-code ad) 0) (res st1 (admission-code ad) nil))
+        ((fx>= code 0) (res st1 code nil))
+        (pending (res st1 (ra/RA-ERR-PENDING-PERSIST) nil))
+        ((or (equal new-id "") (equal new-id (rapstate-auth-id st1))
+             (retired? (rapstate-retired st1) new-id)
+             (equal (auth/authoritystate-pin-salt new-a) (auth/authoritystate-pin-salt a)) (fenced? new-a)
+             (auth/lock-fenced? new-a))
+         (res st1 (RAP-ERR-AUTHORITY-IDENTITY) nil))
+        ((not (ra/recoveryauthstate-must-rotate-pin r))
+         (res st1 (ra/RA-ERR-NOT-AUTHORIZED) nil))
+        (t (let* ((rr (if (ra/recoveryauthstate-must-rotate-pin r)
+                        (ra/ra-on-pin-rotated r)
+                        (ra/ra-pin-gate r (last-proof st1))))
+                  (engine (if (ra/recoveryauthstate-must-rotate-pin r)
+                            (ra/raresult-state rr) r))
+                  (verdict (if (ra/recoveryauthstate-must-rotate-pin r)
+                             (ra/raresult-code rr) (ra/RA-OK)))
+                  (done (rapstate-with-attempt-live
+                         (reconcile st1 engine nil (no-mark)) nil)))
+             (if (not (fx= verdict (ra/RA-OK)))
+               (res done verdict nil)
+               (res (rapstate-with-owner
+                     (rapstate-with-seen
+                      (rapstate-with-retired (rapstate-with-auth-id done new-id)
+                                             (bound-ids (cons (rapstate-auth-id st1) (rapstate-retired st1))))
+                      (mark-of new-a))
+                     (owner-of (mark-of new-a)))
+                    (ra/RA-OK) nil)))))))
+
+  ;; Replace the recovery code under a new random salt, behind a full PIN session this authority owns.
+  (def rap-enroll-recovery ((st RapState) (a auth/AuthorityState)
+                            (code str) (salt str)) -> RapResult
+    (let* ((ad (admit st a (last-proof st) nil)) (st1 (admission-state ad)) (refusal (session-code st1 a)))
+      (cond
+        ((fx>= (admission-code ad) 0) (res st1 (admission-code ad) nil))
+        ((fx>= refusal 0) (res st1 refusal nil))
+        (t (wrap-ra st1 (ra/ra-enroll-recovery-code (rapstate-ra st1) code salt) (no-mark))))))
+
+  ;; Turn auto-wipe on or off, behind a full PIN session this authority owns.
+  (def rap-set-auto-wipe ((st RapState) (a auth/AuthorityState) (enabled bool)) -> RapResult
+    (let* ((ad (admit st a (last-proof st) nil)) (st1 (admission-state ad)) (code (session-code st1 a)))
+      (cond
+        ((fx>= (admission-code ad) 0) (res st1 (admission-code ad) nil))
+        ((fx>= code 0) (res st1 code nil))
+        (t (wrap-ra st1 (ra/ra-set-auto-wipe (rapstate-ra st1) enabled) (no-mark))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Gates: may an attempt of this kind be considered now?
+  ;; ---------------------------------------------------------------------------
+
+  ;; Say whether a PIN may be compared at this clock, with the latched adapter state.
+  (def rap-pin-gate ((st RapState) (a auth/AuthorityState) (r RapClockReading)) -> RapResult
+    (let* ((o (observe-in st r)) (ad (admit (rapstate-with-clock st (observed-clock o)) a (observed-proof o) t)))
+      (if (fx>= (admission-code ad) 0)
+        (res (admission-state ad) (admission-code ad) nil)
+        (wrap-ra (admission-state ad)
+                 (ra/ra-pin-gate (rapstate-ra (admission-state ad)) (observed-proof o)) (no-mark)))))
+
+  ;; Say whether a biometric may be compared at this clock.
+  (def rap-biometric-gate ((st RapState) (a auth/AuthorityState) (r RapClockReading)) -> RapResult
+    (let* ((o (observe-in st r)) (ad (admit (rapstate-with-clock st (observed-clock o)) a (observed-proof o) t)))
+      (if (fx>= (admission-code ad) 0)
+        (res (admission-state ad) (admission-code ad) nil)
+        (wrap-ra (admission-state ad)
+                 (ra/ra-biometric-gate (rapstate-ra (admission-state ad)) (observed-proof o))
+                 (no-mark)))))
+
+  ;; Say whether a recovery code may be compared at this clock.
+  (def rap-recovery-gate ((st RapState) (a auth/AuthorityState) (r RapClockReading)) -> RapResult
+    (let* ((o (observe-in st r)) (ad (admit (rapstate-with-clock st (observed-clock o)) a (observed-proof o) t)))
+      (if (fx>= (admission-code ad) 0)
+        (res (admission-state ad) (admission-code ad) nil)
+        (wrap-ra (admission-state ad)
+                 (ra/ra-recovery-gate (rapstate-ra (admission-state ad)) (observed-proof o))
+                 (no-mark)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; What the host may do and show, and the durable codec
+  ;; ---------------------------------------------------------------------------
+
+  ;; Say what the host must do now for the current state, without spending a clock. An unlocked engine
+  ;; session whose owner a newer snapshot spent asks for nothing.
+  (def rap-action ((st RapState)) -> i64
+    (let ((r (rapstate-ra st)))
+      (cond
+        ((ra/recoveryauthstate-wipe-triggered r) (RAP-ACTION-FACTORY-WIPE))
+        ((ra/recoveryauthstate-store-corrupt r) (RAP-ACTION-RESTORE-REQUIRED))
+        ((and (owned? st) (ra/recoveryauthstate-must-rotate-pin r))
+         (RAP-ACTION-ROTATE-PIN-REQUIRED))
+        ((owned? st) (RAP-ACTION-UNLOCK-SESSION))
+        ((ra/recoveryauthstate-lockdown r) (RAP-ACTION-LOCKDOWN))
+        (t (RAP-ACTION-NONE)))))
+
+  ;; True when the unlocked phone may be used, which needs a live session owner as well as the upstream
+  ;; denial rules.
+  (def rap-home-allowed? ((st RapState)) -> bool
+    (and (owned? st) (ra/ra-home-allowed? (rapstate-ra st))))
+
+  ;; True when notification content may be shown. The lock screen keeps the upstream rule, while an
+  ;; unlocked session also needs its owner.
+  (def rap-notifications-allowed? ((st RapState)) -> bool
+    (and (ra/ra-notifications-allowed? (rapstate-ra st))
+         (or (fx= (ra/recoveryauthstate-session (rapstate-ra st)) (ra/RA-SESSION-LOCKED))
+             (owned? st))))
+
+  ;; The first index of byte b in v, or -1.
+  (def- find-byte ((v str) (b i64) (i i64)) -> i64
+    (cond ((fx>= i (len v)) -1) ((fx= (byte v i) b) i) (t (find-byte v b (fx+ i 1)))))
+
+  ;; True when every byte of v is a lowercase hex digit.
+  (def- hex-loop ((v str) (i i64)) -> bool
+    (or (fx>= i (len v))
+        (and (let ((b (byte v i)))
+               (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102))))
+             (hex-loop v (fx+ i 1)))))
+
+  ;; Retired identity hashes from canonical text, or nil with a bad shape. At most 96 hashes ride in a
+  ;; record, which keeps the whole adapter envelope inside the upstream 8192 byte bound.
+  (def- parse-ids ((v str) (i i64)) -> (list str)
+    (cond ((fx>= i (len v)) nil)
+          ((or (fx> (fx+ i 65) (len v)) (not (fx= (byte v (fx+ i 64)) 44))
+               (not (hex-loop (sub v i (fx+ i 64)) 0))) (list ""))
+          (t (cons (sub v i (fx+ i 64)) (parse-ids v (fx+ i 65))))))
+
+  ;; The adapter record split into its upstream envelope and retired identities, or empty parts when the
+  ;; wrapper shape or its MAC doesn't hold.
+  (def- split-record ((env str) (key str)) -> (list str)
+    (let ((cut (find-byte env 35 0)))
+      (if (or (fx< cut 1) (fx> (len env) 8192)
+              (not (equal (sub env cut (min-i64 (len env) (fx+ cut 6))) "#RAP1|")))
+        (list "" "")
+        (let* ((rest (sub env (fx+ cut 6) (len env))) (bar (find-byte rest 124 0)))
+          (if (fx< bar 0) (list "" "")
+            (let* ((ids (sub rest 0 bar)) (mac (sub rest (fx+ bar 1) (len rest)))
+                   (ra-env (sub env 0 cut)))
+              (if (and (fx= (len mac) 64) (fx<= (len ids) 6240)
+                       (fx= (mod (len ids) 65) 0)
+                       (ct/ct-eq mac (cr/hmac-sha256-hex key
+                                      (cat "RAP-RECORD-V1|" (str (len ra-env)) ":" ra-env "|" ids))))
+                (list ra-env ids) (list "" ""))))))))
+
+  ;; The smaller of two lengths.
+  (def- min-i64 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; The newest 96 retired identities of xs, in order.
+  (def- bound-ids-loop ((xs (list str)) (n i64)) -> (list str)
+    (if (or (null xs) (fx<= n 0)) nil (cons (car xs) (bound-ids-loop (cdr xs) (fx- n 1)))))
+
+  ;; Retired history inside its finite window, whatever path produced it.
+  (def- bound-ids ((xs (list str))) -> (list str) (bound-ids-loop xs 96))
+
+  ;; Every retired identity from both lists, without dropping one either side already knows.
+  (def- merge-ids ((xs (list str)) (ys (list str))) -> (list str)
+    (cond ((null xs) ys)
+          ((retired? ys (car xs)) (merge-ids (cdr xs) ys))
+          (t (cons (car xs) (merge-ids (cdr xs) ys)))))
+
+  ;; Encode the upstream envelope plus the retired PIN identities it can't carry, under one adapter MAC.
+  ;; The upstream codec stays the only auth-state codec; this wrapper only binds its envelope to the
+  ;; identities a restart must never accept again.
+  (def rap-encode ((st RapState) (key str)) -> str
+    (let ((env (ra/ra-encode (rapstate-ra st) key)) (ids (ids-text (bound-ids (rapstate-retired st)))))
+      (if (equal env "") ""
+        (cat env "#RAP1|" ids "|"
+             (cr/hmac-sha256-hex key (cat "RAP-RECORD-V1|" (str (len env)) ":" env "|" ids))))))
+
+  ;; The durable store floor this adapter tracks, which never lowers.
+  (def rap-store-floor ((st RapState)) -> i64
+    (rapstate-floor-gen st))
+
+  ;; Record that generation gen is durably persisted, raising the floor monotonically.
+  (def rap-note-persisted ((st RapState) (gen i64)) -> RapState
+    (rapstate-with-floor-gen st (max-i64 (rapstate-floor-gen st) (clamp-gen gen))))
+
+  ;; Decode a durable envelope under the tracked floor. A live wipe latch is terminal here first, and a
+  ;; corrupt ceiling state keeps asking for a restore rather than accepting even an equal-generation
+  ;; record. Any other restore clears the attempt liveness and the session owner, because a restored
+  ;; state is always locked, while the clock, identity, mark, and retired identities carry over. A record
+  ;; older than the live generation counts as rolled back, but a failed decode never raises the floor to
+  ;; a generation that wasn't persisted, so the host's newest good record stays readable.
+  (def rap-decode ((st RapState) (env str) (key str)) -> RapResult
+    (cond
+      ((ra/recoveryauthstate-wipe-triggered (rapstate-ra st))
+       (res st (ra/RA-WIPE-TRIGGERED) nil))
+      ((and (ra/recoveryauthstate-store-corrupt (rapstate-ra st))
+            (fx>= (ra/recoveryauthstate-record-gen (rapstate-ra st)) (ra/RA-RECORD-GEN-MAX)))
+       (make-RapResult st (ra/RA-ERR-STORE-CORRUPT) nil (RAP-ACTION-RESTORE-REQUIRED)))
+      (t
+       (let* ((effective (if (ra/recoveryauthstate-store-corrupt (rapstate-ra st))
+                           (rapstate-floor-gen st)
+                           (max-i64 (rapstate-floor-gen st)
+                                    (ra/recoveryauthstate-record-gen (rapstate-ra st)))))
+              (parts (split-record env key)) (record-ids (parse-ids (at parts 1) 0))
+              (rr (if (or (equal (at parts 0) "") (retired? record-ids ""))
+                    (ra/ra-decode "0123456789abcdef0123456789abcdef" key effective)
+                    (ra/ra-decode (at parts 0) key effective)))
+              (r (ra/rarestore-state rr))
+              (st1 (rapstate-with-retired
+                    (rapstate-with-floor-gen
+                    (rapstate-with-last-ms
+                     (rapstate-with-attempt
+                      (rapstate-with-attempt-live
+                       (rapstate-with-owner (rapstate-with-ra st r) (no-mark)) nil)
+                      (no-mark))
+                     (ra/recoveryauthstate-last-ms r))
+                    (if (ra/rarestore-restored rr)
+                      (max-i64 (rapstate-floor-gen st) (clamp-gen (ra/recoveryauthstate-record-gen r)))
+                      (rapstate-floor-gen st)))
+                    (if (ra/rarestore-restored rr)
+                      (bound-ids (merge-ids (rapstate-retired st) record-ids))
+                      (rapstate-retired st)))))
+         (if (ra/rarestore-restored rr)
+           (res st1 (ra/rarestore-code rr) nil)
+           (make-RapResult st1 (ra/rarestore-code rr) nil (RAP-ACTION-RESTORE-REQUIRED)))))))
+
+  ;; One mark as canonical text for the state hash.
+  (def- mark-text ((m AuthMark)) -> str
+    (cat (str (authmark-session m)) "," (str (authmark-focus m)) "," (str (authmark-barrier m))))
+
+  ;; Retired identities as canonical text, in retirement order.
+  (def- ids-text ((ids (list str))) -> str
+    (if (null ids) "" (cat (car ids) "," (ids-text (cdr ids)))))
+
+  ;; One boolean as canonical text for the state hash.
+  (def- bit-text ((b bool)) -> str (if b "1" "0"))
+
+  ;; The diagnostic counters of one clock as canonical text, from index i onward.
+  (def- counts-text ((cs (vec i64)) (i i64)) -> str
+    (if (fx>= i (len cs)) ""
+      (cat (str (at cs i)) "," (counts-text cs (fx+ i 1)))))
+
+  ;; Every engine field the durable envelope leaves out, plus the ones it rounds through, as canonical
+  ;; text. The salt and digest ride in the envelope itself, so they don't need a second copy here.
+  (def- engine-text ((r ra/RecoveryAuthState)) -> str
+    (cat (str (ra/recoveryauthstate-session r)) "|" (bit-text (ra/recoveryauthstate-first-unlock-done r))
+         "|" (bit-text (ra/recoveryauthstate-lockdown r))
+         "|" (bit-text (ra/recoveryauthstate-must-rotate-pin r))
+         "|" (bit-text (ra/recoveryauthstate-clock-suspect r))
+         "|" (bit-text (ra/recoveryauthstate-auto-wipe-enabled r))
+         "|" (bit-text (ra/recoveryauthstate-wipe-triggered r))
+         "|" (str (ra/recoveryauthstate-last-ms r))
+         "|" (str (ra/recoveryauthstate-last-pin-unlock-ms r))
+         "|" (str (ra/recoveryauthstate-pin-until-ms r))
+         "|" (str (ra/recoveryauthstate-recovery-until-ms r))
+         "|" (str (ra/recoveryauthstate-total-pin-fails r))
+         "|" (str (ra/recoveryauthstate-biometric-fails r))
+         "|" (str (ra/recoveryauthstate-recovery-fails r))
+         "|" (bit-text (ra/recoveryauthstate-recovery-live r))
+         "|" (str (ra/recoveryauthstate-recovery-gen r))
+         "|" (bit-text (ra/recoveryauthstate-baseline-established r))
+         "|" (str (ra/recoveryauthstate-rollback-count r))
+         "|" (str (ra/recoveryauthstate-attempt-id r))
+         "|" (str (ra/recoveryauthstate-attempt-kind r))
+         "|" (str (ra/recoveryauthstate-attempt-epoch r))
+         "|" (str (ra/recoveryauthstate-attempt-recovery-gen r))
+         "|" (str (ra/recoveryauthstate-pending-session r))
+         "|" (str (ra/recoveryauthstate-pending-attempt r))
+         "|" (str (ra/recoveryauthstate-pending-epoch r))
+         "|" (str (ra/recoveryauthstate-pending-recovery-gen r))
+         "|" (str (ra/recoveryauthstate-record-gen r))
+         "|" (str (ra/recoveryauthstate-next-attempt r))
+         "|" (bit-text (ra/recoveryauthstate-store-corrupt r))))
+
+  ;; A deterministic SHA-256 hash of the whole adapter state, for state-parity checks across targets. The
+  ;; owned clock, the identity and seen mark, the attempt and owner bindings, the floor, and every engine
+  ;; field all count, so two states that differ in anything security-relevant hash apart. An invalid store
+  ;; key returns the empty string rather than a digest every state would share.
+  (def rap-state-hash ((st RapState) (key str)) -> str
+    (let ((env (rap-encode st key)) (c (rapstate-clock st)))
+      (if (equal env "")
+        ""
+        (amhal/sha256-hex
+         (cat "RAP-STATE-V2|" env
+              "|" (str (cb/clockbase-clock-id c)) "|" (str (cb/clockbase-base-ms c))
+              "|" (str (cb/clockbase-uptime-ms c)) "|" (str (cb/clockbase-session-floor-ms c))
+              "|" (str (cb/clockbase-event-floor-ms c)) "|" (bit-text (cb/clockbase-wall-set c))
+              "|" (str (cb/clockbase-wall-offset-ms c)) "|" (str (cb/clockbase-tz-minutes c))
+              "|" (counts-text (cb/clockbase-counts c) 0)
+              "|" (rapstate-auth-id st) "|" (mark-text (rapstate-seen st))
+              "|" (str (rapstate-attempt-id st)) "|" (bit-text (rapstate-attempt-live st))
+              "|" (ids-text (rapstate-retired st)) "|" (mark-text (rapstate-attempt st))
+              "|" (mark-text (rapstate-owner st)) "|" (str (rapstate-last-ms st))
+              "|" (str (rapstate-floor-gen st)) "|" (engine-text (rapstate-ra st))))))))
+

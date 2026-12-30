@@ -787,6 +787,15 @@ before offering an unlock. Today's settings module defaults that setting to fals
 so without the restore a reboot would silently turn auto-wipe off. The policy refuses an unrestored settings
 state by name, and the phone stays locked until the owner can supply the real setting.
 
+`hal/linux/recovery_auth_policy.aln` is the unwired, pure (`--caps none`) MobileOS HAL adapter over upstream
+`os.recovery_auth_engine`. It duplicates no strong-auth, 72 hour, recovery-code, auto-wipe, or HMAC codec
+logic: the adapter observes raw clock readings against the clock it owns, and one monotonicity rule binds
+every attempt and session to the exact `core.authority` identity and epochs that opened it, so fences,
+relocks, decode, and boot can never make an older snapshot usable again. A live wipe latch is terminal
+across every entry point, and the durable store floor never lowers. The owner still makes the clock,
+PIN-check, and persistent-store calls, and `core.authority` still needs a biometric and recovery handoff. Ordinary PIN
+changes aren't supported until `core.authority` grows a PIN-change call, and every owed rotation needs a fresh salt.
+
 - Our `init` is PID 1. It mounts the minimum, opens devices, and starts each role with only the descriptors it needs.
 - **Display:** DRM/KMS atomic modesetting with dumb buffers, through `ioctl`. No Mesa, no Wayland.
 - **Touch:** `/dev/input/event*` with multitouch protocol B, set to the monotonic clock.
