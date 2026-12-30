@@ -76,7 +76,7 @@ Most general modules in `core/` are adapters. Each one imports an upstream libra
 - **`core/notifications.aln`** uses `os.notifications`. Local: authority fencing, shade layout, drawing and summaries.
 - **`core/pkg_sandbox.aln`** uses `os.pkg_sandbox`, `os.pkg_install` and `os.boot_codec`. Local: private registry and
   handle types, the binding to authority state, the signature checks before each signed install or publisher rotation,
-  refusal codes, refusal order and messages, and the 56-bit state hash.
+  the reserved `sys` and `sys.*` ids, refusal codes, refusal order and messages, and the 56-bit state hash.
 - **`core/power_thermal.aln`** uses `os.power_thermal`. Local: lock sync with the authority, the state hash and one
   stricter telemetry rule.
 - **`core/raster.aln`** uses `os.raster_2d` and the glyphs in `os.ui_font`. Local: the replay mask color binding,
@@ -422,8 +422,8 @@ authenticated `accessible-activate`, `once` and `while in use` grants, and the p
 - Storage and grants belong to the app id, never to a process slot.
 - An update must have a higher version and a signature from the app's pinned publisher. A rotation certificate signed by
   the old key, the new key and the store can move the app to a new key. Uninstall deletes storage and grants.
-- Milestone 1 apps are bundled under `app.*` ids, which an installed package may not claim. Signature formats and
-  verification come from upstream.
+- Milestone 1 apps are bundled under `app.*` ids, and system services use `sys.*` names. An installed package may not
+  claim either, nor bare `sys`. Signature formats and verification come from upstream.
 
 `core/pkg_sandbox.aln` and `apps/app_store.aln` implement manifests, signed install and update, publisher rotation,
 uninstall and grants on an in-memory registry with a bundled test catalog. After an uninstall the registry keeps the
