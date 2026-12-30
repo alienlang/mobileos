@@ -1,0 +1,1598 @@
+;;; core/apk_bridge.aln -- Pure-Alien Step 2 runtime engine for AlienDroid-Lite
+;;; (--caps none, Wasm32 imports=0).
+;;;
+;;; Shared by BOTH apps/apk_runner.aln and AOT-transpiled Pure Alien modules
+;;; emitted by core/apk_dex.aln so interpreted and AOT apps have exact behavioral
+;;; and bit-exact core/app_surface v1 RGBA parity:
+;;;   - Typed VM values (VK-INT, VK-STR, VK-OBJ, VK-ARR, VK-NULL, VK-LAUNCHER)
+;;;     preventing integer-to-handle aliasing and null-to-launcher confusion
+;;;   - Bounded heap objects & int/string arrays with deterministic event-boundary GC
+;;;   - SharedPreferences routed through core/vfs checked APIs (/apps/pkg_<32hex>/prefs.kv)
+;;;   - HttpURLConnection gated by live core/authority + core/net_policy with explicit
+;;;     DNS-resolved IP vetting, response byte quota charging, and LIFE-ONCE preservation
+;;;   - Layout engine, viewport-clamped hit-testing, & core/app_surface v1 renderer for
+;;;     TextView, Button, EditText, ScrollView, and RecyclerView
+
+(module core.apk_bridge
+  (import str :as s)
+  (import os.consent_state :as cs)
+  (import core.authority :as auth)
+  (import core.vfs :as vfs)
+  (import core.net_policy :as netp)
+  (import core.app_surface :as srf)
+  (import core.raster :as rst)
+
+  (export MAX-HEAP-OBJS MAX-OBJ-FIELDS MAX-HEAP-ARRS MAX-ARR-LEN
+          MAX-LIST-ITEMS MAX-NET-LOG MAX-PREF-ENTRIES MAX-CALL-DEPTH
+          VK-INT VK-STR VK-OBJ VK-ARR VK-NULL VK-LAUNCHER
+          HeapObj make-HeapObj heapobj-id heapobj-cls heapobj-iflds heapobj-sflds heapobj-kflds
+          HeapArr make-HeapArr heaparr-id heaparr-is-str heaparr-ints heaparr-strs heaparr-str-nulls
+          ApkHeap make-ApkHeap apkheap-objs apkheap-arrs apkheap-next-id
+          ApkHttpReq make-ApkHttpReq apkhttpreq-app-id apkhttpreq-method apkhttpreq-host
+          apkhttpreq-port apkhttpreq-path apkhttpreq-resolved-ip apkhttpreq-body
+          apkhttpreq-barrier-gen apkhttpreq-session-epoch apkhttpreq-focus-epoch
+          ApkWidgetDesc make-ApkWidgetDesc apkwidgetdesc-kind apkwidgetdesc-text
+          apkwidgetdesc-hint apkwidgetdesc-on-click
+          ApkExecState make-ApkExecState
+          apkexecstate-flds apkexecstate-sflds apkexecstate-fkinds apkexecstate-texts
+          apkexecstate-heap apkexecstate-lists apkexecstate-vfs
+          apkexecstate-net apkexecstate-net-log apkexecstate-dns apkexecstate-http-resps
+          apkexecstate-focused-idx apkexecstate-last-list-idx
+          apkexecstate-scroll-y apkexecstate-fuel
+          ApkExecOut make-ApkExecOut
+          apkexecout-st apkexecout-auth apkexecout-ret apkexecout-rets
+          apkexecout-ret-kind apkexecout-ok apkexecout-err
+          HitTarget make-HitTarget hittarget-kind hittarget-widget-idx hittarget-row-idx
+          apk-i32-wrap apk-i32-div apk-i32-rem apk-clamp-text
+          apk-val-eq? apk-val-is-zero?
+          apk-valid-third-party-id? apk-ui-auth-allowed?
+          apk-empty-heap apk-empty-exec-state apk-make-i64-vec apk-make-str-vec
+          apk-make-bool-vec apk-make-lists-vec apk-with-fuel apk-with-focus apk-with-list-idx
+          apk-with-scroll apk-with-text-at apk-with-dns apk-sync-net-policy apk-drain-net-log
+          apk-gc-heap apk-rollback-preserving-security apk-check-receiver
+          apk-heap-new-obj apk-heap-get-int apk-heap-set-int
+          apk-heap-get-obj apk-heap-set-obj
+          apk-heap-arr-len apk-heap-new-arr
+          apk-heap-aget-int apk-heap-aput-int
+          apk-heap-aget-str apk-heap-aput-str
+          apk-shim-invoke
+          apk-hit-test apk-clamp-scroll apk-encode-surface-v1)
+
+  ;; Maximum live heap objects per app state.
+  (def MAX-HEAP-OBJS () -> i64 64)
+  ;; Maximum fields per heap object.
+  (def MAX-OBJ-FIELDS () -> i64 16)
+  ;; Maximum live heap arrays per app state.
+  (def MAX-HEAP-ARRS () -> i64 64)
+  ;; Maximum element length per heap array.
+  (def MAX-ARR-LEN () -> i64 256)
+  ;; Maximum items per RecyclerView list widget.
+  (def MAX-LIST-ITEMS () -> i64 64)
+  ;; Maximum buffered authorized outbound HTTP requests per state before host drain.
+  (def MAX-NET-LOG () -> i64 16)
+  ;; Maximum SharedPreferences key-value entries persisted in core/vfs.
+  (def MAX-PREF-ENTRIES () -> i64 64)
+  ;; Maximum intra-APK call stack depth (enforced identically on method entry in Runner & AOT).
+  (def MAX-CALL-DEPTH () -> i64 16)
+
+  ;; Runtime register / field value kind tags (prevents raw integer-to-handle aliasing).
+  (def VK-INT () -> i64 0)
+  (def VK-STR () -> i64 1)
+  (def VK-OBJ () -> i64 2)
+  (def VK-ARR () -> i64 3)
+  (def VK-NULL () -> i64 4)
+  (def VK-LAUNCHER () -> i64 5)
+
+  ;; Bounded heap object storing unique id, class name, int/handle values, string values, and value kinds.
+  (struct HeapObj
+    (id i64)
+    (cls str)
+    (iflds (vec i64))
+    (sflds (vec str))
+    (kflds (vec i64)))
+
+  ;; Bounded heap array storing unique id and either 32-bit ints or nullable clamped ASCII strings.
+  (struct HeapArr
+    (id i64)
+    (is-str bool)
+    (ints (vec i64))
+    (strs (vec str))
+    (str-nulls (vec bool)))
+
+  ;; App heap holding live allocated objects/arrays and monotonic allocation id counter.
+  (struct ApkHeap
+    (objs (vec HeapObj))
+    (arrs (vec HeapArr))
+    (next-id i64))
+
+  ;; Recorded policy-verified outbound HTTPS request bound to its principal, vetted resolved
+  ;; public IP, and exact authorization epochs (invalidated on revocation, lock, or focus change).
+  (struct ApkHttpReq
+    (app-id str)
+    (method str)
+    (host str)
+    (port i64)
+    (path str)
+    (resolved-ip str)
+    (body str)
+    (barrier-gen i64)
+    (session-epoch i64)
+    (focus-epoch i64))
+
+  ;; Compact widget metadata passed to shared hit-testing and core/app_surface v1 renderer.
+  (struct ApkWidgetDesc
+    (kind str)
+    (text str)
+    (hint str)
+    (on-click str))
+
+  ;; Complete execution state (app fields/widgets/heap roll back on error while monotonic
+  ;; security state in vfs/net is preserved via apk-rollback-preserving-security).
+  (struct ApkExecState
+    (flds (vec i64))
+    (sflds (vec str))
+    (fkinds (vec i64))
+    (texts (vec str))
+    (heap ApkHeap)
+    (lists (vec (vec str)))
+    (vfs vfs/VfsState)
+    (net netp/NetPolicyState)
+    (net-log (vec ApkHttpReq))
+    (dns (list (pair str (list str))))
+    (http-resps (list (pair str str)))
+    (focused-idx i64)
+    (last-list-idx i64)
+    (scroll-y i64)
+    (fuel i64))
+
+  ;; Result of executing a Dalvik method, heap op, or shim invocation.
+  ;; auth carries the updated AuthorityState (e.g. consumed LIFE-ONCE grants).
+  (struct ApkExecOut
+    (st ApkExecState)
+    (auth auth/AuthorityState)
+    (ret i64)
+    (rets str)
+    (ret-kind i64)
+    (ok bool)
+    (err str))
+
+  ;; Hit-test result: kind 0=none, 1=Button, 2=EditText, 3=RecyclerView row.
+  (struct HitTarget
+    (kind i64)
+    (widget-idx i64)
+    (row-idx i64))
+
+  ;; Internal parsed HTTPS URL components.
+  (struct ParsedUrl
+    (ok bool)
+    (host str)
+    (port i64)
+    (path str))
+
+  ;; Internal SharedPreferences key-value entry.
+  (struct PrefEntry
+    (is-str bool)
+    (key str)
+    (ival i64)
+    (sval str))
+
+  ;; Exact signed 32-bit two's-complement wrap (Dalvik int semantics).
+  (def apk-i32-wrap ((x i64)) -> i64
+    (let ((m (fxand x 4294967295)))
+      (if (fx>= m 2147483648) (fx- m 4294967296) m)))
+
+  ;; Exact signed 32-bit truncating division (handles INT32_MIN / -1 safely without trap).
+  (def apk-i32-div ((a-in i64) (b-in i64)) -> i64
+    (let ((a (apk-i32-wrap a-in))
+          (b (apk-i32-wrap b-in)))
+      (cond
+        ((fx= b 0) 0)
+        ((and (fx= a -2147483648) (fx= b -1)) -2147483648)
+        (t
+         (let* ((na (if (fx< a 0) (fx- 0 a) a))
+                (nb (if (fx< b 0) (fx- 0 b) b))
+                (q (fx/ na nb))
+                (neg (not (eq (fx< a 0) (fx< b 0)))))
+           (apk-i32-wrap (if neg (fx- 0 q) q)))))))
+
+  ;; Exact signed 32-bit remainder (sign matches dividend, Dalvik rem-int semantics).
+  (def apk-i32-rem ((a-in i64) (b-in i64)) -> i64
+    (let ((a (apk-i32-wrap a-in))
+          (b (apk-i32-wrap b-in)))
+      (cond
+        ((fx= b 0) 0)
+        ((and (fx= a -2147483648) (fx= b -1)) 0)
+        (t
+         (let* ((na (if (fx< a 0) (fx- 0 a) a))
+                (nb (if (fx< b 0) (fx- 0 b) b))
+                (r (fx- na (fx* (fx/ na nb) nb))))
+           (apk-i32-wrap (if (fx< a 0) (fx- 0 r) r)))))))
+
+  ;; Sanitize printable ASCII bytes in s[i..n) into strbuf sb.
+  (def- clamp-text-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (byte s i)))
+        (clamp-text-loop s (fx+ i 1) n
+                         (strbuf-push-byte! sb (if (and (fx>= b 32) (fx<= b 126)) b 63))))))
+
+  ;; Sanitize text to printable ASCII capped at 136 bytes (matching core/app_surface limit and > 128B prefs).
+  (def apk-clamp-text ((txt str)) -> str
+    (let ((n (if (fx> (len txt) 136) 136 (len txt))))
+      (clamp-text-loop txt 0 n (strbuf-new n))))
+
+  ;; Sanitize HTTP response or body text to printable ASCII capped at 512 bytes.
+  (def- clamp-http-text ((txt str)) -> str
+    (let ((n (if (fx> (len txt) 512) 512 (len txt))))
+      (clamp-text-loop txt 0 n (strbuf-new n))))
+
+  ;; True if (k, v) represents Dalvik zero or null (const/4 0 is shared for int 0 and null ref).
+  (def- val-null-or-zero? ((k i64) (v i64)) -> bool
+    (or (fx= k (VK-NULL)) (and (fx= k (VK-INT)) (fx= v 0))))
+
+  ;; Dalvik if-eqz / if-nez predicate: true iff value is int 0 or null reference.
+  ;; Non-null references (VK-LAUNCHER, VK-OBJ, VK-ARR, VK-STR) are always non-zero.
+  (def apk-val-is-zero? ((v i64) (k i64)) -> bool
+    (val-null-or-zero? k v))
+
+  ;; Dalvik type-aware equality for if-eq / if-ne across integers and references.
+  ;; String literals from DEX const-string carry canonical positive pool ids (> 0) while
+  ;; runtime-produced strings carry unique negative object ids (< 0), so equality is pure O(1)
+  ;; reference identity independent of text length.
+  (def apk-val-eq? ((v1 i64) (k1 i64) (s1 str) (v2 i64) (k2 i64) (s2 str)) -> bool
+    (cond
+      ((and (val-null-or-zero? k1 v1) (val-null-or-zero? k2 v2)) t)
+      ((not (fx= k1 k2)) nil)
+      ((fx= k1 (VK-INT)) (fx= v1 v2))
+      ((fx= k1 (VK-STR)) (fx= v1 v2))
+      ((fx= k1 (VK-LAUNCHER)) t)
+      ((or (fx= k1 (VK-OBJ)) (fx= k1 (VK-ARR))) (fx= v1 v2))
+      (t nil)))
+
+  ;; True if byte b is a safe identifier character ([A-Za-z0-9._-]).
+  (def- is-ident-ch? ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57))
+        (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 97) (fx<= b 122))
+        (fx= b 46) (fx= b 95) (fx= b 45)))
+
+  ;; Canonical third-party Android reverse-DNS package identifier check (shared with core/vfs and core/apk_dex).
+  (def apk-valid-third-party-id? ((id str)) -> bool
+    (vfs/vfs-valid-third-party-pkg? id))
+
+  ;; True if interactive UI input (touch, focus, text edit, scroll) is allowed for app-id under auth-st.
+  (def apk-ui-auth-allowed? ((auth-st auth/AuthorityState) (app-id str)) -> bool
+    (let ((sa (auth/authoritystate-scanout auth-st)))
+      (and (apk-valid-third-party-id? app-id)
+           (not (auth/authoritystate-locked auth-st))
+           (not (auth/authoritystate-revocation-pending auth-st))
+           (not (cs/os-consent-locked-p sa))
+           (not (cs/os-consent-quarantined-p sa))
+           (equal app-id (auth/authoritystate-foreground-app auth-st)))))
+
+  ;; Build a length-n i64 vector initialized to v.
+  (def- make-i64-vec-loop ((n i64) (v i64) (acc (vec i64))) -> (vec i64)
+    (if (fx<= n 0) acc (make-i64-vec-loop (fx- n 1) v (vec-push acc v))))
+  (def apk-make-i64-vec ((n i64) (v i64)) -> (vec i64) (make-i64-vec-loop n v (vec)))
+
+  ;; Build a length-n string vector initialized to v.
+  (def- make-str-vec-loop ((n i64) (v str) (acc (vec str))) -> (vec str)
+    (if (fx<= n 0) acc (make-str-vec-loop (fx- n 1) v (vec-push acc v))))
+  (def apk-make-str-vec ((n i64) (v str)) -> (vec str) (make-str-vec-loop n v (vec)))
+
+  ;; Build a length-n bool vector initialized to v.
+  (def- make-bool-vec-loop ((n i64) (v bool) (acc (vec bool))) -> (vec bool)
+    (if (fx<= n 0) acc (make-bool-vec-loop (fx- n 1) v (vec-push acc v))))
+  (def apk-make-bool-vec ((n i64) (v bool)) -> (vec bool) (make-bool-vec-loop n v (vec)))
+
+  ;; Build a length-n vector of empty string lists (one per widget for RecyclerView data).
+  (def- make-lists-loop ((n i64) (acc (vec (vec str)))) -> (vec (vec str))
+    (if (fx<= n 0) acc (make-lists-loop (fx- n 1) (vec-push acc (vec)))))
+  (def apk-make-lists-vec ((n i64)) -> (vec (vec str)) (make-lists-loop n (vec)))
+
+  ;; Empty bounded heap with allocation id starting at 1.
+  (def apk-empty-heap () -> ApkHeap (make-ApkHeap (vec) (vec) 1))
+
+  ;; Construct an initial execution state for nflds launcher fields and initial widget texts.
+  (def apk-empty-exec-state ((nflds i64) (texts (vec str))
+                             (vs vfs/VfsState) (ns netp/NetPolicyState)
+                             (http-resps (list (pair str str)))) -> ApkExecState
+    (make-ApkExecState (apk-make-i64-vec nflds 0)
+                       (apk-make-str-vec nflds "")
+                       (apk-make-i64-vec nflds (VK-INT))
+                       texts
+                       (apk-empty-heap)
+                       (apk-make-lists-vec (len texts))
+                       vs ns (vec) nil http-resps -1 -1 0 4096))
+
+  ;; Internal state field updaters.
+  (def- with-flds ((st ApkExecState) (flds (vec i64)) (sflds (vec str)) (fkinds (vec i64))) -> ApkExecState
+    (make-ApkExecState flds sflds fkinds (apkexecstate-texts st)
+                       (apkexecstate-heap st) (apkexecstate-lists st)
+                       (apkexecstate-vfs st) (apkexecstate-net st)
+                       (apkexecstate-net-log st) (apkexecstate-dns st) (apkexecstate-http-resps st)
+                       (apkexecstate-focused-idx st) (apkexecstate-last-list-idx st)
+                       (apkexecstate-scroll-y st) (apkexecstate-fuel st)))
+
+  (def- with-texts ((st ApkExecState) (texts (vec str))) -> ApkExecState
+    (make-ApkExecState (apkexecstate-flds st) (apkexecstate-sflds st) (apkexecstate-fkinds st) texts
+                       (apkexecstate-heap st) (apkexecstate-lists st)
+                       (apkexecstate-vfs st) (apkexecstate-net st)
+                       (apkexecstate-net-log st) (apkexecstate-dns st) (apkexecstate-http-resps st)
+                       (apkexecstate-focused-idx st) (apkexecstate-last-list-idx st)
+                       (apkexecstate-scroll-y st) (apkexecstate-fuel st)))
+
+  (def- with-heap ((st ApkExecState) (hp ApkHeap)) -> ApkExecState
+    (make-ApkExecState (apkexecstate-flds st) (apkexecstate-sflds st) (apkexecstate-fkinds st)
+                       (apkexecstate-texts st) hp (apkexecstate-lists st)
+                       (apkexecstate-vfs st) (apkexecstate-net st)
+                       (apkexecstate-net-log st) (apkexecstate-dns st) (apkexecstate-http-resps st)
+                       (apkexecstate-focused-idx st) (apkexecstate-last-list-idx st)
+                       (apkexecstate-scroll-y st) (apkexecstate-fuel st)))
+
+  (def- with-lists ((st ApkExecState) (ls (vec (vec str)))) -> ApkExecState
+    (make-ApkExecState (apkexecstate-flds st) (apkexecstate-sflds st) (apkexecstate-fkinds st)
+                       (apkexecstate-texts st) (apkexecstate-heap st) ls
+                       (apkexecstate-vfs st) (apkexecstate-net st)
+                       (apkexecstate-net-log st) (apkexecstate-dns st) (apkexecstate-http-resps st)
+                       (apkexecstate-focused-idx st) (apkexecstate-last-list-idx st)
+                       (apkexecstate-scroll-y st) (apkexecstate-fuel st)))
+
+  (def- with-vfs ((st ApkExecState) (vs vfs/VfsState)) -> ApkExecState
+    (make-ApkExecState (apkexecstate-flds st) (apkexecstate-sflds st) (apkexecstate-fkinds st)
+                       (apkexecstate-texts st) (apkexecstate-heap st) (apkexecstate-lists st)
+                       vs (apkexecstate-net st)
+                       (apkexecstate-net-log st) (apkexecstate-dns st) (apkexecstate-http-resps st)
+                       (apkexecstate-focused-idx st) (apkexecstate-last-list-idx st)
+                       (apkexecstate-scroll-y st) (apkexecstate-fuel st)))
+
+  (def- with-net ((st ApkExecState) (ns netp/NetPolicyState) (nlog (vec ApkHttpReq))) -> ApkExecState
+    (make-ApkExecState (apkexecstate-flds st) (apkexecstate-sflds st) (apkexecstate-fkinds st)
+                       (apkexecstate-texts st) (apkexecstate-heap st) (apkexecstate-lists st)
+                       (apkexecstate-vfs st) ns nlog (apkexecstate-dns st) (apkexecstate-http-resps st)
+                       (apkexecstate-focused-idx st) (apkexecstate-last-list-idx st)
+                       (apkexecstate-scroll-y st) (apkexecstate-fuel st)))
+
+  ;; Update remaining shared execution fuel.
+  (def apk-with-fuel ((st ApkExecState) (f i64)) -> ApkExecState
+    (make-ApkExecState (apkexecstate-flds st) (apkexecstate-sflds st) (apkexecstate-fkinds st)
+                       (apkexecstate-texts st) (apkexecstate-heap st) (apkexecstate-lists st)
+                       (apkexecstate-vfs st) (apkexecstate-net st)
+                       (apkexecstate-net-log st) (apkexecstate-dns st) (apkexecstate-http-resps st)
+                       (apkexecstate-focused-idx st) (apkexecstate-last-list-idx st)
+                       (apkexecstate-scroll-y st) f))
+
+  ;; Update currently focused EditText widget index.
+  (def apk-with-focus ((st ApkExecState) (idx i64)) -> ApkExecState
+    (make-ApkExecState (apkexecstate-flds st) (apkexecstate-sflds st) (apkexecstate-fkinds st)
+                       (apkexecstate-texts st) (apkexecstate-heap st) (apkexecstate-lists st)
+                       (apkexecstate-vfs st) (apkexecstate-net st)
+                       (apkexecstate-net-log st) (apkexecstate-dns st) (apkexecstate-http-resps st)
+                       idx (apkexecstate-last-list-idx st)
+                       (apkexecstate-scroll-y st) (apkexecstate-fuel st)))
+
+  ;; Update last clicked RecyclerView row index.
+  (def apk-with-list-idx ((st ApkExecState) (row i64)) -> ApkExecState
+    (make-ApkExecState (apkexecstate-flds st) (apkexecstate-sflds st) (apkexecstate-fkinds st)
+                       (apkexecstate-texts st) (apkexecstate-heap st) (apkexecstate-lists st)
+                       (apkexecstate-vfs st) (apkexecstate-net st)
+                       (apkexecstate-net-log st) (apkexecstate-dns st) (apkexecstate-http-resps st)
+                       (apkexecstate-focused-idx st) row
+                       (apkexecstate-scroll-y st) (apkexecstate-fuel st)))
+
+  ;; Update vertical ScrollView offset.
+  (def apk-with-scroll ((st ApkExecState) (sy i64)) -> ApkExecState
+    (make-ApkExecState (apkexecstate-flds st) (apkexecstate-sflds st) (apkexecstate-fkinds st)
+                       (apkexecstate-texts st) (apkexecstate-heap st) (apkexecstate-lists st)
+                       (apkexecstate-vfs st) (apkexecstate-net st)
+                       (apkexecstate-net-log st) (apkexecstate-dns st) (apkexecstate-http-resps st)
+                       (apkexecstate-focused-idx st) (apkexecstate-last-list-idx st)
+                       sy (apkexecstate-fuel st)))
+
+  ;; Update widget text at idx (clamped to printable ASCII <= 136 bytes).
+  (def apk-with-text-at ((st ApkExecState) (idx i64) (txt str)) -> ApkExecState
+    (let ((ts (apkexecstate-texts st)))
+      (if (and (fx>= idx 0) (fx< idx (len ts)))
+        (with-texts st (vec-set ts idx (apk-clamp-text txt)))
+        st)))
+
+  ;; Configure host-supplied trusted DNS resolution table (normalized hostname -> list of IPs).
+  (def apk-with-dns ((st ApkExecState) (dns (list (pair str (list str))))) -> ApkExecState
+    (make-ApkExecState (apkexecstate-flds st) (apkexecstate-sflds st) (apkexecstate-fkinds st)
+                       (apkexecstate-texts st) (apkexecstate-heap st) (apkexecstate-lists st)
+                       (apkexecstate-vfs st) (apkexecstate-net st)
+                       (apkexecstate-net-log st) dns (apkexecstate-http-resps st)
+                       (apkexecstate-focused-idx st) (apkexecstate-last-list-idx st)
+                       (apkexecstate-scroll-y st) (apkexecstate-fuel st)))
+
+  ;; Pure read-only transport and policy re-evaluation for an already-admitted staged HTTPS request.
+  ;; Re-checks airplane mode, active data route, metered transport vs CAP-NET-METERED, allowlists,
+  ;; firewall rules, and latched fences without double-charging quota or re-consuming LIFE-ONCE.
+  (def- req-policy-allowed? ((ns netp/NetPolicyState) (rq ApkHttpReq)) -> bool
+    (let* ((creq (netp/make-NetConnectReq (apkhttpreq-app-id rq) (netp/DIR-OUTBOUND) t nil 1
+                                          (apkhttpreq-host rq) (apkhttpreq-port rq)
+                                          (apkhttpreq-resolved-ip rq) 0))
+           (res (netp/net-eval-connect ns creq))
+           (code (netp/netresult-code res)))
+      (or (fx= code (netp/NET-ALLOW)) (fx= code (netp/DENY-QUOTA-EXHAUSTED)))))
+
+  ;; Keep only staged outbound HTTPS requests still allowed under live NetPolicyState ns.
+  (def- filter-policy-reqs ((ns netp/NetPolicyState) (reqs (vec ApkHttpReq))
+                            (i i64) (acc (vec ApkHttpReq))) -> (vec ApkHttpReq)
+    (if (fx>= i (len reqs))
+      acc
+      (let ((rq (at reqs i)))
+        (filter-policy-reqs ns reqs (fx+ i 1)
+                            (if (req-policy-allowed? ns rq) (vec-push acc rq) acc)))))
+
+  ;; Monotonically merge live host radio/toggle/airplane/metered state and replay fences into the app's
+  ;; NetPolicyState without rolling back consumed app quotas, active connections, or prior fences.
+  ;; Immediately purges any staged outbound HTTP requests disallowed by the updated transport policy.
+  (def apk-sync-net-policy ((st ApkExecState) (host-ns netp/NetPolicyState)) -> ApkExecState
+    (let* ((n0 (apkexecstate-net st))
+           (n1 (netp/net-set-airplane-hw n0 (netp/netpolicystate-airplane-hw host-ns)))
+           (n2 (netp/net-set-airplane-sw n1 (netp/netpolicystate-airplane-sw host-ns)))
+           (n3 (netp/net-set-doze n2 (netp/netpolicystate-doze-active host-ns)))
+           (n4 (netp/net-set-low-power n3 (netp/netpolicystate-low-power-active host-ns)))
+           (n5 (netp/net-set-data-saver n4 (netp/netpolicystate-data-saver-active host-ns)))
+           (n6 (netp/net-set-wifi-metered n5 (netp/netpolicystate-wifi-metered host-ns)))
+           (n7 (netp/netresult-state (netp/net-set-wifi n6 (netp/netpolicystate-wifi-state host-ns))))
+           (n8 (netp/netresult-state (netp/net-set-cellular n7 (netp/netpolicystate-cell-state host-ns))))
+           (n9 (netp/net-restore-fences n8 (netp/net-replay-fences host-ns)))
+           (nlog (filter-policy-reqs n9 (apkexecstate-net-log st) 0 (vec))))
+      (with-net st n9 nlog)))
+
+  ;; Keep only queued outbound HTTPS requests whose principal, epochs, and live transport policy still match.
+  (def- filter-live-reqs ((ns netp/NetPolicyState) (reqs (vec ApkHttpReq)) (i i64) (app-id str)
+                          (bgen i64) (sep i64) (fep i64)
+                          (acc (vec ApkHttpReq))) -> (vec ApkHttpReq)
+    (if (fx>= i (len reqs))
+      acc
+      (let ((rq (at reqs i)))
+        (filter-live-reqs ns reqs (fx+ i 1) app-id bgen sep fep
+                          (if (and (equal (apkhttpreq-app-id rq) app-id)
+                                   (fx= (apkhttpreq-barrier-gen rq) bgen)
+                                   (fx= (apkhttpreq-session-epoch rq) sep)
+                                   (fx= (apkhttpreq-focus-epoch rq) fep)
+                                   (req-policy-allowed? ns rq))
+                            (vec-push acc rq)
+                            acc)))))
+
+  ;; Drain buffered staged outbound HTTPS requests under live AuthorityState (checked at dispatch time).
+  ;; If authority is locked, backgrounded, revoking, quarantined, in airplane mode, lost data route,
+  ;; transport policy now denies the request (e.g. metered Wi-Fi without CAP-NET-METERED),
+  ;; or barrier-gen/session-epoch/focus-epoch advanced, stale staged requests are discarded.
+  (def apk-drain-net-log ((st ApkExecState) (app-id str) (auth-st auth/AuthorityState)) -> (pair (vec ApkHttpReq) ApkExecState)
+    (let* ((ns1 (netp/net-sync-authority (apkexecstate-net st) auth-st))
+           (bgen (auth/authoritystate-barrier-gen auth-st))
+           (sep (auth/authoritystate-session-epoch auth-st))
+           (fep (auth/authoritystate-focus-epoch auth-st))
+           (fences (netp/net-replay-fences ns1))
+           (f-last (netp/netreplayfences-last-barrier-gen fences))
+           (f-min (netp/netreplayfences-min-barrier-gen fences))
+           (floor (if (fx> f-min f-last) f-min f-last))
+           (net-q (mem-i64? (auth/cap-service-id (auth/CAP-NETWORK))
+                            (auth/authoritystate-quarantined-services auth-st)))
+           (allowed (and (apk-ui-auth-allowed? auth-st app-id)
+                         (not net-q)
+                         (not (netp/netpolicystate-airplane-hw ns1))
+                         (not (netp/netpolicystate-airplane-sw ns1))
+                         (netp/net-has-data-route? ns1)
+                         (not (netp/netpolicystate-auth-locked ns1))
+                         (not (netp/netpolicystate-auth-revocation-pending ns1))
+                         (not (netp/netpolicystate-svc-net-quarantined ns1))
+                         (fx>= bgen floor)))
+           (drained (if allowed (filter-live-reqs ns1 (apkexecstate-net-log st) 0 app-id bgen sep fep (vec)) (vec))))
+      (cons drained (with-net st ns1 (vec)))))
+
+  ;; Roll back app state to pre-event snapshot st0 while preserving monotonic security fences
+  ;; (raised VFS replay floor and updated NetPolicyState fences/consumption from st-err).
+  ;; Also drops any pre-existing staged net-log entries if st-err's net barrier advanced (revocation).
+  (def apk-rollback-preserving-security ((st0 ApkExecState) (st-err ApkExecState)) -> ApkExecState
+    (let* ((vs-kept (vfs/vfs-restore-auth-record (apkexecstate-vfs st0)
+                                                 (vfs/vfs-auth-record (apkexecstate-vfs st-err))))
+           (ns-err (apkexecstate-net st-err))
+           (b-old (netp/netreplayfences-last-barrier-gen (netp/net-replay-fences (apkexecstate-net st0))))
+           (b-new (netp/netreplayfences-last-barrier-gen (netp/net-replay-fences ns-err)))
+           (nlog-kept (if (or (fx> b-new b-old)
+                              (netp/netpolicystate-auth-locked ns-err)
+                              (netp/netpolicystate-auth-revocation-pending ns-err)
+                              (netp/netpolicystate-svc-net-quarantined ns-err))
+                        (vec)
+                        (apkexecstate-net-log st0))))
+      (make-ApkExecState (apkexecstate-flds st0) (apkexecstate-sflds st0) (apkexecstate-fkinds st0)
+                         (apkexecstate-texts st0) (apkexecstate-heap st0) (apkexecstate-lists st0)
+                         vs-kept ns-err
+                         nlog-kept (apkexecstate-dns st0) (apkexecstate-http-resps st0)
+                         (apkexecstate-focused-idx st0) (apkexecstate-last-list-idx st0)
+                         (apkexecstate-scroll-y st0) (apkexecstate-fuel st0))))
+
+  ;; ---- Deterministic Event-Boundary Heap GC ----
+
+  ;; True if integer id is in list xs.
+  (def- mem-i64? ((x i64) (xs (list i64))) -> bool
+    (cond
+      ((null xs) nil)
+      ((fx= x (car xs)) t)
+      (t (mem-i64? x (cdr xs)))))
+
+  ;; Find HeapObj index by immutable handle id, or -1 if absent.
+  (def- find-obj-idx ((objs (vec HeapObj)) (id i64) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((fx= (heapobj-id (at objs i)) id) i)
+      (t (find-obj-idx objs id (fx+ i 1) n))))
+
+  ;; Find HeapArr index by immutable handle id, or -1 if absent.
+  (def- find-arr-idx ((arrs (vec HeapArr)) (id i64) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((fx= (heaparr-id (at arrs i)) id) i)
+      (t (find-arr-idx arrs id (fx+ i 1) n))))
+
+  ;; Collect root object/array IDs from parallel value/kind vectors.
+  (def- collect-roots ((vals (vec i64)) (kinds (vec i64)) (i i64) (n i64)
+                       (oid-acc (list i64)) (aid-acc (list i64))) -> (pair (list i64) (list i64))
+    (if (fx>= i n)
+      (cons oid-acc aid-acc)
+      (let ((k (at kinds i)) (v (at vals i)))
+        (cond
+          ((and (fx= k (VK-OBJ)) (fx> v 0) (not (mem-i64? v oid-acc)))
+           (collect-roots vals kinds (fx+ i 1) n (cons v oid-acc) aid-acc))
+          ((and (fx= k (VK-ARR)) (fx> v 0) (not (mem-i64? v aid-acc)))
+           (collect-roots vals kinds (fx+ i 1) n oid-acc (cons v aid-acc)))
+          (t (collect-roots vals kinds (fx+ i 1) n oid-acc aid-acc))))))
+
+  ;; Worklist transitive closure of reachable object and array IDs starting from launcher fields.
+  (def- mark-loop ((objs (vec HeapObj)) (work (list i64))
+                   (seen-o (list i64)) (seen-a (list i64))) -> (pair (list i64) (list i64))
+    (if (null work)
+      (cons seen-o seen-a)
+      (let* ((oid (car work))
+             (idx (find-obj-idx objs oid 0 (len objs))))
+        (if (fx< idx 0)
+          (mark-loop objs (cdr work) seen-o seen-a)
+          (let* ((o (at objs idx))
+                 (sub-r (collect-roots (heapobj-iflds o) (heapobj-kflds o) 0 (len (heapobj-iflds o))
+                                       seen-o seen-a))
+                 (next-o (car sub-r))
+                 (next-a (cdr sub-r))
+                 (added-o (if (fx> (len next-o) (len seen-o))
+                            (append (take-new-ids next-o seen-o nil) (cdr work))
+                            (cdr work))))
+            (mark-loop objs added-o next-o next-a))))))
+
+  ;; Extract prefix of next-ids that were not present in old-ids.
+  (def- take-new-ids ((next-ids (list i64)) (old-ids (list i64)) (acc (list i64))) -> (list i64)
+    (cond
+      ((null next-ids) acc)
+      ((mem-i64? (car next-ids) old-ids) acc)
+      (t (take-new-ids (cdr next-ids) old-ids (cons (car next-ids) acc)))))
+
+  ;; Filter objects vector keeping only IDs in live-o.
+  (def- filter-objs ((objs (vec HeapObj)) (live-o (list i64)) (i i64) (n i64)
+                     (acc (vec HeapObj))) -> (vec HeapObj)
+    (if (fx>= i n)
+      acc
+      (let ((o (at objs i)))
+        (filter-objs objs live-o (fx+ i 1) n
+                     (if (mem-i64? (heapobj-id o) live-o) (vec-push acc o) acc)))))
+
+  ;; Filter arrays vector keeping only IDs in live-a.
+  (def- filter-arrs ((arrs (vec HeapArr)) (live-a (list i64)) (i i64) (n i64)
+                     (acc (vec HeapArr))) -> (vec HeapArr)
+    (if (fx>= i n)
+      acc
+      (let ((a (at arrs i)))
+        (filter-arrs arrs live-a (fx+ i 1) n
+                     (if (mem-i64? (heaparr-id a) live-a) (vec-push acc a) acc)))))
+
+  ;; Reclaim unreachable transient heap objects/arrays at event boundaries while preserving
+  ;; all live handles reachable from persistent launcher fields.
+  (def apk-gc-heap ((st ApkExecState)) -> ApkExecState
+    (let* ((hp (apkexecstate-heap st))
+           (objs (apkheap-objs hp))
+           (arrs (apkheap-arrs hp)))
+      (if (and (fx= (len objs) 0) (fx= (len arrs) 0))
+        st
+        (let* ((roots (collect-roots (apkexecstate-flds st) (apkexecstate-fkinds st)
+                                     0 (len (apkexecstate-flds st)) nil nil))
+               (marked (mark-loop objs (car roots) (car roots) (cdr roots)))
+               (objs1 (filter-objs objs (car marked) 0 (len objs) (vec)))
+               (arrs1 (filter-arrs arrs (cdr marked) 0 (len arrs) (vec))))
+          (with-heap st (make-ApkHeap objs1 arrs1 (apkheap-next-id hp)))))))
+
+  ;; ---- Typed Heap Object and Array Operations ----
+
+  ;; True when a runtime value (kind, id) represents Dalvik null (VK-NULL or zero literal VK-INT 0).
+  (def- is-null-ref? ((k i64) (id i64)) -> bool
+    (or (fx= k (VK-NULL)) (and (fx= k (VK-INT)) (fx= id 0))))
+
+  ;; Verify an instance method call receiver (recv-kind, recv-id) matches target-cls (or launcher lcls).
+  ;; Fails closed with ERR:NPE on null/missing object or ERR:TYPE on wrong class or non-object value.
+  (def apk-check-receiver ((st ApkExecState) (auth-st auth/AuthorityState)
+                           (recv-kind i64) (recv-id i64)
+                           (target-cls str) (lcls str)) -> ApkExecOut
+    (cond
+      ((is-null-ref? recv-kind recv-id)
+       (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:NPE"))
+      ((fx= recv-kind (VK-LAUNCHER))
+       (if (equal target-cls lcls)
+         (make-ApkExecOut st auth-st 0 "" (VK-INT) t "")
+         (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:TYPE")))
+      ((fx= recv-kind (VK-OBJ))
+       (let* ((objs (apkheap-objs (apkexecstate-heap st)))
+              (oi (find-obj-idx objs recv-id 0 (len objs))))
+         (cond
+           ((fx< oi 0) (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:NPE"))
+           ((not (equal (heapobj-cls (at objs oi)) target-cls))
+            (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:TYPE"))
+           (t (make-ApkExecOut st auth-st 0 "" (VK-INT) t "")))))
+      (t (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:TYPE"))))
+
+  ;; Allocate a new heap object of class cls; returns (VK-OBJ, id) or fails closed with ERR:OOM.
+  (def apk-heap-new-obj ((st ApkExecState) (auth-st auth/AuthorityState) (cls str)) -> ApkExecOut
+    (let* ((hp (apkexecstate-heap st))
+           (objs (apkheap-objs hp))
+           (nid (apkheap-next-id hp)))
+      (if (fx>= (len objs) (MAX-HEAP-OBJS))
+        (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:OOM")
+        (let* ((obj (make-HeapObj nid cls
+                                  (apk-make-i64-vec (MAX-OBJ-FIELDS) 0)
+                                  (apk-make-str-vec (MAX-OBJ-FIELDS) "")
+                                  (apk-make-i64-vec (MAX-OBJ-FIELDS) (VK-INT))))
+               (hp1 (make-ApkHeap (vec-push objs obj) (apkheap-arrs hp) (fx+ nid 1))))
+          (make-ApkExecOut (with-heap st hp1) auth-st nid "" (VK-OBJ) t "")))))
+
+  ;; Read an int field from either the launcher (VK-LAUNCHER) or a class-checked HeapObj (VK-OBJ).
+  ;; Raw integers (VK-INT), arrays (VK-ARR), strings (VK-STR), and null (VK-NULL) fail closed.
+  (def apk-heap-get-int ((st ApkExecState) (auth-st auth/AuthorityState)
+                         (recv-kind i64) (recv-id i64)
+                         (fcls str) (lcls str) (fidx i64)) -> ApkExecOut
+    (cond
+      ((is-null-ref? recv-kind recv-id)
+       (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:NPE"))
+      ((fx= recv-kind (VK-LAUNCHER))
+       (let ((flds (apkexecstate-flds st)))
+         (cond
+           ((not (equal fcls lcls))
+            (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:TYPE"))
+           ((or (fx< fidx 0) (fx>= fidx (len flds)))
+            (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:AIOOB"))
+           (t (make-ApkExecOut st auth-st (at flds fidx) "" (VK-INT) t "")))))
+      ((fx= recv-kind (VK-OBJ))
+       (let* ((objs (apkheap-objs (apkexecstate-heap st)))
+              (oi (find-obj-idx objs recv-id 0 (len objs))))
+         (if (fx< oi 0)
+           (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:NPE")
+           (let ((o (at objs oi)))
+             (cond
+               ((not (equal (heapobj-cls o) fcls))
+                (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:TYPE"))
+               ((or (fx< fidx 0) (fx>= fidx (len (heapobj-iflds o))))
+                (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:AIOOB"))
+               (t (make-ApkExecOut st auth-st (at (heapobj-iflds o) fidx) "" (VK-INT) t "")))))))
+      (t (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:TYPE"))))
+
+  ;; Write an int field on either the launcher (VK-LAUNCHER) or a class-checked HeapObj (VK-OBJ).
+  (def apk-heap-set-int ((st ApkExecState) (auth-st auth/AuthorityState)
+                         (recv-kind i64) (recv-id i64)
+                         (fcls str) (lcls str) (fidx i64) (val i64)) -> ApkExecOut
+    (let ((wval (apk-i32-wrap val)))
+      (cond
+        ((is-null-ref? recv-kind recv-id)
+         (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:NPE"))
+        ((fx= recv-kind (VK-LAUNCHER))
+         (let ((flds (apkexecstate-flds st)))
+           (cond
+             ((not (equal fcls lcls))
+              (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:TYPE"))
+             ((or (fx< fidx 0) (fx>= fidx (len flds)))
+              (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:AIOOB"))
+             (t
+              (let ((st1 (with-flds st (vec-set flds fidx wval)
+                                    (apkexecstate-sflds st)
+                                    (vec-set (apkexecstate-fkinds st) fidx (VK-INT)))))
+                (make-ApkExecOut st1 auth-st 0 "" (VK-INT) t ""))))))
+        ((fx= recv-kind (VK-OBJ))
+         (let* ((hp (apkexecstate-heap st))
+                (objs (apkheap-objs hp))
+                (oi (find-obj-idx objs recv-id 0 (len objs))))
+           (if (fx< oi 0)
+             (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:NPE")
+             (let ((o (at objs oi)))
+               (cond
+                 ((not (equal (heapobj-cls o) fcls))
+                  (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:TYPE"))
+                 ((or (fx< fidx 0) (fx>= fidx (len (heapobj-iflds o))))
+                  (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:AIOOB"))
+                 (t
+                  (let* ((o1 (make-HeapObj (heapobj-id o) (heapobj-cls o)
+                                           (vec-set (heapobj-iflds o) fidx wval)
+                                           (heapobj-sflds o)
+                                           (vec-set (heapobj-kflds o) fidx (VK-INT))))
+                         (hp1 (make-ApkHeap (vec-set objs oi o1) (apkheap-arrs hp) (apkheap-next-id hp))))
+                    (make-ApkExecOut (with-heap st hp1) auth-st 0 "" (VK-INT) t ""))))))))
+        (t (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:TYPE")))))
+
+  ;; Read an object/string/array field from either the launcher (VK-LAUNCHER) or a HeapObj (VK-OBJ).
+  (def apk-heap-get-obj ((st ApkExecState) (auth-st auth/AuthorityState)
+                         (recv-kind i64) (recv-id i64)
+                         (fcls str) (lcls str) (fidx i64)) -> ApkExecOut
+    (cond
+      ((is-null-ref? recv-kind recv-id)
+       (make-ApkExecOut st auth-st 0 "" (VK-NULL) nil "ERR:NPE"))
+      ((fx= recv-kind (VK-LAUNCHER))
+       (let ((flds (apkexecstate-flds st)))
+         (cond
+           ((not (equal fcls lcls))
+            (make-ApkExecOut st auth-st 0 "" (VK-NULL) nil "ERR:TYPE"))
+           ((or (fx< fidx 0) (fx>= fidx (len flds)))
+            (make-ApkExecOut st auth-st 0 "" (VK-NULL) nil "ERR:AIOOB"))
+           (t
+            (let ((k (at (apkexecstate-fkinds st) fidx))
+                  (v (at flds fidx))
+                  (sv (at (apkexecstate-sflds st) fidx)))
+              (if (fx= k (VK-INT))
+                (make-ApkExecOut st auth-st 0 "" (VK-NULL) t "")
+                (make-ApkExecOut st auth-st v sv k t "")))))))
+      ((fx= recv-kind (VK-OBJ))
+       (let* ((objs (apkheap-objs (apkexecstate-heap st)))
+              (oi (find-obj-idx objs recv-id 0 (len objs))))
+         (if (fx< oi 0)
+           (make-ApkExecOut st auth-st 0 "" (VK-NULL) nil "ERR:NPE")
+           (let ((o (at objs oi)))
+             (cond
+               ((not (equal (heapobj-cls o) fcls))
+                (make-ApkExecOut st auth-st 0 "" (VK-NULL) nil "ERR:TYPE"))
+               ((or (fx< fidx 0) (fx>= fidx (len (heapobj-iflds o))))
+                (make-ApkExecOut st auth-st 0 "" (VK-NULL) nil "ERR:AIOOB"))
+               (t
+                (let ((k (at (heapobj-kflds o) fidx))
+                      (v (at (heapobj-iflds o) fidx))
+                      (sv (at (heapobj-sflds o) fidx)))
+                  (if (fx= k (VK-INT))
+                    (make-ApkExecOut st auth-st 0 "" (VK-NULL) t "")
+                    (make-ApkExecOut st auth-st v sv k t "")))))))))
+      (t (make-ApkExecOut st auth-st 0 "" (VK-NULL) nil "ERR:TYPE"))))
+
+  ;; Check whether a reference value (sk, ival) matches the declared DEX field type descriptor fdesc.
+  (def- ref-val-matches-desc? ((hp ApkHeap) (lcls str) (fdesc str) (sk i64) (ival i64)) -> bool
+    (cond
+      ((fx= sk (VK-NULL)) t)
+      ((or (equal fdesc "") (equal fdesc "Ljava/lang/Object;"))
+       (or (fx= sk (VK-STR)) (fx= sk (VK-OBJ)) (fx= sk (VK-ARR)) (fx= sk (VK-LAUNCHER))))
+      ((equal fdesc "Ljava/lang/String;") (fx= sk (VK-STR)))
+      ((equal fdesc "[I")
+       (and (fx= sk (VK-ARR))
+            (let* ((arrs (apkheap-arrs hp))
+                   (ai (find-arr-idx arrs ival 0 (len arrs))))
+              (and (fx>= ai 0) (not (heaparr-is-str (at arrs ai)))))))
+      ((equal fdesc "[Ljava/lang/String;")
+       (and (fx= sk (VK-ARR))
+            (let* ((arrs (apkheap-arrs hp))
+                   (ai (find-arr-idx arrs ival 0 (len arrs))))
+              (and (fx>= ai 0) (heaparr-is-str (at arrs ai))))))
+      ((fx= sk (VK-LAUNCHER)) (equal fdesc lcls))
+      ((fx= sk (VK-OBJ))
+       (let* ((objs (apkheap-objs hp))
+              (oi (find-obj-idx objs ival 0 (len objs))))
+         (and (fx>= oi 0) (equal (heapobj-cls (at objs oi)) fdesc))))
+      (t nil)))
+
+  ;; Write an object/string/array field on either the launcher (VK-LAUNCHER) or a HeapObj (VK-OBJ),
+  ;; enforcing declared field type descriptor fdesc (refusing mismatched reference stores with ERR:TYPE).
+  (def apk-heap-set-obj ((st ApkExecState) (auth-st auth/AuthorityState)
+                         (recv-kind i64) (recv-id i64)
+                         (fcls str) (lcls str) (fidx i64) (fdesc str)
+                         (vk i64) (ival i64) (sval str)) -> ApkExecOut
+    (let ((sk (if (val-null-or-zero? vk ival) (VK-NULL) vk))
+          (csval (clamp-http-text sval)))
+      (cond
+        ((is-null-ref? recv-kind recv-id)
+         (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:NPE"))
+        ((not (ref-val-matches-desc? (apkexecstate-heap st) lcls fdesc sk ival))
+         (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:TYPE"))
+        ((fx= recv-kind (VK-LAUNCHER))
+         (let ((flds (apkexecstate-flds st)))
+           (cond
+             ((not (equal fcls lcls))
+              (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:TYPE"))
+             ((or (fx< fidx 0) (fx>= fidx (len flds)))
+              (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:AIOOB"))
+             (t
+              (let ((st1 (with-flds st
+                                    (vec-set flds fidx (if (fx= sk (VK-NULL)) 0 ival))
+                                    (vec-set (apkexecstate-sflds st) fidx (if (fx= sk (VK-STR)) csval ""))
+                                    (vec-set (apkexecstate-fkinds st) fidx sk))))
+                (make-ApkExecOut st1 auth-st 0 "" (VK-INT) t ""))))))
+        ((fx= recv-kind (VK-OBJ))
+         (let* ((hp (apkexecstate-heap st))
+                (objs (apkheap-objs hp))
+                (oi (find-obj-idx objs recv-id 0 (len objs))))
+           (if (fx< oi 0)
+             (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:NPE")
+             (let ((o (at objs oi)))
+               (cond
+                 ((not (equal (heapobj-cls o) fcls))
+                  (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:TYPE"))
+                 ((or (fx< fidx 0) (fx>= fidx (len (heapobj-iflds o))))
+                  (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:AIOOB"))
+                 (t
+                  (let* ((o1 (make-HeapObj (heapobj-id o) (heapobj-cls o)
+                                           (vec-set (heapobj-iflds o) fidx (if (fx= sk (VK-NULL)) 0 ival))
+                                           (vec-set (heapobj-sflds o) fidx (if (fx= sk (VK-STR)) csval ""))
+                                           (vec-set (heapobj-kflds o) fidx sk)))
+                         (hp1 (make-ApkHeap (vec-set objs oi o1) (apkheap-arrs hp) (apkheap-next-id hp))))
+                    (make-ApkExecOut (with-heap st hp1) auth-st 0 "" (VK-INT) t ""))))))))
+        (t (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:TYPE")))))
+
+  ;; Allocate a bounded int or nullable String[] array of length n; fails closed on non-int length,
+  ;; negative length (ERR:NEG-ARRAY), or capacity cap (ERR:OOM).
+  ;; For String[], HeapArr.ints stores per-element string identity ids (0 when null).
+  (def apk-heap-new-arr ((st ApkExecState) (auth-st auth/AuthorityState) (is-str bool)
+                         (len-kind i64) (n i64)) -> ApkExecOut
+    (let* ((hp (apkexecstate-heap st))
+           (arrs (apkheap-arrs hp))
+           (nid (apkheap-next-id hp)))
+      (cond
+        ((not (fx= len-kind (VK-INT))) (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:TYPE"))
+        ((fx< n 0) (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:NEG-ARRAY"))
+        ((or (fx> n (MAX-ARR-LEN)) (fx>= (len arrs) (MAX-HEAP-ARRS)))
+         (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:OOM"))
+        (t
+         (let* ((arr (if is-str
+                       (make-HeapArr nid t (apk-make-i64-vec n 0) (apk-make-str-vec n "") (apk-make-bool-vec n t))
+                       (make-HeapArr nid nil (apk-make-i64-vec n 0) (vec) (vec))))
+                (hp1 (make-ApkHeap (apkheap-objs hp) (vec-push arrs arr) (fx+ nid 1))))
+           (make-ApkExecOut (with-heap st hp1) auth-st nid "" (VK-ARR) t ""))))))
+
+  ;; Read array length; fails closed with ERR:NPE or ERR:TYPE on non-array values.
+  (def apk-heap-arr-len ((st ApkExecState) (auth-st auth/AuthorityState)
+                         (arr-kind i64) (arr-id i64)) -> ApkExecOut
+    (cond
+      ((is-null-ref? arr-kind arr-id)
+       (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:NPE"))
+      ((not (fx= arr-kind (VK-ARR)))
+       (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:TYPE"))
+      (t
+       (let* ((arrs (apkheap-arrs (apkexecstate-heap st)))
+              (ai (find-arr-idx arrs arr-id 0 (len arrs))))
+         (if (fx< ai 0)
+           (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:NPE")
+           (let ((a (at arrs ai)))
+             (make-ApkExecOut st auth-st
+                              (if (heaparr-is-str a) (len (heaparr-strs a)) (len (heaparr-ints a)))
+                              "" (VK-INT) t "")))))))
+
+  ;; Read int array element arr[idx]; fails closed with ERR:NPE, ERR:TYPE, or ERR:AIOOB.
+  (def apk-heap-aget-int ((st ApkExecState) (auth-st auth/AuthorityState)
+                          (arr-kind i64) (arr-id i64) (idx-kind i64) (idx i64)) -> ApkExecOut
+    (cond
+      ((is-null-ref? arr-kind arr-id)
+       (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:NPE"))
+      ((or (not (fx= arr-kind (VK-ARR))) (not (fx= idx-kind (VK-INT))))
+       (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:TYPE"))
+      (t
+       (let* ((arrs (apkheap-arrs (apkexecstate-heap st)))
+              (ai (find-arr-idx arrs arr-id 0 (len arrs))))
+         (if (fx< ai 0)
+           (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:NPE")
+           (let ((a (at arrs ai)))
+             (if (heaparr-is-str a)
+               (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:TYPE")
+               (let ((vs (heaparr-ints a)))
+                 (if (or (fx< idx 0) (fx>= idx (len vs)))
+                   (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:AIOOB")
+                   (make-ApkExecOut st auth-st (at vs idx) "" (VK-INT) t ""))))))))))
+
+  ;; Write int array element arr[idx] = val; fails closed with ERR:NPE, ERR:TYPE, or ERR:AIOOB.
+  (def apk-heap-aput-int ((st ApkExecState) (auth-st auth/AuthorityState)
+                          (arr-kind i64) (arr-id i64) (idx-kind i64) (idx i64)
+                          (val-kind i64) (val i64)) -> ApkExecOut
+    (cond
+      ((is-null-ref? arr-kind arr-id)
+       (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:NPE"))
+      ((or (not (fx= arr-kind (VK-ARR))) (not (fx= idx-kind (VK-INT))) (not (fx= val-kind (VK-INT))))
+       (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:TYPE"))
+      (t
+       (let* ((hp (apkexecstate-heap st))
+              (arrs (apkheap-arrs hp))
+              (ai (find-arr-idx arrs arr-id 0 (len arrs))))
+         (if (fx< ai 0)
+           (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:NPE")
+           (let ((a (at arrs ai)))
+             (if (heaparr-is-str a)
+               (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:TYPE")
+               (let ((vs (heaparr-ints a)))
+                 (if (or (fx< idx 0) (fx>= idx (len vs)))
+                   (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:AIOOB")
+                   (let* ((a1 (make-HeapArr (heaparr-id a) nil (vec-set vs idx (apk-i32-wrap val)) (vec) (vec)))
+                          (hp1 (make-ApkHeap (apkheap-objs hp) (vec-set arrs ai a1) (apkheap-next-id hp))))
+                     (make-ApkExecOut (with-heap st hp1) auth-st 0 "" (VK-INT) t "")))))))))))
+
+  ;; Read string array element arr[idx]; preserves Dalvik null elements and string reference identity.
+  (def apk-heap-aget-str ((st ApkExecState) (auth-st auth/AuthorityState)
+                          (arr-kind i64) (arr-id i64) (idx-kind i64) (idx i64)) -> ApkExecOut
+    (cond
+      ((is-null-ref? arr-kind arr-id)
+       (make-ApkExecOut st auth-st 0 "" (VK-NULL) nil "ERR:NPE"))
+      ((or (not (fx= arr-kind (VK-ARR))) (not (fx= idx-kind (VK-INT))))
+       (make-ApkExecOut st auth-st 0 "" (VK-NULL) nil "ERR:TYPE"))
+      (t
+       (let* ((arrs (apkheap-arrs (apkexecstate-heap st)))
+              (ai (find-arr-idx arrs arr-id 0 (len arrs))))
+         (if (fx< ai 0)
+           (make-ApkExecOut st auth-st 0 "" (VK-NULL) nil "ERR:NPE")
+           (let ((a (at arrs ai)))
+             (if (not (heaparr-is-str a))
+               (make-ApkExecOut st auth-st 0 "" (VK-NULL) nil "ERR:TYPE")
+               (let ((vs (heaparr-strs a))
+                     (ids (heaparr-ints a))
+                     (ns (heaparr-str-nulls a)))
+                 (cond
+                   ((or (fx< idx 0) (fx>= idx (len vs)))
+                    (make-ApkExecOut st auth-st 0 "" (VK-NULL) nil "ERR:AIOOB"))
+                   ((at ns idx)
+                    (make-ApkExecOut st auth-st 0 "" (VK-NULL) t ""))
+                   (t
+                    (make-ApkExecOut st auth-st (at ids idx) (at vs idx) (VK-STR) t "")))))))))))
+
+  ;; Write string array element arr[idx] = val; refuses non-int index or non-String/non-null stores with ERR:TYPE.
+  (def apk-heap-aput-str ((st ApkExecState) (auth-st auth/AuthorityState)
+                          (arr-kind i64) (arr-id i64) (idx-kind i64) (idx i64)
+                          (val-kind i64) (ival i64) (sval str)) -> ApkExecOut
+    (cond
+      ((is-null-ref? arr-kind arr-id)
+       (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:NPE"))
+      ((or (not (fx= arr-kind (VK-ARR))) (not (fx= idx-kind (VK-INT))))
+       (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:TYPE"))
+      ((and (not (fx= val-kind (VK-STR))) (not (val-null-or-zero? val-kind ival)))
+       (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:TYPE"))
+      (t
+       (let* ((hp (apkexecstate-heap st))
+              (arrs (apkheap-arrs hp))
+              (ai (find-arr-idx arrs arr-id 0 (len arrs))))
+         (if (fx< ai 0)
+           (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:NPE")
+           (let ((a (at arrs ai)))
+             (if (not (heaparr-is-str a))
+               (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:TYPE")
+               (let ((vs (heaparr-strs a))
+                     (ids (heaparr-ints a))
+                     (ns (heaparr-str-nulls a)))
+                 (if (or (fx< idx 0) (fx>= idx (len vs)))
+                   (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:AIOOB")
+                   (let* ((is-null (val-null-or-zero? val-kind ival))
+                          (a1 (make-HeapArr (heaparr-id a) t
+                                            (vec-set ids idx (if is-null 0 ival))
+                                            (vec-set vs idx (if is-null "" (clamp-http-text sval)))
+                                            (vec-set ns idx is-null)))
+                          (hp1 (make-ApkHeap (apkheap-objs hp) (vec-set arrs ai a1) (apkheap-next-id hp))))
+                     (make-ApkExecOut (with-heap st hp1) auth-st 0 "" (VK-INT) t "")))))))))))
+
+  ;; ---- SharedPreferences <-> core/vfs Checked Bridge ----
+
+  ;; True if key is a valid SharedPreferences key (1..64 bytes, [A-Za-z0-9._-]).
+  (def- pref-key-loop ((k str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((is-ident-ch? (byte k i)) (pref-key-loop k (fx+ i 1) n))
+      (t nil)))
+
+  (def- valid-pref-key? ((k str)) -> bool
+    (let ((n (len k))) (and (fx>= n 1) (fx<= n 64) (pref-key-loop k 0 n))))
+
+  ;; True if v is a printable ASCII string (<= 128 bytes) acceptable for lossless preference storage.
+  (def- pref-val-valid-loop ((v str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte v i)))
+        (if (and (fx>= b 32) (fx<= b 126))
+          (pref-val-valid-loop v (fx+ i 1) n)
+          nil))))
+
+  (def- valid-pref-val? ((v str)) -> bool
+    (and (fx<= (len v) 128) (pref-val-valid-loop v 0 (len v))))
+
+  ;; Lossless escape of '\\' for serialized preference string lines (preserves '=' verbatim).
+  (def- escape-pref-val-loop ((v str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (byte v i)))
+        (if (fx= b 92)
+          (escape-pref-val-loop v (fx+ i 1) n (strbuf-push-byte! (strbuf-push-byte! sb 92) 92))
+          (escape-pref-val-loop v (fx+ i 1) n (strbuf-push-byte! sb b))))))
+
+  (def- escape-pref-val ((v str)) -> str
+    (escape-pref-val-loop v 0 (len v) (strbuf-new (fx+ (len v) 8))))
+
+  ;; Lossless unescape of preference string value; returns (cons ok decoded).
+  (def- unescape-pref-val-loop ((v str) (i i64) (n i64) (sb !strbuf)) -> (pair bool str)
+    (if (fx>= i n)
+      (cons t (strbuf-to-str sb))
+      (let ((b (byte v i)))
+        (cond
+          ((fx= b 92)
+           (if (or (fx>= (fx+ i 1) n) (not (fx= (byte v (fx+ i 1)) 92)))
+             (cons nil "")
+             (unescape-pref-val-loop v (fx+ i 2) n (strbuf-push-byte! sb 92))))
+          ((and (fx>= b 32) (fx<= b 126))
+           (unescape-pref-val-loop v (fx+ i 1) n (strbuf-push-byte! sb b)))
+          (t (cons nil ""))))))
+
+  (def- unescape-pref-val ((v str)) -> (pair bool str)
+    (unescape-pref-val-loop v 0 (len v) (strbuf-new (len v))))
+
+  ;; Parse a decimal signed integer from s[i..n); returns (cons ok val).
+  (def- parse-dec-loop ((s str) (i i64) (n i64) (acc i64)) -> (pair bool i64)
+    (if (fx>= i n)
+      (cons t acc)
+      (let ((b (byte s i)))
+        (if (and (fx>= b 48) (fx<= b 57))
+          (if (fx> acc 214748364)
+            (cons nil 0)
+            (parse-dec-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48))))
+          (cons nil 0)))))
+
+  (def- parse-i64-dec ((s str)) -> (pair bool i64)
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) (cons nil 0))
+        ((fx= (byte s 0) 45)
+         (if (fx= n 1)
+           (cons nil 0)
+           (let ((p (parse-dec-loop s 1 n 0)))
+             (if (car p) (cons t (apk-i32-wrap (fx- 0 (cdr p)))) (cons nil 0)))))
+        (t
+         (let ((p (parse-dec-loop s 0 n 0)))
+           (if (car p) (cons t (apk-i32-wrap (cdr p))) (cons nil 0)))))))
+
+  ;; Parse one serialized preference line ("I:k=v" or "S:k=v") into PrefEntry or nil.
+  (def- parse-pref-line ((line str)) -> (? PrefEntry)
+    (let ((n (len line)))
+      (if (fx< n 4)
+        nil
+        (let ((tag (byte line 0))
+              (col (byte line 1))
+              (eqp (string-find line "=" 2)))
+          (if (or (not (fx= col 58)) (fx< eqp 3))
+            nil
+            (let ((k (sub line 2 eqp))
+                  (v (sub line (fx+ eqp 1) n)))
+              (cond
+                ((and (fx= tag 73) (valid-pref-key? k))
+                 (let ((p (parse-i64-dec v)))
+                   (if (car p) (make-PrefEntry nil k (cdr p) "") nil)))
+                ((and (fx= tag 83) (valid-pref-key? k))
+                 (let ((u (unescape-pref-val v)))
+                   (if (and (car u) (fx<= (len (cdr u)) 128))
+                     (make-PrefEntry t k 0 (cdr u))
+                     nil)))
+                (t nil))))))))
+
+  ;; Upsert a PrefEntry by key while keeping list deduplicated.
+  (def- upsert-pref-loop ((ps (list PrefEntry)) (ne PrefEntry) (found bool) (acc (list PrefEntry))) -> (list PrefEntry)
+    (if (null ps)
+      (reverse (if found acc (cons ne acc)))
+      (let ((cur (car ps)))
+        (if (equal (prefentry-key cur) (prefentry-key ne))
+          (upsert-pref-loop (cdr ps) ne t (cons ne acc))
+          (upsert-pref-loop (cdr ps) ne found (cons cur acc))))))
+
+  ;; Parse newline-separated preferences file strictly (refusing corrupt non-empty lines).
+  ;; Returns (cons ok entries).
+  (def- parse-prefs-loop ((txt str) (pos i64) (n i64) (acc (list PrefEntry))) -> (pair bool (list PrefEntry))
+    (if (fx>= pos n)
+      (cons t acc)
+      (let* ((nl (string-find txt "\n" pos))
+             (end (if (fx< nl 0) n nl))
+             (line (sub txt pos end))
+             (next (if (fx< nl 0) n (fx+ nl 1))))
+        (if (fx= (len line) 0)
+          (parse-prefs-loop txt next n acc)
+          (let ((pe (parse-pref-line line)))
+            (if (null pe)
+              (cons nil nil)
+              (let* ((exists (not (null (find-pref acc (prefentry-key pe)))))
+                     (acc1 (upsert-pref-loop acc pe nil nil)))
+                (if (and (not exists) (fx> (len acc1) (MAX-PREF-ENTRIES)))
+                  (cons nil nil)
+                  (parse-prefs-loop txt next n acc1)))))))))
+
+  ;; Look up a PrefEntry by key.
+  (def- find-pref ((ps (list PrefEntry)) (key str)) -> (? PrefEntry)
+    (cond
+      ((null ps) nil)
+      ((equal (prefentry-key (car ps)) key) (car ps))
+      (t (find-pref (cdr ps) key))))
+
+  ;; Serialize preferences deterministically to newline-delimited lines.
+  (def- encode-prefs-loop ((ps (list PrefEntry)) (sb !strbuf)) -> str
+    (if (null ps)
+      (strbuf-to-str sb)
+      (let* ((e (car ps))
+             (line (if (prefentry-is-str e)
+                     (cat "S:" (prefentry-key e) "=" (escape-pref-val (prefentry-sval e)) "\n")
+                     (cat "I:" (prefentry-key e) "=" (str (prefentry-ival e)) "\n"))))
+        (encode-prefs-loop (cdr ps) (strbuf-push-str! sb line)))))
+
+  ;; Read SharedPreferences via core/vfs checked vfs-third-party-pref-read.
+  ;; Always retains the updated VfsState (with raised replay floor) even on denial.
+  (def- vfs-load-prefs ((st ApkExecState) (app-id str) (auth-st auth/AuthorityState)) -> (pair ApkExecState (pair bool (list PrefEntry)))
+    (let* ((r (vfs/vfs-third-party-pref-read (apkexecstate-vfs st) auth-st app-id))
+           (st1 (with-vfs st (vfs/vfsresult-state r))))
+      (if (not (vfs/vfsresult-ok r))
+        (cons st1 (cons nil nil))
+        (let* ((txt (vfs/vfsresult-text r))
+               (parsed (parse-prefs-loop txt 0 (len txt) nil)))
+          (cons st1 parsed)))))
+
+  ;; Write one SharedPreferences entry via core/vfs checked vfs-third-party-pref-write
+  ;; (enforcing RO, parent dir, per-app & global quotas, and canonical tree-digest).
+  (def- vfs-store-pref ((st ApkExecState) (app-id str) (auth-st auth/AuthorityState) (ne PrefEntry)) -> ApkExecOut
+    (if (not (valid-pref-key? (prefentry-key ne)))
+      (let ((vs1 (vfs/vfs-note-authority (apkexecstate-vfs st) auth-st)))
+        (make-ApkExecOut (with-vfs st vs1) auth-st 0 "" (VK-INT) nil "ERR:VFS-DENIED"))
+      (let* ((lp (vfs-load-prefs st app-id auth-st))
+             (st1 (car lp))
+             (res (cdr lp)))
+        (if (not (car res))
+          (make-ApkExecOut st1 auth-st 0 "" (VK-INT) nil "ERR:VFS-DENIED")
+          (let* ((cur (cdr res))
+                 (exists (not (null (find-pref cur (prefentry-key ne))))))
+            (if (and (not exists) (fx>= (len cur) (MAX-PREF-ENTRIES)))
+              (make-ApkExecOut st1 auth-st 0 "" (VK-INT) nil "ERR:OOM")
+              (let* ((next-ps (upsert-pref-loop cur ne nil nil))
+                     (payload (encode-prefs-loop next-ps (strbuf-new 256)))
+                     (wr (vfs/vfs-third-party-pref-write (apkexecstate-vfs st1) auth-st app-id payload))
+                     (st2 (with-vfs st1 (vfs/vfsresult-state wr))))
+                (if (vfs/vfsresult-ok wr)
+                  (make-ApkExecOut st2 auth-st 0 "" (VK-INT) t "")
+                  (make-ApkExecOut st2 auth-st 0 "" (VK-INT) nil
+                                   (if (or (fx= (vfs/vfsresult-err-code wr) (vfs/VFS-ERR-QUOTA-EXCEEDED))
+                                           (fx= (vfs/vfsresult-err-code wr) (vfs/VFS-ERR-NODE-LIMIT)))
+                                     "ERR:OOM"
+                                     "ERR:VFS-DENIED"))))))))))
+
+  ;; ---- HttpURLConnection <-> core/net_policy Checked Bridge ----
+
+  ;; True if s contains only printable ASCII without whitespace or '@'.
+  (def- url-chars-ok? ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (if (or (fx<= b 32) (fx> b 126) (fx= b 64))
+          nil
+          (url-chars-ok? s (fx+ i 1) n)))))
+
+  ;; Strip optional '#fragment' from URL string before authority/path parsing.
+  (def- strip-url-fragment ((url str)) -> str
+    (let ((h (string-find url "#" 0)))
+      (if (fx< h 0) url (sub url 0 h))))
+
+  ;; Parse strict HTTPS URL ("https://host[:port][/path][?query][#fragment]");
+  ;; refuses plaintext http://, userinfo, IP literals (core/net_policy requires public DNS
+  ;; hostnames for TLS SNI + allowlists), and malformed endpoints.
+  (def- parse-https-url ((url str)) -> ParsedUrl
+    (let* ((clean (strip-url-fragment url))
+           (n (len clean)))
+      (if (or (fx< n 10) (fx> n 512) (not (s/starts-with clean "https://")) (not (url-chars-ok? clean 0 n)))
+        (make-ParsedUrl nil "" 0 "")
+        (let* ((rest (sub clean 8 n))
+               (sl (string-find rest "/" 0))
+               (qm (string-find rest "?" 0))
+               (split-at
+                 (cond
+                   ((and (fx>= sl 0) (fx>= qm 0)) (if (fx< sl qm) sl qm))
+                   ((fx>= sl 0) sl)
+                   ((fx>= qm 0) qm)
+                   (t -1)))
+               (auth-part (if (fx< split-at 0) rest (sub rest 0 split-at)))
+               (path-part
+                 (cond
+                   ((fx< split-at 0) "/")
+                   ((fx= (byte rest split-at) 63) (cat "/" (sub rest split-at (len rest))))
+                   (t (sub rest split-at (len rest)))))
+               (col (string-find auth-part ":" 0))
+               (host-raw (if (fx< col 0) auth-part (sub auth-part 0 col)))
+               (port-raw (if (fx< col 0) "443" (sub auth-part (fx+ col 1) (len auth-part))))
+               (pp (parse-i64-dec port-raw))
+               (port (cdr pp))
+               (host (netp/net-normalize-host host-raw)))
+          (if (or (not (car pp)) (fx< port 1) (fx> port 65535) (fx= (len host) 0))
+            (make-ParsedUrl nil "" 0 "")
+            (make-ParsedUrl t host port path-part))))))
+
+  ;; Look up host-supplied resolved IPs for normalized DNS hostname host.
+  (def- lookup-dns ((tbl (list (pair str (list str)))) (host str)) -> (list str)
+    (cond
+      ((null tbl) nil)
+      ((equal (netp/net-normalize-host (car (car tbl))) host) (cdr (car tbl)))
+      (t (lookup-dns (cdr tbl) host))))
+
+  ;; True when every resolved IP in ips passes core/net_policy net-ip-public?.
+  (def- all-ips-public? ((ips (list str))) -> bool
+    (cond
+      ((null ips) t)
+      ((not (netp/net-ip-public? (car ips))) nil)
+      (t (all-ips-public? (cdr ips)))))
+
+  ;; Look up a deterministic host-delivered response for url (or normalized canonical URL) in resps.
+  (def- lookup-http-resp ((resps (list (pair str str))) (url str) (canon-url str)) -> str
+    (cond
+      ((null resps) "")
+      ((or (equal (car (car resps)) url) (equal (car (car resps)) canon-url))
+       (clamp-http-text (cdr (car resps))))
+      (t (lookup-http-resp (cdr resps) url canon-url))))
+
+  ;; Allocate a fresh unique negative string object identity (< 0) for any runtime-produced String,
+  ;; distinct from positive interned DEX const-string pool ids (> 0).
+  (def- alloc-str-out ((st ApkExecState) (auth-st auth/AuthorityState) (txt str)) -> ApkExecOut
+    (let* ((hp (apkexecstate-heap st))
+           (nid (apkheap-next-id hp))
+           (sid (fx- 0 nid))
+           (hp1 (make-ApkHeap (apkheap-objs hp) (apkheap-arrs hp) (fx+ nid 1))))
+      (make-ApkExecOut (with-heap st hp1) auth-st sid txt (VK-STR) t "")))
+
+  ;; Execute a policy-gated HTTPS request through live core/authority + core/net_policy.
+  ;; Enforces:
+  ;;   1. Host-supplied DNS resolution present and ALL resolved IPs strictly public (SSRF defense).
+  ;;   2. Live authority + NetPolicy admission via net-commit-with-auth.
+  ;;   3. Response byte quota charging via net-charge-conn before closing the connection.
+  ;;   4. Monotonic retention of BOTH updated NetPolicyState (fences) and AuthorityState (LIFE-ONCE).
+  (def- shim-http-call ((st ApkExecState) (app-id str) (auth-st auth/AuthorityState)
+                        (cap-mask i64) (dmask i64) (method str) (url str) (body str)) -> ApkExecOut
+    (let* ((ns0 (netp/net-sync-authority (apkexecstate-net st) auth-st))
+           (st0 (with-net st ns0 (apkexecstate-net-log st)))
+           (net-bit (fxshl 1 (auth/CAP-NETWORK)))
+           (has-net (not (fx= (fxand (fxand cap-mask dmask) net-bit) 0)))
+           (pu (parse-https-url url))
+           (cbody (clamp-http-text body))
+           (req-bytes (fx+ 128 (fx+ (len url) (len cbody)))))
+      (cond
+        ((or (not (apk-valid-third-party-id? app-id)) (not has-net) (not (parsedurl-ok pu))
+             (fx> (len body) 512))
+         (make-ApkExecOut st0 auth-st 0 "" (VK-STR) nil "ERR:NET-DENIED"))
+        ((fx>= (len (apkexecstate-net-log st0)) (MAX-NET-LOG))
+         (make-ApkExecOut st0 auth-st 0 "" (VK-STR) nil "ERR:OOM"))
+        (t
+         (let ((ips (lookup-dns (apkexecstate-dns st0) (parsedurl-host pu))))
+           (if (or (null ips) (not (all-ips-public? ips)))
+             (make-ApkExecOut st0 auth-st 0 "" (VK-STR) nil "ERR:NET-DENIED")
+             (let* ((vetted-ip (car ips))
+                    (req (netp/make-NetConnectReq app-id (netp/DIR-OUTBOUND) t nil req-bytes
+                                                  (parsedurl-host pu) (parsedurl-port pu)
+                                                  vetted-ip 0))
+                    (nr (netp/net-commit-with-auth ns0 auth-st req))
+                    (ns1 (netp/netauthresult-state nr))
+                    (auth1 (netp/netauthresult-auth nr)))
+               (if (not (netp/netauthresult-ok nr))
+                 (make-ApkExecOut (with-net st0 ns1 (vec)) auth1 0 "" (VK-STR) nil "ERR:NET-DENIED")
+                 (let* ((cid (netp/netauthresult-conn-id nr))
+                        (canon-url (cat "https://" (parsedurl-host pu)
+                                        (if (fx= (parsedurl-port pu) 443) "" (cat ":" (str (parsedurl-port pu))))
+                                        (parsedurl-path pu)))
+                        (resp (lookup-http-resp (apkexecstate-http-resps st0) url canon-url))
+                        (rlen (len resp)))
+                   (if (fx> rlen 0)
+                     (let* ((cr (netp/net-charge-conn ns1 auth1 cid app-id rlen))
+                            (ns-c (netp/netauthresult-state cr))
+                            (auth-c (netp/netauthresult-auth cr))
+                            (ns-closed (if (fx> cid 0) (netp/netresult-state (netp/net-close-conn ns-c cid app-id)) ns-c)))
+                       (if (not (netp/netauthresult-ok cr))
+                         (make-ApkExecOut (with-net st0 ns-closed (vec)) auth-c 0 "" (VK-STR) nil "ERR:NET-DENIED")
+                         (let* ((rec (make-ApkHttpReq app-id method (parsedurl-host pu) (parsedurl-port pu)
+                                                      (parsedurl-path pu) vetted-ip cbody
+                                                      (auth/authoritystate-barrier-gen auth-c)
+                                                      (auth/authoritystate-session-epoch auth-c)
+                                                      (auth/authoritystate-focus-epoch auth-c)))
+                                (nlog1 (vec-push (apkexecstate-net-log st0) rec)))
+                           (alloc-str-out (with-net st0 ns-closed nlog1) auth-c resp))))
+                     (let* ((ns-closed (if (fx> cid 0) (netp/netresult-state (netp/net-close-conn ns1 cid app-id)) ns1))
+                            (rec (make-ApkHttpReq app-id method (parsedurl-host pu) (parsedurl-port pu)
+                                                  (parsedurl-path pu) vetted-ip cbody
+                                                  (auth/authoritystate-barrier-gen auth1)
+                                                  (auth/authoritystate-session-epoch auth1)
+                                                  (auth/authoritystate-focus-epoch auth1)))
+                            (nlog1 (vec-push (apkexecstate-net-log st0) rec)))
+                       (alloc-str-out (with-net st0 ns-closed nlog1) auth1 resp))))))))))))
+
+  ;; ---- Mini-Android Shim Dispatcher (Shared by Runner and AOT Modules) ----
+
+  ;; True when register argument is a Dalvik int (VK-INT).
+  (def- shim-int? ((k i64)) -> bool (fx= k (VK-INT)))
+
+  ;; True when register argument is a Dalvik String or null (VK-STR or null/zero).
+  (def- shim-str? ((k i64) (v i64)) -> bool
+    (or (fx= k (VK-STR)) (val-null-or-zero? k v)))
+
+  ;; Execute one verified Mini-Android Shim method call under live authority, VFS, and NetPolicy,
+  ;; validating runtime register value kinds (ka, kb, kc) against each shim's Dalvik parameter types.
+  (def apk-shim-invoke ((sym str) (a i64) (b i64) (c i64) (sa str) (sb str) (sc str)
+                        (ka i64) (kb i64) (kc i64)
+                        (st ApkExecState) (app-id str) (auth-st auth/AuthorityState)
+                        (cap-mask i64) (dmask i64)) -> ApkExecOut
+    (cond
+      ((equal sym "setText")
+       (if (not (and (shim-int? ka) (shim-str? kb b)))
+         (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:TYPE")
+         (let* ((ts (apkexecstate-texts st))
+                (nt (if (and (fx>= a 0) (fx< a (len ts))) (vec-set ts a (apk-clamp-text sb)) ts)))
+           (make-ApkExecOut (with-texts st nt) auth-st 0 "" (VK-INT) t ""))))
+      ((equal sym "setTextInt")
+       (if (not (and (shim-int? ka) (shim-str? kb b) (shim-int? kc)))
+         (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:TYPE")
+         (let* ((ts (apkexecstate-texts st))
+                (nt (if (and (fx>= a 0) (fx< a (len ts)))
+                      (vec-set ts a (apk-clamp-text (cat sb (str c))))
+                      ts)))
+           (make-ApkExecOut (with-texts st nt) auth-st 0 "" (VK-INT) t ""))))
+      ((equal sym "getText")
+       (if (not (shim-int? ka))
+         (make-ApkExecOut st auth-st 0 "" (VK-STR) nil "ERR:TYPE")
+         (let ((ts (apkexecstate-texts st)))
+           (alloc-str-out st auth-st (if (and (fx>= a 0) (fx< a (len ts))) (at ts a) "")))))
+      ((equal sym "hasCap")
+       (if (not (shim-int? ka))
+         (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:TYPE")
+         (let ((g (if (and (fx>= a 0) (fx<= a 30)
+                           (not (fx= (fxand (fxand cap-mask dmask) (fxshl 1 a)) 0)))
+                    1 0)))
+           (make-ApkExecOut st auth-st g "" (VK-INT) t ""))))
+      ((equal sym "max")
+       (if (not (and (shim-int? ka) (shim-int? kb)))
+         (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:TYPE")
+         (make-ApkExecOut st auth-st (if (fx> a b) a b) "" (VK-INT) t "")))
+      ((equal sym "min")
+       (if (not (and (shim-int? ka) (shim-int? kb)))
+         (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:TYPE")
+         (make-ApkExecOut st auth-st (if (fx< a b) a b) "" (VK-INT) t "")))
+      ((equal sym "clamp")
+       (if (not (and (shim-int? ka) (shim-int? kb) (shim-int? kc)))
+         (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:TYPE")
+         (make-ApkExecOut st auth-st (if (fx< a b) b (if (fx> a c) c a)) "" (VK-INT) t "")))
+      ((equal sym "strConcat")
+       (if (not (and (shim-str? ka a) (shim-str? kb b)))
+         (make-ApkExecOut st auth-st 0 "" (VK-STR) nil "ERR:TYPE")
+         (alloc-str-out st auth-st (apk-clamp-text (cat sa sb)))))
+      ((equal sym "intToStr")
+       (if (not (shim-int? ka))
+         (make-ApkExecOut st auth-st 0 "" (VK-STR) nil "ERR:TYPE")
+         (alloc-str-out st auth-st (str (apk-i32-wrap a)))))
+      ((equal sym "listClear")
+       (if (not (shim-int? ka))
+         (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:TYPE")
+         (let ((ls (apkexecstate-lists st)))
+           (if (and (fx>= a 0) (fx< a (len ls)))
+             (make-ApkExecOut (with-lists st (vec-set ls a (vec))) auth-st 0 "" (VK-INT) t "")
+             (make-ApkExecOut st auth-st 0 "" (VK-INT) t "")))))
+      ((equal sym "listAdd")
+       (if (not (and (shim-int? ka) (shim-str? kb b)))
+         (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:TYPE")
+         (let ((ls (apkexecstate-lists st)))
+           (if (and (fx>= a 0) (fx< a (len ls)))
+             (let ((cur (at ls a)))
+               (if (fx>= (len cur) (MAX-LIST-ITEMS))
+                 (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:OOM")
+                 (make-ApkExecOut (with-lists st (vec-set ls a (vec-push cur (apk-clamp-text sb)))) auth-st 0 "" (VK-INT) t "")))
+             (make-ApkExecOut st auth-st 0 "" (VK-INT) t "")))))
+      ((equal sym "listCount")
+       (if (not (shim-int? ka))
+         (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:TYPE")
+         (let ((ls (apkexecstate-lists st)))
+           (make-ApkExecOut st auth-st (if (and (fx>= a 0) (fx< a (len ls))) (len (at ls a)) 0) "" (VK-INT) t ""))))
+      ((equal sym "listGet")
+       (if (not (and (shim-int? ka) (shim-int? kb)))
+         (make-ApkExecOut st auth-st 0 "" (VK-STR) nil "ERR:TYPE")
+         (let ((ls (apkexecstate-lists st)))
+           (if (and (fx>= a 0) (fx< a (len ls)))
+             (let ((cur (at ls a)))
+               (alloc-str-out st auth-st (if (and (fx>= b 0) (fx< b (len cur))) (at cur b) "")))
+             (alloc-str-out st auth-st "")))))
+      ((equal sym "lastListIndex")
+       (make-ApkExecOut st auth-st (apkexecstate-last-list-idx st) "" (VK-INT) t ""))
+      ((equal sym "prefGetInt")
+       (if (not (and (shim-str? ka a) (shim-int? kb)))
+         (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:TYPE")
+         (let* ((lp (vfs-load-prefs st app-id auth-st))
+                (st1 (car lp))
+                (res (cdr lp)))
+           (cond
+             ((not (car res))
+              (make-ApkExecOut st1 auth-st 0 "" (VK-INT) nil "ERR:VFS-DENIED"))
+             ((not (valid-pref-key? sa))
+              (make-ApkExecOut st1 auth-st (apk-i32-wrap b) "" (VK-INT) t ""))
+             (t
+              (let ((pe (find-pref (cdr res) sa)))
+                (if (or (null pe) (prefentry-is-str pe))
+                  (make-ApkExecOut st1 auth-st (apk-i32-wrap b) "" (VK-INT) t "")
+                  (make-ApkExecOut st1 auth-st (prefentry-ival pe) "" (VK-INT) t ""))))))))
+      ((equal sym "prefPutInt")
+       (if (not (and (shim-str? ka a) (shim-int? kb)))
+         (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:TYPE")
+         (vfs-store-pref st app-id auth-st (make-PrefEntry nil sa (apk-i32-wrap b) ""))))
+      ((equal sym "prefGetString")
+       (if (not (and (shim-str? ka a) (shim-str? kb b)))
+         (make-ApkExecOut st auth-st 0 "" (VK-STR) nil "ERR:TYPE")
+         (let* ((lp (vfs-load-prefs st app-id auth-st))
+                (st1 (car lp))
+                (res (cdr lp)))
+           (cond
+             ((not (car res))
+              (make-ApkExecOut st1 auth-st 0 "" (VK-STR) nil "ERR:VFS-DENIED"))
+             ((not (valid-pref-key? sa))
+              (alloc-str-out st1 auth-st (apk-clamp-text sb)))
+             (t
+              (let ((pe (find-pref (cdr res) sa)))
+                (if (or (null pe) (not (prefentry-is-str pe)))
+                  (alloc-str-out st1 auth-st (apk-clamp-text sb))
+                  (alloc-str-out st1 auth-st (prefentry-sval pe)))))))))
+      ((equal sym "prefPutString")
+       (cond
+         ((not (and (shim-str? ka a) (shim-str? kb b)))
+          (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:TYPE"))
+         ((not (valid-pref-val? sb))
+          (let ((vs1 (vfs/vfs-note-authority (apkexecstate-vfs st) auth-st)))
+            (make-ApkExecOut (with-vfs st vs1) auth-st 0 "" (VK-INT) nil "ERR:VFS-DENIED")))
+         (t (vfs-store-pref st app-id auth-st (make-PrefEntry t sa 0 sb)))))
+      ((equal sym "httpGet")
+       (if (not (shim-str? ka a))
+         (make-ApkExecOut st auth-st 0 "" (VK-STR) nil "ERR:TYPE")
+         (shim-http-call st app-id auth-st cap-mask dmask "GET" sa "")))
+      ((equal sym "httpPost")
+       (if (not (and (shim-str? ka a) (shim-str? kb b)))
+         (make-ApkExecOut st auth-st 0 "" (VK-STR) nil "ERR:TYPE")
+         (shim-http-call st app-id auth-st cap-mask dmask "POST" sa sb)))
+      (t (make-ApkExecOut st auth-st 0 "" (VK-INT) nil "ERR:UNRESOLVED"))))
+
+  ;; ---- Shared Layout Geometry, Hit-Testing & core/app_surface v1 Renderer ----
+
+  ;; Compute visible row count for a RecyclerView widget (1..4 rows).
+  (def- recycler-rows ((ls (vec (vec str))) (idx i64)) -> i64
+    (let ((cnt (if (and (fx>= idx 0) (fx< idx (len ls))) (len (at ls idx)) 0)))
+      (cond
+        ((fx<= cnt 0) 1)
+        ((fx> cnt 4) 4)
+        (t cnt))))
+
+  ;; Compute vertical stride of widget i.
+  (def- widget-stride ((w ApkWidgetDesc) (ls (vec (vec str))) (idx i64)) -> i64
+    (let ((k (apkwidgetdesc-kind w)))
+      (cond
+        ((equal k "Button") 60)
+        ((equal k "EditText") 56)
+        ((equal k "RecyclerView") (fx+ (fx* (recycler-rows ls idx) 34) 24))
+        (t 48))))
+
+  ;; Compute total content height across all widgets.
+  (def- content-height-loop ((ws (vec ApkWidgetDesc)) (ls (vec (vec str))) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len ws))
+      acc
+      (content-height-loop ws ls (fx+ i 1) (fx+ acc (widget-stride (at ws i) ls i)))))
+
+  ;; Clamp scroll-y offset to [0, max(0, content-height - (vh - 48))].
+  (def apk-clamp-scroll ((ws (vec ApkWidgetDesc)) (ls (vec (vec str))) (vh i64) (sy i64)) -> i64
+    (let* ((ch (content-height-loop ws ls 0 0))
+           (vp (fx- vh 48))
+           (max-sy (if (fx> ch vp) (fx- ch vp) 0)))
+      (cond
+        ((fx< sy 0) 0)
+        ((fx> sy max-sy) max-sy)
+        (t sy))))
+
+  ;; Hit-test vertical widget stack matching exact rendered geometry (including drawn RecyclerView rows only).
+  (def- hit-test-loop ((ws (vec ApkWidgetDesc)) (ls (vec (vec str))) (i i64)
+                       (y i64) (tx i64) (ty i64) (vw i64)) -> HitTarget
+    (if (fx>= i (len ws))
+      (make-HitTarget 0 -1 -1)
+      (let* ((w (at ws i))
+             (k (apkwidgetdesc-kind w))
+             (stride (widget-stride w ls i)))
+        (cond
+          ((equal k "Button")
+           (if (and (fx>= tx 20) (fx< tx (fx- vw 20)) (fx>= ty y) (fx< ty (fx+ y 48)))
+             (make-HitTarget 1 i -1)
+             (hit-test-loop ws ls (fx+ i 1) (fx+ y stride) tx ty vw)))
+          ((equal k "EditText")
+           (if (and (fx>= tx 20) (fx< tx (fx- vw 20)) (fx>= ty y) (fx< ty (fx+ y 44)))
+             (make-HitTarget 2 i -1)
+             (hit-test-loop ws ls (fx+ i 1) (fx+ y stride) tx ty vw)))
+          ((equal k "RecyclerView")
+           (let* ((rows (recycler-rows ls i))
+                  (items-cnt (if (and (fx>= i 0) (fx< i (len ls))) (len (at ls i)) 0))
+                  (drawn-cnt (if (fx< items-cnt rows) items-cnt rows))
+                  (rel-y (fx- ty (fx+ y 6))))
+             (if (and (fx> drawn-cnt 0) (fx>= tx 26) (fx< tx (fx- vw 26))
+                      (fx>= rel-y 0) (fx< rel-y (fx* drawn-cnt 34)))
+               (let* ((row (fx/ rel-y 34))
+                      (in-row (fx- rel-y (fx* row 34))))
+                 (if (and (fx>= row 0) (fx< row drawn-cnt) (fx< in-row 30))
+                   (make-HitTarget 3 i row)
+                   (hit-test-loop ws ls (fx+ i 1) (fx+ y stride) tx ty vw)))
+               (hit-test-loop ws ls (fx+ i 1) (fx+ y stride) tx ty vw))))
+          (t
+           (hit-test-loop ws ls (fx+ i 1) (fx+ y stride) tx ty vw))))))
+
+  ;; Hit-test a touch coordinate (tx, ty) in viewport (vw x vh) using the exact same
+  ;; clamped scroll-y offset as apk-encode-surface-v1.
+  (def apk-hit-test ((ws (vec ApkWidgetDesc)) (ls (vec (vec str)))
+                     (tx i64) (ty i64) (vw i64) (vh i64) (scroll-y i64)) -> HitTarget
+    (if (or (fx< ty 34) (fx>= ty vh) (fx< tx 0) (fx>= tx vw))
+      (make-HitTarget 0 -1 -1)
+      (let ((sy (apk-clamp-scroll ws ls vh scroll-y)))
+        (hit-test-loop ws ls 0 (fx- 48 sy) tx ty vw))))
+
+  ;; Render visible RecyclerView rows inside [y+6 .. y+6+rows*34).
+  (def- emit-recycler-rows ((items (vec str)) (r i64) (rows i64) (y i64) (bw i64) (vh i64)
+                            (ops (list rst/DrawOp))) -> (list rst/DrawOp)
+    (if (fx>= r rows)
+      ops
+      (let* ((ry (fx+ (fx+ y 6) (fx* r 34)))
+             (txt (if (fx< r (len items)) (apk-clamp-text (at items r)) "(empty)"))
+             (bg (if (fx= (fxand r 1) 0) (rst/rgba 22 33 54 255) (rst/rgba 18 28 46 255)))
+             (fg (if (fx< r (len items)) (rst/rgba 226 232 240 255) (rst/rgba 100 116 139 255))))
+        (if (or (fx< (fx+ ry 30) 34) (fx>= ry vh))
+          (emit-recycler-rows items (fx+ r 1) rows y bw vh ops)
+          (let* ((o1 (rst/dl-fill-rrect ops 26 ry (fx- bw 12) 30 6 bg))
+                 (o2 (rst/dl-draw-text o1 36 (fx+ ry 8) txt fg 1)))
+            (emit-recycler-rows items (fx+ r 1) rows y bw vh o2))))))
+
+  ;; Emit core/raster DrawOps for all widgets.
+  (def- emit-widgets-loop ((ws (vec ApkWidgetDesc)) (ts (vec str)) (ls (vec (vec str)))
+                           (focused i64) (i i64) (y i64) (vw i64) (vh i64)
+                           (ops (list rst/DrawOp))) -> (list rst/DrawOp)
+    (if (fx>= i (len ws))
+      ops
+      (let* ((w (at ws i))
+             (k (apkwidgetdesc-kind w))
+             (stride (widget-stride w ls i))
+             (txt (apk-clamp-text (if (fx< i (len ts)) (at ts i) "")))
+             (bw (fx- vw 40)))
+        (cond
+          ((or (fx< (fx+ y stride) 34) (fx>= y vh))
+           (emit-widgets-loop ws ts ls focused (fx+ i 1) (fx+ y stride) vw vh ops))
+          ((equal k "Button")
+           (let* ((o1 (rst/dl-fill-rrect ops 20 y bw 48 12 (rst/rgba 20 35 56 255)))
+                  (o2 (rst/dl-stroke-rrect o1 20 y bw 48 12 2 (rst/rgba 45 212 191 255)))
+                  (o3 (rst/dl-draw-text o2 34 (fx+ y 16) txt (rst/rgba 240 253 250 255) 1)))
+             (emit-widgets-loop ws ts ls focused (fx+ i 1) (fx+ y stride) vw vh o3)))
+          ((equal k "EditText")
+           (let* ((is-foc (fx= i focused))
+                  (has-txt (fx> (len txt) 0))
+                  (shown (if has-txt txt (apk-clamp-text (apkwidgetdesc-hint w))))
+                  (border (if is-foc (rst/rgba 56 189 248 255) (rst/rgba 71 85 105 255)))
+                  (fg (if has-txt (rst/rgba 248 250 252 255) (rst/rgba 148 163 184 255)))
+                  (o1 (rst/dl-fill-rrect ops 20 y bw 44 8 (rst/rgba 15 23 42 255)))
+                  (o2 (rst/dl-stroke-rrect o1 20 y bw 44 8 2 border))
+                  (o3 (rst/dl-draw-text o2 32 (fx+ y 14) shown fg 1)))
+             (emit-widgets-loop ws ts ls focused (fx+ i 1) (fx+ y stride) vw vh o3)))
+          ((equal k "RecyclerView")
+           (let* ((rows (recycler-rows ls i))
+                  (box-h (fx+ (fx* rows 34) 12))
+                  (items (if (fx< i (len ls)) (at ls i) (vec)))
+                  (o1 (rst/dl-fill-rrect ops 20 y bw box-h 10 (rst/rgba 12 19 35 255)))
+                  (o2 (rst/dl-stroke-rrect o1 20 y bw box-h 10 1 (rst/rgba 51 65 85 255)))
+                  (o3 (emit-recycler-rows items 0 rows y bw vh o2)))
+             (emit-widgets-loop ws ts ls focused (fx+ i 1) (fx+ y stride) vw vh o3)))
+          (t
+           (let* ((o1 (rst/dl-fill-rrect ops 20 y bw 36 10 (rst/rgba 15 23 42 255)))
+                  (o2 (rst/dl-draw-text o1 32 (fx+ y 10) txt (rst/rgba 226 232 240 255) 1)))
+             (emit-widgets-loop ws ts ls focused (fx+ i 1) (fx+ y stride) vw vh o2)))))))
+
+  ;; Encode an Android app frame into core/app_surface v1 bytes (shared by runner and AOT modules).
+  ;; Title bar is drawn AFTER widgets so scrolled content can never obscure the package header.
+  (def apk-encode-surface-v1 ((title str) (ws (vec ApkWidgetDesc)) (st ApkExecState)
+                              (vw i64) (vh i64) (gen i64) (seq i64) (epoch i64)) -> !u8-vec
+    (if (or (fx< vw 64) (fx< vh 80) (fx= (srf/app-surface-layer-size vw vh) 0))
+      (u8-vec-make 0 0)
+      (let* ((pkg (apk-clamp-text title))
+             (sy (apk-clamp-scroll ws (apkexecstate-lists st) vh (apkexecstate-scroll-y st)))
+             (ow (emit-widgets-loop ws (apkexecstate-texts st) (apkexecstate-lists st)
+                                    (apkexecstate-focused-idx st) 0 (fx- 48 sy) vw vh nil))
+             (o1 (rst/dl-fill-rect ow 0 0 vw 34 (rst/rgba 9 13 26 255)))
+             (o2 (rst/dl-draw-text o1 14 10 pkg (rst/rgba 45 212 191 255) 1))
+             (ops (reverse o2)))
+        (match (srf/app-surface-encode gen seq epoch (rst/rgba 6 10 19 255) nil ops)
+          ((srf/Accepted bytes) (u8-vec-copy-str (u8-vec-make (len bytes) 0) 0 bytes))
+          ((srf/Refused _ _) (u8-vec-make 0 0)))))))

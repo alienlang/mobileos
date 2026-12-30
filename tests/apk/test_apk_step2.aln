@@ -1,0 +1,1821 @@
+#!/usr/bin/env alien-run
+;;; tests/apk/test_apk_step2.aln -- End-to-end & adversarial test suite for
+;;; AlienDroid-Lite Step 2:
+;;;   1. APK Signature Scheme v2 (0x7109871a) & v3 (0xf05368c0) verification
+;;;      using independent AOSP spec constants (never importing production IDs),
+;;;      ECDSA P-256 SHA-256/SHA-512, OpenSSL RSA-2048 PSS/PKCS1v15, AOSP 4-byte
+;;;      zero tail, multi-chunk (>1 MiB), order-independent multi-signer pinning,
+;;;      true signature-byte flip, stripping protection (0xbeeff00d), and
+;;;      fail-closed v3 proof-of-rotation (0x3ba06f8c) rejection
+;;;   2. Typed VM & DEX verifier: raw int vs handle anti-aliasing, null receiver
+;;;      checks, string truthiness, superclass/undeclared-field/move-result
+;;;      refusals, exact depth 15 vs 16 parity (Runner + executed native AOT),
+;;;      and event-boundary GC (40+ ADD ITEM taps without ERR:OOM)
+;;;   3. SharedPreferences -> core/vfs (/apps/pkg_<32hex>/prefs.kv) with
+;;;      store_persist round-trip, RO/quota enforcement, lossless a=b\\c storage,
+;;;      separate lock/foreground/quarantine/replay checks
+;;;   4. HttpURLConnection -> core/net_policy with DNS-resolved IP vetting,
+;;;      LIFE-ONCE grant consumption in returned AuthorityState, revocation
+;;;      fence retention on denial, response byte quota charging, and log drain
+;;;   5. UI hit-test/scroll/lock/padding parity + CLI strict args/pins +
+;;;      executed native AOT & Node Wasm32 (--caps none, 0 imports) RGBA parity
+
+(import result :as r)
+(import str :as s)
+(import crypto :as c)
+(import sh :as sh)
+(import x509 :as x509)
+(import x509_ext :as xext)
+(import x509_crypto :as xc)
+(import os.consent_state :as cs)
+(import core.authority :as auth)
+(import core.vfs :as vfs)
+(import core.net_policy :as netp)
+(import core.app_surface :as srf)
+(import core.amhal :as amhal)
+(import core.apk_signature :as asig)
+(import core.apk_bridge :as br)
+(import core.apk_dex :as apk)
+(import apps.apk_runner :as run)
+(import hal.linux.store_persist :as sp)
+
+;; ---- Independent AOSP Spec Constants (Hard-Coded, Never Imported from core.apk_signature) ----
+(def- SPEC-V2-ID () -> i64 1896449818)          ;; 0x7109871a
+(def- SPEC-V3-ID () -> i64 4031998144)          ;; 0xf05368c0
+(def- SPEC-PAD-ID () -> i64 1114793335)         ;; 0x42726577
+(def- SPEC-STRIPPING-ID () -> i64 3203395597)   ;; 0xbeeff00d
+(def- SPEC-ROTATION-ID () -> i64 1000370060)    ;; 0x3ba06f8c
+(def- SPEC-ALG-ECDSA-256 () -> i64 513)         ;; 0x0201
+(def- SPEC-ALG-ECDSA-512 () -> i64 514)         ;; 0x0202
+(def- SPEC-ALG-RSA-PSS-256 () -> i64 257)       ;; 0x0101
+(def- SPEC-ALG-RSA-PKCS1-256 () -> i64 259)     ;; 0x0103
+
+;; ---- Little-Endian Binary & Fixture Builders ----
+
+(def- u16 ((v i64)) -> str
+  (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+
+(def- u32 ((v i64)) -> str
+  (bytes-u32 (fxand v 4294967295)))
+
+(def- enc-u64 ((v i64)) -> str
+  (cat (u32 v) (u32 0)))
+
+(def- lp32 ((s str)) -> str
+  (cat (u32 (len s)) s))
+
+(def- zero-bytes ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (zero-bytes (fx- n 1) (strbuf-push-byte! sb 0))))
+
+(def- uleb ((v i64)) -> str
+  (if (fx< v 128)
+    (bytes-byte v)
+    (cat (bytes-byte (fxor (fxand v 127) 128)) (uleb (fxshr v 7)))))
+
+(def- pad4 ((s str)) -> str
+  (let ((rem (fxand (len s) 3)))
+    (cond
+      ((fx= rem 0) s)
+      ((fx= rem 1) (cat s (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
+      ((fx= rem 2) (cat s (bytes-byte 0) (bytes-byte 0)))
+      (t (cat s (bytes-byte 0))))))
+
+(def- flip-byte-at ((s str) (off i64)) -> str
+  (cat (sub s 0 off)
+       (bytes-byte (fxxor (byte s off) 1))
+       (sub s (fx+ off 1) (len s))))
+
+;; Independent 1 MiB chunked SHA-256 / SHA-512 Merkle digest per AOSP APK Sig v2/v3 spec.
+(def- test-hash ((is-512 bool) (data str)) -> str
+  (if is-512 (c/sha512 data) (c/sha256 data)))
+
+(def- test-chunk-loop ((is-512 bool) (s str) (pos i64) (n i64) (cnt i64) (sb !strbuf)) -> (pair i64 str)
+  (if (fx>= pos n)
+    (cons cnt (strbuf-to-str sb))
+    (let* ((end0 (fx+ pos 1048576))
+           (end (if (fx> end0 n) n end0))
+           (chunk (sub s pos end))
+           (cd (test-hash is-512 (cat (bytes-byte 165) (u32 (len chunk)) chunk))))
+      (test-chunk-loop is-512 s end n (fx+ cnt 1) (strbuf-push-str! sb cd)))))
+
+(def- test-apk-digest ((is-512 bool) (sec1 str) (sec3 str) (eocd str)) -> str
+  (let* ((p1 (test-chunk-loop is-512 sec1 0 (len sec1) 0 (strbuf-new 64)))
+         (p2 (test-chunk-loop is-512 sec3 0 (len sec3) (car p1) (strbuf-push-str! (strbuf-new 128) (cdr p1))))
+         (p3 (test-chunk-loop is-512 eocd 0 (len eocd) (car p2) (strbuf-push-str! (strbuf-new 192) (cdr p2)))))
+    (test-hash is-512 (cat (bytes-byte 90) (u32 (car p3)) (cdr p3)))))
+
+;; Build a contiguous STORED PKZIP archive from (name . data) entries.
+(def- zip-lfh ((name str) (data str) (crc i64)) -> str
+  (cat (u32 67324752) (u16 20) (u16 0) (u16 0) (u16 0) (u16 0)
+       (u32 crc) (u32 (len data)) (u32 (len data))
+       (u16 (len name)) (u16 0) name data))
+
+(def- zip-cdh ((name str) (data str) (crc i64) (off i64)) -> str
+  (cat (u32 33639248) (u16 20) (u16 20) (u16 0) (u16 0) (u16 0) (u16 0)
+       (u32 crc) (u32 (len data)) (u32 (len data))
+       (u16 (len name)) (u16 0) (u16 0) (u16 0) (u16 0) (u32 0) (u32 off) name))
+
+(def- zip-pack-loop ((es (list (pair str str))) (off i64) (l-acc str) (c-acc str) (cnt i64)) -> str
+  (if (null es)
+    (let ((eocd (cat (u32 101010256) (u16 0) (u16 0) (u16 cnt) (u16 cnt)
+                     (u32 (len c-acc)) (u32 (len l-acc)) (u16 0))))
+      (cat l-acc c-acc eocd))
+    (let* ((nm (car (car es)))
+           (dt (cdr (car es)))
+           (crc (apk/apk-crc32 dt))
+           (lf (zip-lfh nm dt crc))
+           (cd (zip-cdh nm dt crc off)))
+      (zip-pack-loop (cdr es) (fx+ off (len lf)) (cat l-acc lf) (cat c-acc cd) (fx+ cnt 1)))))
+
+(def- zip-pack ((es (list (pair str str)))) -> str
+  (zip-pack-loop es 0 "" "" 0))
+
+;; ---- Real ECDSA P-256 & OpenSSL RSA-2048 APK v2/v3 Signers ----
+
+(struct TestSigner
+  (priv32 str)
+  (cert-der str)
+  (spki-der str)
+  (cert-sha256 str))
+
+(def- make-test-signer ((seed str)) -> TestSigner
+  (let* ((priv32 (c/sha256 seed))
+         (pub-sec1 (match (xc/p256-public-key priv32) ((r/Ok p) p) ((r/Err _) "")))
+         (spec (x509/x509-cert-spec 1 (list (cons "CN" "AlienDroid Test Signer"))
+                                    (list (cons "CN" "AlienDroid Test Signer"))
+                                    1700000000 1900000000))
+         (cert-der (match (x509/x509-build-self-signed spec (x509/PrivEcdsaP256 priv32 pub-sec1))
+                     ((r/Ok d) d) ((r/Err _) "")))
+         (spki-der (match (x509/x509-parse-der cert-der)
+                     ((r/Ok c0) (xext/x509cert-spki-der c0))
+                     ((r/Err _) ""))))
+    (make-TestSigner priv32 cert-der spki-der (c/sha256-hex cert-der))))
+
+(def- p256-sign-der ((priv32 str) (is-512 bool) (msg str)) -> str
+  (let ((res (if is-512
+               (xc/p256-sign-digest priv32 (sub (c/sha512 msg) 0 32))
+               (xc/p256-sign priv32 msg))))
+    (match res
+      ((r/Err _) "")
+      ((r/Ok rs)
+       (match (xc/ecdsa-sig-encode-der (car rs) (cdr rs))
+         ((r/Err _) "")
+         ((r/Ok der) der))))))
+
+(def- sig-block-pair ((pid i64) (val str)) -> str
+  (cat (enc-u64 (fx+ 4 (len val))) (u32 pid) val))
+
+(def- wrap-signing-block ((pairs-bytes str)) -> str
+  (let ((sz (fx+ (len pairs-bytes) 24)))
+    (cat (enc-u64 sz) pairs-bytes (enc-u64 sz) "APK Sig Block 42")))
+
+;; Split plain PKZIP into (sec1, sec3, eocd, cd-off).
+(def- zip-cd-off ((plain-zip str)) -> i64
+  (let* ((n (len plain-zip))
+         (eocd-off (fx- n 22))
+         (cd-sz (fxor (fxor (byte plain-zip (fx+ eocd-off 12))
+                            (fxshl (byte plain-zip (fx+ eocd-off 13)) 8))
+                      (fxor (fxshl (byte plain-zip (fx+ eocd-off 14)) 16)
+                            (fxshl (byte plain-zip (fx+ eocd-off 15)) 24)))))
+    (fx- eocd-off cd-sz)))
+
+;; Assemble signed APK given pre-built signing-block pairs.
+(def- attach-signing-block ((plain-zip str) (pairs-bytes str)) -> str
+  (let* ((n (len plain-zip))
+         (eocd-off (fx- n 22))
+         (cd-off (zip-cd-off plain-zip))
+         (sec1 (sub plain-zip 0 cd-off))
+         (sec3 (sub plain-zip cd-off eocd-off))
+         (eocd-orig (sub plain-zip eocd-off n))
+         (sblk (wrap-signing-block pairs-bytes))
+         (new-cd-off (fx+ cd-off (len sblk)))
+         (eocd-new (cat (sub eocd-orig 0 16) (u32 new-cd-off) (sub eocd-orig 20 22))))
+    (cat sec1 sblk sec3 eocd-new)))
+
+;; Build one ECDSA P-256 signer record (returns (cons signer-body sig-offset-within-signer-body)).
+(def- build-ecdsa-signer ((plain-zip str) (ts TestSigner) (scheme i64) (is-512 bool)
+                          (min-sdk i64) (max-sdk i64) (inner-min-sdk i64)
+                          (extra-attrs str) (v2-tail str) (extra-cert str)
+                          (override-spki str)) -> (pair str i64)
+  (let* ((n (len plain-zip))
+         (eocd-off (fx- n 22))
+         (cd-off (zip-cd-off plain-zip))
+         (sec1 (sub plain-zip 0 cd-off))
+         (sec3 (sub plain-zip cd-off eocd-off))
+         (eocd-orig (sub plain-zip eocd-off n))
+         (dig (test-apk-digest is-512 sec1 sec3 eocd-orig))
+         (alg (if is-512 (SPEC-ALG-ECDSA-512) (SPEC-ALG-ECDSA-256)))
+         (digests-blob (lp32 (lp32 (cat (u32 alg) (lp32 dig)))))
+         (certs-inner (cat (lp32 (testsigner-cert-der ts))
+                           (if (fx> (len extra-cert) 0) (lp32 extra-cert) "")))
+         (certs-blob (lp32 certs-inner))
+         (attrs-blob (lp32 extra-attrs))
+         (signed-data (if (fx= scheme 3)
+                        (cat digests-blob certs-blob (u32 inner-min-sdk) (u32 max-sdk) attrs-blob)
+                        (cat digests-blob certs-blob attrs-blob v2-tail)))
+         (sig-der (p256-sign-der (testsigner-priv32 ts) is-512 signed-data))
+         (sigs-blob (lp32 (lp32 (cat (u32 alg) (lp32 sig-der)))))
+         (pk-der (if (fx> (len override-spki) 0) override-spki (testsigner-spki-der ts)))
+         (prefix (if (fx= scheme 3)
+                   (cat (lp32 signed-data) (u32 min-sdk) (u32 max-sdk))
+                   (lp32 signed-data)))
+         ;; Exact offset of first DER signature byte inside signer-body:
+         ;; prefix + 4(sigs-len) + 4(item-len) + 4(alg) + 4(sig-len) = len(prefix) + 16
+         (sig-off (fx+ (len prefix) 16)))
+    (cons (cat prefix sigs-blob (lp32 pk-der)) sig-off)))
+
+;; Sign plain-zip using ECDSA P-256 with optional v2-tail (e.g. AOSP 4 zero bytes), extra-attrs,
+;; extra-pair, and optional override-spki. Returns (cons signed-apk exact-sig-byte-offset).
+(def- sign-apk-ex ((plain-zip str) (ts TestSigner) (scheme i64) (is-512 bool)
+                   (min-sdk i64) (max-sdk i64) (inner-min-sdk i64)
+                   (extra-attrs str) (v2-tail str) (extra-cert str)
+                   (extra-pair str) (override-spki str) (use-pad bool)) -> (pair str i64)
+  (let* ((cd-off (zip-cd-off plain-zip))
+         (sp (build-ecdsa-signer plain-zip ts scheme is-512 min-sdk max-sdk inner-min-sdk
+                                 extra-attrs v2-tail extra-cert override-spki))
+         (signer-body (car sp))
+         (sig-off-in-signer (cdr sp))
+         (scheme-val (lp32 (lp32 signer-body)))
+         (pid (if (fx= scheme 3) (SPEC-V3-ID) (SPEC-V2-ID)))
+         (pad-pair (if use-pad (sig-block-pair (SPEC-PAD-ID) (zero-bytes 8 (strbuf-new 8))) ""))
+         (pairs (cat (sig-block-pair pid scheme-val) pad-pair extra-pair))
+         (signed (attach-signing-block plain-zip pairs))
+         ;; Offset of exact signature byte in full signed APK:
+         ;; cd-off + 8(top-sz) + 12(pair-hdr) + 8(outer+inner lp32) + sig-off-in-signer
+         (exact-sig-off (fx+ (fx+ cd-off 28) sig-off-in-signer)))
+    (cons signed exact-sig-off)))
+
+;; ---- Minimal AXML & DEX Builders ----
+
+(def- axml-str-pool-loop ((ss (vec str)) (i i64) (offs str) (data str)) -> (pair str str)
+  (if (fx>= i (len ss))
+    (cons offs data)
+    (let* ((s0 (at ss i))
+           (entry (cat (bytes-byte (len s0)) (bytes-byte (len s0)) s0 (bytes-byte 0))))
+      (axml-str-pool-loop ss (fx+ i 1) (cat offs (u32 (len data))) (cat data entry)))))
+
+(def- axml-str-pool ((ss (vec str))) -> str
+  (let* ((p (axml-str-pool-loop ss 0 "" ""))
+         (offs (car p))
+         (data (pad4 (cdr p)))
+         (cnt (len ss))
+         (str-start (fx+ 28 (fx* cnt 4)))
+         (chunk-sz (fx+ str-start (len data))))
+    (cat (u16 1) (u16 28) (u32 chunk-sz)
+         (u32 cnt) (u32 0) (u32 256) (u32 str-start) (u32 0)
+         offs data)))
+
+(def- axml-attr ((name-idx i64) (val-type i64) (val-data i64)) -> str
+  (cat (u32 -1) (u32 name-idx)
+       (u32 (if (fx= val-type 3) val-data -1))
+       (u16 8) (bytes-byte 0) (bytes-byte val-type) (u32 val-data)))
+
+(def- join-strs ((xs (list str))) -> str
+  (if (null xs) "" (cat (car xs) (join-strs (cdr xs)))))
+
+(def- axml-elem ((tag-idx i64) (attrs (list str))) -> str
+  (let* ((ab (join-strs attrs))
+         (sz (fx+ 36 (len ab))))
+    (cat (u16 258) (u16 16) (u32 sz) (u32 1) (u32 -1)
+         (u32 -1) (u32 tag-idx) (u16 20) (u16 20)
+         (u16 (len attrs)) (u16 0) (u16 0) (u16 0) ab)))
+
+(def- axml-end ((tag-idx i64)) -> str
+  (cat (u16 259) (u16 16) (u32 24) (u32 1) (u32 -1) (u32 -1) (u32 tag-idx)))
+
+(def- axml-doc ((ss (vec str)) (body (list str))) -> str
+  (let* ((sp (axml-str-pool ss))
+         (bd (join-strs body))
+         (sz (fx+ 8 (fx+ (len sp) (len bd)))))
+    (cat (u16 3) (u16 8) (u32 sz) sp bd)))
+
+;; ---- Dalvik Instruction Encoders ----
+
+(def- ins-nop () -> str (u16 0))
+(def- ins-ret-void () -> str (u16 14))
+(def- ins-ret ((ra i64)) -> str (u16 (fxor 15 (fxshl ra 8))))
+(def- ins-ret-obj ((ra i64)) -> str (u16 (fxor 17 (fxshl ra 8))))
+(def- ins-move-res ((ra i64)) -> str (u16 (fxor 10 (fxshl ra 8))))
+(def- ins-move-res-obj ((ra i64)) -> str (u16 (fxor 12 (fxshl ra 8))))
+(def- ins-const4 ((ra i64) (imm i64)) -> str
+  (u16 (fxor 18 (fxshl (fxor (fxand ra 15) (fxshl (fxand imm 15) 4)) 8))))
+(def- ins-const16 ((ra i64) (imm i64)) -> str
+  (cat (u16 (fxor 19 (fxshl ra 8))) (u16 (fxand imm 65535))))
+(def- ins-const32 ((ra i64) (imm i64)) -> str
+  (cat (u16 (fxor 20 (fxshl ra 8))) (u32 imm)))
+(def- ins-const-str ((ra i64) (sidx i64)) -> str
+  (cat (u16 (fxor 26 (fxshl ra 8))) (u16 sidx)))
+(def- ins-arr-len ((ra i64) (rb i64)) -> str
+  (u16 (fxor 33 (fxshl (fxor (fxand ra 15) (fxshl (fxand rb 15) 4)) 8))))
+(def- ins-new-inst ((ra i64) (tidx i64)) -> str
+  (cat (u16 (fxor 34 (fxshl ra 8))) (u16 tidx)))
+(def- ins-new-arr ((ra i64) (rb i64) (tidx i64)) -> str
+  (cat (u16 (fxor 35 (fxshl (fxor (fxand ra 15) (fxshl (fxand rb 15) 4)) 8))) (u16 tidx)))
+(def- ins-goto ((off i64)) -> str
+  (u16 (fxor 40 (fxshl (fxand off 255) 8))))
+(def- ins-if-eq ((ra i64) (rb i64) (off i64)) -> str
+  (cat (u16 (fxor 50 (fxshl (fxor (fxand ra 15) (fxshl (fxand rb 15) 4)) 8))) (u16 (fxand off 65535))))
+(def- ins-if-ne ((ra i64) (rb i64) (off i64)) -> str
+  (cat (u16 (fxor 51 (fxshl (fxor (fxand ra 15) (fxshl (fxand rb 15) 4)) 8))) (u16 (fxand off 65535))))
+(def- ins-if-eqz ((ra i64) (off i64)) -> str
+  (cat (u16 (fxor 56 (fxshl ra 8))) (u16 (fxand off 65535))))
+(def- ins-if-nez ((ra i64) (off i64)) -> str
+  (cat (u16 (fxor 57 (fxshl ra 8))) (u16 (fxand off 65535))))
+(def- ins-aget ((ra i64) (rb i64) (rc i64)) -> str
+  (cat (u16 (fxor 68 (fxshl ra 8))) (u16 (fxor rb (fxshl rc 8)))))
+(def- ins-aget-obj ((ra i64) (rb i64) (rc i64)) -> str
+  (cat (u16 (fxor 70 (fxshl ra 8))) (u16 (fxor rb (fxshl rc 8)))))
+(def- ins-aput ((ra i64) (rb i64) (rc i64)) -> str
+  (cat (u16 (fxor 75 (fxshl ra 8))) (u16 (fxor rb (fxshl rc 8)))))
+(def- ins-aput-obj ((ra i64) (rb i64) (rc i64)) -> str
+  (cat (u16 (fxor 77 (fxshl ra 8))) (u16 (fxor rb (fxshl rc 8)))))
+(def- ins-iget ((ra i64) (rb i64) (fidx i64)) -> str
+  (cat (u16 (fxor 82 (fxshl (fxor (fxand ra 15) (fxshl (fxand rb 15) 4)) 8))) (u16 fidx)))
+(def- ins-iget-obj ((ra i64) (rb i64) (fidx i64)) -> str
+  (cat (u16 (fxor 84 (fxshl (fxor (fxand ra 15) (fxshl (fxand rb 15) 4)) 8))) (u16 fidx)))
+(def- ins-iput ((ra i64) (rb i64) (fidx i64)) -> str
+  (cat (u16 (fxor 89 (fxshl (fxor (fxand ra 15) (fxshl (fxand rb 15) 4)) 8))) (u16 fidx)))
+(def- ins-iput-obj ((ra i64) (rb i64) (fidx i64)) -> str
+  (cat (u16 (fxor 91 (fxshl (fxor (fxand ra 15) (fxshl (fxand rb 15) 4)) 8))) (u16 fidx)))
+(def- ins-invoke ((op i64) (argc i64) (midx i64) (r0 i64) (r1 i64) (r2 i64)) -> str
+  (cat (u16 (fxor op (fxshl (fxshl argc 4) 8)))
+       (u16 midx)
+       (u16 (fxor r0 (fxor (fxshl r1 4) (fxshl r2 8))))))
+(def- ins-add-int ((ra i64) (rb i64) (rc i64)) -> str
+  (cat (u16 (fxor 144 (fxshl ra 8))) (u16 (fxor rb (fxshl rc 8)))))
+(def- ins-add-lit8 ((ra i64) (rb i64) (imm i64)) -> str
+  (cat (u16 (fxor 216 (fxshl ra 8))) (u16 (fxor rb (fxshl (fxand imm 255) 8)))))
+(def- ins-mul-lit8 ((ra i64) (rb i64) (imm i64)) -> str
+  (cat (u16 (fxor 218 (fxshl ra 8))) (u16 (fxor rb (fxshl (fxand imm 255) 8)))))
+
+;; ---- Spec-Valid Multi-Class DEX Builder (Declares Superclass, Field Types & Instance Fields) ----
+
+(struct ProtoSpec (shorty-idx i64) (ret-type-idx i64) (param-type-idxs (list i64)))
+(struct FieldSpec (cls-idx i64) (type-idx i64) (name-idx i64))
+(struct MIdSpec (cls-idx i64) (proto-idx i64) (name-idx i64))
+(struct MethodSpec (midx i64) (flags i64) (regs i64) (ins i64) (code str))
+(struct ClassSpec (cls-idx i64) (sup-idx i64) (inst-flds (list i64))
+                  (direct (list MethodSpec)) (virt (list MethodSpec)))
+
+(def- dex-put-strs ((ss (vec str)) (i i64) (data-base i64) (offs str) (data str)) -> (pair str str)
+  (if (fx>= i (len ss))
+    (cons offs data)
+    (let* ((s0 (at ss i))
+           (off (fx+ data-base (len data)))
+           (enc (cat (uleb (len s0)) s0 (bytes-byte 0))))
+      (dex-put-strs ss (fx+ i 1) data-base (cat offs (u32 off)) (cat data enc)))))
+
+(def- encode-u16-list ((xs (list i64))) -> str
+  (if (null xs) "" (cat (u16 (car xs)) (encode-u16-list (cdr xs)))))
+
+(def- dex-put-protos ((ps (vec ProtoSpec)) (i i64) (data-base i64) (tbl str) (data str)) -> (pair str str)
+  (if (fx>= i (len ps))
+    (cons tbl data)
+    (let* ((p (at ps i))
+           (plist (protospec-param-type-idxs p)))
+      (if (null plist)
+        (dex-put-protos ps (fx+ i 1) data-base
+                        (cat tbl (u32 (protospec-shorty-idx p)) (u32 (protospec-ret-type-idx p)) (u32 0))
+                        data)
+        (let* ((d0 (pad4 data))
+               (poff (fx+ data-base (len d0)))
+               (tl (cat (u32 (len plist)) (encode-u16-list plist))))
+          (dex-put-protos ps (fx+ i 1) data-base
+                          (cat tbl (u32 (protospec-shorty-idx p)) (u32 (protospec-ret-type-idx p)) (u32 poff))
+                          (cat d0 tl)))))))
+
+(def- encode-type-tbl ((ts (vec i64)) (i i64) (acc str)) -> str
+  (if (fx>= i (len ts)) acc (encode-type-tbl ts (fx+ i 1) (cat acc (u32 (at ts i))))))
+
+(def- encode-field-tbl ((fs (vec FieldSpec)) (i i64) (acc str)) -> str
+  (if (fx>= i (len fs))
+    acc
+    (let ((f (at fs i)))
+      (encode-field-tbl fs (fx+ i 1)
+                        (cat acc (u16 (fieldspec-cls-idx f)) (u16 (fieldspec-type-idx f))
+                             (u32 (fieldspec-name-idx f)))))))
+
+(def- encode-mid-tbl ((ms (vec MIdSpec)) (i i64) (acc str)) -> str
+  (if (fx>= i (len ms))
+    acc
+    (let ((m (at ms i)))
+      (encode-mid-tbl ms (fx+ i 1)
+                      (cat acc (u16 (midspec-cls-idx m)) (u16 (midspec-proto-idx m)) (u32 (midspec-name-idx m)))))))
+
+(def- emit-field-list ((fids (list i64)) (prev i64) (acc str)) -> str
+  (if (null fids)
+    acc
+    (let ((fid (car fids)))
+      (emit-field-list (cdr fids) fid (cat acc (uleb (fx- fid prev)) (uleb 1))))))
+
+(def- emit-method-list ((ms (list MethodSpec)) (prev i64) (data-base i64) (data str) (cd str)) -> (pair str str)
+  (if (null ms)
+    (cons data cd)
+    (let* ((m (car ms))
+           (d0 (pad4 data))
+           (coff (fx+ data-base (len d0)))
+           (code (methodspec-code m))
+           (citem (cat (u16 (methodspec-regs m)) (u16 (methodspec-ins m)) (u16 3) (u16 0)
+                       (u32 0) (u32 (fx/ (len code) 2)) code))
+           (mid (methodspec-midx m))
+           (enc (cat (uleb (fx- mid prev)) (uleb (methodspec-flags m)) (uleb coff))))
+      (emit-method-list (cdr ms) mid data-base (cat d0 citem) (cat cd enc)))))
+
+(def- emit-classes ((cs (list ClassSpec)) (data-base i64) (tbl str) (data str)) -> (pair str str)
+  (if (null cs)
+    (cons tbl data)
+    (let* ((c0 (car cs))
+           (iflds (classspec-inst-flds c0))
+           (dir (classspec-direct c0))
+           (vrt (classspec-virt c0))
+           (p1 (emit-method-list dir 0 data-base data ""))
+           (p2 (emit-method-list vrt 0 data-base (car p1) ""))
+           (d2 (car p2))
+           (cdoff (fx+ data-base (len d2)))
+           (fenc (emit-field-list iflds 0 ""))
+           (cd-item (cat (uleb 0) (uleb (len iflds)) (uleb (len dir)) (uleb (len vrt)) fenc (cdr p1) (cdr p2)))
+           (cdef (cat (u32 (classspec-cls-idx c0)) (u32 1) (u32 (classspec-sup-idx c0)) (u32 0)
+                      (u32 0) (u32 0) (u32 cdoff) (u32 0))))
+      (emit-classes (cdr cs) data-base (cat tbl cdef) (cat d2 cd-item)))))
+
+(def- build-multi-dex ((ss (vec str)) (ts (vec i64)) (ps (vec ProtoSpec))
+                       (fs (vec FieldSpec)) (mids (vec MIdSpec))
+                       (classes (list ClassSpec))) -> str
+  (let* ((s-off 112)
+         (t-off (fx+ s-off (fx* (len ss) 4)))
+         (p-off (fx+ t-off (fx* (len ts) 4)))
+         (f-off (fx+ p-off (fx* (len ps) 12)))
+         (m-off (fx+ f-off (fx* (len fs) 8)))
+         (c-off (fx+ m-off (fx* (len mids) 8)))
+         (d-off (fx+ c-off (fx* (len classes) 32)))
+         (ps-res (dex-put-strs ss 0 d-off "" ""))
+         (pp-res (dex-put-protos ps 0 d-off "" (cdr ps-res)))
+         (pc-res (emit-classes classes d-off "" (cdr pp-res)))
+         (data (pad4 (cdr pc-res)))
+         (t-tbl (encode-type-tbl ts 0 ""))
+         (f-tbl (encode-field-tbl fs 0 ""))
+         (m-tbl (encode-mid-tbl mids 0 ""))
+         (total (fx+ d-off (len data)))
+         (hdr-tail (cat (u32 0) (u32 0) (u32 0) (u32 0) (u32 0)
+                        (u32 total) (u32 112) (u32 305419896)
+                        (u32 0) (u32 0) (u32 0)
+                        (u32 (len ss)) (u32 (if (fx> (len ss) 0) s-off 0))
+                        (u32 (len ts)) (u32 (if (fx> (len ts) 0) t-off 0))
+                        (u32 (len ps)) (u32 (if (fx> (len ps) 0) p-off 0))
+                        (u32 (len fs)) (u32 (if (fx> (len fs) 0) f-off 0))
+                        (u32 (len mids)) (u32 (if (fx> (len mids) 0) m-off 0))
+                        (u32 (len classes)) (u32 (if (fx> (len classes) 0) c-off 0))
+                        (u32 (len data)) (u32 d-off)))
+         (body (cat hdr-tail (car ps-res) t-tbl (car pp-res) f-tbl m-tbl (car pc-res) data))
+         (adler (apk/dex-adler32 body 0 (len body))))
+    (cat "dex\n035" (bytes-byte 0) (u32 adler) body)))
+
+;; ---- Authority & NetPolicy Test Helpers ----
+
+(def- build-authority-life ((app-id str) (grant-net bool) (life i64)) -> auth/AuthorityState
+  (let* ((a0 (auth/auth-init "1234"))
+         (sa0 (auth/authoritystate-scanout a0))
+         (a1 (auth/auth-on-lock-frame-presented a0 (cs/scanoutauthority-fence-gen sa0)
+                                                (cs/scanoutauthority-scanout-gen sa0) 10 1))
+         (a2 (auth/authresult-state (auth/auth-verify-pin a1 "1234" 100)))
+         (sa2 (auth/authoritystate-scanout a2))
+         (a3 (auth/auth-on-neutral-frame-presented a2 (cs/scanoutauthority-handoff-token sa2)
+                                                   (cs/scanoutauthority-scanout-gen sa2) 150 2))
+         (a4 (auth/auth-focus-change a3 app-id 200 3)))
+    (if (not grant-net)
+      a4
+      (let* ((a5 (auth/auth-record-user-gesture a4 220))
+             (r1 (auth/auth-request-consent a5 app-id (auth/CAP-NETWORK) life
+                                            "sync" 240 4 24 220 312 340))
+             (a6 (auth/authresult-state r1))
+             (pr (auth/authoritystate-active-prompt a6))
+             (rid (if (null pr) 0 (auth/promptrequest-req-id pr)))
+             (pgen (if (null pr) 0 (auth/promptrequest-present-gen pr)))
+             (dig (if (null pr) "" (auth/promptrequest-content-digest pr)))
+             (a7 (auth/auth-on-presented a6 pgen dig 300 5 360 800))
+             (a8 (auth/auth-advance-trusted-ms a7 900))
+             (a9 (auth/authresult-state (auth/auth-observe-input a8 900 6)))
+             (r2 (auth/auth-accessible-activate a9 rid (auth/BTN-ALLOW) pgen dig 920 7))
+             (a10 (auth/authresult-state r2))
+             (pd (auth/authoritystate-pending-decision a10))
+             (qid (if (null pd) 0 (auth/pendingdecision-query-id pd)))
+             (a11 (auth/authresult-state (auth/auth-on-source-heartbeat a10 0 qid 920 7 930)))
+             (a12 (auth/authresult-state (auth/auth-on-source-heartbeat a11 1 qid 920 7 930)))
+             (a13 (auth/authresult-state (auth/auth-on-source-heartbeat a12 2 qid 920 7 930))))
+        (auth/authresult-state (auth/auth-on-source-heartbeat a13 3 qid 920 7 930))))))
+
+(def- build-authority ((app-id str) (grant-net bool)) -> auth/AuthorityState
+  (build-authority-life app-id grant-net (auth/LIFE-WHILE-IN-USE)))
+
+(def- build-net-policy-quota ((app-id str) (quota i64)) -> netp/NetPolicyState
+  (let* ((n0 (netp/net-init))
+         (n1 (netp/netresult-state (netp/net-set-wifi n0 (netp/WIFI-CONNECTED))))
+         (n2 (netp/netresult-state
+               (netp/net-register-app n1 app-id (netp/CAP-NET-FG) quota t (list "api.example.org"))))
+         (n3 (netp/netresult-state (netp/net-set-app-ports n2 app-id (list 443)))))
+    n3))
+
+(def- build-net-policy ((app-id str)) -> netp/NetPolicyState
+  (build-net-policy-quota app-id 65536))
+
+(def- hash-surface-v1 ((msg !u8-vec) (app-id str) (vw i64) (vh i64)) -> i64
+  (let ((ex (srf/make-SurfaceExpect app-id 1 0 1)))
+    (match (srf/app-surface-validate msg (u8-vec-len msg) ex (srf/budget-default) vw vh)
+      ((srf/Refused _ _) -1)
+      ((srf/Accepted vf)
+       (let (((tgt !u8-vec) (u8-vec-make (fxshl (fx* vw vh) 2) 0))
+             ((lay !u8-vec) (u8-vec-make (srf/app-surface-layer-size vw vh) 0)))
+         (match (srf/app-surface-place vf tgt lay vw vh 0 0)
+           ((srf/Refused _ _) -2)
+           ((srf/Accepted pf)
+            (let* (((l1 !u8-vec) (srf/app-surface-render! lay msg pf))
+                   ((t1 !u8-vec) (srf/app-surface-copy! tgt l1 pf)))
+              (amhal/rgba-fnv1a-56 t1)))))))))
+
+;; ---- Step 2 Full "Todo & Sync" APK Fixture (Spec-Valid DEX with Declared Fields & Proper ins=1) ----
+
+(def- build-step2-manifest () -> str
+  (let ((ss (vec "manifest" "package" "com.example.step2"
+                 "uses-sdk" "minSdkVersion"
+                 "uses-permission" "name" "android.permission.INTERNET"
+                 "application" "activity" ".MainActivity"
+                 "intent-filter" "action" "android.intent.action.MAIN"
+                 "category" "android.intent.category.LAUNCHER")))
+    (axml-doc ss
+              (list (axml-elem 0 (list (axml-attr 1 3 2)))
+                    (axml-elem 3 (list (axml-attr 4 16 24))) (axml-end 3)
+                    (axml-elem 5 (list (axml-attr 6 3 7))) (axml-end 5)
+                    (axml-elem 8 nil)
+                    (axml-elem 9 (list (axml-attr 6 3 10)))
+                    (axml-elem 11 nil)
+                    (axml-elem 12 (list (axml-attr 6 3 13))) (axml-end 12)
+                    (axml-elem 14 (list (axml-attr 6 3 15))) (axml-end 14)
+                    (axml-end 11) (axml-end 9) (axml-end 8) (axml-end 0)))))
+
+(def- build-step2-layout () -> str
+  (let ((ss (vec "ScrollView" "LinearLayout" "TextView" "EditText" "Button"
+                 "androidx.recyclerview.widget.RecyclerView"
+                 "id" "text" "hint" "onClick"
+                 "tv_status" "READY"
+                 "et_task" "" "Type task"
+                 "btn_add" "ADD ITEM" "onAddItem"
+                 "rv_items" "onRowTap"
+                 "btn_pref" "SAVE PREF" "onSavePref"
+                 "btn_http" "FETCH HTTPS" "onFetchHttps"
+                 "btn_bad" "TEST BAD URL" "onFetchBadUrl")))
+    (axml-doc ss
+              (list (axml-elem 0 nil)
+                    (axml-elem 1 nil)
+                    (axml-elem 2 (list (axml-attr 6 3 10) (axml-attr 7 3 11))) (axml-end 2)
+                    (axml-elem 3 (list (axml-attr 6 3 12) (axml-attr 7 3 13) (axml-attr 8 3 14))) (axml-end 3)
+                    (axml-elem 4 (list (axml-attr 6 3 15) (axml-attr 7 3 16) (axml-attr 9 3 17))) (axml-end 4)
+                    (axml-elem 5 (list (axml-attr 6 3 18) (axml-attr 9 3 19))) (axml-end 5)
+                    (axml-elem 4 (list (axml-attr 6 3 20) (axml-attr 7 3 21) (axml-attr 9 3 22))) (axml-end 4)
+                    (axml-elem 4 (list (axml-attr 6 3 23) (axml-attr 7 3 24) (axml-attr 9 3 25))) (axml-end 4)
+                    (axml-elem 4 (list (axml-attr 6 3 26) (axml-attr 7 3 27) (axml-attr 9 3 28))) (axml-end 4)
+                    (axml-end 1)
+                    (axml-end 0)))))
+
+(def- build-step2-dex () -> str
+  (let* ((ss (vec "Lcom/example/step2/MainActivity;" "Lcom/example/step2/Item;" "Lorg/alien/Shim;"
+                  "V" "I" "Ljava/lang/String;" "[I" "[Ljava/lang/String;"
+                  "VIL" "LI" "LLL" "L" "VI" "I" "LL" "II" "ILI" "LII" "VLI" "VLL" "III" "V"
+                  "count" "score" "label"
+                  "setText" "getText" "strConcat" "intToStr" "listAdd" "listGet" "lastListIndex"
+                  "prefGetInt" "prefPutInt" "prefGetString" "prefPutString" "httpGet"
+                  "onCreate" "onAddItem" "onRowTap" "onSavePref" "onFetchHttps" "onFetchBadUrl"
+                  "formatTag" "computeScore"
+                  ": " "PICKED: " "pref_count" "pref_last"
+                  "https://api.example.org?q=1#frag" "http://api.example.org/insecure"
+                  "NET: " "INIT:" "SAVED:"))
+         ;; Types: 0=MainActivity 1=Item 2=Shim 3=V 4=I 5=String 6=[I 7=[String
+         (ts (vec 0 1 2 3 4 5 6 7))
+         ;; Protos:
+         ;; 0: ()V  1: (ILjava/lang/String;)V  2: (I)Ljava/lang/String;
+         ;; 3: (Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+         ;; 4: (II)Ljava/lang/String;  5: ()I  6: (Ljava/lang/String;I)I
+         ;; 7: (Ljava/lang/String;I)V  8: (Ljava/lang/String;Ljava/lang/String;)V
+         ;; 9: (Ljava/lang/String;)Ljava/lang/String;  10: (I)I
+         (ps (vec (make-ProtoSpec 21 3 nil)
+                  (make-ProtoSpec 8 3 (list 4 5))
+                  (make-ProtoSpec 9 5 (list 4))
+                  (make-ProtoSpec 10 5 (list 5 5))
+                  (make-ProtoSpec 17 5 (list 4 4))
+                  (make-ProtoSpec 13 4 nil)
+                  (make-ProtoSpec 16 4 (list 5 4))
+                  (make-ProtoSpec 18 3 (list 5 4))
+                  (make-ProtoSpec 19 3 (list 5 5))
+                  (make-ProtoSpec 14 5 (list 5))
+                  (make-ProtoSpec 15 4 (list 4))))
+         ;; Fields: 0=(MainActivity, I, count), 1=(Item, I, score), 2=(Item, String, label)
+         (fs (vec (make-FieldSpec 0 4 22) (make-FieldSpec 1 4 23) (make-FieldSpec 1 5 24)))
+         ;; Method IDs:
+         ;; 0..11: Shim methods; 12..17: MainActivity ()V handlers; 18: Item.formatTag (static);
+         ;; 19: Item.computeScore(I)I (virtual, ins=2: this + bonus)
+         (mids (vec (make-MIdSpec 2 1 25) (make-MIdSpec 2 2 26) (make-MIdSpec 2 3 27)
+                    (make-MIdSpec 2 2 28) (make-MIdSpec 2 1 29) (make-MIdSpec 2 4 30)
+                    (make-MIdSpec 2 5 31) (make-MIdSpec 2 6 32) (make-MIdSpec 2 7 33)
+                    (make-MIdSpec 2 3 34) (make-MIdSpec 2 8 35) (make-MIdSpec 2 9 36)
+                    (make-MIdSpec 0 0 37) (make-MIdSpec 0 0 38) (make-MIdSpec 0 0 39)
+                    (make-MIdSpec 0 0 40) (make-MIdSpec 0 0 41) (make-MIdSpec 0 0 42)
+                    (make-MIdSpec 1 3 43) (make-MIdSpec 1 10 44)))
+         ;; onCreate(this=v4) [regs=5, ins=1]
+         (m-create (cat (ins-const-str 0 47)
+                        (ins-const4 1 0)
+                        (ins-invoke (apk/OP-INVOKE-STATIC) 2 7 0 1 0)
+                        (ins-move-res 2)
+                        (ins-iput 2 4 0)
+                        (ins-const-str 0 48)
+                        (ins-const-str 1 52)
+                        (ins-invoke (apk/OP-INVOKE-STATIC) 2 9 0 1 0)
+                        (ins-move-res-obj 3)
+                        ;; Verify non-null string from prefGetString is truthy under if-nez (jumps +4 units -> setText)
+                        (ins-if-nez 3 4)
+                        (ins-const-str 3 52)
+                        (ins-const4 0 0)
+                        (ins-invoke (apk/OP-INVOKE-STATIC) 2 0 0 3 0)
+                        (ins-ret-void)))
+         ;; onAddItem(this=v8) [regs=9, ins=1]
+         (m-add (cat (ins-iget 0 8 0)
+                     (ins-const4 1 1)
+                     (ins-add-int 0 0 1)
+                     (ins-iput 0 8 0)
+                     (ins-new-inst 1 1)
+                     (ins-const16 2 10)
+                     (ins-iput 2 1 1)
+                     (ins-const4 3 1)
+                     (ins-invoke (apk/OP-INVOKE-STATIC) 1 1 3 0 0)
+                     (ins-move-res-obj 2)
+                     (ins-iput-obj 2 1 2)
+                     (ins-const4 3 5)
+                     (ins-invoke (apk/OP-INVOKE-VIRTUAL) 2 19 1 3 0)
+                     (ins-move-res 3)
+                     (ins-const4 4 2)
+                     (ins-new-arr 5 4 6)
+                     (ins-const4 6 0)
+                     (ins-aput 3 5 6)
+                     (ins-arr-len 4 5)
+                     (ins-const4 6 1)
+                     (ins-aput 4 5 6)
+                     (ins-const4 6 0)
+                     (ins-aget 3 5 6)
+                     (ins-const4 6 1)
+                     (ins-aget 4 5 6)
+                     (ins-add-int 3 3 4)
+                     (ins-const4 4 2)
+                     (ins-new-arr 5 4 7)
+                     (ins-iget-obj 2 1 2)
+                     (ins-const4 6 0)
+                     (ins-aput-obj 2 5 6)
+                     (ins-aget-obj 2 5 6)
+                     (ins-invoke (apk/OP-INVOKE-STATIC) 1 3 0 0 0)
+                     (ins-move-res-obj 4)
+                     (ins-invoke (apk/OP-INVOKE-STATIC) 2 18 4 2 0)
+                     (ins-move-res-obj 6)
+                     (ins-const4 7 3)
+                     (ins-invoke (apk/OP-INVOKE-STATIC) 2 4 7 6 0)
+                     (ins-invoke (apk/OP-INVOKE-STATIC) 1 3 3 0 0)
+                     (ins-move-res-obj 7)
+                     (ins-const4 4 0)
+                     (ins-invoke (apk/OP-INVOKE-STATIC) 2 0 4 7 0)
+                     (ins-ret-void)))
+         ;; onRowTap(this=v4) [regs=5, ins=1]
+         (m-row (cat (ins-invoke (apk/OP-INVOKE-STATIC) 0 6 0 0 0)
+                     (ins-move-res 0)
+                     (ins-const4 1 3)
+                     (ins-invoke (apk/OP-INVOKE-STATIC) 2 5 1 0 0)
+                     (ins-move-res-obj 2)
+                     (ins-const-str 3 46)
+                     (ins-invoke (apk/OP-INVOKE-STATIC) 2 2 3 2 0)
+                     (ins-move-res-obj 2)
+                     (ins-const4 0 0)
+                     (ins-invoke (apk/OP-INVOKE-STATIC) 2 0 0 2 0)
+                     (ins-ret-void)))
+         ;; onSavePref(this=v4) [regs=5, ins=1]
+         (m-pref (cat (ins-iget 0 4 0)
+                      (ins-const-str 1 47)
+                      (ins-invoke (apk/OP-INVOKE-STATIC) 2 8 1 0 0)
+                      (ins-const4 2 1)
+                      (ins-invoke (apk/OP-INVOKE-STATIC) 1 1 2 0 0)
+                      (ins-move-res-obj 3)
+                      (ins-const-str 1 48)
+                      (ins-invoke (apk/OP-INVOKE-STATIC) 2 10 1 3 0)
+                      (ins-const4 0 0)
+                      (ins-const-str 2 53)
+                      (ins-invoke (apk/OP-INVOKE-STATIC) 2 0 0 2 0)
+                      (ins-ret-void)))
+         ;; onFetchHttps(this=v3) [regs=4, ins=1]
+         (m-http (cat (ins-const-str 0 49)
+                      (ins-invoke (apk/OP-INVOKE-STATIC) 1 11 0 0 0)
+                      (ins-move-res-obj 1)
+                      (ins-const-str 2 51)
+                      (ins-invoke (apk/OP-INVOKE-STATIC) 2 2 2 1 0)
+                      (ins-move-res-obj 1)
+                      (ins-const4 0 0)
+                      (ins-invoke (apk/OP-INVOKE-STATIC) 2 0 0 1 0)
+                      (ins-ret-void)))
+         ;; onFetchBadUrl(this=v2) [regs=3, ins=1]
+         (m-bad (cat (ins-const-str 0 50)
+                     (ins-invoke (apk/OP-INVOKE-STATIC) 1 11 0 0 0)
+                     (ins-move-res-obj 1)
+                     (ins-ret-void)))
+         ;; Item.formatTag(s0, s1) [static, regs=4, ins=2 -> v2=s0, v3=s1]
+         (m-fmt (cat (ins-const-str 0 45)
+                     (ins-invoke (apk/OP-INVOKE-STATIC) 2 2 2 0 0)
+                     (ins-move-res-obj 1)
+                     (ins-invoke (apk/OP-INVOKE-STATIC) 2 2 1 3 0)
+                     (ins-move-res-obj 1)
+                     (ins-ret-obj 1)))
+         ;; Item.computeScore(this=v2, bonus=v3) [virtual, regs=4, ins=2]
+         (m-score (cat (ins-iget 0 2 1)
+                       (ins-mul-lit8 0 0 2)
+                       (ins-add-int 0 0 3)
+                       (ins-ret 0)))
+         (cls-main (make-ClassSpec 0 4294967295 (list 0) nil
+                                   (list (make-MethodSpec 12 1 5 1 m-create)
+                                         (make-MethodSpec 13 1 9 1 m-add)
+                                         (make-MethodSpec 14 1 5 1 m-row)
+                                         (make-MethodSpec 15 1 5 1 m-pref)
+                                         (make-MethodSpec 16 1 4 1 m-http)
+                                         (make-MethodSpec 17 1 3 1 m-bad))))
+         (cls-item (make-ClassSpec 1 4294967295 (list 1 2)
+                                   (list (make-MethodSpec 18 9 4 2 m-fmt))
+                                   (list (make-MethodSpec 19 1 4 2 m-score)))))
+    (build-multi-dex ss ts ps fs mids (list cls-main cls-item))))
+
+(def- build-step2-plain-apk () -> str
+  (zip-pack (list (cons "AndroidManifest.xml" (build-step2-manifest))
+                  (cons "res/layout/activity_main.xml" (build-step2-layout))
+                  (cons "classes.dex" (build-step2-dex)))))
+
+(def- check ((label str) (ok bool)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label)) 1)))
+
+(def- is-sig-err? ((res (r/Result asig/ApkSigInfo (pair i64 str))) (code i64)) -> bool
+  (match res
+    ((r/Ok _) nil)
+    ((r/Err e) (fx= (car e) code))))
+
+;; ---- Test Group 1: APK Signature Scheme v2 & v3 (Independent Oracles + OpenSSL RSA) ----
+
+(def- test-apk-v2-v3-signatures () -> i64 (!io !fs !exec !try)
+  (let* ((plain (build-step2-plain-apk))
+         (ts1 (make-test-signer "alien-step2-signer-1"))
+         (ts2 (make-test-signer "alien-step2-signer-2"))
+         (v2p (sign-apk-ex plain ts1 2 nil 0 0 0 "" (u32 0) "" "" "" t))
+         (v2-aosp (car v2p))
+         (v2-sig-off (cdr v2p))
+         (v2-bad-tail (car (sign-apk-ex plain ts1 2 nil 0 0 0 "" (u32 1) "" "" "" t)))
+         (v2-512 (car (sign-apk-ex plain ts1 2 t 0 0 0 "" "" "" "" "" t)))
+         (v3-apk (car (sign-apk-ex plain ts1 3 nil 28 36 28 "" "" "" "" "" t)))
+         ;; Real non-vacuous bit flips:
+         (tamper-sec1 (flip-byte-at v2-aosp 35))
+         (tamper-cd (flip-byte-at v2-aosp (fx- (len v2-aosp) 30)))
+         ;; Flip byte +12 inside DER r-integer (valid DER structure, invalid ECDSA math -> kills ECDSA-ok mutant!)
+         (tamper-sig (flip-byte-at v2-aosp (fx+ v2-sig-off 12)))
+         (spki-mismatch (car (sign-apk-ex plain ts1 2 nil 0 0 0 "" "" "" "" (testsigner-spki-der ts2) t)))
+         ;; Real Android v2-to-v3 stripping protection attr 0xbeeff00d = 3:
+         (strip-attr (lp32 (cat (u32 (SPEC-STRIPPING-ID)) (u32 3))))
+         (v2-stripped (car (sign-apk-ex plain ts1 2 nil 0 0 0 strip-attr "" "" "" "" t)))
+         ;; v3 proof-of-rotation attr 0x3ba06f8c refused fail-closed:
+         (rot-attr (lp32 (cat (u32 (SPEC-ROTATION-ID)) "GARBAGE")))
+         (v3-rot (car (sign-apk-ex plain ts1 3 nil 28 36 28 rot-attr "" "" "" "" t)))
+         ;; v3 SDK range checks:
+         (v3-sdk-mismatch (car (sign-apk-ex plain ts1 3 nil 28 36 24 "" "" "" "" "" t)))
+         (v3-sdk-zero (car (sign-apk-ex plain ts1 3 nil 0 36 0 "" "" "" "" "" t)))
+         (v3-sdk-uncovered (car (sign-apk-ex plain ts1 3 nil 21 27 21 "" "" "" "" "" t)))
+         ;; Overlapping multi-signer v3 SDK ranges [24..32] and [30..36]:
+         (v3-s1 (car (build-ecdsa-signer plain ts1 3 nil 24 32 24 "" "" "" "")))
+         (v3-s2 (car (build-ecdsa-signer plain ts2 3 nil 30 36 30 "" "" "" "")))
+         (v3-overlap (attach-signing-block plain (sig-block-pair (SPEC-V3-ID) (lp32 (cat (lp32 v3-s1) (lp32 v3-s2))))))
+         ;; Multi-signer v2 order-independent pinning: (ts1, ts2) vs (ts2, ts1)
+         (v2-s1 (car (build-ecdsa-signer plain ts1 2 nil 0 0 0 "" "" "" "")))
+         (v2-s2 (car (build-ecdsa-signer plain ts2 2 nil 0 0 0 "" "" "" "")))
+         (v2-12 (attach-signing-block plain (sig-block-pair (SPEC-V2-ID) (lp32 (cat (lp32 v2-s1) (lp32 v2-s2))))))
+         (v2-21 (attach-signing-block plain (sig-block-pair (SPEC-V2-ID) (lp32 (cat (lp32 v2-s2) (lp32 v2-s1))))))
+         ;; Algorithm order mismatch: sigs=[513, 514] vs digs=[514, 513]
+         (n-pl (len plain))
+         (eo-pl (fx- n-pl 22))
+         (cd-pl (zip-cd-off plain))
+         (d256-pl (test-apk-digest nil (sub plain 0 cd-pl) (sub plain cd-pl eo-pl) (sub plain eo-pl n-pl)))
+         (d512-pl (test-apk-digest t (sub plain 0 cd-pl) (sub plain cd-pl eo-pl) (sub plain eo-pl n-pl)))
+         (sd-ord (cat (lp32 (cat (lp32 (cat (u32 (SPEC-ALG-ECDSA-512)) (lp32 d512-pl)))
+                                 (lp32 (cat (u32 (SPEC-ALG-ECDSA-256)) (lp32 d256-pl)))))
+                      (lp32 (lp32 (testsigner-cert-der ts1)))
+                      (lp32 "")))
+         (sigs-ord (lp32 (cat (lp32 (cat (u32 (SPEC-ALG-ECDSA-256))
+                                         (lp32 (p256-sign-der (testsigner-priv32 ts1) nil sd-ord))))
+                              (lp32 (cat (u32 (SPEC-ALG-ECDSA-512))
+                                         (lp32 (p256-sign-der (testsigner-priv32 ts1) t sd-ord)))))))
+         (v2-ord-mis (attach-signing-block plain
+                       (sig-block-pair (SPEC-V2-ID)
+                         (lp32 (lp32 (cat (lp32 sd-ord) sigs-ord (lp32 (testsigner-spki-der ts1))))))))
+         ;; Duplicate / non-zero padding & garbage extra cert & unknown/dup block IDs:
+         (dup-pad (car (sign-apk-ex plain ts1 2 nil 0 0 0 "" "" "" (sig-block-pair (SPEC-PAD-ID) (zero-bytes 4 (strbuf-new 4))) "" t)))
+         (nz-pad (car (sign-apk-ex plain ts1 2 nil 0 0 0 "" "" "" (sig-block-pair (SPEC-PAD-ID) "ABCD") "" nil)))
+         (bad-extra-cert (car (sign-apk-ex plain ts1 2 nil 0 0 0 "" "" "NOT-A-DER-CERT" "" "" t)))
+         (v2-unknown-id (car (sign-apk-ex plain ts1 2 nil 0 0 0 "" "" "" (sig-block-pair 1903654775 "SMUGGLED") "" t)))
+         (v2-dup-id (car (sign-apk-ex plain ts1 2 nil 0 0 0 "" "" "" (sig-block-pair (SPEC-V2-ID) "DUP") "" t)))
+         (bad-comment (cat v2-aosp "TRAILING"))
+         ;; Multi-chunk (> 1 MiB) APK test: add a 1,050,000-byte asset entry and sign with v2
+         (big-entry (s/repeat "A" 1050000))
+         (big-plain (zip-pack (list (cons "AndroidManifest.xml" (build-step2-manifest))
+                                    (cons "res/layout/activity_main.xml" (build-step2-layout))
+                                    (cons "classes.dex" (build-step2-dex))
+                                    (cons "res/raw/big.txt" big-entry))))
+         (big-v2 (car (sign-apk-ex big-plain ts1 2 nil 0 0 0 "" "" "" "" "" t)))
+         ;; Independent OpenSSL RSA-2048 RSA-PSS SHA-256 & RSA-PKCS1v15 SHA-256 v2 oracle:
+         (tdir (sh/mktemp-dir "apk-rsa-test"))
+         (rsa-key (cat tdir "/rsa.pem"))
+         (rsa-cert (cat tdir "/rsa.der"))
+         (rsa-pub (cat tdir "/rsa.spki"))
+         (sd-path (cat tdir "/sd.bin"))
+         (pss-sig-path (cat tdir "/pss.sig"))
+         (pkcs-sig-path (cat tdir "/pkcs.sig"))
+         (_rk (sh/exec-cmd (list "openssl" "genpkey" "-algorithm" "RSA" "-pkeyopt" "rsa_keygen_bits:2048" "-out" rsa-key) nil))
+         (_rc (sh/exec-cmd (list "openssl" "req" "-new" "-x509" "-key" rsa-key "-subj" "/CN=RSA-Test" "-days" "365" "-sha256" "-outform" "DER" "-out" rsa-cert) nil))
+         (_rp (sh/exec-cmd (list "openssl" "pkey" "-in" rsa-key "-pubout" "-outform" "DER" "-out" rsa-pub) nil))
+         (rcert-der (sh/read-file-or rsa-cert ""))
+         (rspki-der (sh/read-file-or rsa-pub ""))
+         (rsa-sd (cat (lp32 (cat (lp32 (cat (u32 (SPEC-ALG-RSA-PSS-256)) (lp32 d256-pl)))
+                                 (lp32 (cat (u32 (SPEC-ALG-RSA-PKCS1-256)) (lp32 d256-pl)))))
+                      (lp32 (lp32 rcert-der))
+                      (lp32 "")
+                      (u32 0)))
+         (_wsd (sh/write-atomic sd-path rsa-sd 420))
+         (_s1 (sh/exec-cmd (list "openssl" "dgst" "-sha256" "-sign" rsa-key
+                                 "-sigopt" "rsa_padding_mode:pss" "-sigopt" "rsa_pss_saltlen:32"
+                                 "-out" pss-sig-path sd-path) nil))
+         (_s2 (sh/exec-cmd (list "openssl" "dgst" "-sha256" "-sign" rsa-key
+                                 "-out" pkcs-sig-path sd-path) nil))
+         (pss-sig (sh/read-file-or pss-sig-path ""))
+         (pkcs-sig (sh/read-file-or pkcs-sig-path ""))
+         (rsa-sigs (lp32 (cat (lp32 (cat (u32 (SPEC-ALG-RSA-PSS-256)) (lp32 pss-sig)))
+                              (lp32 (cat (u32 (SPEC-ALG-RSA-PKCS1-256)) (lp32 pkcs-sig))))))
+         (rsa-v2 (attach-signing-block plain
+                   (sig-block-pair (SPEC-V2-ID)
+                     (lp32 (lp32 (cat (lp32 rsa-sd) rsa-sigs (lp32 rspki-der)))))))
+         ;; Non-vacuous RSA-PSS and RSA-PKCS1v15 signature byte bit-flips (kill RSA result-ignored mutants!):
+         (rsa-sigs-bad-pss (lp32 (cat (lp32 (cat (u32 (SPEC-ALG-RSA-PSS-256)) (lp32 (flip-byte-at pss-sig 100))))
+                                      (lp32 (cat (u32 (SPEC-ALG-RSA-PKCS1-256)) (lp32 pkcs-sig))))))
+         (rsa-v2-bad-pss (attach-signing-block plain
+                           (sig-block-pair (SPEC-V2-ID)
+                             (lp32 (lp32 (cat (lp32 rsa-sd) rsa-sigs-bad-pss (lp32 rspki-der)))))))
+         (rsa-sigs-bad-pkcs (lp32 (cat (lp32 (cat (u32 (SPEC-ALG-RSA-PSS-256)) (lp32 pss-sig)))
+                                       (lp32 (cat (u32 (SPEC-ALG-RSA-PKCS1-256)) (lp32 (flip-byte-at pkcs-sig 100)))))))
+         (rsa-v2-bad-pkcs (attach-signing-block plain
+                            (sig-block-pair (SPEC-V2-ID)
+                              (lp32 (lp32 (cat (lp32 rsa-sd) rsa-sigs-bad-pkcs (lp32 rspki-der)))))))
+         ;; RFC 4055 restricted RSA-PSS SPKI keys: saltlen=20 (min<=32 -> OK) and saltlen=48 (min>32 -> REFUSED)!
+         (pss20-key (cat tdir "/pss20.pem")) (pss20-cert (cat tdir "/pss20.der")) (pss20-pub (cat tdir "/pss20.spki"))
+         (pss20-sd-path (cat tdir "/pss20.sd")) (pss20-sig-path (cat tdir "/pss20.sig"))
+         (_pk20 (sh/exec-cmd (list "openssl" "genpkey" "-algorithm" "RSA-PSS"
+                                   "-pkeyopt" "rsa_keygen_bits:2048"
+                                   "-pkeyopt" "rsa_pss_keygen_md:sha256"
+                                   "-pkeyopt" "rsa_pss_keygen_mgf1_md:sha256"
+                                   "-pkeyopt" "rsa_pss_keygen_saltlen:20"
+                                   "-out" pss20-key) nil))
+         (_pc20 (sh/exec-cmd (list "openssl" "req" "-new" "-x509" "-key" pss20-key "-subj" "/CN=PSS20"
+                                   "-days" "365" "-sha256" "-sigopt" "rsa_pss_saltlen:32"
+                                   "-outform" "DER" "-out" pss20-cert) nil))
+         (_pp20 (sh/exec-cmd (list "openssl" "pkey" "-in" pss20-key "-pubout" "-outform" "DER" "-out" pss20-pub) nil))
+         (p20-cert-der (sh/read-file-or pss20-cert ""))
+         (p20-spki-der (sh/read-file-or pss20-pub ""))
+         (p20-sd (cat (lp32 (lp32 (cat (u32 (SPEC-ALG-RSA-PSS-256)) (lp32 d256-pl))))
+                      (lp32 (lp32 p20-cert-der)) (lp32 "") (u32 0)))
+         (_wp20 (sh/write-atomic pss20-sd-path p20-sd 420))
+         (_sp20 (sh/exec-cmd (list "openssl" "dgst" "-sha256" "-sign" pss20-key
+                                   "-sigopt" "rsa_pss_saltlen:32" "-out" pss20-sig-path pss20-sd-path) nil))
+         (p20-sig (sh/read-file-or pss20-sig-path ""))
+         (pss20-v2 (attach-signing-block plain
+                     (sig-block-pair (SPEC-V2-ID)
+                       (lp32 (lp32 (cat (lp32 p20-sd)
+                                        (lp32 (lp32 (cat (u32 (SPEC-ALG-RSA-PSS-256)) (lp32 p20-sig))))
+                                        (lp32 p20-spki-der)))))))
+         (pss48-key (cat tdir "/pss48.pem")) (pss48-cert (cat tdir "/pss48.der")) (pss48-pub (cat tdir "/pss48.spki"))
+         (pss48-sd-path (cat tdir "/pss48.sd")) (pss48-sig-path (cat tdir "/pss48.sig"))
+         (_pk48 (sh/exec-cmd (list "openssl" "genpkey" "-algorithm" "RSA-PSS"
+                                   "-pkeyopt" "rsa_keygen_bits:2048"
+                                   "-pkeyopt" "rsa_pss_keygen_md:sha256"
+                                   "-pkeyopt" "rsa_pss_keygen_mgf1_md:sha256"
+                                   "-pkeyopt" "rsa_pss_keygen_saltlen:48"
+                                   "-out" pss48-key) nil))
+         (_pc48 (sh/exec-cmd (list "openssl" "req" "-new" "-x509" "-key" pss48-key "-subj" "/CN=PSS48"
+                                   "-days" "365" "-sha256" "-sigopt" "rsa_pss_saltlen:48"
+                                   "-outform" "DER" "-out" pss48-cert) nil))
+         (_pp48 (sh/exec-cmd (list "openssl" "pkey" "-in" pss48-key "-pubout" "-outform" "DER" "-out" pss48-pub) nil))
+         (p48-cert-der (sh/read-file-or pss48-cert ""))
+         (p48-spki-der (sh/read-file-or pss48-pub ""))
+         (p48-sd (cat (lp32 (lp32 (cat (u32 (SPEC-ALG-RSA-PSS-256)) (lp32 d256-pl))))
+                      (lp32 (lp32 p48-cert-der)) (lp32 "") (u32 0)))
+         (_wp48 (sh/write-atomic pss48-sd-path p48-sd 420))
+         (_sp48 (sh/exec-cmd (list "openssl" "dgst" "-sha256" "-sign" pss48-key
+                                   "-sigopt" "rsa_pss_saltlen:48" "-out" pss48-sig-path pss48-sd-path) nil))
+         (p48-sig (sh/read-file-or pss48-sig-path ""))
+         (pss48-v2 (attach-signing-block plain
+                     (sig-block-pair (SPEC-V2-ID)
+                       (lp32 (lp32 (cat (lp32 p48-sd)
+                                        (lp32 (lp32 (cat (u32 (SPEC-ALG-RSA-PSS-256)) (lp32 p48-sig))))
+                                        (lp32 p48-spki-der)))))))
+         (_rm (sh/rm-rf tdir)))
+    (+ (check "SIG: plain unsigned APK refused fail-closed (APK-SIG-ERR-UNSIGNED)"
+              (is-sig-err? (asig/apk-verify-v2-v3 plain) (asig/APK-SIG-ERR-UNSIGNED)))
+       (check "SIG: AOSP v2 ECDSA P-256 with 4-byte zero tail verifies & strips identically"
+              (match (asig/apk-verify-v2-v3 v2-aosp)
+                ((r/Err _) nil)
+                ((r/Ok info)
+                 (and (fx= (asig/apksiginfo-scheme info) 2)
+                      (fx= (asig/apksiginfo-alg-id info) (SPEC-ALG-ECDSA-256))
+                      (equal (asig/apksiginfo-cert-sha256 info) (testsigner-cert-sha256 ts1))
+                      (equal (asig/apksiginfo-stripped-zip info) plain)))))
+       (check "SIG: non-zero 4-byte trailing bytes in v2 signed_data refused"
+              (is-sig-err? (asig/apk-verify-v2-v3 v2-bad-tail) (asig/APK-SIG-ERR-BLOCK)))
+       (check "SIG: ECDSA P-256 SHA-512 v2 signature verifies cleanly"
+              (match (asig/apk-verify-v2-v3 v2-512)
+                ((r/Err _) nil)
+                ((r/Ok info) (fx= (asig/apksiginfo-alg-id info) (SPEC-ALG-ECDSA-512)))))
+       (check "SIG: OpenSSL RSA-2048 RSA-PSS + RSA-PKCS1v15 SHA-256 v2 APK verifies cleanly & bit-flips fail"
+              (and (match (asig/apk-verify-v2-v3 rsa-v2)
+                     ((r/Err _) nil)
+                     ((r/Ok info) (equal (asig/apksiginfo-cert-sha256 info) (c/sha256-hex rcert-der))))
+                   (is-sig-err? (asig/apk-verify-v2-v3 rsa-v2-bad-pss) (asig/APK-SIG-ERR-SIG))
+                   (is-sig-err? (asig/apk-verify-v2-v3 rsa-v2-bad-pkcs) (asig/APK-SIG-ERR-SIG))))
+       (check "SIG: RFC 4055 RSA-PSS SPKI saltlen treated as minimum (min=20 <= 32 OK; min=48 > 32 refused)"
+              (and (match (asig/apk-verify-v2-v3 pss20-v2)
+                     ((r/Err _) nil)
+                     ((r/Ok info) (equal (asig/apksiginfo-cert-sha256 info) (c/sha256-hex p20-cert-der))))
+                   (is-sig-err? (asig/apk-verify-v2-v3 pss48-v2) (asig/APK-SIG-ERR-ALG))))
+       (check "SIG: multi-chunk (>1 MiB) APK v2 digest & ECDSA signature verifies cleanly"
+              (match (asig/apk-verify-v2-v3 big-v2)
+                ((r/Err _) nil)
+                ((r/Ok info) (equal (asig/apksiginfo-stripped-zip info) big-plain))))
+       (check "SIG: real AOSP v3 ID (0xf05368c0 = 4031998144) verifies with SDK [28..36]"
+              (match (asig/apk-verify-v2-v3 v3-apk)
+                ((r/Err _) nil)
+                ((r/Ok info)
+                 (and (fx= (asig/apksiginfo-scheme info) 3)
+                      (fx= (asig/apksiginfo-min-sdk info) 28)
+                      (fx= (asig/apksiginfo-max-sdk info) 36)
+                      (equal (asig/apksiginfo-cert-sha256 info) (testsigner-cert-sha256 ts1))))))
+       (check "SIG: multi-signer v2 pinning is order-independent, preserves full signer list in ApkBundle, & refuses unpinned co-signer"
+              (let ((p1 (testsigner-cert-sha256 ts1))
+                    (p2 (testsigner-cert-sha256 ts2)))
+                (and (match (apk/apk-parse-signed-bundle-pinned v2-12 (list p1 p2))
+                       ((apk/ApkOk b) (and (fx= (len (apk/apkbundle-signer-cert-sha256s b)) 2)
+                                           (equal (at (apk/apkbundle-signer-cert-sha256s b) 0) p1)
+                                           (equal (at (apk/apkbundle-signer-cert-sha256s b) 1) p2)))
+                       ((apk/ApkErr _ _) nil))
+                     (match (asig/apk-verify-v2-v3-pinned v2-21 (list p1 p2)) ((r/Ok _) t) ((r/Err _) nil))
+                     (is-sig-err? (asig/apk-verify-v2-v3-pinned v2-12 (list p1)) (asig/APK-SIG-ERR-PIN))
+                     (is-sig-err? (asig/apk-verify-v2-v3-pinned v2-21 (list p1)) (asig/APK-SIG-ERR-PIN))
+                     (is-sig-err? (asig/apk-verify-v2-v3-pinned v3-apk nil) (asig/APK-SIG-ERR-PIN)))))
+       (check "SIG: exact ECDSA signature byte bit-flip refused (APK-SIG-ERR-SIG, non-vacuous)"
+              (is-sig-err? (asig/apk-verify-v2-v3 tamper-sig) (asig/APK-SIG-ERR-SIG)))
+       (check "SIG: 1-bit flip in Section 1 & Central Directory refused (APK-SIG-ERR-DIGEST)"
+              (and (is-sig-err? (asig/apk-verify-v2-v3 tamper-sec1) (asig/APK-SIG-ERR-DIGEST))
+                   (is-sig-err? (asig/apk-verify-v2-v3 tamper-cd) (asig/APK-SIG-ERR-DIGEST))))
+       (check "SIG: sigs/digests algorithm order mismatch refused (APK-SIG-ERR-ALG)"
+              (is-sig-err? (asig/apk-verify-v2-v3 v2-ord-mis) (asig/APK-SIG-ERR-ALG)))
+       (check "SIG: leaf SPKI mismatch & garbage extra certificate refused (APK-SIG-ERR-CERT)"
+              (and (is-sig-err? (asig/apk-verify-v2-v3 spki-mismatch) (asig/APK-SIG-ERR-CERT))
+                   (is-sig-err? (asig/apk-verify-v2-v3 bad-extra-cert) (asig/APK-SIG-ERR-CERT))))
+       (check "SIG: Android v2-to-v3 stripping protection attr 0xbeeff00d=3 refused (APK-SIG-ERR-STRIPPING)"
+              (is-sig-err? (asig/apk-verify-v2-v3 v2-stripped) (asig/APK-SIG-ERR-STRIPPING)))
+       (check "SIG: v3 proof-of-rotation attr 0x3ba06f8c refused fail-closed"
+              (is-sig-err? (asig/apk-verify-v2-v3 v3-rot) (asig/APK-SIG-ERR-BLOCK)))
+       (check "SIG: v3 SDK range mismatch, minSdk=0, uncovered, and overlapping signers refused"
+              (and (is-sig-err? (asig/apk-verify-v2-v3 v3-sdk-mismatch) (asig/APK-SIG-ERR-BLOCK))
+                   (is-sig-err? (asig/apk-verify-v2-v3 v3-sdk-zero) (asig/APK-SIG-ERR-BLOCK))
+                   (is-sig-err? (asig/apk-verify-v2-v3 v3-sdk-uncovered) (asig/APK-SIG-ERR-BLOCK))
+                   (is-sig-err? (asig/apk-verify-v2-v3 v3-overlap) (asig/APK-SIG-ERR-BLOCK))))
+       (check "SIG: duplicate/non-zero padding, unknown/dup block IDs, and EOCD trailing bytes refused"
+              (and (is-sig-err? (asig/apk-verify-v2-v3 dup-pad) (asig/APK-SIG-ERR-BLOCK))
+                   (is-sig-err? (asig/apk-verify-v2-v3 nz-pad) (asig/APK-SIG-ERR-BLOCK))
+                   (is-sig-err? (asig/apk-verify-v2-v3 v2-unknown-id) (asig/APK-SIG-ERR-BLOCK))
+                   (is-sig-err? (asig/apk-verify-v2-v3 v2-dup-id) (asig/APK-SIG-ERR-BLOCK))
+                   (is-sig-err? (asig/apk-verify-v2-v3 bad-comment) (asig/APK-SIG-ERR-FORMAT)))))))
+
+;; ---- Test Group 2: Typed VM, Verifier Strictness, & Depth-15/16 Runner+AOT Parity ----
+
+(def- wrap-single-dex ((dex str)) -> str
+  (let* ((man (build-step2-manifest))
+         (lay (axml-doc (vec "LinearLayout" "Button" "id" "text" "onClick" "b1" "GO" "onGo")
+                        (list (axml-elem 0 nil)
+                              (axml-elem 1 (list (axml-attr 2 3 5) (axml-attr 3 3 6) (axml-attr 4 3 7)))
+                              (axml-end 1) (axml-end 0)))))
+    (zip-pack (list (cons "AndroidManifest.xml" man)
+                    (cons "res/layout/activity_main.xml" lay)
+                    (cons "classes.dex" dex)))))
+
+;; Build a 3-class DEX where onGo(this=v5) [regs=6, ins=1] writes Main.count=99 then runs extra-code.
+;; Also provides static rec(n:I)I (mid=1) and virtual Item.ping()I (mid=2) for depth & receiver tests.
+(def- build-err-dex ((extra-code str)) -> str
+  (let* ((ss (vec "Lcom/example/step2/MainActivity;" "Lcom/example/step2/Item;"
+                  "Lcom/example/step2/Other;" "V" "I" "[I" "V" "II" "I"
+                  "count" "score" "onGo" "rec" "ping"
+                  "Ljava/lang/String;" "[Ljava/lang/String;" "Lorg/alien/Shim;"
+                  "label" "hello" "world" "setText" "VIL"
+                  "intToStr" "LI" "10"
+                  (cat (s/repeat "A" 136) "X")
+                  (cat (s/repeat "A" 136) "Y")))
+         ;; types: 0=Main 1=Item 2=Other 3=V 4=I 5=[I 6=String 7=String[] 8=Shim
+         (ts (vec 0 1 2 3 4 5 14 15 16))
+         ;; protos: 0=()V  1=(I)I  2=()I  3=(ILjava/lang/String;)V  4=(I)Ljava/lang/String;
+         (ps (vec (make-ProtoSpec 6 3 nil)
+                  (make-ProtoSpec 7 4 (list 4))
+                  (make-ProtoSpec 8 4 nil)
+                  (make-ProtoSpec 21 3 (list 4 6))
+                  (make-ProtoSpec 23 6 (list 4))))
+         ;; fields: 0=Main.count:I  1=Item.score:I  2=Main.label:Ljava/lang/String;
+         (fs (vec (make-FieldSpec 0 4 9) (make-FieldSpec 1 4 10) (make-FieldSpec 0 6 17)))
+         ;; mids: 0=Main.onGo()V  1=Main.rec(I)I  2=Item.ping()I
+         ;;       3=Shim.setText(ILjava/lang/String;)V  4=Shim.intToStr(I)Ljava/lang/String;
+         (mids (vec (make-MIdSpec 0 0 11) (make-MIdSpec 0 1 12) (make-MIdSpec 1 2 13)
+                    (make-MIdSpec 8 3 20) (make-MIdSpec 8 4 22)))
+         (m-go (cat (ins-const16 0 99) (ins-iput 0 5 0) extra-code (ins-ret-void)))
+         ;; static rec(v2=n): if n==0 jump +9 units (to const/4 0 7) and return 7; else return rec(n-1)
+         (m-rec (cat (ins-if-eqz 2 9)
+                     (ins-add-lit8 0 2 -1)
+                     (ins-invoke (apk/OP-INVOKE-STATIC) 1 1 0 0 0)
+                     (ins-move-res 1)
+                     (ins-ret 1)
+                     (ins-const4 0 7)
+                     (ins-ret 0)))
+         ;; virtual Item.ping(this=v1): return 42
+         (m-ping (cat (ins-const16 0 42) (ins-ret 0)))
+         (c0 (make-ClassSpec 0 4294967295 (list 0 2)
+                             (list (make-MethodSpec 1 9 3 1 m-rec))
+                             (list (make-MethodSpec 0 1 6 1 m-go))))
+         (c1 (make-ClassSpec 1 4294967295 (list 1) nil
+                             (list (make-MethodSpec 2 1 2 1 m-ping))))
+         (c2 (make-ClassSpec 2 4294967295 nil nil nil)))
+    (build-multi-dex ss ts ps fs mids (list c0 c1 c2))))
+
+(def- run-err-case ((extra-code str) (want-err str)) -> bool
+  (match (apk/apk-parse-bundle (wrap-single-dex (build-err-dex extra-code)))
+    ((apk/ApkErr _ _) nil)
+    ((apk/ApkOk b)
+     (let* ((a0 (build-authority "com.example.step2" nil))
+            (s0 (run/apk-app-init b "com.example.step2" a0))
+            (s1 (run/apk-app-on-touch s0 "com.example.step2" a0 100 60 360 640)))
+       (and (equal (run/apk-app-last-error s1) want-err)
+            (fx= (run/apk-app-field s1 0) (if (equal want-err "") 99 0)))))))
+
+;; Execute extra-code in the Runner and return field 0 (native AOT parity is checked separately below).
+(def- run-ref-semantics-case ((extra-code str)) -> i64
+  (match (apk/apk-parse-bundle (wrap-single-dex (build-err-dex extra-code)))
+    ((apk/ApkErr _ _) -1)
+    ((apk/ApkOk b)
+     (let* ((a0 (build-authority "com.example.step2" nil))
+            (s0 (run/apk-app-init b "com.example.step2" a0))
+            (s1 (run/apk-app-on-touch s0 "com.example.step2" a0 100 60 360 640)))
+       (if (equal (run/apk-app-last-error s1) "") (run/apk-app-field s1 0) -2)))))
+
+(def- test-step2-vm-and-verifier-adversarial () -> i64 (!io !fs !exec !try)
+  (let* (;; Verifier refusal 1: user-class inheritance (Item extends MainActivity)
+         (ss-inh (vec "Lcom/example/step2/MainActivity;" "Lcom/example/step2/Item;" "V" "V" "onGo"))
+         (dex-inh (build-multi-dex ss-inh (vec 0 1 2) (vec (make-ProtoSpec 3 2 nil))
+                                   (vec) (vec (make-MIdSpec 0 0 4))
+                                   (list (make-ClassSpec 0 4294967295 nil nil (list (make-MethodSpec 0 1 2 1 (ins-ret-void))))
+                                         (make-ClassSpec 1 0 nil nil nil))))
+         ;; Verifier refusal 2: undeclared field access (class_data_item has 0 instance fields)
+         (ss-uf (vec "Lcom/example/step2/MainActivity;" "V" "I" "V" "x" "onGo"))
+         (dex-uf (build-multi-dex ss-uf (vec 0 1 2) (vec (make-ProtoSpec 3 1 nil))
+                                  (vec (make-FieldSpec 0 2 4)) (vec (make-MIdSpec 0 0 5))
+                                  (list (make-ClassSpec 0 4294967295 nil nil
+                                          (list (make-MethodSpec 0 1 2 1 (cat (ins-iget 0 1 0) (ins-ret-void))))))))
+         ;; Verifier refusal 3: non-adjacent move-result (nop between invoke and move-result)
+         (ss-mr (vec "Lcom/example/step2/MainActivity;" "V" "I" "V" "I" "onGo" "f"))
+         (dex-mr (build-multi-dex ss-mr (vec 0 1 2) (vec (make-ProtoSpec 3 1 nil) (make-ProtoSpec 4 2 nil))
+                                  (vec) (vec (make-MIdSpec 0 0 5) (make-MIdSpec 0 1 6))
+                                  (list (make-ClassSpec 0 4294967295 nil
+                                          (list (make-MethodSpec 1 9 1 0 (cat (ins-const4 0 1) (ins-ret 0))))
+                                          (list (make-MethodSpec 0 1 2 1
+                                                  (cat (ins-invoke (apk/OP-INVOKE-STATIC) 0 1 0 0 0)
+                                                       (ins-nop) (ins-move-res 0) (ins-ret-void))))))))
+         ;; Verifier refusal 4: new-instance on undefined class Ljava/lang/Runtime;
+         (ss-u (vec "Lcom/example/step2/MainActivity;" "Ljava/lang/Runtime;" "V" "V" "onGo"))
+         (dex-undef-cls (build-multi-dex ss-u (vec 0 1 2) (vec (make-ProtoSpec 3 2 nil))
+                                         (vec) (vec (make-MIdSpec 0 0 4))
+                                         (list (make-ClassSpec 0 4294967295 nil nil
+                                                 (list (make-MethodSpec 0 1 2 1
+                                                         (cat (ins-new-inst 0 1) (ins-ret-void))))))))
+         ;; Verifier refusal 5: control-flow branch directly onto move-result (bypassing preceding invoke!)
+         (dex-br-mr (build-err-dex (cat (ins-goto 5)
+                                        (ins-const4 1 0)
+                                        (ins-invoke (apk/OP-INVOKE-STATIC) 1 1 1 0 0)
+                                        (ins-move-res 2))))
+         ;; Reference comparison, true Dalvik String identity, & String[] null semantics
+         ;; (verified in BOTH Runner and executed native AOT!):
+         ;;   +1   this != null
+         ;;   +2   "hello" != "world"
+         ;;   +4   "hello" == "hello" (interned DEX literals)
+         ;;   +8   new Item() != "hello"
+         ;;   +16  new String[1][0] == null
+         ;;   +32  intToStr(10) != "10" (runtime string != interned literal!)
+         ;;   +64  s=intToStr(10) survives iput-object/iget-object AND aput-object/aget-object with s == copy!
+         ;;   +100 intToStr(10) != intToStr(10) (distinct runtime allocations!)
+         ;;   +11  137-byte literal L137a equals itself after iput-object/iget-object!
+         ;;   +12  137-byte literal L137b after aput-object/aget-object != L137a (no 136B truncation collision!)
+         ;; Total Main.count = 250!
+         (code-refcmp (cat (ins-const4 0 0)                  ;; v0 = 0 (acc)
+                           (ins-const4 1 0)                  ;; v1 = null (0)
+                           (ins-if-eq 5 1 4)                 ;; if this == null skip +1
+                           (ins-add-lit8 0 0 1)              ;; v0 += 1
+                           (ins-const-str 1 18)              ;; v1 = "hello"
+                           (ins-const-str 2 19)              ;; v2 = "world"
+                           (ins-if-eq 1 2 4)                 ;; if "hello" == "world" skip +2
+                           (ins-add-lit8 0 0 2)              ;; v0 += 2
+                           (ins-const-str 2 18)              ;; v2 = "hello"
+                           (ins-if-ne 1 2 4)                 ;; if "hello" != "hello" skip +4
+                           (ins-add-lit8 0 0 4)              ;; v0 += 4
+                           (ins-new-inst 3 1)                ;; v3 = new Item()
+                           (ins-if-eq 3 1 4)                 ;; if Item == "hello" skip +8
+                           (ins-add-lit8 0 0 8)              ;; v0 += 8
+                           (ins-const4 4 1)                  ;; v4 = 1
+                           (ins-new-arr 3 4 7)               ;; v3 = new String[1]
+                           (ins-const4 4 0)                  ;; v4 = 0
+                           (ins-aget-obj 2 3 4)              ;; v2 = v3[0] (must be VK-NULL!)
+                           (ins-if-nez 2 4)                  ;; if v2 != null skip +16
+                           (ins-add-lit8 0 0 16)             ;; v0 += 16
+                           (ins-const16 4 10)                ;; v4 = 10
+                           (ins-invoke (apk/OP-INVOKE-STATIC) 1 4 4 0 0) ;; Shim.intToStr(10)
+                           (ins-move-res-obj 1)              ;; v1 = runtime "10" (id < 0)
+                           (ins-const-str 2 24)              ;; v2 = literal "10" (id > 0)
+                           (ins-if-eq 1 2 4)                 ;; if runtime "10" == literal "10" skip +32
+                           (ins-add-lit8 0 0 32)             ;; v0 += 32
+                           (ins-iput-obj 1 5 2)              ;; this.label = v1
+                           (ins-iget-obj 2 5 2)              ;; v2 = this.label
+                           (ins-const4 4 0)                  ;; v4 = 0
+                           (ins-aput-obj 2 3 4)              ;; v3[0] = v2
+                           (ins-aget-obj 2 3 4)              ;; v2 = v3[0]
+                           (ins-if-ne 1 2 4)                 ;; if v1 != v2 skip +64
+                           (ins-add-lit8 0 0 64)             ;; v0 += 64
+                           (ins-const16 4 10)                ;; v4 = 10
+                           (ins-invoke (apk/OP-INVOKE-STATIC) 1 4 4 0 0) ;; second Shim.intToStr(10)
+                           (ins-move-res-obj 2)              ;; v2 = distinct runtime "10"
+                           (ins-if-eq 1 2 4)                 ;; if v1 == v2 skip +100
+                           (ins-add-lit8 0 0 100)            ;; v0 += 100
+                           (ins-const-str 1 25)              ;; v1 = 137-byte L137a ("AAA...X")
+                           (ins-iput-obj 1 5 2)              ;; this.label = L137a
+                           (ins-iget-obj 2 5 2)              ;; v2 = this.label
+                           (ins-if-ne 1 2 4)                 ;; if L137a != stored L137a skip +11
+                           (ins-add-lit8 0 0 11)             ;; v0 += 11
+                           (ins-const-str 1 26)              ;; v1 = 137-byte L137b ("AAA...Y")
+                           (ins-const4 4 0)                  ;; v4 = 0
+                           (ins-aput-obj 1 3 4)              ;; v3[0] = L137b
+                           (ins-aget-obj 1 3 4)              ;; v1 = v3[0]
+                           (ins-if-eq 1 2 4)                 ;; if stored L137b == stored L137a skip +12
+                           (ins-add-lit8 0 0 12)             ;; v0 += 12
+                           (ins-iput 0 5 0)))                ;; Main.count = 250
+         (apk-refcmp (wrap-single-dex (build-err-dex code-refcmp)))
+         ;; Ref-typed index on aput-object AND wrong-type iput-object (checked in BOTH Runner & native AOT!)
+         (code-bad-aput-idx (cat (ins-const4 1 1) (ins-new-arr 2 1 7) (ins-const-str 3 18)
+                                 (ins-new-inst 4 1) (ins-aput-obj 3 2 4)))
+         (code-bad-iput (cat (ins-new-inst 3 1) (ins-iput-obj 3 5 2)))
+         (apk-bad-aput (wrap-single-dex (build-err-dex code-bad-aput-idx)))
+         (apk-bad-iput (wrap-single-dex (build-err-dex code-bad-iput)))
+         ;; Dedicated onCreate-HTTPS-fetch APK proving pre-onCreate DNS works DURING onCreate (Runner + AOT)!
+         (ss-boot (vec "Lcom/example/step2/MainActivity;" "Lorg/alien/Shim;" "Ljava/lang/String;"
+                       "V" "I" "V" "LL" "VIL" "onCreate" "httpGet" "setText" "https://api.example.org/boot"))
+         (dex-boot (build-multi-dex ss-boot (vec 0 1 2 3 4)
+                     (vec (make-ProtoSpec 5 3 nil)
+                          (make-ProtoSpec 6 2 (list 2))
+                          (make-ProtoSpec 7 3 (list 4 2)))
+                     (vec)
+                     (vec (make-MIdSpec 0 0 8) (make-MIdSpec 1 1 9) (make-MIdSpec 1 2 10))
+                     (list (make-ClassSpec 0 4294967295 nil nil
+                             (list (make-MethodSpec 0 1 4 1
+                                     (cat (ins-const-str 0 11)
+                                          (ins-invoke (apk/OP-INVOKE-STATIC) 1 1 0 0 0)
+                                          (ins-move-res-obj 1)
+                                          (ins-const4 2 0)
+                                          (ins-invoke (apk/OP-INVOKE-STATIC) 2 2 2 1 0)
+                                          (ins-ret-void))))))))
+         (lay-boot (axml-doc (vec "LinearLayout" "TextView" "EditText" "id" "text" "hint" "t0" "INIT" "e0" "type")
+                             (list (axml-elem 0 nil)
+                                   (axml-elem 1 (list (axml-attr 3 3 6) (axml-attr 4 3 7))) (axml-end 1)
+                                   (axml-elem 2 (list (axml-attr 3 3 8) (axml-attr 5 3 9))) (axml-end 2)
+                                   (axml-end 0))))
+         (apk-boot (zip-pack (list (cons "AndroidManifest.xml" (build-step2-manifest))
+                                   (cons "res/layout/activity_main.xml" lay-boot)
+                                   (cons "classes.dex" dex-boot))))
+         ;; Exact call-depth boundary: rec(14) = 16 frames total (OK), rec(15) = 17 frames total (ERR:STACK)
+         ;; Verified in BOTH Runner AND executed native AOT binary!
+         (code-d15 (cat (ins-const16 1 14) (ins-invoke (apk/OP-INVOKE-STATIC) 1 1 1 0 0) (ins-move-res 2)))
+         (code-d16 (cat (ins-const16 1 15) (ins-invoke (apk/OP-INVOKE-STATIC) 1 1 1 0 0) (ins-move-res 2)))
+         (apk-d15 (wrap-single-dex (build-err-dex code-d15)))
+         (apk-d16 (wrap-single-dex (build-err-dex code-d16)))
+         (alien-home (sh/getenv-or "ALIEN_HOME" "../alien"))
+         (tdir (sh/mktemp-dir "apk-depth-test"))
+         (d15-aln (cat tdir "/m_d15.aln"))
+         (d16-aln (cat tdir "/m_d16.aln"))
+         (rc-aln (cat tdir "/m_rc.aln"))
+         (ba-aln (cat tdir "/m_ba.aln"))
+         (bi-aln (cat tdir "/m_bi.aln"))
+         (bt-aln (cat tdir "/m_bt.aln"))
+         (drv-aln (cat tdir "/drv_depth.aln"))
+         (_w15 (match (apk/apk-parse-bundle apk-d15)
+                 ((apk/ApkOk b) (match (apk/apk-transpile-to-alien b "m_d15")
+                                  ((apk/ApkOk src) (sh/write-atomic d15-aln src 420)) ((apk/ApkErr _ _) nil)))
+                 ((apk/ApkErr _ _) nil)))
+         (_w16 (match (apk/apk-parse-bundle apk-d16)
+                 ((apk/ApkOk b) (match (apk/apk-transpile-to-alien b "m_d16")
+                                  ((apk/ApkOk src) (sh/write-atomic d16-aln src 420)) ((apk/ApkErr _ _) nil)))
+                 ((apk/ApkErr _ _) nil)))
+         (_wrc (match (apk/apk-parse-bundle apk-refcmp)
+                 ((apk/ApkOk b) (match (apk/apk-transpile-to-alien b "m_rc")
+                                  ((apk/ApkOk src) (sh/write-atomic rc-aln src 420)) ((apk/ApkErr _ _) nil)))
+                 ((apk/ApkErr _ _) nil)))
+         (_wba (match (apk/apk-parse-bundle apk-bad-aput)
+                 ((apk/ApkOk b) (match (apk/apk-transpile-to-alien b "m_ba")
+                                  ((apk/ApkOk src) (sh/write-atomic ba-aln src 420)) ((apk/ApkErr _ _) nil)))
+                 ((apk/ApkErr _ _) nil)))
+         (_wbi (match (apk/apk-parse-bundle apk-bad-iput)
+                 ((apk/ApkOk b) (match (apk/apk-transpile-to-alien b "m_bi")
+                                  ((apk/ApkOk src) (sh/write-atomic bi-aln src 420)) ((apk/ApkErr _ _) nil)))
+                 ((apk/ApkErr _ _) nil)))
+         (_wbt (match (apk/apk-parse-bundle apk-boot)
+                 ((apk/ApkOk b) (match (apk/apk-transpile-to-alien b "m_bt")
+                                  ((apk/ApkOk src) (sh/write-atomic bt-aln src 420)) ((apk/ApkErr _ _) nil)))
+                 ((apk/ApkErr _ _) nil)))
+         (_wd (sh/write-atomic drv-aln
+                (cat "(import os.consent_state :as cs)\n(import core.authority :as auth)\n"
+                     "(import core.vfs :as vfs)\n(import core.net_policy :as netp)\n"
+                     "(import m_d15 :as d15)\n(import m_d16 :as d16)\n(import m_rc :as mrc)\n"
+                     "(import m_ba :as mba)\n(import m_bi :as mbi)\n(import m_bt :as mbt)\n"
+                     "(def- mk-fg ((tid str) (gnet bool)) -> auth/AuthorityState\n"
+                     "  (let* ((a0 (auth/auth-init \"1234\"))\n"
+                     "         (sa0 (auth/authoritystate-scanout a0))\n"
+                     "         (a1 (auth/auth-on-lock-frame-presented a0 (cs/scanoutauthority-fence-gen sa0) (cs/scanoutauthority-scanout-gen sa0) 10 1))\n"
+                     "         (a2 (auth/authresult-state (auth/auth-verify-pin a1 \"1234\" 100)))\n"
+                     "         (sa2 (auth/authoritystate-scanout a2))\n"
+                     "         (a3 (auth/auth-on-neutral-frame-presented a2 (cs/scanoutauthority-handoff-token sa2) (cs/scanoutauthority-scanout-gen sa2) 150 2))\n"
+                     "         (a4 (auth/auth-focus-change a3 tid 200 3)))\n"
+                     "    (if (not gnet) a4\n"
+                     "      (let* ((a5 (auth/auth-record-user-gesture a4 220))\n"
+                     "             (r1 (auth/auth-request-consent a5 tid (auth/CAP-NETWORK) (auth/LIFE-WHILE-IN-USE) \"boot\" 240 4 24 220 312 340))\n"
+                     "             (a6 (auth/authresult-state r1))\n"
+                     "             (pr (auth/authoritystate-active-prompt a6))\n"
+                     "             (rid (if (null pr) 0 (auth/promptrequest-req-id pr)))\n"
+                     "             (pgen (if (null pr) 0 (auth/promptrequest-present-gen pr)))\n"
+                     "             (dig (if (null pr) \"\" (auth/promptrequest-content-digest pr)))\n"
+                     "             (a7 (auth/auth-on-presented a6 pgen dig 300 5 360 800))\n"
+                     "             (a8 (auth/auth-advance-trusted-ms a7 900))\n"
+                     "             (a9 (auth/authresult-state (auth/auth-observe-input a8 900 6)))\n"
+                     "             (r2 (auth/auth-accessible-activate a9 rid (auth/BTN-ALLOW) pgen dig 920 7))\n"
+                     "             (a10 (auth/authresult-state r2))\n"
+                     "             (pd (auth/authoritystate-pending-decision a10))\n"
+                     "             (qid (if (null pd) 0 (auth/pendingdecision-query-id pd)))\n"
+                     "             (a11 (auth/authresult-state (auth/auth-on-source-heartbeat a10 0 qid 920 7 930)))\n"
+                     "             (a12 (auth/authresult-state (auth/auth-on-source-heartbeat a11 1 qid 920 7 930)))\n"
+                     "             (a13 (auth/authresult-state (auth/auth-on-source-heartbeat a12 2 qid 920 7 930))))\n"
+                     "        (auth/authresult-state (auth/auth-on-source-heartbeat a13 3 qid 920 7 930))))))\n"
+                     "(def- mk-net ((tid str)) -> netp/NetPolicyState\n"
+                     "  (let* ((n0 (netp/net-init))\n"
+                     "         (n1 (netp/netresult-state (netp/net-set-wifi n0 (netp/WIFI-CONNECTED))))\n"
+                     "         (n2 (netp/netresult-state (netp/net-register-app n1 tid (netp/CAP-NET-FG) 65536 t (list \"api.example.org\"))))\n"
+                     "         (n3 (netp/netresult-state (netp/net-set-app-ports n2 tid (list 443)))))\n"
+                     "    n3))\n"
+                     "(def xa-cli-main () -> i64 !io\n"
+                     "  (let* ((tid \"com.example.step2\")\n"
+                     "         (afg (mk-fg tid nil))\n"
+                     "         (anet (mk-fg tid t))\n"
+                     "         (arev0 (auth/auth-revoke-all-grants anet))\n"
+                     "         (arev (auth/authresult-state (auth/auth-confirm-service-teardown arev0 (auth/cap-service-id (auth/CAP-NETWORK)) (auth/authoritystate-barrier-gen arev0))))\n"
+                     "         (alk (auth/auth-lock-immediate afg nil 250))\n"
+                     "         (ns (mk-net tid))\n"
+                     "         (dns (list (cons \"api.example.org\" (list \"93.184.216.34\"))))\n"
+                     "         (resps (list (cons \"https://api.example.org/boot\" \"BOOT:OK\")))\n"
+                     "         (s15 (d15/app-on-touch (d15/app-init tid afg) tid afg 100 60 360 640))\n"
+                     "         (s16 (d16/app-on-touch (d16/app-init tid afg) tid afg 100 60 360 640))\n"
+                     "         (src (mrc/app-on-touch (mrc/app-init tid afg) tid afg 100 60 360 640))\n"
+                     "         (sba (mba/app-on-touch (mba/app-init tid afg) tid afg 100 60 360 640))\n"
+                     "         (sbi (mbi/app-on-touch (mbi/app-init tid afg) tid afg 100 60 360 640))\n"
+                     "         ;; Pre-onCreate DNS during onCreate (OK with DNS, ERR:NET-DENIED without)!\n"
+                     "         (sbt-ok (mbt/app-init-full tid anet (vfs/vfs-init) ns dns resps))\n"
+                     "         (sbt-no (mbt/app-init-full tid anet (vfs/vfs-init) ns nil resps))\n"
+                     "         ;; Live host airplane AND metered-WiFi sync purge staged onCreate request!\n"
+                     "         (sbt-air (mbt/app-sync-net-policy sbt-ok (netp/net-set-airplane-sw ns t)))\n"
+                     "         (dr-air (mbt/app-drain-net-log sbt-air tid anet))\n"
+                     "         (sbt-met (mbt/app-sync-net-policy sbt-ok (netp/net-set-wifi-metered ns t)))\n"
+                     "         (dr-met (mbt/app-drain-net-log sbt-met tid anet))\n"
+                     "         ;; AOT UI gate + authority retention on locked touch, TRUE unlocked missed tap, locked text/scroll, & drain!\n"
+                     "         (slk (d15/app-on-touch (d15/app-init tid afg) tid alk 100 60 360 640))\n"
+                     "         (smis (d15/app-on-touch (d15/app-init tid anet) tid arev 350 630 360 640))\n"
+                     "         (sfoc (mbt/app-on-touch sbt-ok tid afg 100 100 360 640))\n"
+                     "         (slkt (mbt/app-on-text sfoc tid alk \"NOPE\"))\n"
+                     "         (slks (mbt/app-on-scroll sfoc tid alk 40 120))\n"
+                     "         (sdrl (cdr (mbt/app-drain-net-log sbt-ok tid alk))))\n"
+                     "    (progn (print (cat (str (d15/app-field s15 0)) \"|\" (d15/app-last-error s15) \"|\" "
+                     "(str (d16/app-field s16 0)) \"|\" (d16/app-last-error s16) \"|\" "
+                     "(str (mrc/app-field src 0)) \"|\" (mba/app-last-error sba) \"|\" (mbi/app-last-error sbi) \"|\" "
+                     "(mbt/app-widget-text sbt-ok 0) \"|\" (mbt/app-last-error sbt-no) \"|\" (str (len (car dr-air))) \"|\" (str (len (car dr-met))) \"|\" "
+                     "(str (d15/app-field slk 0)) \"|\" (if (auth/authoritystate-locked (d15/app-auth slk)) \"L\" \"U\") \"|\" "
+                     "(if (auth/auth-has-grant? (d15/app-auth smis) tid (auth/CAP-NETWORK)) \"G\" \"R\") \"|\" "
+                     "(mbt/app-widget-text slkt 1) \"|\" (if (auth/authoritystate-locked (mbt/app-auth slkt)) \"L\" \"U\") \"|\" "
+                     "(str (mbt/app-scroll-y slks)) \"|\" (if (auth/authoritystate-locked (mbt/app-auth slks)) \"L\" \"U\") \"|\" "
+                     "(if (auth/authoritystate-locked (mbt/app-auth sdrl)) \"L\" \"U\"))) 0)))\n")
+                420))
+         (aot-depth (sh/exec-cmd (list (cat alien-home "/build/alien-run")
+                                       "--lib-dir" (cat alien-home "/lib")
+                                       "--lib-dir" "." "--lib-dir" tdir drv-aln) nil))
+         (_rm (sh/rm-rf tdir))
+         ;; Runner pre-onCreate DNS during onCreate check:
+         (r-boot-ok (match (apk/apk-parse-bundle apk-boot)
+                      ((apk/ApkErr _ _) nil)
+                      ((apk/ApkOk bb)
+                       (let* ((an (build-authority "com.example.step2" t))
+                              (ns (build-net-policy "com.example.step2"))
+                              (dn (list (cons "api.example.org" (list "93.184.216.34"))))
+                              (rs (list (cons "https://api.example.org/boot" "BOOT:OK")))
+                              (s-ok (run/apk-app-init-full bb "com.example.step2" an (vfs/vfs-init) ns dn rs))
+                              (s-no (run/apk-app-init-full bb "com.example.step2" an (vfs/vfs-init) ns nil rs)))
+                         (and (equal (run/apk-app-last-error s-ok) "")
+                              (equal (run/apk-app-widget-text s-ok 0) "BOOT:OK")
+                              (equal (run/apk-app-last-error s-no) "ERR:NET-DENIED")))))))
+    (+ (check "VM: raw integer 0x40000000 (1073741824) on iget refused ERR:TYPE (anti-aliasing)"
+              (run-err-case (cat (ins-new-inst 3 1) (ins-const32 1 1073741824) (ins-iget 2 1 1)) "ERR:TYPE"))
+       (check "VM: raw integer 1 on array-length refused ERR:TYPE"
+              (run-err-case (cat (ins-const4 3 2) (ins-new-arr 4 3 5) (ins-const4 1 1) (ins-arr-len 2 1)) "ERR:TYPE"))
+       (check "VM: null receiver (const/4 0) on Main.count iget refused ERR:NPE (never aliases launcher)"
+              (run-err-case (cat (ins-const4 1 0) (ins-iget 2 1 0)) "ERR:NPE"))
+       (check "VM: null receiver on virtual Item.ping() refused ERR:NPE"
+              (run-err-case (cat (ins-const4 1 0) (ins-invoke (apk/OP-INVOKE-VIRTUAL) 1 2 1 0 0)) "ERR:NPE"))
+       (check "VM: wrong-class Other receiver on Item.score iget & Item.ping() refused ERR:TYPE"
+              (and (run-err-case (cat (ins-new-inst 1 2) (ins-iget 2 1 1)) "ERR:TYPE")
+                   (run-err-case (cat (ins-new-inst 1 2) (ins-invoke (apk/OP-INVOKE-VIRTUAL) 1 2 1 0 0)) "ERR:TYPE")))
+       (check "VM: negative new-array length (ERR:NEG-ARRAY) & OOB aget (ERR:AIOOB) roll back cleanly"
+              (and (run-err-case (cat (ins-const4 1 -1) (ins-new-arr 2 1 5)) "ERR:NEG-ARRAY")
+                   (run-err-case (cat (ins-const4 1 2) (ins-new-arr 2 1 5) (ins-const4 3 2) (ins-aget 4 2 3)) "ERR:AIOOB")))
+       (check "VM: true Dalvik String identity (incl. 137B literals), String[] nulls, & strict array/iput/Shim kind checks"
+              (and (fx= (run-ref-semantics-case code-refcmp) 250)
+                   ;; Ref-typed length on new-array -> ERR:TYPE
+                   (run-err-case (cat (ins-new-inst 1 1) (ins-new-arr 2 1 5)) "ERR:TYPE")
+                   ;; Ref-typed index on aget, aput, aget-object, aput-object -> ERR:TYPE
+                   (run-err-case (cat (ins-const4 1 1) (ins-new-arr 2 1 5) (ins-new-inst 3 1) (ins-aget 4 2 3)) "ERR:TYPE")
+                   (run-err-case (cat (ins-const4 1 1) (ins-new-arr 2 1 5) (ins-new-inst 3 1) (ins-const4 4 7) (ins-aput 4 2 3)) "ERR:TYPE")
+                   (run-err-case (cat (ins-const4 1 1) (ins-new-arr 2 1 7) (ins-new-inst 3 1) (ins-aget-obj 4 2 3)) "ERR:TYPE")
+                   (run-err-case code-bad-aput-idx "ERR:TYPE")
+                   ;; Store Item into String[] -> ERR:TYPE
+                   (run-err-case (cat (ins-const4 1 1) (ins-new-arr 2 1 7) (ins-new-inst 3 1) (ins-const4 4 0)
+                                      (ins-aput-obj 3 2 4)) "ERR:TYPE")
+                   ;; Store Item into String field Main.label -> ERR:TYPE
+                   (run-err-case code-bad-iput "ERR:TYPE")
+                   ;; Pass Item as String argument to Shim.setText -> ERR:TYPE
+                   (run-err-case (cat (ins-const4 1 0) (ins-new-inst 2 1)
+                                      (ins-invoke (apk/OP-INVOKE-STATIC) 2 3 1 2 0)) "ERR:TYPE")))
+       (check "VM+AOT PARITY: depth, String identity (250), ref-index/iput ERR:TYPE, onCreate DNS, airplane+metered sync, & AOT auth/UI gates"
+              (and (run-err-case code-d15 "")
+                   (run-err-case code-d16 "ERR:STACK")
+                   r-boot-ok
+                   (fx= (at aot-depth 0) 0)
+                   (equal (at aot-depth 1) "99||0|ERR:STACK|250|ERR:TYPE|ERR:TYPE|BOOT:OK|ERR:NET-DENIED|0|0|0|L|R||L|0|L|L\n")))
+       (check "VERIFIER: inheritance, undeclared field, non-adjacent & branch-target move-result, & undefined class refused"
+              (and (match (apk/dex-parse-program dex-inh) ((apk/ApkErr _ c) (fx= c (apk/APK-ERR-VERIFY))) ((apk/ApkOk _) nil))
+                   (match (apk/dex-parse-program dex-uf) ((apk/ApkErr _ c) (fx= c (apk/APK-ERR-VERIFY))) ((apk/ApkOk _) nil))
+                   (match (apk/dex-parse-program dex-mr) ((apk/ApkErr _ c) (fx= c (apk/APK-ERR-VERIFY))) ((apk/ApkOk _) nil))
+                   (match (apk/dex-parse-program dex-br-mr) ((apk/ApkErr _ c) (fx= c (apk/APK-ERR-VERIFY))) ((apk/ApkOk _) nil))
+                   (match (apk/dex-parse-program dex-undef-cls) ((apk/ApkErr _ c) (fx= c (apk/APK-ERR-VERIFY))) ((apk/ApkOk _) nil)))))))
+
+;; Helper tapping ADD ITEM n times in a row to verify event-boundary GC prevents ERR:OOM.
+(def- tap-add-n ((st run/ApkAppState) (tid str) (a auth/AuthorityState) (n i64)) -> run/ApkAppState
+  (if (fx<= n 0)
+    st
+    (tap-add-n (run/apk-app-on-touch st tid a 100 170 360 640) tid a (fx- n 1))))
+
+;; ---- Test Group 3: VFS Persistence, NetPolicy DNS/LIFE-ONCE, UI Parity, CLI & Native+Wasm32 AOT ----
+
+;; Build an unlocked, foreground=app-id AuthorityState where ONLY SVC-STORE is quarantined
+;; (revocation-pending=nil, locked=nil, foreground-app=app-id) so quarantine cannot be masked.
+(def- build-quarantined-storage-auth ((a-fg auth/AuthorityState) (app-id str)) -> auth/AuthorityState
+  (let* ((a1 (auth/auth-lock-immediate a-fg (list (auth/SVC-STORE)) 250))
+         (bgen (auth/authoritystate-barrier-gen a1))
+         (a2 (auth/authresult-state (auth/auth-quarantine-service a1 (auth/SVC-STORE) bgen)))
+         (a3 (auth/authresult-state (auth/auth-confirm-service-teardown a2 (auth/SVC-STORE) bgen)))
+         (sa3 (auth/authoritystate-scanout a3))
+         (a4 (auth/auth-on-lock-frame-presented a3 (cs/scanoutauthority-fence-gen sa3)
+                                                (cs/scanoutauthority-scanout-gen sa3) 260 4))
+         (a5 (auth/authresult-state (auth/auth-verify-pin a4 "1234" 270)))
+         (sa5 (auth/authoritystate-scanout a5))
+         (a6 (auth/auth-on-neutral-frame-presented a5 (cs/scanoutauthority-handoff-token sa5)
+                                                   (cs/scanoutauthority-scanout-gen sa5) 280 5)))
+    (auth/auth-focus-change a6 app-id 290 6)))
+
+(def- test-step2-e2e-and-aot-parity () -> i64 (!io !fs !exec !try)
+  (let* ((plain (build-step2-plain-apk))
+         (ts1 (make-test-signer "alien-step2-e2e-signer"))
+         (ts2 (make-test-signer "alien-step2-wrong-signer"))
+         (signed-v3 (car (sign-apk-ex plain ts1 3 nil 28 36 28 "" "" "" "" "" t)))
+         (tid "com.example.step2")
+         ;; Separate authority states (each tests ONE condition cleanly):
+         (a-fg (build-authority tid nil))
+         (a-locked-fg (auth/auth-lock-immediate a-fg nil 250))
+         (a-bg (auth/auth-focus-change a-fg "com.other.app" 260 4))
+         (a-quar-stor (build-quarantined-storage-auth a-fg tid))
+         (a-net (build-authority tid t))
+         (a-once (build-authority-life tid t (auth/LIFE-ONCE)))
+         (a-rev (auth/auth-revoke-all-grants a-net))
+         (vs0 (vfs/vfs-init))
+         (ns0 (build-net-policy tid))
+         (ns-small (build-net-policy-quota tid 200))
+         (ns-air (netp/net-set-airplane-sw ns0 t))
+         (dns-ok (list (cons "api.example.org" (list "93.184.216.34"))))
+         (dns-ssrf (list (cons "api.example.org" (list "93.184.216.34" "169.254.169.254"))))
+         (resps (list (cons "https://api.example.org/?q=1" "SYNC:OK")))
+         (big-resps (list (cons "https://api.example.org/?q=1" (s/repeat "Z" 512)))))
+    (match (apk/apk-parse-signed-bundle-pinned signed-v3 (list (testsigner-cert-sha256 ts1)))
+      ((apk/ApkErr msg code)
+       (progn (print (cat "[FAIL] parse signed Step 2 APK: " msg " code=" (str code))) 1))
+      ((apk/ApkOk b)
+       (let* (;; 1. Init unlocked foreground app + bind trusted DNS table
+              (s0 (run/apk-app-with-dns (run/apk-app-init-with-env b tid a-fg vs0 ns0 resps) dns-ok))
+              ;; 2. Locked & background device MUST block focus, text, scroll, AND button handlers,
+              ;;    AND ALWAYS retain the incoming AuthorityState (including TRUE unlocked missed tap & unfocused text!):
+              (a-rev-cleared (auth/authresult-state
+                               (auth/auth-confirm-service-teardown a-rev (auth/cap-service-id (auth/CAP-NETWORK))
+                                                                   (auth/authoritystate-barrier-gen a-rev))))
+              (s0-net (run/apk-app-with-dns (run/apk-app-init-with-env b tid a-net vs0 ns0 resps) dns-ok))
+              (s0-lock-tap (run/apk-app-on-touch s0 tid a-locked-fg 100 110 360 640))
+              (s0-lock-btn (run/apk-app-on-touch s0 tid a-locked-fg 100 170 360 640))
+              (s0-bg-btn (run/apk-app-on-touch s0 tid a-bg 100 170 360 640))
+              (s0-lock-scr (run/apk-app-on-scroll s0 tid a-locked-fg 80 320))
+              ;; TRUE unlocked foreground missed tap & unfocused text MUST reach hk=0 / fi<0 and retain a-rev-cleared!
+              (s0-miss-rev (run/apk-app-on-touch s0-net tid a-rev-cleared 350 630 360 640))
+              (s0-unfoc-rev (run/apk-app-on-text s0-net tid a-rev-cleared "IGNORED"))
+              ;; 3. Unlocked foreground: focus EditText -> input "a=b\\c" (tests lossless '=' & '\\' prefs!)
+              (s1 (run/apk-app-on-touch s0 tid a-fg 100 110 360 640))
+              (s1-lock-txt (run/apk-app-on-text s1 tid a-locked-fg "HACK"))
+              (s2 (run/apk-app-on-text s1 tid a-fg "a=b\\c"))
+              ;; 4. Tap ADD ITEM -> Item + arrays + virtual/static calls + RecyclerView
+              (s3 (run/apk-app-on-touch s2 tid a-fg 100 170 360 640))
+              ;; 5. Tap RecyclerView row 0 -> "PICKED: 1: a=b\\c"
+              (s4 (run/apk-app-on-touch s3 tid a-fg 100 225 360 640))
+              ;; 6. Tap ADD ITEM 40 more times -> GC prevents ERR:OOM!
+              (s-gc40 (tap-add-n s4 tid a-fg 40))
+              ;; 7. Separate inner-bridge VFS authority denials (locked-with-fg, bg-unlocked, quarantined-storage):
+              (o-lock-vfs (run/apk-exec-method-state b tid a-locked-fg "onSavePref" (run/apkappstate-ex s4)))
+              (o-bg-vfs (run/apk-exec-method-state b tid a-bg "onSavePref" (run/apkappstate-ex s4)))
+              (s4-quar-vfs (run/apk-app-on-touch s4 tid a-quar-stor 100 290 360 640))
+              ;; 8. Save prefs under unlocked foreground -> updates tree-digest AND passes store-encode!
+              (s5 (run/apk-app-on-touch s4 tid a-fg 100 290 360 640))
+              (vs-saved (run/apk-app-vfs s5))
+              (store-ok (match (sp/store-encode vs-saved (sp/make-NotesDoc (vec) -1) 1 1)
+                          ((r/Ok bytes)
+                           (match (sp/store-decode bytes)
+                             ((r/Ok _) t) ((r/Err _) nil)))
+                          ((r/Err _) nil)))
+              ;; 9. Reload fresh app from persisted VFS -> lossless "a=b\\c" & count=1!
+              (s5-reload (run/apk-app-init-with-env b tid a-fg vs-saved ns0 resps))
+              ;; 9b. Unified underscore package ID (com.example.my_app) + real app.pkg_<32hex> VFS cap attack blocked!
+              (us-pkg "com.example.my_app")
+              (a-us (build-authority us-pkg nil))
+              (r-us-wr (vfs/vfs-third-party-pref-write vs0 a-us us-pkg "S:k=ok\n"))
+              (r-us-rd (vfs/vfs-third-party-pref-read (vfs/vfsresult-state r-us-wr) a-us us-pkg))
+              (pref-root (vfs/vfs-third-party-root tid))
+              (pref-path (vfs/vfs-join pref-root "prefs.kv"))
+              (evil-id (cat "app." (sub pref-root 6 (len pref-root))))
+              (a-evil (build-authority evil-id nil))
+              (evil-cap (vfs/vfs-mint-app-cap "cap-evil" evil-id pref-root t 65536 32 a-evil))
+              (evil-rd (vfs/vfs-read vs-saved a-evil evil-cap pref-path))
+              (evil-wr (vfs/vfs-write vs-saved a-evil evil-cap pref-path "PWNED"))
+              (pkg-unified-ok (and (apk/apk-valid-third-party-id? us-pkg)
+                                   (br/apk-valid-third-party-id? us-pkg)
+                                   (vfs/vfs-valid-third-party-pkg? us-pkg)
+                                   (not (apk/apk-valid-third-party-id? "com.example.my-app"))
+                                   (not (vfs/vfs-app-id-valid? evil-id))
+                                   (not (vfs/vfs-cap-valid? evil-cap))
+                                   (not (fx= (vfs/vfs-cap-auth-check a-evil evil-cap pref-path) (vfs/VFS-OK)))
+                                   (not (fx= (vfs/vfs-cap-allows-path? evil-cap pref-path) (vfs/VFS-OK)))
+                                   (not (vfs/vfsresult-ok evil-rd))
+                                   (not (vfs/vfsresult-ok evil-wr))
+                                   (vfs/vfsresult-ok r-us-wr)
+                                   (equal (vfs/vfsresult-text r-us-rd) "S:k=ok\n")))
+              ;; 9c. 77-char URL preservation (136B text limit) & HTTP 512B OK vs 513B body refusal:
+              (url77 "https://api.example.org/account/0123456789/statement?month=2026-12&format=full")
+              (long-url-ok (equal (br/apk-clamp-text url77) url77))
+              (ex-b512 (br/apk-with-dns (br/apk-empty-exec-state 1 (vec) vs0 ns0 resps) dns-ok))
+              (o-b512 (br/apk-shim-invoke "httpPost" 1 1 0 "https://api.example.org/?q=1" (s/repeat "A" 512) ""
+                                          (br/VK-STR) (br/VK-STR) (br/VK-INT) ex-b512 tid a-net
+                                          (fxshl 1 (auth/CAP-NETWORK)) (fxshl 1 (auth/CAP-NETWORK))))
+              (o-b513 (br/apk-shim-invoke "httpPost" 1 1 0 "https://api.example.org/?q=1" (s/repeat "A" 513) ""
+                                          (br/VK-STR) (br/VK-STR) (br/VK-INT) ex-b512 tid a-net
+                                          (fxshl 1 (auth/CAP-NETWORK)) (fxshl 1 (auth/CAP-NETWORK))))
+              (body-bounds-ok (and (br/apkexecout-ok o-b512)
+                                   (not (br/apkexecout-ok o-b513))
+                                   (equal (br/apkexecout-err o-b513) "ERR:NET-DENIED")))
+              ;; 10. VFS read-only protection & stale-authority replay after denied read:
+              ;; Denied read under newer focus epoch a-bg MUST advance VfsAuthRecord so older a-fg is blocked!
+              (r-bg-deny (vfs/vfs-third-party-pref-read vs-saved a-bg tid))
+              (vs-after-deny (vfs/vfsresult-state r-bg-deny))
+              (r-stale-replay (vfs/vfs-third-party-pref-read vs-after-deny a-fg tid))
+              ;; Read-only prefs.kv MUST refuse overwrite:
+              (ro-nodes (vec-push (vfs/vfsstate-nodes vs-saved)
+                                  (vfs/make-VfsNode pref-path "prefs.kv" (vfs/NODE-FILE) t "I:pref_count=1\n" 15
+                                                    (c/sha256-hex "I:pref_count=1\n") 999)))
+              (vs-ro (vfs/make-VfsState ro-nodes (vfs/vfsstate-tree-digest vs-saved) 1000))
+              (r-ro-wr (vfs/vfs-third-party-pref-write vs-ro a-fg tid "I:pref_count=2\n"))
+              ;; 11. NetPolicy checks: missing DNS, SSRF private IP in DNS, no CAP-NETWORK, valid HTTPS,
+              ;;     LIFE-ONCE consumption in returned AuthorityState, revocation fence retention, response quota!
+              (s6-nodns (run/apk-app-on-touch (run/apk-app-with-dns s5 nil) tid a-net 100 350 360 640))
+              (s6-ssrf (run/apk-app-on-touch (run/apk-app-with-dns s5 dns-ssrf) tid a-net 100 350 360 640))
+              (s6-denied (run/apk-app-on-touch s5 tid a-fg 100 350 360 640))
+              (s6-ok (run/apk-app-on-touch s5 tid a-net 100 350 360 640))
+              ;; LIFE-ONCE: succeeds once, consumes grant in returned AuthorityState, drains cleanly in same epoch,
+              ;; discards if app backgrounds and refocuses (focus-epoch mismatch!), and blocks relaunch!
+              (s6-once1 (run/apk-app-on-touch s5 tid a-once 100 350 360 640))
+              (a-once-after (run/apk-app-auth s6-once1))
+              (drained-once (run/apk-app-drain-net-log s6-once1 tid a-once-after))
+              (a-once-bg (auth/auth-focus-change a-once-after "com.other.app" 1100 10))
+              (a-once-refoc (auth/auth-focus-change a-once-bg tid 1200 11))
+              (drained-once-refoc (run/apk-app-drain-net-log s6-once1 tid a-once-refoc))
+              (s6-once-relaunch (run/apk-app-on-touch s5 tid a-once-after 100 350 360 640))
+              ;; Revocation, lock, live airplane sync, & live metered-WiFi sync clear drain AND block new calls!
+              (drained-rev (run/apk-app-drain-net-log s6-ok tid a-rev-cleared))
+              (drained-lock (run/apk-app-drain-net-log s6-ok tid a-locked-fg))
+              (s6-air-sync (run/apk-app-sync-net-policy s6-ok ns-air))
+              (drained-air-sync (run/apk-app-drain-net-log s6-air-sync tid a-net))
+              (s6-air-sync-tap (run/apk-app-on-touch s6-air-sync tid a-net 100 350 360 640))
+              (s6-met-sync (run/apk-app-sync-net-policy s6-ok (netp/net-set-wifi-metered ns0 t)))
+              (drained-met-sync (run/apk-app-drain-net-log s6-met-sync tid a-net))
+              (s6-met-sync-tap (run/apk-app-on-touch s6-met-sync tid a-net 100 350 360 640))
+              (s6-rev (run/apk-app-on-touch s6-ok tid a-rev-cleared 100 350 360 640))
+              (s6-rev-replay (run/apk-app-on-touch s6-rev tid a-net 100 350 360 640))
+              ;; Response byte quota enforcement (200B quota refuses 512B response):
+              (s6-q0 (run/apk-app-init-full b tid a-net vs0 ns-small dns-ok big-resps))
+              (s6-q1 (run/apk-app-on-touch s6-q0 tid a-net 100 350 360 640))
+              ;; Plaintext http:// & airplane mode refused:
+              (s6-badurl (run/apk-app-on-touch s6-ok tid a-net 100 410 360 640))
+              (s-air0 (run/apk-app-init-full b tid a-net vs0 ns-air dns-ok resps))
+              (s-air1 (run/apk-app-on-touch s-air0 tid a-net 100 350 360 640))
+              ;; Drain net log under live authority returns 1 request and resets buffered count to 0:
+              (drained (run/apk-app-drain-net-log s6-ok tid a-net))
+              ;; 12. UI hit-test parity: RecyclerView padding strip does NOT hit undrawn row 4;
+              ;;     scroll clamped identically between render and hit-test at vh=640!
+              (rv-ws (vec (br/make-ApkWidgetDesc "RecyclerView" "" "" "onClick")))
+              (rv-ls (vec (vec "a" "b" "c" "d" "e")))
+              (ht-pad (br/apk-hit-test rv-ws rv-ls 100 192 360 640 0))
+              (s7-scr (run/apk-app-on-scroll s6-ok tid a-fg 80 320))
+              ;; At vh=640 content fits unscrolled (max-scroll=0), so tapping y=170 hits ADD ITEM (not SAVE PREF)!
+              (s7-tap640 (run/apk-app-on-touch s7-scr tid a-fg 100 170 360 640))
+              ((surf-msg1 !u8-vec) (run/apk-encode-surface-v1 s6-ok 360 640 1 1 1))
+              (hash-run1 (hash-surface-v1 surf-msg1 tid 360 640))
+              ((surf-msg2 !u8-vec) (run/apk-encode-surface-v1 s7-scr 360 320 1 1 1))
+              (hash-run2 (hash-surface-v1 surf-msg2 tid 360 320))
+              ;; 13. CLI strict args, --require-signed, --pin-cert-sha256 + Executed Native AOT & Wasm32 parity!
+              (alien-home (sh/getenv-or "ALIEN_HOME" "../alien"))
+              (tdir (sh/mktemp-dir "apk-s2-test"))
+              (plain-path (cat tdir "/plain.apk"))
+              (v3-path (cat tdir "/signed_v3.apk"))
+              (out-aln (cat tdir "/step2_app.aln"))
+              (nat-drv (cat tdir "/step2_nat.aln"))
+              (wasm-drv (cat tdir "/step2_wasm.aln"))
+              (wasm-out (cat tdir "/step2_wasm.wasm"))
+              (_w1 (sh/write-atomic plain-path plain 420))
+              (_w2 (sh/write-atomic v3-path signed-v3 420))
+              (cli-refuse-unsigned (sh/exec-cmd (list (cat alien-home "/build/alien-run")
+                                                      "--lib-dir" (cat alien-home "/lib") "--lib-dir" "."
+                                                      "hal/linux/apk_transpile.aln" "--require-signed"
+                                                      plain-path out-aln "step2_app") nil))
+              (cli-refuse-badflag (sh/exec-cmd (list (cat alien-home "/build/alien-run")
+                                                     "--lib-dir" (cat alien-home "/lib") "--lib-dir" "."
+                                                     "hal/linux/apk_transpile.aln" "--unknown-flag"
+                                                     v3-path out-aln "step2_app") nil))
+              (cli-refuse-shortflag (sh/exec-cmd (list (cat alien-home "/build/alien-run")
+                                                       "--lib-dir" (cat alien-home "/lib") "--lib-dir" "."
+                                                       "hal/linux/apk_transpile.aln"
+                                                       plain-path "-unknown") nil))
+              ;; '--' ends option parsing so '-dash.apk' is treated as a file path (exit 1, not unknown-flag exit 2)!
+              (cli-end-opts (sh/exec-cmd (list (cat alien-home "/build/alien-run")
+                                               "--lib-dir" (cat alien-home "/lib") "--lib-dir" "."
+                                               "hal/linux/apk_transpile.aln" "--"
+                                               "-nonexistent.apk" out-aln "step2_app") nil))
+              (cli-refuse-extra (sh/exec-cmd (list (cat alien-home "/build/alien-run")
+                                                   "--lib-dir" (cat alien-home "/lib") "--lib-dir" "."
+                                                   "hal/linux/apk_transpile.aln"
+                                                   plain-path out-aln "step2_app" "extra_pos") nil))
+              (cli-refuse-pin (sh/exec-cmd (list (cat alien-home "/build/alien-run")
+                                                 "--lib-dir" (cat alien-home "/lib") "--lib-dir" "."
+                                                 "hal/linux/apk_transpile.aln"
+                                                 "--pin-cert-sha256" (testsigner-cert-sha256 ts2)
+                                                 v3-path out-aln "step2_app") nil))
+              (cli-pinned-ok (sh/exec-cmd (list (cat alien-home "/build/alien-run")
+                                                "--lib-dir" (cat alien-home "/lib") "--lib-dir" "."
+                                                "hal/linux/apk_transpile.aln"
+                                                "--pin-cert-sha256" (testsigner-cert-sha256 ts1)
+                                                v3-path out-aln "step2_app") nil))
+              ;; Execute native AOT driver comparing status, field, prefs, resolved-ip, AND both RGBA frame hashes!
+              (common-body (cat
+                "  (def- mk-auth ((app-id str) (gnet bool)) -> auth/AuthorityState\n"
+                "    (let* ((a0 (auth/auth-init \"1234\"))\n"
+                "           (sa0 (auth/authoritystate-scanout a0))\n"
+                "           (a1 (auth/auth-on-lock-frame-presented a0 (cs/scanoutauthority-fence-gen sa0) (cs/scanoutauthority-scanout-gen sa0) 10 1))\n"
+                "           (a2 (auth/authresult-state (auth/auth-verify-pin a1 \"1234\" 100)))\n"
+                "           (sa2 (auth/authoritystate-scanout a2))\n"
+                "           (a3 (auth/auth-on-neutral-frame-presented a2 (cs/scanoutauthority-handoff-token sa2) (cs/scanoutauthority-scanout-gen sa2) 150 2))\n"
+                "           (a4 (auth/auth-focus-change a3 app-id 200 3)))\n"
+                "      (if (not gnet) a4\n"
+                "        (let* ((a5 (auth/auth-record-user-gesture a4 220))\n"
+                "               (r1 (auth/auth-request-consent a5 app-id (auth/CAP-NETWORK) (auth/LIFE-WHILE-IN-USE) \"sync\" 240 4 24 220 312 340))\n"
+                "               (a6 (auth/authresult-state r1))\n"
+                "               (pr (auth/authoritystate-active-prompt a6))\n"
+                "               (rid (if (null pr) 0 (auth/promptrequest-req-id pr)))\n"
+                "               (pgen (if (null pr) 0 (auth/promptrequest-present-gen pr)))\n"
+                "               (dig (if (null pr) \"\" (auth/promptrequest-content-digest pr)))\n"
+                "               (a7 (auth/auth-on-presented a6 pgen dig 300 5 360 800))\n"
+                "               (a8 (auth/auth-advance-trusted-ms a7 900))\n"
+                "               (a9 (auth/authresult-state (auth/auth-observe-input a8 900 6)))\n"
+                "               (r2 (auth/auth-accessible-activate a9 rid (auth/BTN-ALLOW) pgen dig 920 7))\n"
+                "               (a10 (auth/authresult-state r2))\n"
+                "               (pd (auth/authoritystate-pending-decision a10))\n"
+                "               (qid (if (null pd) 0 (auth/pendingdecision-query-id pd)))\n"
+                "               (a11 (auth/authresult-state (auth/auth-on-source-heartbeat a10 0 qid 920 7 930)))\n"
+                "               (a12 (auth/authresult-state (auth/auth-on-source-heartbeat a11 1 qid 920 7 930)))\n"
+                "               (a13 (auth/authresult-state (auth/auth-on-source-heartbeat a12 2 qid 920 7 930))))\n"
+                "          (auth/authresult-state (auth/auth-on-source-heartbeat a13 3 qid 920 7 930))))))\n"
+                "  (def- hash-v1 ((msg !u8-vec) (tid str) (vw i64) (vh i64)) -> i64\n"
+                "    (let ((ex (srf/make-SurfaceExpect tid 1 0 1)))\n"
+                "      (match (srf/app-surface-validate msg (u8-vec-len msg) ex (srf/budget-default) vw vh)\n"
+                "        ((srf/Refused _ _) -1)\n"
+                "        ((srf/Accepted vf)\n"
+                "         (let (((tgt !u8-vec) (u8-vec-make (fxshl (fx* vw vh) 2) 0))\n"
+                "               ((lay !u8-vec) (u8-vec-make (srf/app-surface-layer-size vw vh) 0)))\n"
+                "           (match (srf/app-surface-place vf tgt lay vw vh 0 0)\n"
+                "             ((srf/Refused _ _) -2)\n"
+                "             ((srf/Accepted pf)\n"
+                "              (let* (((l1 !u8-vec) (srf/app-surface-render! lay msg pf))\n"
+                "                     ((t1 !u8-vec) (srf/app-surface-copy! tgt l1 pf)))\n"
+                "                (amhal/rgba-fnv1a-56 t1)))))))))\n"))
+              (nat-src (cat
+                "(import step2_app :as app)\n(import os.consent_state :as cs)\n(import core.authority :as auth)\n"
+                "(import core.vfs :as vfs)\n(import core.net_policy :as netp)\n(import core.apk_bridge :as br)\n"
+                "(import core.app_surface :as srf)\n(import core.amhal :as amhal)\n"
+                common-body
+                "(def xa-cli-main () -> i64 !io\n"
+                "  (let* ((tid \"com.example.step2\")\n"
+                "         (afg (mk-auth tid nil)) (anet (mk-auth tid t))\n"
+                "         (n0 (netp/netresult-state (netp/net-set-wifi (netp/net-init) (netp/WIFI-CONNECTED))))\n"
+                "         (n1 (netp/netresult-state (netp/net-register-app n0 tid (netp/CAP-NET-FG) 65536 t (list \"api.example.org\"))))\n"
+                "         (ns (netp/netresult-state (netp/net-set-app-ports n1 tid (list 443))))\n"
+                "         (dns (list (cons \"api.example.org\" (list \"93.184.216.34\"))))\n"
+                "         (s0 (app/app-with-dns (app/app-init-with-env tid afg (vfs/vfs-init) ns (list (cons \"https://api.example.org/?q=1\" \"SYNC:OK\"))) dns))\n"
+                "         (s1 (app/app-on-touch s0 tid afg 100 110 360 640))\n"
+                "         (s2 (app/app-on-text s1 tid afg \"a=b\\\\c\"))\n"
+                "         (s3 (app/app-on-touch s2 tid afg 100 170 360 640))\n"
+                "         (s4 (app/app-on-touch s3 tid afg 100 225 360 640))\n"
+                "         (s5 (app/app-on-touch s4 tid afg 100 290 360 640))\n"
+                "         (s6 (app/app-on-touch s5 tid anet 100 350 360 640))\n"
+                "         (s7 (app/app-on-scroll s6 tid afg 80 320))\n"
+                "         (r0 (at (app/app-net-log s6) 0))\n"
+                "         (h1 (hash-v1 (app/app-encode-surface-v1 s6 360 640 1 1 1) tid 360 640))\n"
+                "         (h2 (hash-v1 (app/app-encode-surface-v1 s7 360 320 1 1 1) tid 360 320)))\n"
+                "    (progn (print (cat (app/app-widget-text s6 0) \"|\" (str (app/app-field s6 0)) \"|\" "
+                "(br/apkhttpreq-resolved-ip r0) \"|\" (br/apkhttpreq-path r0) \"|\" (str h1) \"|\" (str h2))) 0)))\n"))
+              (wasm-src (cat
+                "(module step2_wasm\n"
+                "  (import step2_app :as app)\n  (import os.consent_state :as cs)\n  (import core.authority :as auth)\n"
+                "  (import core.vfs :as vfs)\n  (import core.net_policy :as netp)\n  (import core.app_surface :as srf)\n"
+                "  (import core.amhal :as amhal)\n  (export wasm-run1 wasm-run2)\n"
+                common-body
+                "  (def- run-seq () -> (pair i64 i64)\n"
+                "    (let* ((tid \"com.example.step2\")\n"
+                "           (afg (mk-auth tid nil)) (anet (mk-auth tid t))\n"
+                "           (n0 (netp/netresult-state (netp/net-set-wifi (netp/net-init) (netp/WIFI-CONNECTED))))\n"
+                "           (n1 (netp/netresult-state (netp/net-register-app n0 tid (netp/CAP-NET-FG) 65536 t (list \"api.example.org\"))))\n"
+                "           (ns (netp/netresult-state (netp/net-set-app-ports n1 tid (list 443))))\n"
+                "           (dns (list (cons \"api.example.org\" (list \"93.184.216.34\"))))\n"
+                "           (s0 (app/app-with-dns (app/app-init-with-env tid afg (vfs/vfs-init) ns (list (cons \"https://api.example.org/?q=1\" \"SYNC:OK\"))) dns))\n"
+                "           (s1 (app/app-on-touch s0 tid afg 100 110 360 640))\n"
+                "           (s2 (app/app-on-text s1 tid afg \"a=b\\\\c\"))\n"
+                "           (s3 (app/app-on-touch s2 tid afg 100 170 360 640))\n"
+                "           (s4 (app/app-on-touch s3 tid afg 100 225 360 640))\n"
+                "           (s5 (app/app-on-touch s4 tid afg 100 290 360 640))\n"
+                "           (s6 (app/app-on-touch s5 tid anet 100 350 360 640))\n"
+                "           (s7 (app/app-on-scroll s6 tid afg 80 320)))\n"
+                "      (cons (hash-v1 (app/app-encode-surface-v1 s6 360 640 1 1 1) tid 360 640)\n"
+                "            (hash-v1 (app/app-encode-surface-v1 s7 360 320 1 1 1) tid 360 320))))\n"
+                "  (def wasm-run1 () -> i64 (car (run-seq)))\n"
+                "  (def wasm-run2 () -> i64 (cdr (run-seq)))\n"
+                "  (export-c \"wasm_run1\" wasm-run1 () -> i64)\n"
+                "  (export-c \"wasm_run2\" wasm-run2 () -> i64))\n"))
+              (_wn (sh/write-atomic nat-drv nat-src 420))
+              (_ww (sh/write-atomic wasm-drv wasm-src 420))
+              (run-nat (sh/exec-cmd (list (cat alien-home "/build/alien-run")
+                                          "--lib-dir" (cat alien-home "/lib")
+                                          "--lib-dir" "." "--lib-dir" tdir nat-drv) nil))
+              (chk-wasm (sh/exec-cmd (list (cat alien-home "/build/alien")
+                                           "--target" "wasm32-unknown-unknown" "--lib" "--caps" "none"
+                                           "--wasm-no-eh" "--wasm-no-tail-call"
+                                           "--lib-dir" (cat alien-home "/lib")
+                                           "--lib-dir" "." "--lib-dir" tdir
+                                           "--file" wasm-drv "--out-obj" wasm-out) nil))
+              (run-wasm (sh/exec-cmd (list "node" "-e"
+                                           "const fs=require('fs');const m=new WebAssembly.Module(fs.readFileSync(process.argv[1]));const imps=WebAssembly.Module.imports(m).length;const inst=new WebAssembly.Instance(m,{});console.log(imps+'|'+inst.exports.wasm_run1().toString()+'|'+inst.exports.wasm_run2().toString());"
+                                           wasm-out) nil))
+              (want-nat (cat "NET: SYNC:OK|1|93.184.216.34|/?q=1|" (str hash-run1) "|" (str hash-run2) "\n"))
+              (want-wasm (cat "0|" (str hash-run1) "|" (str hash-run2) "\n"))
+              (_clean (sh/rm-rf tdir)))
+         (+ (check "WIDGETS+AUTH: locked & background block UI AND missed tap/unfocused text/drain always retain incoming auth"
+                   (and (fx= (run/apk-app-focused-idx s0-lock-tap) -1)
+                        (auth/authoritystate-locked (run/apk-app-auth s0-lock-tap))
+                        (fx= (run/apk-app-field s0-lock-btn 0) 0)
+                        (auth/authoritystate-locked (run/apk-app-auth s0-lock-btn))
+                        (fx= (run/apk-app-field s0-bg-btn 0) 0)
+                        (equal (auth/authoritystate-foreground-app (run/apk-app-auth s0-bg-btn)) "com.other.app")
+                        (fx= (run/apk-app-scroll-y s0-lock-scr) 0)
+                        (auth/authoritystate-locked (run/apk-app-auth s0-lock-scr))
+                        (not (auth/auth-has-grant? (run/apk-app-auth s0-miss-rev) tid (auth/CAP-NETWORK)))
+                        (not (auth/auth-has-grant? (run/apk-app-auth s0-unfoc-rev) tid (auth/CAP-NETWORK)))
+                        (auth/authoritystate-locked (run/apk-app-auth (cdr drained-lock)))
+                        (fx= (run/apk-app-focused-idx s1) 1)
+                        (equal (run/apk-app-widget-text s1-lock-txt 1) "")
+                        (auth/authoritystate-locked (run/apk-app-auth s1-lock-txt))
+                        (equal (run/apk-app-widget-text s2 1) "a=b\\c")))
+            (check "DALVIK+GC: objects, arrays, virtual/static calls, RecyclerView, & 40+ taps without ERR:OOM"
+                   (and (equal (run/apk-app-widget-text s3 0) "27")
+                        (fx= (run/apk-app-field s3 0) 1)
+                        (equal (at (run/apk-app-list-items s3 3) 0) "1: a=b\\c")
+                        (equal (run/apk-app-widget-text s4 0) "PICKED: 1: a=b\\c")
+                        (equal (run/apk-app-last-error s-gc40) "")
+                        (fx= (run/apk-app-field s-gc40 0) 41)))
+            (check "VFS: separate inner-bridge denials for locked-with-fg, background-unlocked, and quarantined storage"
+                   (and (equal (br/apkexecout-err o-lock-vfs) "ERR:VFS-DENIED")
+                        (equal (br/apkexecout-err o-bg-vfs) "ERR:VFS-DENIED")
+                        (equal (run/apk-app-last-error s4-quar-vfs) "ERR:VFS-DENIED")))
+            (check "VFS: SharedPreferences writes /apps/pkg_<32hex>/prefs.kv, updates tree-digest, passes store-encode, & reloads losslessly"
+                   (and (equal (run/apk-app-widget-text s5 0) "SAVED:")
+                        (not (equal (vfs/vfsstate-tree-digest vs-saved) (vfs/vfsstate-tree-digest vs0)))
+                        store-ok
+                        (fx= (run/apk-app-field s5-reload 0) 1)
+                        (equal (run/apk-app-widget-text s5-reload 0) "a=b\\c")))
+            (check "VFS+PKG: unified underscore package ID works & real app.pkg_<32hex> cap mint/read/write attack blocked"
+                   pkg-unified-ok)
+            (check "VFS: denied read under newer focus epoch latches replay floor & RO prefs node refuses overwrite"
+                   (and (not (vfs/vfsresult-ok r-bg-deny))
+                        (not (vfs/vfsresult-ok r-stale-replay))
+                        (not (vfs/vfsresult-ok r-ro-wr))
+                        (fx= (vfs/vfsresult-err-code r-ro-wr) (vfs/VFS-ERR-READ-ONLY))))
+            (check "NET: missing DNS, private/metadata DNS IP (SSRF), and missing CAP-NETWORK all refused"
+                   (and (equal (run/apk-app-last-error s6-nodns) "ERR:NET-DENIED")
+                        (equal (run/apk-app-last-error s6-ssrf) "ERR:NET-DENIED")
+                        (equal (run/apk-app-last-error s6-denied) "ERR:NET-DENIED")
+                        (fx= (len (run/apk-app-net-log s6-denied)) 0)))
+            (check "NET: valid HTTPS binds vetted resolved-ip, 136B URL, 512B/513B body bounds, & drains cleanly"
+                   (and long-url-ok body-bounds-ok
+                        (equal (run/apk-app-last-error s6-ok) "")
+                        (equal (run/apk-app-widget-text s6-ok 0) "NET: SYNC:OK")
+                        (fx= (len (run/apk-app-net-log s6-ok)) 1)
+                        (equal (br/apkhttpreq-resolved-ip (at (run/apk-app-net-log s6-ok) 0)) "93.184.216.34")
+                        (equal (br/apkhttpreq-path (at (run/apk-app-net-log s6-ok) 0)) "/?q=1")
+                        (fx= (len (car drained)) 1)
+                        (fx= (len (run/apk-app-net-log (cdr drained))) 0)))
+            (check "NET: LIFE-ONCE consumed, drains in same epoch, discarded on bg->refocus, & blocks relaunch"
+                   (and (equal (run/apk-app-last-error s6-once1) "")
+                        (not (auth/auth-has-grant? a-once-after tid (auth/CAP-NETWORK)))
+                        (fx= (len (car drained-once)) 1)
+                        (fx= (len (car drained-once-refoc)) 0)
+                        (equal (run/apk-app-last-error s6-once-relaunch) "ERR:NET-DENIED")))
+            (check "NET: revocation, lock, live airplane & metered-WiFi sync discard queued drain, retain barrier fence, & enforce quota"
+                   (and (fx= (len (car drained-rev)) 0)
+                        (fx= (len (run/apk-app-net-log (cdr drained-rev))) 0)
+                        (fx= (len (car drained-lock)) 0)
+                        (fx= (len (car drained-air-sync)) 0)
+                        (equal (run/apk-app-last-error s6-air-sync-tap) "ERR:NET-DENIED")
+                        (fx= (len (car drained-met-sync)) 0)
+                        (equal (run/apk-app-last-error s6-met-sync-tap) "ERR:NET-DENIED")
+                        (equal (run/apk-app-last-error s6-rev) "ERR:NET-DENIED")
+                        (equal (run/apk-app-last-error s6-rev-replay) "ERR:NET-DENIED")
+                        (equal (run/apk-app-last-error s6-q1) "ERR:NET-DENIED")
+                        (equal (run/apk-app-last-error s6-badurl) "ERR:NET-DENIED")
+                        (equal (run/apk-app-last-error s-air1) "ERR:NET-DENIED")))
+            (check "UI PARITY: RecyclerView padding ignores undrawn row 4 & scroll-clamped hit-test matches viewport"
+                   (and (fx= (br/hittarget-kind ht-pad) 0)
+                        (fx= (br/hittarget-row-idx ht-pad) -1)
+                        (fx> (run/apk-app-scroll-y s7-scr) 0)
+                        (fx= (run/apk-app-field s7-tap640 0) 2)
+                        (fx> hash-run1 0) (fx> hash-run2 0)))
+            (check "CLI: rejects unsigned/--unknown/-unknown/extra/wrong pin, supports '--' separator, & accepts pinned v3 APK"
+                   (and (not (fx= (at cli-refuse-unsigned 0) 0))
+                        (fx= (at cli-refuse-badflag 0) 2)
+                        (fx= (at cli-refuse-shortflag 0) 2)
+                        (fx= (at cli-end-opts 0) 1)
+                        (not (fx= (at cli-refuse-extra 0) 0))
+                        (not (fx= (at cli-refuse-pin 0) 0))
+                        (fx= (at cli-pinned-ok 0) 0)))
+            (check "NATIVE+WASM32 AOT PARITY: executed native AOT & Node Wasm32 (0 imports) match Runner across 2 frames + state"
+                   (and (fx= (at run-nat 0) 0)
+                        (equal (at run-nat 1) want-nat)
+                        (fx= (at chk-wasm 0) 0)
+                        (fx= (at run-wasm 0) 0)
+                        (equal (at run-wasm 1) want-wasm)))))))))
+
+;; Run all AlienDroid-Lite Step 2 tests.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((fails (+ (test-apk-v2-v3-signatures)
+                  (test-step2-vm-and-verifier-adversarial)
+                  (test-step2-e2e-and-aot-parity))))
+    (if (fx= fails 0)
+      (progn (print "[PASS] test_apk_step2 (all 39 deep checks passed)") 0)
+      (progn (print (cat "[FAIL] test_apk_step2 fails=" (str fails))) 1))))

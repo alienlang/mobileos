@@ -1,0 +1,800 @@
+;;; core/apk_signature.aln -- Pure-Alien Android APK Signature Scheme v2/v3 verifier
+;;; and safe contiguous PKZIP signing-block stripper (--caps none, Wasm32 imports=0).
+;;;
+;;; Verifies Android APK Signature Scheme v2 (0x7109871a) and v3 (0xf05368c0)
+;;; blocks fail-closed using upstream crypto, x509, and x509_crypto:
+;;;   - Exact EOCD + APK Signing Block framing ("APK Sig Block 42")
+;;;   - Whole-APK 1 MiB chunked SHA-256 / SHA-512 content digest verification
+;;;   - ECDSA (SHA-256/SHA-512) and RSA-PSS / RSA-PKCS1v15 (>=2048-bit) verification
+;;;   - Leaf X.509 certificate DER parsing and byte-exact SPKI binding
+;;;   - Android v2-to-v3 stripping protection attribute (0xbeeff00d) enforcement
+;;;   - Fail-closed rejection of unsupported v3 proof-of-rotation (0x3ba06f8c)
+;;;   - Safe signing-block stripping producing a gap-free contiguous PKZIP archive
+
+(module core.apk_signature
+  (import result :as r)
+  (import crypto :as c)
+  (import x509 :as x509)
+  (import x509_ext :as xext)
+  (import x509_crypto :as xc)
+
+  (export APK-SIG-ERR-FORMAT APK-SIG-ERR-UNSIGNED APK-SIG-ERR-BLOCK
+          APK-SIG-ERR-ALG APK-SIG-ERR-CERT APK-SIG-ERR-SIG
+          APK-SIG-ERR-DIGEST APK-SIG-ERR-STRIPPING APK-SIG-ERR-PIN
+          APK-SIG-ERR-LIMIT
+          SIG-ALG-RSA-PSS-SHA256 SIG-ALG-RSA-PSS-SHA512
+          SIG-ALG-RSA-PKCS1-SHA256 SIG-ALG-RSA-PKCS1-SHA512
+          SIG-ALG-ECDSA-SHA256 SIG-ALG-ECDSA-SHA512
+          APK-SIG-BLOCK-V2-ID APK-SIG-BLOCK-V3-ID APK-SIG-BLOCK-PAD-ID
+          APK-STRIPPING-ATTR-ID APK-PROOF-OF-ROTATION-ATTR-ID
+          APK-DEFAULT-TARGET-SDK
+          ApkSigInfo make-ApkSigInfo apksiginfo-scheme apksiginfo-alg-id
+          apksiginfo-cert-sha256 apksiginfo-spki-sha256
+          apksiginfo-min-sdk apksiginfo-max-sdk apksiginfo-stripped-zip
+          apksiginfo-signer-cert-sha256s
+          apk-has-signing-block? apk-chunked-digest
+          apk-verify-v2-v3 apk-verify-v2-v3-pinned)
+
+  ;; Error code constants (distinct from core.apk_dex parse codes).
+  (def APK-SIG-ERR-FORMAT () -> i64 101)
+  ;; Error code when APK has no APK Signing Block v2/v3.
+  (def APK-SIG-ERR-UNSIGNED () -> i64 102)
+  ;; Error code when APK Signing Block framing or pair layout is malformed.
+  (def APK-SIG-ERR-BLOCK () -> i64 103)
+  ;; Error code when signature algorithm is unsupported, duplicated, or mismatched.
+  (def APK-SIG-ERR-ALG () -> i64 104)
+  ;; Error code when leaf X.509 certificate is malformed or SPKI does not match.
+  (def APK-SIG-ERR-CERT () -> i64 105)
+  ;; Error code when cryptographic signature verification fails.
+  (def APK-SIG-ERR-SIG () -> i64 106)
+  ;; Error code when chunked whole-APK content digest does not match.
+  (def APK-SIG-ERR-DIGEST () -> i64 107)
+  ;; Error code when v2 stripping-protection attribute detects a stripped v3 block.
+  (def APK-SIG-ERR-STRIPPING () -> i64 108)
+  ;; Error code when verified signer certificate digest is not in the trusted pin list.
+  (def APK-SIG-ERR-PIN () -> i64 109)
+  ;; Error code when APK or block size exceeds fail-closed resource ceilings.
+  (def APK-SIG-ERR-LIMIT () -> i64 110)
+
+  ;; Android APK Signature Scheme algorithm IDs (strong SHA-256/SHA-512 allowlist only).
+  (def SIG-ALG-RSA-PSS-SHA256 () -> i64 257)
+  ;; RSASSA-PSS with SHA-512 digest, SHA-512 MGF1, 64-byte salt.
+  (def SIG-ALG-RSA-PSS-SHA512 () -> i64 258)
+  ;; RSASSA-PKCS1-v1_5 with SHA-256 digest.
+  (def SIG-ALG-RSA-PKCS1-SHA256 () -> i64 259)
+  ;; RSASSA-PKCS1-v1_5 with SHA-512 digest.
+  (def SIG-ALG-RSA-PKCS1-SHA512 () -> i64 260)
+  ;; ECDSA with SHA-256 digest.
+  (def SIG-ALG-ECDSA-SHA256 () -> i64 513)
+  ;; ECDSA with SHA-512 digest.
+  (def SIG-ALG-ECDSA-SHA512 () -> i64 514)
+
+  ;; APK Signing Block pair ID for Signature Scheme v2 (0x7109871a).
+  (def APK-SIG-BLOCK-V2-ID () -> i64 1896449818)
+  ;; APK Signing Block pair ID for Signature Scheme v3 (0xf05368c0).
+  (def APK-SIG-BLOCK-V3-ID () -> i64 4031998144)
+  ;; APK Signing Block pair ID for Android 4 KiB verity alignment padding (0x42726577).
+  (def APK-SIG-BLOCK-PAD-ID () -> i64 1114793335)
+  ;; Android v2 additional attribute ID carrying v3 stripping protection (0xbeeff00d).
+  (def APK-STRIPPING-ATTR-ID () -> i64 3203395597)
+  ;; Android v3 additional attribute ID carrying proof-of-rotation lineage (0x3ba06f8c).
+  (def APK-PROOF-OF-ROTATION-ATTR-ID () -> i64 1000370060)
+  ;; Default MobileOS Android compatibility target SDK level (Android 14 / API 34).
+  (def APK-DEFAULT-TARGET-SDK () -> i64 34)
+
+  ;; Maximum APK byte length accepted by signature verification (4 MiB).
+  (def- MAX-APK-BYTES () -> i64 4194304)
+  ;; Chunk size for Android APK Signature Scheme v2/v3 Merkle digest (1 MiB).
+  (def- CHUNK-BYTES () -> i64 1048576)
+  ;; Maximum signers, signatures, digests, certs, or attributes per block.
+  (def- MAX-SIGNERS () -> i64 4)
+  ;; Maximum signatures or digests per signer.
+  (def- MAX-SIG-ITEMS () -> i64 8)
+  ;; Maximum certificates per signer.
+  (def- MAX-CERTS () -> i64 8)
+  ;; Maximum additional attributes per signer.
+  (def- MAX-ATTRS () -> i64 16)
+  ;; Maximum ID-value pairs in the APK Signing Block.
+  (def- MAX-BLOCK-PAIRS () -> i64 16)
+  ;; Minimum RSA modulus bit width permitted.
+  (def- MIN-RSA-BITS () -> i64 2048)
+
+  ;; Verified APK v2/v3 signature metadata together with the gap-free stripped PKZIP archive.
+  ;; signer-cert-sha256s holds every verified signer's leaf certificate SHA-256 hex digest.
+  (struct ApkSigInfo
+    (scheme i64)
+    (alg-id i64)
+    (cert-sha256 str)
+    (spki-sha256 str)
+    (min-sdk i64)
+    (max-sdk i64)
+    (stripped-zip str)
+    (signer-cert-sha256s (list str)))
+
+  ;; Internal length-prefixed slice result (payload bytes + next offset).
+  (struct SliceRes (data str) (next i64))
+
+  ;; Internal (alg-id, payload) pair for signatures or digests.
+  (struct AlgBlob (alg-id i64) (blob str))
+
+  ;; Internal (attr-id, value) pair for additional attributes.
+  (struct AttrBlob (attr-id i64) (val str))
+
+  ;; Internal parsed signed_data section.
+  (struct SignedData
+    (digests (list AlgBlob))
+    (certs (list str))
+    (min-sdk i64)
+    (max-sdk i64)
+    (attrs (list AttrBlob)))
+
+  ;; Internal parsed signer section.
+  (struct SignerRec
+    (signed-raw str)
+    (signed-data SignedData)
+    (min-sdk i64)
+    (max-sdk i64)
+    (sigs (list AlgBlob))
+    (pub-key str))
+
+  ;; Internal extracted signing block pair slots.
+  (struct BlockPairs
+    (v2 (? str))
+    (v3 (? str)))
+
+  ;; Internal verified signer summary before packaging ApkSigInfo.
+  (struct VerifiedSigner
+    (alg-id i64)
+    (cert-sha256 str)
+    (spki-sha256 str)
+    (min-sdk i64)
+    (max-sdk i64))
+
+  ;; Read an unsigned 16-bit little-endian integer at off.
+  (def- rd-u16 ((s str) (off i64)) -> i64
+    (fxor (byte s off) (fxshl (byte s (fx+ off 1)) 8)))
+
+  ;; Read an unsigned 32-bit little-endian integer at off.
+  (def- rd-u32 ((s str) (off i64)) -> i64
+    (fxor (rd-u16 s off) (fxshl (rd-u16 s (fx+ off 2)) 16)))
+
+  ;; Read a non-negative 64-bit little-endian length capped to 32-bit safe range, or -1 if > 2^31-1.
+  (def- rd-u64-safe ((s str) (off i64)) -> i64
+    (let ((lo (rd-u32 s off))
+          (hi (rd-u32 s (fx+ off 4))))
+      (if (or (not (fx= hi 0)) (fx>= lo 2147483648)) -1 lo)))
+
+  ;; Encode an unsigned 32-bit integer as 4 little-endian bytes.
+  (def- u32-le ((v i64)) -> str
+    (bytes-u32 (fxand v 4294967295)))
+
+  ;; Return an Err result pairing error code and message.
+  (def- sig-err ((code i64) (msg str)) -> (r/Result ApkSigInfo (pair i64 str))
+    (r/Err (cons code msg)))
+
+  ;; Read a u32le length-prefixed byte slice inside s[off..end).
+  (def- read-lp32 ((s str) (off i64) (end i64)) -> (r/Result SliceRes (pair i64 str))
+    (if (fx> (fx+ off 4) end)
+      (r/Err (cons (APK-SIG-ERR-BLOCK) "truncated u32 length prefix"))
+      (let* ((sz (rd-u32 s off))
+             (dstart (fx+ off 4))
+             (dend (fx+ dstart sz)))
+        (if (or (fx< sz 0) (fx> dend end))
+          (r/Err (cons (APK-SIG-ERR-BLOCK) "length-prefixed slice exceeds bounds"))
+          (r/Ok (make-SliceRes (sub s dstart dend) dend))))))
+
+  ;; True if alg-id is in our strong SHA-256/SHA-512 signature algorithm allowlist.
+  (def- supported-sig-alg? ((alg i64)) -> bool
+    (or (fx= alg (SIG-ALG-RSA-PSS-SHA256))
+        (fx= alg (SIG-ALG-RSA-PSS-SHA512))
+        (fx= alg (SIG-ALG-RSA-PKCS1-SHA256))
+        (fx= alg (SIG-ALG-RSA-PKCS1-SHA512))
+        (fx= alg (SIG-ALG-ECDSA-SHA256))
+        (fx= alg (SIG-ALG-ECDSA-SHA512))))
+
+  ;; Return the content digest hash algorithm symbol ('sha256 or 'sha512) for a supported sig alg.
+  (def- alg-hash-sym ((alg i64)) -> sym
+    (if (or (fx= alg (SIG-ALG-RSA-PSS-SHA512))
+            (fx= alg (SIG-ALG-RSA-PKCS1-SHA512))
+            (fx= alg (SIG-ALG-ECDSA-SHA512)))
+      'sha512
+      'sha256))
+
+  ;; Hash bytes with 'sha256 or 'sha512 via upstream crypto.
+  (def- hash-bytes ((h sym) (data str)) -> str
+    (if (eq h 'sha512) (c/sha512 data) (c/sha256 data)))
+
+  ;; Hash one 1 MiB chunk with prefix 0xa5 || u32le(len(chunk)) || chunk.
+  (def- hash-chunk ((h sym) (chunk str)) -> str
+    (hash-bytes h (cat (bytes-byte 165) (u32-le (len chunk)) chunk)))
+
+  ;; Append chunk digests for s[pos..end) into sb and return updated chunk count.
+  (def- digest-section-loop ((h sym) (s str) (pos i64) (end i64) (cnt i64) (sb !strbuf)) -> (pair i64 str)
+    (if (fx>= pos end)
+      (cons cnt (strbuf-to-str sb))
+      (let* ((rem (fx- end pos))
+             (step (if (fx> rem (CHUNK-BYTES)) (CHUNK-BYTES) rem))
+             (d (hash-chunk h (sub s pos (fx+ pos step))))
+             ((sb1 !strbuf) (strbuf-push-str! sb d)))
+        (digest-section-loop h s (fx+ pos step) end (fx+ cnt 1) sb1))))
+
+  ;; Compute the Android APK Signature Scheme v2/v3 1 MiB chunked whole-APK digest over
+  ;; Section 1 (apk[0..block-start)), Section 3 (apk[cd-off..eocd-off)), and patched Section 4 (eocd).
+  (def apk-chunked-digest ((h sym) (sec1 str) (sec3 str) (eocd-patched str)) -> str
+    (let* ((p1 (digest-section-loop h sec1 0 (len sec1) 0 (strbuf-new 64)))
+           (p3 (digest-section-loop h sec3 0 (len sec3) (car p1) (strbuf-push-str! (strbuf-new 128) (cdr p1))))
+           (p4 (digest-section-loop h eocd-patched 0 (len eocd-patched) (car p3)
+                                    (strbuf-push-str! (strbuf-new 192) (cdr p3))))
+           (total-chunks (car p4))
+           (concat-digests (cdr p4)))
+      (hash-bytes h (cat (bytes-byte 90) (u32-le total-chunks) concat-digests))))
+
+  ;; Validate ZIP EOCD framing at the end of apk (comment_len=0, disk=0, contiguous CD->EOCD).
+  ;; Returns (Ok (cons cd-off eocd-off)) or Err.
+  (def- locate-eocd-and-cd ((apk str)) -> (r/Result (pair i64 i64) (pair i64 str))
+    (let ((n (len apk)))
+      (cond
+        ((fx< n 22) (r/Err (cons (APK-SIG-ERR-FORMAT) "APK smaller than ZIP EOCD")))
+        ((fx> n (MAX-APK-BYTES)) (r/Err (cons (APK-SIG-ERR-LIMIT) "APK exceeds 4 MiB verification cap")))
+        (t
+         (let ((eocd-off (fx- n 22)))
+           (cond
+             ((not (fx= (rd-u32 apk eocd-off) 101010256))
+              (r/Err (cons (APK-SIG-ERR-FORMAT) "ZIP EOCD not at end of APK or non-zero ZIP comment")))
+             ((or (not (fx= (rd-u16 apk (fx+ eocd-off 4)) 0))
+                  (not (fx= (rd-u16 apk (fx+ eocd-off 6)) 0))
+                  (not (fx= (rd-u16 apk (fx+ eocd-off 20)) 0)))
+              (r/Err (cons (APK-SIG-ERR-FORMAT) "multi-disk ZIP or non-empty EOCD comment refused")))
+             (t
+              (let ((cd-sz (rd-u32 apk (fx+ eocd-off 12)))
+                    (cd-off (rd-u32 apk (fx+ eocd-off 16))))
+                (if (or (fx<= cd-sz 0) (fx< cd-off 0) (not (fx= (fx+ cd-off cd-sz) eocd-off)))
+                  (r/Err (cons (APK-SIG-ERR-FORMAT) "ZIP Central Directory bounds mismatch EOCD"))
+                  (r/Ok (cons cd-off eocd-off)))))))))))
+
+  ;; True if apk carries the 16-byte "APK Sig Block 42" magic immediately preceding Central Directory.
+  (def apk-has-signing-block? ((apk str)) -> bool
+    (match (locate-eocd-and-cd apk)
+      ((r/Err _) nil)
+      ((r/Ok p)
+       (let ((cd-off (car p)))
+         (and (fx>= cd-off 32)
+              (equal (sub apk (fx- cd-off 16) cd-off) "APK Sig Block 42"))))))
+
+  ;; True when every byte in s[i..n) is zero (for Android verity alignment padding).
+  (def- all-zero-bytes? ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (byte s i) 0)) nil)
+      (t (all-zero-bytes? s (fx+ i 1) n))))
+
+  ;; Parse length-prefixed (u64le len, u32le id, value) pairs inside the APK Signing Block.
+  (def- parse-block-pairs ((s str) (off i64) (end i64) (cnt i64) (v2 (? str)) (v3 (? str)) (saw-pad bool)) -> (r/Result BlockPairs (pair i64 str))
+    (cond
+      ((fx= off end) (r/Ok (make-BlockPairs v2 v3)))
+      ((fx>= cnt (MAX-BLOCK-PAIRS)) (r/Err (cons (APK-SIG-ERR-LIMIT) "APK Signing Block exceeds pair limit")))
+      ((fx> (fx+ off 12) end) (r/Err (cons (APK-SIG-ERR-BLOCK) "truncated APK Signing Block pair header")))
+      (t
+       (let ((plen (rd-u64-safe s off)))
+         (if (or (fx< plen 4) (fx> (fx+ (fx+ off 8) plen) end))
+           (r/Err (cons (APK-SIG-ERR-BLOCK) "invalid APK Signing Block pair length"))
+           (let* ((pid (rd-u32 s (fx+ off 8)))
+                  (val (sub s (fx+ off 12) (fx+ (fx+ off 8) plen)))
+                  (next (fx+ (fx+ off 8) plen)))
+             (cond
+               ((fx= pid (APK-SIG-BLOCK-V2-ID))
+                (if (not (null v2))
+                  (r/Err (cons (APK-SIG-ERR-BLOCK) "duplicate APK v2 signing block ID"))
+                  (parse-block-pairs s next end (fx+ cnt 1) val v3 saw-pad)))
+               ((fx= pid (APK-SIG-BLOCK-V3-ID))
+                (if (not (null v3))
+                  (r/Err (cons (APK-SIG-ERR-BLOCK) "duplicate APK v3 signing block ID"))
+                  (parse-block-pairs s next end (fx+ cnt 1) v2 val saw-pad)))
+               ((fx= pid (APK-SIG-BLOCK-PAD-ID))
+                (cond
+                  (saw-pad (r/Err (cons (APK-SIG-ERR-BLOCK) "duplicate APK verity padding block ID")))
+                  ((not (all-zero-bytes? val 0 (len val)))
+                   (r/Err (cons (APK-SIG-ERR-BLOCK) "non-zero byte in APK verity padding block")))
+                  (t (parse-block-pairs s next end (fx+ cnt 1) v2 v3 t))))
+               (t
+                (r/Err (cons (APK-SIG-ERR-BLOCK) (cat "unsupported APK Signing Block ID: " (str pid))))))))))))
+
+  ;; Check whether alg-id already appears in list xs.
+  (def- has-alg-id? ((xs (list AlgBlob)) (alg i64)) -> bool
+    (cond
+      ((null xs) nil)
+      ((fx= (algblob-alg-id (car xs)) alg) t)
+      (t (has-alg-id? (cdr xs) alg))))
+
+  ;; Parse a length-prefixed sequence of (u32le pair-len, u32le alg-id, u32le blob-len, blob).
+  (def- parse-alg-blobs ((s str) (off i64) (end i64) (cnt i64) (acc (list AlgBlob))) -> (r/Result (list AlgBlob) (pair i64 str))
+    (cond
+      ((fx= off end) (r/Ok (reverse acc)))
+      ((fx>= cnt (MAX-SIG-ITEMS)) (r/Err (cons (APK-SIG-ERR-LIMIT) "too many signature/digest entries")))
+      (t
+       (match (read-lp32 s off end)
+         ((r/Err e) (r/Err e))
+         ((r/Ok item)
+          (let ((raw (sliceres-data item)))
+            (if (fx< (len raw) 8)
+              (r/Err (cons (APK-SIG-ERR-BLOCK) "truncated alg-blob entry"))
+              (let ((alg (rd-u32 raw 0)))
+                (match (read-lp32 raw 4 (len raw))
+                  ((r/Err e) (r/Err e))
+                  ((r/Ok inner)
+                   (cond
+                     ((not (fx= (sliceres-next inner) (len raw)))
+                      (r/Err (cons (APK-SIG-ERR-BLOCK) "trailing bytes inside alg-blob entry")))
+                     ((not (supported-sig-alg? alg))
+                      (r/Err (cons (APK-SIG-ERR-ALG) (cat "unsupported APK signature algorithm id=" (str alg)))))
+                     ((has-alg-id? acc alg)
+                      (r/Err (cons (APK-SIG-ERR-ALG) (cat "duplicate APK signature algorithm id=" (str alg)))))
+                     (t
+                      (parse-alg-blobs s (sliceres-next item) end (fx+ cnt 1)
+                                       (cons (make-AlgBlob alg (sliceres-data inner)) acc))))))))))))))
+
+  ;; Parse a length-prefixed sequence of DER certificates.
+  (def- parse-certs ((s str) (off i64) (end i64) (cnt i64) (acc (list str))) -> (r/Result (list str) (pair i64 str))
+    (cond
+      ((fx= off end) (r/Ok (reverse acc)))
+      ((fx>= cnt (MAX-CERTS)) (r/Err (cons (APK-SIG-ERR-LIMIT) "too many signer certificates")))
+      (t
+       (match (read-lp32 s off end)
+         ((r/Err e) (r/Err e))
+         ((r/Ok item)
+          (if (fx= (len (sliceres-data item)) 0)
+            (r/Err (cons (APK-SIG-ERR-CERT) "empty certificate entry"))
+            (parse-certs s (sliceres-next item) end (fx+ cnt 1) (cons (sliceres-data item) acc))))))))
+
+  ;; Parse a length-prefixed sequence of (u32le attr-len, u32le attr-id, value) additional attributes.
+  (def- parse-attrs ((s str) (off i64) (end i64) (cnt i64) (acc (list AttrBlob))) -> (r/Result (list AttrBlob) (pair i64 str))
+    (cond
+      ((fx= off end) (r/Ok (reverse acc)))
+      ((fx>= cnt (MAX-ATTRS)) (r/Err (cons (APK-SIG-ERR-LIMIT) "too many additional attributes")))
+      (t
+       (match (read-lp32 s off end)
+         ((r/Err e) (r/Err e))
+         ((r/Ok item)
+          (let ((raw (sliceres-data item)))
+            (if (fx< (len raw) 4)
+              (r/Err (cons (APK-SIG-ERR-BLOCK) "truncated additional attribute"))
+              (parse-attrs s (sliceres-next item) end (fx+ cnt 1)
+                           (cons (make-AttrBlob (rd-u32 raw 0) (sub raw 4 (len raw))) acc)))))))))
+
+  ;; Parse signed_data for v2 (scheme=2) or v3 (scheme=3) with exact byte consumption.
+  (def- parse-signed-data ((raw str) (scheme i64)) -> (r/Result SignedData (pair i64 str))
+    (let ((n (len raw)))
+      (match (read-lp32 raw 0 n)
+        ((r/Err e) (r/Err e))
+        ((r/Ok dslice)
+         (match (parse-alg-blobs (sliceres-data dslice) 0 (len (sliceres-data dslice)) 0 nil)
+           ((r/Err e) (r/Err e))
+           ((r/Ok digests)
+            (match (read-lp32 raw (sliceres-next dslice) n)
+              ((r/Err e) (r/Err e))
+              ((r/Ok cslice)
+               (match (parse-certs (sliceres-data cslice) 0 (len (sliceres-data cslice)) 0 nil)
+                 ((r/Err e) (r/Err e))
+                 ((r/Ok certs)
+                  (if (null certs)
+                    (r/Err (cons (APK-SIG-ERR-CERT) "signer has no certificates"))
+                    (let ((after-certs (sliceres-next cslice)))
+                      (if (fx= scheme 3)
+                        (if (fx> (fx+ after-certs 8) n)
+                          (r/Err (cons (APK-SIG-ERR-BLOCK) "v3 signed_data truncated before min/max SDK"))
+                          (let ((min-sdk (rd-u32 raw after-certs))
+                                (max-sdk (rd-u32 raw (fx+ after-certs 4))))
+                            (match (read-lp32 raw (fx+ after-certs 8) n)
+                              ((r/Err e) (r/Err e))
+                              ((r/Ok aslice)
+                               (if (not (fx= (sliceres-next aslice) n))
+                                 (r/Err (cons (APK-SIG-ERR-BLOCK) "trailing bytes in v3 signed_data"))
+                                 (match (parse-attrs (sliceres-data aslice) 0 (len (sliceres-data aslice)) 0 nil)
+                                   ((r/Err e) (r/Err e))
+                                   ((r/Ok attrs)
+                                    (r/Ok (make-SignedData digests certs min-sdk max-sdk attrs)))))))))
+                        (match (read-lp32 raw after-certs n)
+                          ((r/Err e) (r/Err e))
+                          ((r/Ok aslice)
+                           (let* ((after-attrs (sliceres-next aslice))
+                                  (aosp-zero-tail? (and (fx= (fx+ after-attrs 4) n)
+                                                        (fx= (rd-u32 raw after-attrs) 0))))
+                             (if (not (or (fx= after-attrs n) aosp-zero-tail?))
+                               (r/Err (cons (APK-SIG-ERR-BLOCK) "trailing bytes in v2 signed_data"))
+                               (match (parse-attrs (sliceres-data aslice) 0 (len (sliceres-data aslice)) 0 nil)
+                                 ((r/Err e) (r/Err e))
+                                 ((r/Ok attrs)
+                                  (r/Ok (make-SignedData digests certs 0 2147483647 attrs)))))))))))))))))))))
+
+  ;; Parse one signer record for v2 or v3.
+  (def- parse-one-signer ((raw str) (scheme i64)) -> (r/Result SignerRec (pair i64 str))
+    (let ((n (len raw)))
+      (match (read-lp32 raw 0 n)
+        ((r/Err e) (r/Err e))
+        ((r/Ok sd-slice)
+         (let ((sd-raw (sliceres-data sd-slice))
+               (p1 (sliceres-next sd-slice)))
+           (match (parse-signed-data sd-raw scheme)
+             ((r/Err e) (r/Err e))
+             ((r/Ok sd)
+              (let ((min-sdk (if (fx= scheme 3) (if (fx<= (fx+ p1 8) n) (rd-u32 raw p1) -1) 0))
+                    (max-sdk (if (fx= scheme 3) (if (fx<= (fx+ p1 8) n) (rd-u32 raw (fx+ p1 4)) -1) 2147483647))
+                    (p2 (if (fx= scheme 3) (fx+ p1 8) p1)))
+                (cond
+                  ((and (fx= scheme 3)
+                        (or (fx< min-sdk 1) (fx> max-sdk 2147483647) (fx> min-sdk max-sdk)))
+                   (r/Err (cons (APK-SIG-ERR-BLOCK) "v3 signer invalid SDK range")))
+                  ((and (fx= scheme 3)
+                        (or (not (fx= min-sdk (signeddata-min-sdk sd)))
+                            (not (fx= max-sdk (signeddata-max-sdk sd)))))
+                   (r/Err (cons (APK-SIG-ERR-BLOCK) "v3 signer outer/inner SDK range mismatch")))
+                  (t
+                   (match (read-lp32 raw p2 n)
+                     ((r/Err e) (r/Err e))
+                     ((r/Ok sig-slice)
+                      (match (parse-alg-blobs (sliceres-data sig-slice) 0 (len (sliceres-data sig-slice)) 0 nil)
+                        ((r/Err e) (r/Err e))
+                        ((r/Ok sigs)
+                         (match (read-lp32 raw (sliceres-next sig-slice) n)
+                           ((r/Err e) (r/Err e))
+                           ((r/Ok pk-slice)
+                            (cond
+                              ((not (fx= (sliceres-next pk-slice) n))
+                               (r/Err (cons (APK-SIG-ERR-BLOCK) "trailing bytes in signer record")))
+                              ((null sigs)
+                               (r/Err (cons (APK-SIG-ERR-SIG) "signer has zero signatures")))
+                              ((fx= (len (sliceres-data pk-slice)) 0)
+                               (r/Err (cons (APK-SIG-ERR-CERT) "signer has empty public_key")))
+                              (t
+                               (r/Ok (make-SignerRec sd-raw sd min-sdk max-sdk sigs (sliceres-data pk-slice)))))))))))))))))))))
+
+  ;; Parse the outer length-prefixed signers sequence for v2 or v3.
+  (def- parse-signers-loop ((s str) (off i64) (end i64) (scheme i64) (cnt i64)
+                            (acc (list SignerRec))) -> (r/Result (list SignerRec) (pair i64 str))
+    (cond
+      ((fx= off end)
+       (if (null acc)
+         (r/Err (cons (APK-SIG-ERR-BLOCK) "empty signers sequence"))
+         (r/Ok (reverse acc))))
+      ((fx>= cnt (MAX-SIGNERS)) (r/Err (cons (APK-SIG-ERR-LIMIT) "too many APK signers")))
+      (t
+       (match (read-lp32 s off end)
+         ((r/Err e) (r/Err e))
+         ((r/Ok item)
+          (match (parse-one-signer (sliceres-data item) scheme)
+            ((r/Err e) (r/Err e))
+            ((r/Ok sr) (parse-signers-loop s (sliceres-next item) end scheme (fx+ cnt 1) (cons sr acc)))))))))
+
+  ;; Parse the top-level v2/v3 block payload (single u32le length-prefixed signers list).
+  (def- parse-scheme-signers ((block str) (scheme i64)) -> (r/Result (list SignerRec) (pair i64 str))
+    (match (read-lp32 block 0 (len block))
+      ((r/Err e) (r/Err e))
+      ((r/Ok sslice)
+       (if (not (fx= (sliceres-next sslice) (len block)))
+         (r/Err (cons (APK-SIG-ERR-BLOCK) "trailing bytes after signers sequence"))
+         (parse-signers-loop (sliceres-data sslice) 0 (len (sliceres-data sslice)) scheme 0 nil)))))
+
+  ;; Check that signatures and signed_data.digests carry the exact same ordered sequence
+  ;; of algorithm IDs (per AOSP V2SchemeVerifier / V3SchemeVerifier).
+  (def- alg-ids-match? ((sigs (list AlgBlob)) (digs (list AlgBlob))) -> bool
+    (cond
+      ((and (null sigs) (null digs)) t)
+      ((or (null sigs) (null digs)) nil)
+      ((not (fx= (algblob-alg-id (car sigs)) (algblob-alg-id (car digs)))) nil)
+      (t (alg-ids-match? (cdr sigs) (cdr digs)))))
+
+  ;; Verify RFC 4055 RSASSA-PSS SPKI parameter restrictions when present on a PkRsaPss key.
+  ;; Per RFC 4055 Section 3.1, SPKI saltLength specifies the minimum allowed salt length;
+  ;; rsa-verify-pss enforces the APK v2/v3 algorithm's exact salt length (32 or 64 bytes).
+  (def- pss-params-ok? ((pss (? xext/PssParams)) (h sym) (salt i64)) -> bool
+    (if (null pss)
+      t
+      (and (eq (xext/pssparams-hash-alg pss) h)
+           (eq (xext/pssparams-mgf-hash pss) h)
+           (fx>= (xext/pssparams-salt-len pss) 0)
+           (fx<= (xext/pssparams-salt-len pss) salt))))
+
+  ;; Verify one cryptographic signature over signed-raw with parsed X509PublicKey via x509_crypto.
+  (def- verify-one-sig ((pk xext/X509PublicKey) (alg i64) (signed-raw str) (sig-bytes str)) -> (r/Result bool (pair i64 str))
+    (cond
+      ((or (fx= alg (SIG-ALG-ECDSA-SHA256)) (fx= alg (SIG-ALG-ECDSA-SHA512)))
+       (match pk
+         ((xext/PkEcdsa _ curve point)
+          (match (xc/ecdsa-sig-decode-der sig-bytes)
+            ((r/Err msg) (r/Err (cons (APK-SIG-ERR-SIG) (cat "ECDSA DER signature malformed: " msg))))
+            ((r/Ok rs)
+             (let ((h (if (fx= alg (SIG-ALG-ECDSA-SHA512)) 'sha512 'sha256)))
+               (match (xc/ecdsa-verify-curve curve point h signed-raw (car rs) (cdr rs))
+                 ((r/Err msg) (r/Err (cons (APK-SIG-ERR-SIG) (cat "ECDSA verify error: " msg))))
+                 ((r/Ok ok)
+                  (if ok (r/Ok t) (r/Err (cons (APK-SIG-ERR-SIG) "ECDSA signature verification failed")))))))))
+         (_ (r/Err (cons (APK-SIG-ERR-ALG) "ECDSA signature algorithm paired with non-ECDSA public key")))))
+      ((or (fx= alg (SIG-ALG-RSA-PSS-SHA256)) (fx= alg (SIG-ALG-RSA-PSS-SHA512)))
+       (let ((h (if (fx= alg (SIG-ALG-RSA-PSS-SHA512)) 'sha512 'sha256))
+             (salt (if (fx= alg (SIG-ALG-RSA-PSS-SHA512)) 64 32)))
+         (match pk
+           ((xext/PkRsa mod exp _)
+            (match (xc/rsa-verify-pss mod exp h h salt signed-raw sig-bytes (MIN-RSA-BITS))
+              ((r/Err msg) (r/Err (cons (APK-SIG-ERR-SIG) (cat "RSA-PSS verify error: " msg))))
+              ((r/Ok ok) (if ok (r/Ok t) (r/Err (cons (APK-SIG-ERR-SIG) "RSA-PSS signature verification failed"))))))
+           ((xext/PkRsaPss mod exp _ pss)
+            (if (not (pss-params-ok? pss h salt))
+              (r/Err (cons (APK-SIG-ERR-ALG) "RSA-PSS key parameters do not match APK signature algorithm"))
+              (match (xc/rsa-verify-pss mod exp h h salt signed-raw sig-bytes (MIN-RSA-BITS))
+                ((r/Err msg) (r/Err (cons (APK-SIG-ERR-SIG) (cat "RSA-PSS verify error: " msg))))
+                ((r/Ok ok) (if ok (r/Ok t) (r/Err (cons (APK-SIG-ERR-SIG) "RSA-PSS signature verification failed")))))))
+           (_ (r/Err (cons (APK-SIG-ERR-ALG) "RSA-PSS signature algorithm paired with non-RSA public key"))))))
+      ((or (fx= alg (SIG-ALG-RSA-PKCS1-SHA256)) (fx= alg (SIG-ALG-RSA-PKCS1-SHA512)))
+       (let ((h (if (fx= alg (SIG-ALG-RSA-PKCS1-SHA512)) 'sha512 'sha256)))
+         (match pk
+           ((xext/PkRsa mod exp _)
+            (match (xc/rsa-verify-pkcs1v15 mod exp h signed-raw sig-bytes (MIN-RSA-BITS))
+              ((r/Err msg) (r/Err (cons (APK-SIG-ERR-SIG) (cat "RSA-PKCS1v15 verify error: " msg))))
+              ((r/Ok ok) (if ok (r/Ok t) (r/Err (cons (APK-SIG-ERR-SIG) "RSA-PKCS1v15 signature verification failed"))))))
+           (_ (r/Err (cons (APK-SIG-ERR-ALG) "RSA-PKCS1v15 signature algorithm paired with non-RSA public key"))))))
+      (t (r/Err (cons (APK-SIG-ERR-ALG) "unsupported signature algorithm")))))
+
+  ;; Verify every signature in sigs over signed-raw.
+  (def- verify-all-sigs ((pk xext/X509PublicKey) (signed-raw str) (sigs (list AlgBlob))) -> (r/Result bool (pair i64 str))
+    (if (null sigs)
+      (r/Ok t)
+      (let ((ab (car sigs)))
+        (match (verify-one-sig pk (algblob-alg-id ab) signed-raw (algblob-blob ab))
+          ((r/Err e) (r/Err e))
+          ((r/Ok _) (verify-all-sigs pk signed-raw (cdr sigs)))))))
+
+  ;; Verify every content digest in digs against the chunked SHA-256 / SHA-512 APK digests via ct-eq.
+  (def- verify-all-digests ((digs (list AlgBlob)) (d256 str) (d512 str)) -> (r/Result bool (pair i64 str))
+    (if (null digs)
+      (r/Ok t)
+      (let* ((ab (car digs))
+             (h (alg-hash-sym (algblob-alg-id ab)))
+             (exp (if (eq h 'sha512) d512 d256))
+             (got (algblob-blob ab)))
+        (if (and (fx= (len got) (len exp)) (c/ct-eq got exp))
+          (verify-all-digests (cdr digs) d256 d512)
+          (r/Err (cons (APK-SIG-ERR-DIGEST) "APK content digest mismatch"))))))
+
+  ;; Check v2 additional attributes for Android v3 stripping protection (attr 0xbeeff00d >= 3).
+  (def- check-v2-stripping-attrs ((attrs (list AttrBlob))) -> (r/Result bool (pair i64 str))
+    (if (null attrs)
+      (r/Ok t)
+      (let ((a (car attrs)))
+        (if (fx= (attrblob-attr-id a) (APK-STRIPPING-ATTR-ID))
+          (let ((v (attrblob-val a)))
+            (cond
+              ((not (fx= (len v) 4))
+               (r/Err (cons (APK-SIG-ERR-STRIPPING) "malformed v2 stripping-protection attribute")))
+              ((fx>= (rd-u32 v 0) 3)
+               (r/Err (cons (APK-SIG-ERR-STRIPPING) "APK v2 signature indicates v3 signing block was stripped")))
+              (t (check-v2-stripping-attrs (cdr attrs)))))
+          (check-v2-stripping-attrs (cdr attrs))))))
+
+  ;; Check v3 additional attributes: proof-of-rotation (0x3ba06f8c) lineage verification is
+  ;; not yet implemented and therefore refused fail-closed rather than silently ignored.
+  (def- check-v3-attrs ((attrs (list AttrBlob))) -> (r/Result bool (pair i64 str))
+    (if (null attrs)
+      (r/Ok t)
+      (let ((a (car attrs)))
+        (if (fx= (attrblob-attr-id a) (APK-PROOF-OF-ROTATION-ATTR-ID))
+          (r/Err (cons (APK-SIG-ERR-BLOCK) "v3 proof-of-rotation attribute is unsupported and refused fail-closed"))
+          (check-v3-attrs (cdr attrs))))))
+
+  ;; Validate that every additional certificate in the signer's certificate list parses as valid DER X.509.
+  (def- validate-extra-certs ((certs (list str))) -> (r/Result bool (pair i64 str))
+    (if (null certs)
+      (r/Ok t)
+      (match (x509/x509-parse-der (car certs))
+        ((r/Err msg) (r/Err (cons (APK-SIG-ERR-CERT) (cat "invalid extra X.509 certificate: " msg))))
+        ((r/Ok _) (validate-extra-certs (cdr certs))))))
+
+  ;; Verify one parsed SignerRec (certificate SPKI match, alg parity, signatures, content digests).
+  (def- verify-signer ((sr SignerRec) (scheme i64) (d256 str) (d512 str)) -> (r/Result VerifiedSigner (pair i64 str))
+    (let* ((sd (signerrec-signed-data sr))
+           (sigs (signerrec-sigs sr))
+           (digs (signeddata-digests sd))
+           (pk-der (signerrec-pub-key sr))
+           (certs (signeddata-certs sd))
+           (leaf-der (car certs)))
+      (cond
+        ((not (alg-ids-match? sigs digs))
+         (r/Err (cons (APK-SIG-ERR-ALG) "signer signature and digest algorithm IDs do not match")))
+        (t
+         (match (if (fx= scheme 2)
+                  (check-v2-stripping-attrs (signeddata-attrs sd))
+                  (check-v3-attrs (signeddata-attrs sd)))
+           ((r/Err e) (r/Err e))
+           ((r/Ok _)
+            (match (x509/x509-parse-der leaf-der)
+              ((r/Err msg) (r/Err (cons (APK-SIG-ERR-CERT) (cat "invalid leaf X.509 certificate: " msg))))
+              ((r/Ok cert)
+               (match (validate-extra-certs (cdr certs))
+                 ((r/Err e) (r/Err e))
+                 ((r/Ok _)
+                  (let ((cert-spki-der (xext/x509cert-spki-der cert)))
+                    (if (not (and (fx= (len cert-spki-der) (len pk-der)) (c/ct-eq cert-spki-der pk-der)))
+                      (r/Err (cons (APK-SIG-ERR-CERT) "signer public_key does not match leaf certificate SPKI"))
+                      (match (x509/x509-parse-spki-der pk-der)
+                        ((r/Err msg) (r/Err (cons (APK-SIG-ERR-CERT) (cat "invalid signer SPKI: " msg))))
+                        ((r/Ok pk)
+                         (match (verify-all-sigs pk (signerrec-signed-raw sr) sigs)
+                           ((r/Err e) (r/Err e))
+                           ((r/Ok _)
+                            (match (verify-all-digests digs d256 d512)
+                              ((r/Err e) (r/Err e))
+                              ((r/Ok _)
+                               (r/Ok (make-VerifiedSigner (algblob-alg-id (car sigs))
+                                                          (c/sha256-hex leaf-der)
+                                                          (c/sha256-hex pk-der)
+                                                          (signerrec-min-sdk sr)
+                                                          (signerrec-max-sdk sr)))))))))))))))))))))
+
+  ;; Verify all v2 signers (every signer must verify) and return all VerifiedSigner records in order.
+  (def- verify-v2-signers ((srs (list SignerRec)) (d256 str) (d512 str)
+                           (acc (list VerifiedSigner))) -> (r/Result (list VerifiedSigner) (pair i64 str))
+    (if (null srs)
+      (if (null acc) (r/Err (cons (APK-SIG-ERR-BLOCK) "no v2 signers")) (r/Ok (reverse acc)))
+      (match (verify-signer (car srs) 2 d256 d512)
+        ((r/Err e) (r/Err e))
+        ((r/Ok vs) (verify-v2-signers (cdr srs) d256 d512 (cons vs acc))))))
+
+  ;; Collect leaf cert SHA-256 hex digests from a list of VerifiedSigner records.
+  (def- collect-cert-hashes ((xs (list VerifiedSigner))) -> (list str)
+    (if (null xs)
+      nil
+      (cons (verifiedsigner-cert-sha256 (car xs)) (collect-cert-hashes (cdr xs)))))
+
+  ;; True if two SDK ranges [a1, a2] and [b1, b2] overlap.
+  (def- sdk-ranges-overlap? ((a1 i64) (a2 i64) (b1 i64) (b2 i64)) -> bool
+    (and (fx<= a1 b2) (fx<= b1 a2)))
+
+  ;; True if signer sr overlaps any signer in rest.
+  (def- overlaps-any? ((sr SignerRec) (rest (list SignerRec))) -> bool
+    (if (null rest)
+      nil
+      (let ((o (car rest)))
+        (or (sdk-ranges-overlap? (signerrec-min-sdk sr) (signerrec-max-sdk sr)
+                                 (signerrec-min-sdk o) (signerrec-max-sdk o))
+            (overlaps-any? sr (cdr rest))))))
+
+  ;; Reject any pair of v3 signers whose SDK ranges overlap.
+  (def- check-v3-disjoint-sdks ((srs (list SignerRec))) -> (r/Result bool (pair i64 str))
+    (cond
+      ((null srs) (r/Ok t))
+      ((overlaps-any? (car srs) (cdr srs))
+       (r/Err (cons (APK-SIG-ERR-BLOCK) "overlapping v3 signer SDK ranges")))
+      (t (check-v3-disjoint-sdks (cdr srs)))))
+
+  ;; Find the unique v3 signer covering target-sdk, rejecting ambiguous overlaps or missing coverage.
+  (def- select-v3-signer ((srs (list SignerRec)) (target-sdk i64) (picked (? SignerRec))) -> (r/Result SignerRec (pair i64 str))
+    (if (null srs)
+      (if (null picked)
+        (r/Err (cons (APK-SIG-ERR-BLOCK) "no v3 signer covers target SDK"))
+        (r/Ok picked))
+      (let ((sr (car srs)))
+        (if (and (fx>= target-sdk (signerrec-min-sdk sr)) (fx<= target-sdk (signerrec-max-sdk sr)))
+          (if (not (null picked))
+            (r/Err (cons (APK-SIG-ERR-BLOCK) "ambiguous overlapping v3 signers for target SDK"))
+            (select-v3-signer (cdr srs) target-sdk sr))
+          (select-v3-signer (cdr srs) target-sdk picked)))))
+
+  ;; True if digests list requires SHA-512 computation.
+  (def- needs-sha512-blobs? ((xs (list AlgBlob))) -> bool
+    (cond
+      ((null xs) nil)
+      ((eq (alg-hash-sym (algblob-alg-id (car xs))) 'sha512) t)
+      (t (needs-sha512-blobs? (cdr xs)))))
+
+  ;; True if any signer in srs uses a SHA-512 signature algorithm.
+  (def- signers-need-sha512? ((srs (list SignerRec))) -> bool
+    (cond
+      ((null srs) nil)
+      ((needs-sha512-blobs? (signerrec-sigs (car srs))) t)
+      (t (signers-need-sha512? (cdr srs)))))
+
+  ;; Verify an APK carrying an APK Signature Scheme v2 or v3 Signing Block and return verified
+  ;; signer metadata plus a gap-free stripped PKZIP archive ready for apk-parse-zip.
+  (def apk-verify-v2-v3 ((apk str)) -> (r/Result ApkSigInfo (pair i64 str))
+    (match (locate-eocd-and-cd apk)
+      ((r/Err e) (r/Err e))
+      ((r/Ok loc)
+        (let ((cd-off (car loc))
+              (eocd-off (cdr loc)))
+          (if (or (fx< cd-off 32)
+                  (not (equal (sub apk (fx- cd-off 16) cd-off) "APK Sig Block 42")))
+            (sig-err (APK-SIG-ERR-UNSIGNED) "APK has no APK Signature Scheme v2/v3 Signing Block")
+            (let ((sz-bot (rd-u64-safe apk (fx- cd-off 24))))
+              (if (or (fx< sz-bot 24) (fx> (fx+ sz-bot 8) cd-off))
+                (sig-err (APK-SIG-ERR-BLOCK) "invalid APK Signing Block bottom size")
+                (let* ((block-start (fx- cd-off (fx+ sz-bot 8)))
+                       (sz-top (rd-u64-safe apk block-start)))
+                  (if (not (fx= sz-top sz-bot))
+                    (sig-err (APK-SIG-ERR-BLOCK) "APK Signing Block top/bottom size mismatch")
+                    (match (parse-block-pairs apk (fx+ block-start 8) (fx- cd-off 24) 0 nil nil nil)
+                      ((r/Err e) (r/Err e))
+                      ((r/Ok bp)
+                        (let* ((v3 (blockpairs-v3 bp))
+                               (v2 (blockpairs-v2 bp))
+                               (scheme
+                                 (cond
+                                   ((not (null v3)) 3)
+                                   ((not (null v2)) 2)
+                                   (t 0)))
+                               (blk-raw
+                                 (cond
+                                   ((not (null v3)) v3)
+                                   ((not (null v2)) v2)
+                                   (t ""))))
+                          (if (fx= scheme 0)
+                            (sig-err (APK-SIG-ERR-UNSIGNED) "APK Signing Block contains neither v2 nor v3 scheme")
+                            (match (parse-scheme-signers blk-raw scheme)
+                              ((r/Err e) (r/Err e))
+                              ((r/Ok srs)
+                               (let* ((sec1 (sub apk 0 block-start))
+                                      (sec3 (sub apk cd-off eocd-off))
+                                      (eocd-raw (sub apk eocd-off (len apk)))
+                                      (eocd-patched (cat (sub eocd-raw 0 16) (u32-le block-start) (sub eocd-raw 20 22)))
+                                      (d256 (apk-chunked-digest 'sha256 sec1 sec3 eocd-patched))
+                                      (d512 (if (signers-need-sha512? srs)
+                                              (apk-chunked-digest 'sha512 sec1 sec3 eocd-patched)
+                                              ""))
+                                      (stripped (cat sec1 sec3 eocd-patched)))
+                                 (if (fx= scheme 3)
+                                   (match (check-v3-disjoint-sdks srs)
+                                     ((r/Err e) (r/Err e))
+                                     ((r/Ok _)
+                                      (match (select-v3-signer srs (APK-DEFAULT-TARGET-SDK) nil)
+                                        ((r/Err e) (r/Err e))
+                                        ((r/Ok sr)
+                                         (match (verify-signer sr 3 d256 d512)
+                                           ((r/Err e) (r/Err e))
+                                           ((r/Ok vs)
+                                            (let ((h (verifiedsigner-cert-sha256 vs)))
+                                              (r/Ok (make-ApkSigInfo 3 (verifiedsigner-alg-id vs)
+                                                                     h
+                                                                     (verifiedsigner-spki-sha256 vs)
+                                                                     (verifiedsigner-min-sdk vs)
+                                                                     (verifiedsigner-max-sdk vs)
+                                                                     stripped
+                                                                     (list h))))))))))
+                                   (match (verify-v2-signers srs d256 d512 nil)
+                                     ((r/Err e) (r/Err e))
+                                     ((r/Ok vs-list)
+                                      (let ((vs (car vs-list)))
+                                        (r/Ok (make-ApkSigInfo 2 (verifiedsigner-alg-id vs)
+                                                               (verifiedsigner-cert-sha256 vs)
+                                                               (verifiedsigner-spki-sha256 vs)
+                                                               (verifiedsigner-min-sdk vs)
+                                                               (verifiedsigner-max-sdk vs)
+                                                               stripped
+                                                               (collect-cert-hashes vs-list)))))))))))))))))))))))
+
+  ;; Constant-time check whether cert-sha256 matches any trusted lowercase 64-hex pin in pins.
+  (def- pin-matches? ((cert-sha256 str) (pins (list str))) -> bool
+    (if (null pins)
+      nil
+      (let ((p (car pins)))
+        (if (and (fx= (len p) 64) (fx= (len cert-sha256) 64) (c/ct-eq cert-sha256 p))
+          t
+          (pin-matches? cert-sha256 (cdr pins))))))
+
+  ;; True when every verified signer leaf cert SHA-256 in certs matches a pin in trusted-cert-pins
+  ;; (order-independent across multi-signer APKs, preventing an unpinned co-signer).
+  (def- all-certs-pinned? ((certs (list str)) (pins (list str))) -> bool
+    (if (null certs)
+      t
+      (and (pin-matches? (car certs) pins)
+           (all-certs-pinned? (cdr certs) pins))))
+
+  ;; Verify an APK v2/v3 signature AND require every verified signer's leaf certificate SHA-256
+  ;; hex digest to match a caller-supplied trusted pin (refuses empty pin list fail-closed).
+  (def apk-verify-v2-v3-pinned ((apk str) (trusted-cert-pins (list str))) -> (r/Result ApkSigInfo (pair i64 str))
+    (if (null trusted-cert-pins)
+      (sig-err (APK-SIG-ERR-PIN) "trusted signer pin list must not be empty")
+      (match (apk-verify-v2-v3 apk)
+        ((r/Err e) (r/Err e))
+        ((r/Ok info)
+         (let ((certs (apksiginfo-signer-cert-sha256s info)))
+           (if (and (not (null certs)) (all-certs-pinned? certs trusted-cert-pins))
+             (r/Ok info)
+             (sig-err (APK-SIG-ERR-PIN) "verified APK signer certificate is not in trusted pin list"))))))))

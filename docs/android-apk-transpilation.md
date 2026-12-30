@@ -1,61 +1,122 @@
 # Android APK Transpilation (AlienDroid-Lite)
 
 MobileOS does not run an Android runtime (see `docs/ARCHITECTURE.md` Section 1). Instead, AlienDroid-Lite is an optional
-host-side ahead-of-time (AOT) transpilation prototype that lifts pure-DEX Android APKs into native `--caps none` Pure
-Alien MobileOS apps targeting `core/app_surface` v1 and `core/authority` without ART, Zygote, Binder, SurfaceFlinger,
-Skia, or a Linux compatibility container.
+host-side ahead-of-time (AOT) transpilation and sandboxed execution pipeline that lifts pure-DEX Android APKs into native
+`--caps none` Pure Alien MobileOS apps targeting `core/app_surface` v1, `core/authority`, `core/vfs`, and `core/net_policy`
+without ART, Zygote, Binder, SurfaceFlinger, Skia, or a Linux compatibility container.
 
 ## Architecture Pipeline
 
-1. **APK Container Extraction (`core/apk_dex.aln`):** Validates PKZIP archives via upstream `zip_checked` (CVE-2018-1002200
-   Zip-Slip, CVE-2017-13156 Janus gap, overlapping LFH, encrypted entry, CD/LFH cross-check, and zip-bomb ratio checks) and
-   extracts STORED (method 0) and DEFLATE (method 8, via upstream `deflate`) entries with IEEE CRC-32 verification,
-   strict `/` path-segment checks, duplicate-entry rejection, multi-DEX (`classes2.dex`) fail-closed rejection, aggregate
-   uncompressed byte caps, and fail-closed refusal of any JNI native library (`*.so` or `lib/` path segment).
-2. **Android Binary XML (AXML) Parser (`core/apk_dex.aln`):** Parses UTF-8 and UTF-16LE AXML string pools with owning-chunk
+1. **APK Signature Scheme v2/v3 Verification and Safe Stripping (`core/apk_signature.aln`):** Verifies Android APK
+   Signature Scheme v2 (`0x7109871a`) and v3 (`0xf05368c0`) Signing Blocks (`"APK Sig Block 42"`) fail-closed using
+   upstream `crypto`, `x509`, and `x509_crypto` (`--caps none`, Wasm32 imports=0). Enforces exact EOCD framing (no ZIP
+   comment or trailing bytes), matching top/bottom block sizes, strict block pair allowlist (`v2`, `v3`, and at most one
+   all-zero Android 4 KiB alignment padding block `0x42726577`, rejecting duplicates and unknown IDs), AOSP `apksigner`
+   optional 4-byte zero-length v2 `signed_data` tail, strong SHA-256/SHA-512 signature allowlist (ECDSA P-256/P-384/P-521,
+   RSA-PSS >=2048-bit with RFC 4055 SPKI parameter verification treating `saltLength` as the minimum allowed salt while
+   enforcing the APK algorithm's exact 32-byte or 64-byte salt, RSA-PKCS1v15 >=2048-bit), exact ordered algorithm-ID
+   parity between `signatures` and `signed_data.digests`, leaf and extra X.509 DER parsing with constant-time SPKI binding,
+   Android v2-to-v3 stripping-protection attribute (`0xbeeff00d`) enforcement, fail-closed rejection of unsupported v3
+   proof-of-rotation attributes (`0x3ba06f8c`), disjoint valid v3 SDK ranges `[1..2147483647]` covering target SDK 34,
+   1 MiB chunked whole-APK SHA-256/SHA-512 digest verification, and order-independent caller-supplied certificate SHA-256
+   pin matching (`apk-verify-v2-v3-pinned`, requiring every verified signer to match the trusted pin set and preserving
+   the complete `signer-cert-sha256s` vector on `ApkBundle`). After verification, produces a gap-free contiguous PKZIP
+   archive ready for `zip_checked`.
+2. **APK Container Extraction (`core/apk_dex.aln`):** Validates contiguous PKZIP archives via upstream `zip_checked`
+   (CVE-2018-1002200 Zip-Slip, CVE-2017-13156 Janus gap, overlapping LFH, encrypted entry, CD/LFH cross-check, and
+   zip-bomb ratio checks) and extracts STORED (method 0) and DEFLATE (method 8, via upstream `deflate`) entries with IEEE
+   CRC-32 verification, strict `/` path-segment checks, duplicate-entry rejection, multi-DEX (`classes2.dex`) fail-closed
+   rejection, aggregate uncompressed byte caps, and fail-closed refusal of any JNI native library (`*.so` or `lib/` path
+   segment).
+3. **Android Binary XML (AXML) Parser (`core/apk_dex.aln`):** Parses UTF-8 and UTF-16LE AXML string pools with owning-chunk
    bounds, NUL-termination, per-string and aggregate pool byte caps, element-nesting validation, and printable ASCII
    normalization. Extracts `AndroidManifest.xml` (validating third-party reverse-DNS package IDs, selecting the unique
    Activity carrying an `<intent-filter>` with both `android.intent.action.MAIN` and `android.intent.category.LAUNCHER`,
    and mapping `uses-permission`, `uses-permission-sdk-23`, and `uses-permission-sdk-m` fail-closed onto `core/authority`
-   capability IDs) and `res/layout/activity_main.xml` widget trees.
-3. **Dalvik DEX v035/v039 Parser and Verifier (`core/apk_dex.aln`):** Verifies magic, `endian_tag == 0x12345678`,
+   capability IDs) and `res/layout/activity_main.xml` widget trees (`TextView`, `Button`, `EditText` with hint/focus/text
+   input, `ScrollView` for vertical viewport scrolling, and `RecyclerView` / `androidx.recyclerview.widget.RecyclerView`
+   rendering up to 4 visible rows).
+4. **Dalvik DEX v035/v039 Parser and Verifier (`core/apk_dex.aln`):** Verifies magic, `endian_tag == 0x12345678`,
    non-overlapping 4-byte-aligned tables (`string_ids`, `type_ids`, `proto_ids`, `field_ids`, `method_ids`, `class_defs`),
    Adler-32 checksum via upstream `deflate_inf`, 32-bit ULEB128 via upstream `binfmt_wire`, NUL-terminated MUTF-8 strings
-   under aggregate byte caps, enclosing-class method ownership, unique method names per class, strictly increasing method
-   indices, zero `try/catch` (`tries_size == 0`), register/pool/branch bounds, no fall-off-end control flow, exact
-   class/method/prototype/arity shim resolution (refusing unresolved calls fail-closed), and global method/instruction caps.
-4. **AOT Pure-Alien Emitter (`core/apk_dex.aln`, `hal/linux/apk_transpile.aln`):** Bounds CLI file reads to 4 MiB + 1 byte
-   with `O_NOFOLLOW`, validates the output module name, emits no untrusted metadata into comments, enforces a 512 KiB
-   emitted-source ceiling, and generates a standalone `--caps none` Alien module (native and Wasm32 `--lib`, zero imports)
-   with exact signed 32-bit Dalvik arithmetic, truncating division/remainder, atomic rollback on `ERR:DIV0` / `ERR:FUEL`
-   (4096-step fuel cap), live `core/authority` grant checks bound to a host-supplied third-party app identity, and
-   `core/app_surface` v1 framing.
-5. **Mini-Android Shim Runner (`apps/apk_runner.aln`):** Pure `--caps none` runtime executing parsed `ApkBundle` structs
-   with bit-exact `core/app_surface` v1 RGBA parity against AOT-emitted modules and live `core/authority` checks bound to
-   a host-supplied third-party app identity on every public entry point (never the APK's self-asserted manifest package name).
+   under aggregate byte caps, flat class hierarchy (refusing user-class superclass inheritance fail-closed so virtual
+   overrides cannot be mis-dispatched), `class_data_item` declared instance fields and field type descriptors (`I` vs
+   reference), enclosing-class method ownership, unique method names per class, strictly increasing field/method indices,
+   zero `try/catch` (`tries_size == 0`), exact `ins`/prototype parameter-count parity, `()V` instance lifecycle/click
+   handler signatures (`onCreate` and `onClick` handlers in this AlienDroid-Lite subset take `this` with zero extra
+   arguments rather than Android `Bundle`/`View`), return-type opcode parity, strict `move-result`/`move-result-object`
+   adjacency AND control-flow enforcement (refusing any branch target landing on `move-result*`), register/pool/branch
+   bounds, no fall-off-end control flow, bounded per-class field slots (`<= 16`), defined-class `new-instance` and `[I` /
+   `[Ljava/lang/String;` `new-array` verification, exact `Lorg/alien/Shim;` descriptor resolution, exact
+   `(class, name, proto)` intra-APK multi-method call resolution (checking static/direct/virtual dispatch kind and exact
+   parameter arity), and global method/instruction caps.
+5. **Shared Pure Runtime Engine and Capability Bridges (`core/apk_bridge.aln`):** Pure `--caps none` (Wasm32 imports=0)
+   engine shared by both `apps/apk_runner.aln` and AOT-transpiled modules emitted by `core/apk_dex.aln`:
+   - Typed VM register and field values (`VK-INT`, `VK-STR`, `VK-OBJ`, `VK-ARR`, `VK-NULL`, `VK-LAUNCHER`) with
+     true Dalvik reference equality (`apk-val-eq?`, `apk-val-is-zero?`, interned DEX `const-string` literals vs unique
+     runtime string object IDs), nullable `String[]` elements, runtime array length/index, declared field-type, and
+     Shim argument-kind enforcement (`ERR:TYPE`), null/invalid handle refusal (`ERR:NPE`), bounds checks (`ERR:AIOOB`,
+     `ERR:NEG-ARRAY`), allocation ceilings (`ERR:OOM`), 136-byte text limit matching `core/app_surface`, deterministic
+     event-boundary heap GC reclaiming unreachable transient objects/arrays, and identical intra-APK call depth capping
+     (`MAX-CALL-DEPTH = 16`, `ERR:STACK`) over a shared 4096-step fuel budget (`ERR:FUEL`) in both Runner and AOT.
+   - `SharedPreferences` (`prefGetInt`, `prefPutInt`, `prefGetString`, `prefPutString`) routed through `core/vfs` checked
+     third-party preference APIs (`vfs-third-party-pref-read`, `vfs-third-party-pref-write`) under isolated per-package
+     paths `/apps/pkg_<32hex>/prefs.kv` (reserving `app.pkg_*` across `vfs-app-id-valid?`, `vfs-cap-valid?`, all
+     capability minters, `vfs-cap-auth-check`, and `vfs-cap-allows-path?` so built-in apps can never claim third-party
+     roots). Enforces parent directories, read-only node protection, per-app 64 KiB and global 4 MiB quotas, canonical
+     `vfs-tree-digest` updates compatible with `hal/linux/store_persist.aln` (`store-encode` / `store-decode`), lossless
+     `=`/`\` value encoding, live `core/authority` lock/quarantine/revocation/foreground checks, and monotonic
+     `VfsAuthRecord` replay-floor latching even on denied calls (`ERR:VFS-DENIED`).
+   - `HttpURLConnection` (`httpGet`, `httpPost`) enforcing strict `https://` public DNS hostnames (refusing plaintext
+     `http://`, userinfo, raw IP literals including public IP literals, localhost, `.local`, and request bodies >512B),
+     `#fragment` stripping, `?query` normalization, host-supplied DNS resolution (configurable before `onCreate` via
+     `apk-app-init-full` / `app-init-full` or dynamically via `apk-app-with-dns` / `app-with-dns`) vetting every resolved
+     IP via `core/net_policy` `net-ip-public?` (refusing unresolved or any private/loopback/metadata IP fail-closed),
+     recording the principal `app-id`, vetted `resolved-ip`, and exact authorization epochs (`barrier-gen`,
+     `session-epoch`, `focus-epoch`) in `ApkHttpReq`, live `core/authority` `CAP-NETWORK` grants intersected with the
+     manifest capability mask, `net-commit-with-auth` admission plus `net-charge-conn` response byte quota charging,
+     monotonic retention of updated `NetPolicyState` fences and `AuthorityState` (`LIFE-ONCE` grant consumption) across
+     both success and denial, monotonic host radio/airplane-mode syncing (`apk-sync-net-policy`), and
+     live-authority-gated request-log draining (`apk-drain-net-log` discards staged requests on revocation, lock,
+     background/refocus epoch change, quarantine, route loss, or airplane mode).
+   - Shared viewport-clamped hit-testing (ignoring undrawn RecyclerView rows/padding), live authority lock/foreground
+     gating on ALL interactive UI inputs (button/row touch handlers, focus, text, and scroll) with unconditional
+     retention of incoming `AuthorityState` on every event branch, and `core/app_surface` v1 RGBA rendering with title bar
+     drawn on top of scrolled widgets.
+6. **AOT Emitter and Mini-Android Shim Runner (`core/apk_dex.aln`, `apps/apk_runner.aln`, `hal/linux/apk_transpile.aln`):**
+   `hal/linux/apk_transpile.aln` validates CLI flags fail-closed (rejecting any unknown `-*`/`--*` flag before `--` and
+   extra positional arguments), bounds file reads to 4 MiB + 1 byte with `NOFOLLOW | NONBLOCK | REGONLY`, auto-verifies
+   v2/v3 APK Signing Blocks whenever present, supports `--require-signed` and `--pin-cert-sha256 <hex64>` (printing all
+   verified signer SHA-256 fingerprints and distinguishing pinned vs unpinned integrity verification), and emits
+   standalone `--caps none` Pure Alien modules (native and Wasm32 `--lib`, zero imports) with bit-exact RGBA parity
+   against `apps/apk_runner.aln`.
 
-## Accepted ZIP Profile, Security Boundaries, and Prototype Scope
+## Security Boundaries and Scope
 
-- **Accepted ZIP profile (no APK Signing Block v2/v3 gap):** `zip_checked` enforces strict contiguous PKZIP framing (STORED
-  method 0 or DEFLATE method 8, no ZIP64, no data descriptors, no preamble, no encryption, and no inter-LFH or LFH-to-CD
-  gaps for CVE-2017-13156 Janus defense). APKs carrying an APK Signing Block v2/v3 between the last local file entry and
-  the Central Directory are refused fail-closed (`rc=-4`); verify signatures externally and pass a plain re-zipped or
-  unsigned PKZIP archive to Step 1.
-- **No in-transpiler APK signature verification yet:** Step 1 never uses the manifest's self-asserted package name as a
-  `core/authority` principal; callers must pass a host-verified third-party app ID (rejected if it matches reserved
-  `app.*`, `sys.*`, or `launcher` identities).
+- **Signed vs unsigned entry points:** `apk-parse-signed-bundle` verifies APK Signature Scheme v2/v3 cryptographic
+  integrity (unpinned), while `apk-parse-signed-bundle-pinned` additionally requires every verified signer certificate
+  to match caller-supplied SHA-256 pins. Both refuse unsigned, tampered, or unsupported signing blocks fail-closed.
+  `apk-parse-bundle` accepts plain gap-free PKZIP archives for host-side testing and offline transpilation (and still
+  rejects any unverified signing-block gap via `zip_checked`).
+- **Trusted principal identity:** Runtime authority, VFS, and network checks share one canonical reverse-DNS validator
+  (`vfs-valid-third-party-pkg?`: `[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+`, refusing reserved `app.*`, `sys`, `sys.*`,
+  `launcher`, `launcher.*`) bound to a host-verified app ID, never the APK's self-asserted manifest string alone.
 - **Hard refusals (fail-closed):** JNI native libraries (`*.so`), multi-DEX (`classes2.dex`), `try/catch` handlers
-  (`tries_size > 0`), unresolved method calls, ambiguous/missing `MAIN`+`LAUNCHER` Activity, unmapped Android permissions,
-  non-ASCII/control strings, and runtime reflection / dynamic class loading.
-- **Unwired shell integration:** Step 1 delivers the verified transpiler, host CLI (`hal/linux/apk_transpile.aln`), runner
-  (`apps/apk_runner.aln`), and end-to-end test suite (`tests/apk/test_apk_transpiler.aln`). Launcher/App Store install
-  wiring and broader Android/Compose widget coverage follow in Steps 2 and 3.
+  (`tries_size > 0`), user-class inheritance, undeclared fields, branch targets on `move-result*`, unresolved method calls,
+  ambiguous/missing `MAIN`+`LAUNCHER` Activity, unmapped Android permissions, non-ASCII/control strings, plaintext
+  `http://` or raw-IP URLs, unresolved or private-IP HTTPS targets, v3 proof-of-rotation lineage (`0x3ba06f8c`), and
+  runtime reflection / dynamic class loading.
+- **App Store / Package Sandbox wiring:** Step 3 integrates verified pure-DEX APK installation and launch into
+  `core/pkg_sandbox.aln` and `apps/app_store.aln`.
 
 ## Usage
 
 ```sh
 "$ALIEN_HOME/build/alien-run" --lib-dir "$ALIEN_HOME/lib" --lib-dir . \
-  hal/linux/apk_transpile.aln path/to/app.apk out/transpiled_app.aln apps.transpiled_app
+  hal/linux/apk_transpile.aln --require-signed --pin-cert-sha256 <64-hex-sha256> \
+  path/to/signed.apk out/app.aln apps.transpiled_app
 "$ALIEN_HOME/build/alien-run" --lib-dir "$ALIEN_HOME/lib" --lib-dir . \
   tests/apk/test_apk_transpiler.aln
+"$ALIEN_HOME/build/alien-run" --lib-dir "$ALIEN_HOME/lib" --lib-dir . \
+  tests/apk/test_apk_step2.aln
 ```
