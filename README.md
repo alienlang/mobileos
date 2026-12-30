@@ -27,8 +27,8 @@ Not verified or not built yet:
 - Live browser presentation and phone-class scanout are not measured. The frame-cost test reports them as `[SKIP]`.
 - The Linux and AArch64 HAL adapters are tested on a host with simulated devices. Linux has a host-tested PID 1
   planner and supervisor, but live device access, bare-metal integration and the QEMU boot harness are unverified.
-- Gates P5 and P6 (QEMU boot) and P7 (hostile-app isolation) are not implemented. Current isolation checks exercise
-  in-process policy only.
+- Gates P5 and P6 (QEMU boot) are not implemented. Gate P7 has an in-process isolation harness (see
+  docs/ARCHITECTURE.md Section 8.1), but live hostile-app process isolation on device or emulator is still open.
 
 See the [architecture](docs/ARCHITECTURE.md) for the design, the gates and their status, or jump into the UI subsystem
 guides below.

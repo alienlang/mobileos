@@ -974,7 +974,21 @@ contains an input-injection or screenshot-capture API.
   lock, PIN entry, revocation and the shared lock rule.
 - **P4, tested:** `tests/test_p4_consent.aln` checks exact refusal codes and sweeps 24 adversarial event schedules.
 - **P5 and P6:** not implemented or run.
-- **P7:** the hostile bundled app is not implemented. Current host isolation checks exercise in-process policy only.
+- **P7, in-process harness tested; live execution open:** `apps/hostile_p7.aln` emits adversarial wires and
+  forged-call inputs for the five attack classes, and `tests/workers/test_p7_isolation_harness.aln` runs them
+  through the real broker, surface, authority, sandbox, net and shell modules in one process, on native,
+  Wasm32 and AArch64 (the sweep digest is byte-identical on all three). The harness proves in-process
+  policy: forged generations, epochs and claims are refused with exact codes, including a frame submitted
+  while the app is no longer in front; rendering is clipped to the app viewport (checked pixel by pixel
+  at the viewport edges, not by accept codes), and damage hints outside the viewport are dropped while a
+  buffer mutated after validation yields no hints; a buffer mutated after validation cannot be placed,
+  drawn or painted; budget, quota, prompt-stall and watchdog abuse accrue on the live broker path to
+  quarantine; and grant use, net commit and stream charge after lock, focus loss, authority restart,
+  relaunch (grant generation), stale-authority reuse and revocation are refused. Every sweep step runs in a fresh world, so no quarantine poisons later steps. The
+  older `tests/test_p7_isolation.aln` still covers read-back and channel cases that need real processes.
+  What the harness does not prove: live multi-process or QEMU isolation, memory shared between processes
+  (the TOCTOU rows simulate the shared buffer in one process), real input channels, or phone-class
+  scanout. That live Backend A and B execution remains a later M1b gate.
 
 ## 9. Repository rules
 

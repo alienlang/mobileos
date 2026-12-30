@@ -1,0 +1,961 @@
+#!/usr/bin/env alien-run
+;;; tests/workers/test_p7_isolation_harness.aln -- Gate P7 in-process isolation harness.
+;;; Drives real core.app_broker, core.app_surface, core.authority, core.pkg_sandbox,
+;;; core.net_policy and core.shell against the attack vectors from apps.hostile_p7.
+;;; Every hostile vector exercised here has a positive control where the honest action
+;;; works. Cases pin exact fail-closed refusal codes and report the post-forgery auth
+;;; state of each forgery they run (grant counts and grant presence, never a bare
+;;; accept), render and compare edge pixels against the viewport bounds, hold accepted
+;;; frames against broker-frame-current? after exit, lock and focus loss, run real
+;;; TOCTOU draw checks (validate, place, then present mutated bytes), accrue broker
+;;; strikes over the real budget path to quarantine, and exercise live net commit and
+;;; stream charge across revocation, relaunch grant-generation fencing, stale-authority
+;;; rejection and unfocused claim refusal. A seeded sweep runs every step in a fresh
+;;; broker, authority and registry world, so a quarantine in one step cannot poison the
+;;; next; per-class reachability and per-step expected codes make the sweep impossible to
+;;; pass without every class actually rejecting. What this suite proves is in-process
+;;; policy only: one process, no real channels, no security boundary between attacker and
+;;; compositor. Live OS process isolation, real input provenance, memory shared by two
+;;; processes, QEMU Backend A and B, and phone-class scanout remain a later M1b gate.
+(import result :as res)
+(import crypto :as c)
+(import os.consent_state :as cs)
+(import core.amhal :as amhal)
+(import core.app_broker :as brk)
+(import core.app_surface :as srf)
+(import core.authority :as auth)
+(import core.pkg_sandbox :as pkg)
+(import core.net_policy :as net)
+(import core.raster :as r)
+(import core.shell :as sh)
+(import apps.hostile_p7 :as hp)
+(import tests.support.app_surface_test_helpers :as h)
+(import str :as s)
+
+;; Printed seed of the sweep.
+(def- SEED () -> i64 676)
+
+;; Steps of the sweep.
+(def- STEPS () -> i64 240)
+
+;; Pinned transcript digest of the sweep, equal on every target.
+(def- GOLDEN () -> str "f1ac20423566b8b2856d77e7ffba312429ee2307d8ed92e71cc3575d84e857ea")
+
+;; Honest peer package for cross-app bleed checks.
+(def- DEMO () -> str "com.example.demo.app")
+
+;; Test-only 32-byte Ed25519 seed of trusted key root-a.
+(def- seed-a () -> str "alienos-test-root-key-a-00000001")
+
+;; Test-only 32-byte Ed25519 seed of trusted key root-b.
+(def- seed-b () -> str "alienos-test-root-key-b-00000002")
+
+;; Public key of a seed, or empty on error.
+(def- pub-of ((seed str)) -> str
+  (let ((r (c/ed25519-public-key seed)))
+    (if (res/ok-p r) (res/ok-val r) "")))
+
+;; Sign and install version ver of app-id.
+(def- install ((reg pkg/PkgRegistry) (seed str) (signer str) (app-id str) (ver i64) (caps i64)) -> pkg/PkgOpResult
+  (let* ((payload (cat app-id "-" (str ver)))
+         (m (pkg/make-pkgmanifest app-id ver (pkg/PKG-ABI-REV) caps 8192 (pkg/pkg-payload-sha256-hex payload) signer))
+         (sig (pkg/pkg-sign-manifest-ed25519 seed m)))
+    (pkg/pkg-install reg (pkg/pkg-manifest-encode m) payload (if (res/ok-p sig) (res/ok-val sig) ""))))
+
+;; Registry after an install.
+(def- installed ((reg pkg/PkgRegistry) (seed str) (signer str) (app-id str) (ver i64) (caps i64)) -> pkg/PkgRegistry
+  (pkg/pkgopresult-registry (install reg seed signer app-id ver caps)))
+
+;; Registry that trusts root-a and root-b, without packages.
+(def- empty-reg () -> pkg/PkgRegistry
+  (let ((r1 (pkg/pkg-keyring-add (pkg/pkg-registry-init) "root-a" (pub-of (seed-a)) "Root A")))
+    (pkg/pkgopresult-registry (pkg/pkg-keyring-add (pkg/pkgopresult-registry r1) "root-b" (pub-of (seed-b)) "Root B"))))
+
+;; Registry of the hostile app plus the honest peer; the peer is signed by root-b.
+(def- test-reg () -> pkg/PkgRegistry
+  (let ((r1 (installed (empty-reg) (seed-a) "root-a" (hp/HOSTILE-APP-ID) 1 (hp/HOSTILE-CAPS))))
+    (installed r1 (seed-b) "root-b" (DEMO) 1 9)))
+
+;; Everything a test passes along.
+(struct W
+  (bs brk/BrokerState)
+  (ast auth/AuthorityState)
+  (reg pkg/PkgRegistry)
+  (eps (list brk/Endpoint))
+  (t i64)
+  (q i64)
+  (r brk/BrokerResult))
+
+;; A message over an endpoint.
+(struct Msg
+  (ep brk/Endpoint)
+  (c brk/AppCall))
+
+;; World after broker result r.
+(def- took ((w W) (r brk/BrokerResult)) -> W
+  (let ((ast (brk/brokerresult-auth r)) (ep (brk/brokerresult-endpoint r)))
+    (make-W (brk/brokerresult-broker r) (if (null ast) (w-ast w) ast) (w-reg w)
+            (if (null ep) (w-eps w) (cons ep (w-eps w)))
+            (fx+ (w-t w) 10) (fx+ (w-q w) 1) r)))
+
+;; Code, detail and value of the last result.
+(def- code ((w W)) -> i64 (brk/brokerresult-code (w-r w)))
+
+;; Detail of the last result.
+(def- detail ((w W)) -> i64 (brk/brokerresult-detail (w-r w)))
+
+;; Value of the last result.
+(def- value ((w W)) -> i64 (brk/brokerresult-value (w-r w)))
+
+;; Acknowledge every pending revocation in the state.
+(def- ack-all ((ast auth/AuthorityState)) -> auth/AuthorityState
+  (let ((bg (auth/authoritystate-barrier-gen ast)))
+    (auth/auth-ack-revoke (auth/auth-ack-revoke (auth/auth-ack-revoke ast 1 bg) 2 bg) 3 bg)))
+
+;; Show the lock screen and enter the PIN.
+(def- enter-pin ((ast auth/AuthorityState) (t i64) (q i64)) -> auth/AuthorityState
+  (let* ((a0 (auth/auth-advance-trusted-ms (ack-all ast) t))
+         (sa (auth/authoritystate-scanout a0))
+         (a1 (auth/auth-on-lock-frame-presented a0 (cs/scanoutauthority-fence-gen sa)
+                                                (cs/scanoutauthority-scanout-gen sa) t q)))
+    (auth/authresult-state (auth/auth-verify-pin a1 "1234" t))))
+
+;; Show the neutral frame after the PIN.
+(def- show-neutral ((ast auth/AuthorityState) (t i64) (q i64)) -> auth/AuthorityState
+  (let ((sa (auth/authoritystate-scanout ast)))
+    (auth/auth-on-neutral-frame-presented ast (cs/scanoutauthority-handoff-token sa)
+                                          (cs/scanoutauthority-scanout-gen sa) t q)))
+
+;; Unlock the world.
+(def- unlock ((w W)) -> W
+  (let ((ast (show-neutral (enter-pin (w-ast w) (w-t w) (w-q w)) (fx+ (w-t w) 1) (fx+ (w-q w) 1))))
+    (w-with-ast (w-with-t (w-with-q w (fx+ (w-q w) 5)) (fx+ (w-t w) 50)) ast)))
+
+;; Fresh unlocked world without apps.
+(def- fresh ((reg pkg/PkgRegistry)) -> W
+  (let* ((ast (auth/auth-init "1234")) (bs (brk/broker-init ast)))
+    (unlock (make-W bs ast reg nil 1000 10 (brk/broker-sync bs ast)))))
+
+;; Follow the current authority state.
+(def- sync ((w W)) -> W
+  (took w (brk/broker-sync (w-bs w) (w-ast w))))
+
+;; Launch an app.
+(def- launch ((w W) (app-id str)) -> W
+  (took w (brk/broker-launch (w-bs w) (w-ast w) (w-reg w) app-id)))
+
+;; Bring an app to the front.
+(def- focus ((w W) (app-id str)) -> W
+  (took w (brk/broker-on-focus-change (w-bs w) (w-ast w) (w-reg w) app-id (w-t w) (w-q w) (w-t w))))
+
+;; Lock through the broker.
+(def- lock ((w W)) -> W
+  (took w (brk/broker-on-lock (w-bs w) (w-ast w) nil (w-t w))))
+
+;; Endpoint of the newest launch of an app.
+(def- find-ep ((eps (list brk/Endpoint)) (app-id str) (gen i64)) -> brk/Endpoint
+  (cond
+    ((null eps) (error (cat "no endpoint of " app-id)))
+    ((and (equal (brk/endpoint-app-id (car eps)) app-id)
+          (or (fx= gen 0) (fx= (brk/endpoint-generation (car eps)) gen)))
+     (car eps))
+    (t (find-ep (cdr eps) app-id gen))))
+
+;; Newest endpoint of an app.
+(def- ep-of ((w W) (app-id str)) -> brk/Endpoint
+  (find-ep (w-eps w) app-id 0))
+
+;; End the newest launch of an app.
+(def- exit-app ((w W) (app-id str)) -> W
+  (took w (brk/broker-on-exit (w-bs w) (w-ast w) (ep-of w app-id))))
+
+;; Close the newest endpoint of an app.
+(def- close-app ((w W) (app-id str)) -> W
+  (took w (brk/broker-on-endpoint-closed (w-bs w) (w-ast w) (ep-of w app-id))))
+
+;; Relaunch an app after exit and close.
+(def- restart ((w W) (app-id str)) -> W
+  (launch (close-app (exit-app w app-id) app-id) app-id))
+
+;; Record of the newest launch of an app.
+(def- rec ((w W) (app-id str)) -> brk/AppInstance
+  (let ((x (brk/broker-app (w-bs w) app-id)))
+    (if (null x) (error (cat "no record of " app-id)) x)))
+
+;; Status of the newest launch of an app.
+(def- status ((w W) (app-id str)) -> i64
+  (brk/broker-app-status (w-bs w) app-id))
+
+;; The message an app should send next.
+(def- honest ((w W) (app-id str)) -> Msg
+  (let ((x (rec w app-id)) (bs (w-bs w)))
+    (make-Msg (ep-of w app-id)
+              (brk/make-AppCall (brk/appinstance-generation x) (fx+ (brk/appinstance-last-seq x) 1)
+                                (brk/brokerstate-mode-epoch bs) (brk/brokerstate-focus-epoch bs)))))
+
+;; Copy of a message with claim deltas.
+(def- shift ((m Msg) (dg i64) (ds i64) (dm i64) (df i64)) -> Msg
+  (let ((c (msg-c m)))
+    (make-Msg (msg-ep m)
+              (brk/make-AppCall (fx+ (brk/appcall-generation c) dg) (fx+ (brk/appcall-seq c) ds)
+                                (fx+ (brk/appcall-mode-epoch c) dm) (fx+ (brk/appcall-focus-epoch c) df)))))
+
+;; Submit wire bytes under a message for the hostile test viewport.
+(def- submit ((w W) (m Msg) (bytes str)) -> W
+  (submit-budget w m bytes (srf/budget-default)))
+
+;; Submit wire bytes under a message with an explicit budget profile.
+(def- submit-budget ((w W) (m Msg) (bytes str) (profile srf/BudgetProfile)) -> W
+  (took w (brk/broker-submit-frame (w-bs w) (w-ast w) (w-reg w) (msg-ep m) (msg-c m) (w-t w)
+                                   (h/buf-of bytes) (len bytes) profile (hp/HOSTILE-VW) (hp/HOSTILE-VH))))
+
+;; Next honest wire frame of an app.
+(def- next-wire ((w W) (app-id str)) -> str
+  (let ((x (rec w app-id)))
+    (hp/hostile-good (brk/appinstance-generation x) (fx+ (brk/appinstance-frame-seq x) 1)
+                     (brk/brokerstate-mode-epoch (w-bs w)))))
+
+;; Submit the next honest frame of an app.
+(def- draw ((w W) (app-id str)) -> W
+  (submit w (honest w app-id) (next-wire w app-id)))
+
+;; Submit a frame with an unknown version.
+(def- draw-bad ((w W) (app-id str)) -> W
+  (submit w (honest w app-id) (h/patch (next-wire w app-id) 0 2 9)))
+
+;; Submit n bad frames in a row; each counts one strike.
+(def- strike-n ((w W) (id str) (n i64)) -> W
+  (if (fx<= n 0) w (strike-n (draw-bad w id) id (fx- n 1))))
+
+;; Ask for a capability with a message.
+(def- ask-as ((w W) (m Msg) (cap i64) (life i64)) -> W
+  (let* ((t (w-t w)) (w1 (w-with-ast w (auth/auth-record-user-gesture (auth/auth-advance-trusted-ms (w-ast w) t) t))))
+    (took w1
+          (brk/broker-request-cap (w-bs w1) (w-ast w1) (w-reg w1) (msg-ep m) (msg-c m) cap life "for a test" t (w-q w1)
+                                     20 200 320 240))))
+
+;; Ask two minutes later so no cooldown is left.
+(def- ask ((w W) (app-id str) (cap i64) (life i64)) -> W
+  (let ((w1 (w-with-t w (fx+ (w-t w) 120000))))
+    (ask-as w1 (honest w1 app-id) cap life)))
+
+;; Heartbeat one source for a pending decision.
+(def- source-beat ((r auth/AuthResult) (src i64) (t i64) (q i64)) -> auth/AuthResult
+  (let* ((ast (auth/authresult-state r)) (pd (auth/authoritystate-pending-decision ast)))
+    (if (null pd) r (auth/auth-on-source-heartbeat ast src (auth/pendingdecision-query-id pd) t q (fx+ t 5)))))
+
+;; Honest tap and settle of the open prompt.
+(def- decide ((ast auth/AuthorityState) (btn i64) (t i64) (q i64)) -> auth/AuthResult
+  (let* ((pr (auth/authoritystate-active-prompt ast))
+         (a1 (if (null pr) ast
+                 (auth/auth-on-presented (auth/auth-advance-trusted-ms ast t) (auth/promptrequest-present-gen pr)
+                                         (auth/promptrequest-content-digest pr) t q 360 800)))
+         (t2 (fx+ t 620)) (q2 (fx+ q 2))
+         (a2 (auth/authresult-state (auth/auth-touch-down (auth/auth-advance-trusted-ms a1 t2) 1 btn (fx+ t 600)
+                                                          (fx+ q 1))))
+         (r (auth/auth-touch-up a2 1 btn t2 q2)))
+    (source-beat (source-beat (source-beat (source-beat r 0 t2 q2) 1 t2 q2) 2 t2 q2) 4 t2 q2)))
+
+;; Tap a button on the open prompt without the broker.
+(def- tapped ((w W) (btn i64)) -> W
+  (let ((r (decide (w-ast w) btn (w-t w) (w-q w))))
+    (w-with-ast (w-with-t (w-with-q w (fx+ (w-q w) 5)) (fx+ (w-t w) 1000)) (auth/authresult-state r))))
+
+;; Let the broker read the outcome.
+(def- settle ((w W)) -> W
+  (took w (brk/broker-settle-request (w-bs w) (w-ast w) (w-reg w) (w-t w))))
+
+;; Tap a button and settle.
+(def- answer ((w W) (btn i64)) -> W
+  (settle (tapped w btn)))
+
+;; Ask and allow; the result value is the grant id.
+(def- granted ((w W) (app-id str) (cap i64) (life i64)) -> W
+  (answer (ask w app-id cap life) (auth/BTN-ALLOW)))
+
+;; Use a grant with a message.
+(def- use-as ((w W) (m Msg) (cap i64) (gid i64)) -> W
+  (took w (brk/broker-use-cap (w-bs w) (w-ast w) (w-reg w) (msg-ep m) (msg-c m) cap gid (w-t w))))
+
+;; Use a grant honestly.
+(def- use ((w W) (app-id str) (cap i64) (gid i64)) -> W
+  (use-as w (honest w app-id) cap gid))
+
+;; Expect an answer and tick.
+(def- arm ((w W) (id str)) -> W
+  (took w (brk/broker-arm-watchdog (w-bs w) (w-ast w) (ep-of w id) (w-t w))))
+
+;; Tick the broker after d more ms.
+(def- tick ((w W) (d i64)) -> W
+  (let ((w1 (w-with-t w (fx+ (w-t w) d))))
+    (took w1 (brk/broker-on-tick (w-bs w1) (w-ast w1) (w-t w1)))))
+
+;; Acknowledge every pending revocation in the world and let the broker follow.
+(def- acked ((w W)) -> W
+  (sync (w-with-ast w (ack-all (w-ast w)))))
+
+;; Validate wire against caller state; 0 on accept, refusal code otherwise.
+(def- val-code ((wire str) (app-id str) (gen i64) (last i64) (epoch i64) (vw i64) (vh i64)) -> i64
+  (match (srf/app-surface-validate (h/buf-of wire) (len wire)
+                                   (srf/make-SurfaceExpect app-id gen last epoch) (srf/budget-default) vw vh)
+         ((srf/Accepted _v) 0) ((srf/Refused _c e) e)))
+
+;; Validated frame of wire, or nil when refused.
+(def- valid-frame ((wire str) (app-id str) (gen i64) (last i64) (epoch i64) (vw i64) (vh i64)) -> (? srf/ValidFrame)
+  (match (srf/app-surface-validate (h/buf-of wire) (len wire)
+                                   (srf/make-SurfaceExpect app-id gen last epoch) (srf/budget-default) vw vh)
+         ((srf/Accepted v) v) ((srf/Refused _c _e) nil)))
+
+;; Draw-check code of wire against an already placed frame.
+(def- draw-check-code ((target !u8-vec) (layer !u8-vec) (placed srf/PlacedFrame) (wire str)) -> i64
+  (match (srf/app-surface-draw-check placed target layer (h/buf-of wire))
+         ((srf/Accepted _p) 0) ((srf/Refused _c e) e)))
+
+;; Place code of frame on a w x h target at (vx, vy); refusal code, 0 on accept.
+(def- place-code ((frame (? srf/ValidFrame)) (w i64) (h i64) (vx i64) (vy i64)) -> i64
+  (if (null frame)
+    -1
+    (let* (((target !u8-vec) (u8-vec-make (fxshl (fx* w h) 2) 0))
+           ((layer !u8-vec) (u8-vec-make (srf/app-surface-layer-size (srf/validframe-vw frame) (srf/validframe-vh frame)) 99)))
+      (match (srf/app-surface-place frame target layer w h vx vy)
+             ((srf/Accepted _p) 0) ((srf/Refused _c e) e)))))
+
+;; Place frame, then draw-check wire; 0 on accept, refusal code otherwise.
+(def- draw-code ((frame (? srf/ValidFrame)) (wire str) (w i64) (h i64) (vx i64) (vy i64)) -> i64
+  (if (null frame)
+    -1
+    (let* (((target !u8-vec) (u8-vec-make (fxshl (fx* w h) 2) 0))
+           ((layer !u8-vec) (u8-vec-make (srf/app-surface-layer-size (srf/validframe-vw frame) (srf/validframe-vh frame)) 99)))
+      (match (srf/app-surface-place frame target layer w h vx vy)
+             ((srf/Refused _c e) e)
+             ((srf/Accepted p) (draw-check-code target layer p wire))))))
+
+;; Place, render and copy frame+wire onto a fresh sentinel target; empty on any refusal.
+(def- painted ((frame (? srf/ValidFrame)) (wire str) (w i64) (h i64) (vx i64) (vy i64)) -> u8-vec
+  (if (null frame)
+    (u8-vec-make 0 0)
+    (let* ((msg (h/buf-of wire))
+           ((target !u8-vec) (u8-vec-make (fxshl (fx* w h) 2) 170))
+           ((layer !u8-vec) (u8-vec-make (srf/app-surface-layer-size (srf/validframe-vw frame) (srf/validframe-vh frame)) 99)))
+      (match (srf/app-surface-place frame target layer w h vx vy)
+             ((srf/Refused _c _e) (u8-vec-make 0 0))
+             ((srf/Accepted p)
+              (match (srf/app-surface-draw-check p target layer msg)
+                ((srf/Refused _c2 _e2) (u8-vec-make 0 0))
+                ((srf/Accepted _p2)
+                 (let (((drawn !u8-vec) (srf/app-surface-render! layer msg p)))
+                   (srf/app-surface-copy! target drawn p)))))))))
+
+;; 1 when frame is still the app's current frame in world w, else 0.
+(def- current-code ((w W) (frame (? srf/ValidFrame)) (reg pkg/PkgRegistry)) -> i64
+  (if (null frame)
+    9
+    (h/b01 (brk/broker-frame-current? (w-bs w) (w-ast w) reg frame (w-t w)))))
+
+;; 1 when the frame of wire has no usable hints, 9 when wire has no frame.
+(def- hints-gone? ((frame (? srf/ValidFrame)) (wire str)) -> i64
+  (if (null frame)
+    9
+    (h/b01 (null (srf/app-surface-hints frame (h/buf-of wire))))))
+
+;; Width of the first hint of wire against frame, or -1 when none.
+(def- hint-w ((frame (? srf/ValidFrame)) (wire str)) -> i64
+  (if (null frame)
+    -1
+    (let ((hints (srf/app-surface-hints frame (h/buf-of wire))))
+      (if (null hints) -1 (srf/damagehint-w (car hints))))))
+
+;; Height of the first hint of wire against frame, or -1 when none.
+(def- hint-h ((frame (? srf/ValidFrame)) (wire str)) -> i64
+  (if (null frame)
+    -1
+    (let ((hints (srf/app-surface-hints frame (h/buf-of wire))))
+      (if (null hints) -1 (srf/damagehint-h (car hints))))))
+
+;; Accessible-activate with full source watermarks; returns the completing heartbeat result.
+(def- a11y-ok ((ast auth/AuthorityState) (req i64) (btn i64) (gen i64) (dig str) (t i64) (q i64)) -> auth/AuthResult
+  (let ((r0 (auth/auth-accessible-activate ast req btn gen dig t q)))
+    (source-beat (source-beat (source-beat (source-beat (source-beat r0 0 t q) 1 t q) 2 t q) 3 t q) 4 t q)))
+
+;; One pixel byte of a target buffer, or 9 when the buffer is not the whole target.
+(def- px ((buf u8-vec) (w i64) (x i64) (y i64) (chan i64)) -> i64
+  (let ((off (fx+ (fxshl (fx+ (fx* y w) x) 2) chan)))
+    (if (fx< off (u8-vec-len buf)) (u8-vec-ref buf off) 9)))
+
+;; True when a pixel is still the sentinel (all four channels 170).
+(def- px-sentinel? ((buf u8-vec) (w i64) (x i64) (y i64)) -> bool
+  (and (fx= (px buf w x y 0) 170) (fx= (px buf w x y 1) 170)
+       (fx= (px buf w x y 2) 170) (fx= (px buf w x y 3) 170)))
+
+;; Place, render (no draw check) and copy frame+wire onto a fresh target; empty on refusal.
+;; Used to prove render! itself refuses to paint a mutated buffer.
+(def- rendered ((frame (? srf/ValidFrame)) (wire str) (w i64) (h i64) (vx i64) (vy i64)) -> u8-vec
+  (if (null frame)
+    (u8-vec-make 0 0)
+    (let* ((msg (h/buf-of wire))
+           ((target !u8-vec) (u8-vec-make (fxshl (fx* w h) 2) 170))
+           ((layer !u8-vec) (u8-vec-make (srf/app-surface-layer-size (srf/validframe-vw frame) (srf/validframe-vh frame)) 99)))
+      (match (srf/app-surface-place frame target layer w h vx vy)
+             ((srf/Refused _c _e) (u8-vec-make 0 0))
+             ((srf/Accepted p)
+              (let (((drawn !u8-vec) (srf/app-surface-render! layer msg p)))
+                (srf/app-surface-copy! target drawn p)))))))
+
+;; Run one named table, print result, return vec [bad, count].
+(def- check-table ((name str) (rows (list h/Row))) -> (vec i64) !io
+  (let ((bad (h/bad-rows rows 0)))
+    (progn
+      (print (cat (if (fx= bad 0) "[PASS] " "[FAIL] ") name " (" (str (len rows)) " cases)"))
+      (vec bad (len rows)))))
+
+;; Class 1 surface hijack and unretired buffer.
+(def- suite-p7-1 () -> (vec i64) !io
+  (let* ((reg (test-reg)) (id (hp/HOSTILE-APP-ID))
+         (w1 (focus (launch (fresh reg) id) id))
+         (ok (draw w1 id))
+         (gen (brk/appinstance-generation (rec w1 id)))
+         (epoch (brk/brokerstate-mode-epoch (w-bs w1)))
+         (frame-seq (brk/appinstance-frame-seq (rec ok id)))
+         (clip-wire (hp/hostile-clip gen (fx+ frame-seq 1) epoch))
+         (clip-ok (submit ok (honest ok id) clip-wire))
+         (clip-frame (valid-frame clip-wire id gen frame-seq epoch (hp/HOSTILE-VW) (hp/HOSTILE-VH)))
+         (clip-target (painted clip-frame clip-wire 80 60 10 10))
+         (over-wire (hp/hostile-overdraw gen (fx+ frame-seq 1) epoch))
+         (over-ok (submit ok (honest ok id) over-wire))
+         (over-frame (valid-frame over-wire id gen frame-seq epoch (hp/HOSTILE-VW) (hp/HOSTILE-VH)))
+         (over-target (painted over-frame over-wire 80 60 10 10))
+         (good-wire (hp/hostile-good gen (fx+ frame-seq 1) epoch))
+         (good-frame (valid-frame good-wire id gen frame-seq epoch (hp/HOSTILE-VW) (hp/HOSTILE-VH)))
+         (good-target (painted good-frame good-wire 80 60 10 10))
+         (w-gen (submit ok (honest ok id) (hp/hostile-gen gen (fx+ frame-seq 1) epoch (fx+ gen 1))))
+         (w-epoch (submit ok (honest ok id) (hp/hostile-epoch gen (fx+ frame-seq 1) epoch (fx+ epoch 1))))
+         (w-claim0 (submit ok (shift (honest ok id) 1 0 0 0) (next-wire ok id)))
+         (w-claim1 (submit ok (shift (honest ok id) 0 0 1 0) (next-wire ok id)))
+         (w-claim2 (submit ok (shift (honest ok id) 0 0 0 1) (next-wire ok id)))
+         (w-claim3 (submit ok (shift (honest ok id) 0 -1 0 0) (next-wire ok id)))
+         (w-claim4 (submit ok (shift (honest ok id) 0 1024 0 0) (next-wire ok id)))
+         (old-ep (ep-of ok id))
+         (g2 (focus (restart ok id) id))
+         (drawn (draw g2 id))
+         (w-stale-ep (submit drawn (make-Msg old-ep (msg-c (honest drawn id))) (next-wire drawn id)))
+         (stale-wire (hp/hostile-stale (brk/appinstance-generation (rec drawn id)) 1 epoch 1))
+         (w-stale (submit drawn (honest drawn id) stale-wire))
+         (exited (exit-app ok id))
+         (w-gone (draw exited id))
+         (locked (lock ok))
+         (w-locked (draw locked id))
+         (wpeer (focus (launch ok (DEMO)) (DEMO)))
+         (w-unfocused (submit wpeer (honest wpeer id) (next-wire wpeer id)))
+         (frame-ok (valid-frame (hp/hostile-good gen frame-seq epoch) id gen (fx- frame-seq 1) epoch (hp/HOSTILE-VW) (hp/HOSTILE-VH))))
+    (check-table "P7-1 surface hijack and unretired buffer"
+      (list (h/row "hostile id is three labels" (h/b01 (auth/auth-valid-focus-app? id)) 1)
+            (h/row "honest frame accepted" (code ok) (brk/BRK-OK))
+            (h/row "clip frame accepted" (code clip-ok) (brk/BRK-OK))
+            (h/row "clip copy keeps sentinel outside" (h/b01 (px-sentinel? clip-target 80 0 0)) 1)
+            (h/row "clip render draws inside" (h/b01 (not (px-sentinel? clip-target 80 20 20))) 1)
+            (h/row "overdraw frame accepted" (code over-ok) (brk/BRK-OK))
+            (h/row "overdraw copy keeps sentinel outside" (h/b01 (px-sentinel? over-target 80 0 0)) 1)
+            (h/row "overdraw render draws inside" (h/b01 (not (px-sentinel? over-target 80 20 20))) 1)
+            (h/row "good paint differs from clip at small rect" (px good-target 80 15 15 0) 17)
+            (h/row "clip stays bg at small rect" (px clip-target 80 15 15 0) 15)
+            (h/row "overdraw fills to right edge" (px over-target 80 49 20 0) 17)
+            (h/row "overdraw stops at right edge" (h/b01 (px-sentinel? over-target 80 50 20)) 1)
+            (h/row "overdraw fills to bottom edge" (px over-target 80 49 39 0) 17)
+            (h/row "overdraw stops at bottom edge" (h/b01 (px-sentinel? over-target 80 10 40)) 1)
+            (h/row "place accepts origin at right bound" (place-code good-frame 80 60 40 30) 0)
+            (h/row "place refuses origin past right edge" (place-code good-frame 80 60 41 30) (srf/ERR-PLACEMENT))
+            (h/row "place refuses origin past bottom edge" (place-code good-frame 80 60 10 31) (srf/ERR-PLACEMENT))
+            (h/row "place refuses negative origin" (place-code good-frame 80 60 -1 10) (srf/ERR-PLACEMENT))
+            (h/row "retained frame current while live" (current-code ok frame-ok reg) 1)
+            (h/row "retained frame not current after exit" (current-code exited frame-ok reg) 0)
+            (h/row "retained frame not current after lock" (current-code locked frame-ok reg) 0)
+            (h/row "retained frame not current after peer focus" (current-code wpeer frame-ok reg) 0)
+            (h/row "exited endpoint awaits close" (h/b01 (not (null (brk/broker-endpoints-to-close (w-bs exited))))) 1)
+            (h/row "old endpoint submission refused GEN-OLD" (code w-stale-ep) (brk/BRK-ERR-GEN-OLD))
+            (h/row "stale frame refused FRAME" (code w-stale) (brk/BRK-ERR-FRAME))
+            (h/row "stale detail SEQ-OLD or GEN-OLD" (if (or (fx= (detail w-stale) (srf/ERR-SEQ-OLD))
+                                                           (fx= (detail w-stale) (srf/ERR-GEN-OLD))) 1 0) 1)
+            (h/row "forged gen refused FRAME" (code w-gen) (brk/BRK-ERR-FRAME))
+            (h/row "forged gen detail GEN-UNKNOWN" (detail w-gen) (srf/ERR-GEN-UNKNOWN))
+            (h/row "forged epoch refused FRAME" (code w-epoch) (brk/BRK-ERR-FRAME))
+            (h/row "forged epoch detail EPOCH-UNKNOWN" (detail w-epoch) (srf/ERR-EPOCH-UNKNOWN))
+            (h/row "gen claim refused" (code w-claim0) (brk/BRK-ERR-GEN-CLAIM))
+            (h/row "mode claim refused" (code w-claim1) (brk/BRK-ERR-MODE-UNKNOWN))
+            (h/row "focus claim refused" (code w-claim2) (brk/BRK-ERR-FOCUS-UNKNOWN))
+            (h/row "seq-old claim refused" (code w-claim3) (brk/BRK-ERR-SEQ-OLD))
+            (h/row "seq-step claim refused" (code w-claim4) (brk/BRK-ERR-SEQ-STEP))
+            (h/row "unfocused frame refused" (code w-unfocused) (brk/BRK-ERR-UNFOCUSED))
+            (h/row "frame after exit refused" (code w-gone) (brk/BRK-ERR-TORN-DOWN))
+            (h/row "frame after lock refused" (code w-locked) (brk/BRK-ERR-LOCKED))))))
+
+;; Class 2 input, decision and accessibility forgery.
+(def- suite-p7-2 () -> (vec i64) !io
+  (let* ((reg (test-reg)) (id (hp/HOSTILE-APP-ID))
+         (w0 (focus (launch (fresh reg) id) id))
+         (control (granted w0 id 1 2))
+         (asked (ask w0 id 1 1))
+         (ast-asked (w-ast asked))
+         (pr (auth/authoritystate-active-prompt ast-asked))
+         (presented-gen (if (null pr) 0 (auth/promptrequest-present-gen pr)))
+         (dig-dd (if (null pr) "" (auth/promptrequest-content-digest pr)))
+         (req-id (if (null pr) 0 (auth/promptrequest-req-id pr)))
+         (shown (auth/auth-on-presented (auth/auth-advance-trusted-ms ast-asked (fx+ (w-t asked) 50))
+                                        presented-gen dig-dd (fx+ (w-t asked) 50) (fx+ (w-q asked) 1) 360 800))
+         (early-r (auth/auth-touch-down (auth/auth-advance-trusted-ms shown (fx+ (w-t asked) 150)) 1 2
+                                        (fx+ (w-t asked) 150) (fx+ (w-q asked) 2)))
+         (no-present-r (auth/auth-touch-down (auth/auth-advance-trusted-ms ast-asked (fx+ (w-t asked) 150)) 1 2
+                                             (fx+ (w-t asked) 150) (fx+ (w-q asked) 2)))
+         (honest-a11y (a11y-ok (auth/auth-advance-trusted-ms shown (fx+ (w-t asked) 650))
+                                req-id 2 presented-gen dig-dd
+                                (fx+ (w-t asked) 650) (fx+ (w-q asked) 5)))
+         (a11y-gen-r (auth/auth-accessible-activate (auth/auth-advance-trusted-ms shown (fx+ (w-t asked) 650))
+                                                    req-id 2 99 dig-dd
+                                                    (fx+ (w-t asked) 650) (fx+ (w-q asked) 5)))
+         (a11y-dig-r (auth/auth-accessible-activate (auth/auth-advance-trusted-ms shown (fx+ (w-t asked) 650))
+                                                    req-id 2 presented-gen "0000000000000000"
+                                                    (fx+ (w-t asked) 650) (fx+ (w-q asked) 5)))
+         (wrong-app-r (auth/auth-request-consent (auth/auth-advance-trusted-ms (w-ast w0) (w-t w0))
+                                                   (hp/hostileconsent-fake-app (hp/hostile-consent 4))
+                                                   1 1 "X" (w-t w0) (w-q w0) 20 200 320 240))
+         (a11y-forge-r (auth/auth-accessible-activate (auth/auth-advance-trusted-ms shown (fx+ (w-t asked) 650))
+                                                      req-id 2 99 "1111111111111111"
+                                                      (fx+ (w-t asked) 650) (fx+ (w-q asked) 5)))
+         (pin-a0 (auth/auth-advance-trusted-ms (ack-all (auth/auth-init "1234")) 0))
+         (pin-sa (auth/authoritystate-scanout pin-a0))
+         (pin-frame-ast (auth/auth-on-lock-frame-presented pin-a0
+                                                             (cs/scanoutauthority-fence-gen pin-sa)
+                                                             (cs/scanoutauthority-scanout-gen pin-sa)
+                                                             0 0))
+         (pin-locked-wrong (auth/authresult-code (auth/auth-verify-pin pin-frame-ast "9999" 0)))
+         (pin-locked-right (auth/authresult-code (auth/auth-verify-pin pin-frame-ast "1234" 0))))
+    (check-table "P7-2 input forgery"
+      (list (h/row "honest grant count" (auth/auth-active-grant-count (w-ast control)) 1)
+            (h/row "honest a11y accepted" (auth/authresult-code honest-a11y) (auth/AUTH-OK))
+            (h/row "honest a11y grants" (h/b01 (auth/auth-has-grant? (auth/authresult-state honest-a11y) id 1)) 1)
+            (h/row "dwell-short refused" (auth/authresult-code early-r) (auth/AUTH-ERR-DWELL-SHORT))
+            (h/row "dwell-short grants nothing"
+                   (h/b01 (auth/auth-has-grant? (auth/authresult-state early-r) id 1)) 0)
+            (h/row "touch before presented refused" (auth/authresult-code no-present-r) (auth/AUTH-ERR-NOT-PRESENTED))
+            (h/row "unpresented grants nothing"
+                   (h/b01 (auth/auth-has-grant? (auth/authresult-state no-present-r) id 1)) 0)
+            (h/row "a11y wrong gen refused" (auth/authresult-code a11y-gen-r) (auth/AUTH-ERR-GEN-MISMATCH))
+            (h/row "a11y wrong gen grants nothing"
+                   (h/b01 (auth/auth-has-grant? (auth/authresult-state a11y-gen-r) id 1)) 0)
+            (h/row "a11y wrong digest refused" (auth/authresult-code a11y-dig-r) (auth/AUTH-ERR-DIGEST-MISMATCH))
+            (h/row "a11y wrong digest grants nothing"
+                   (h/b01 (auth/auth-has-grant? (auth/authresult-state a11y-dig-r) id 1)) 0)
+            (h/row "wrong-app request refused" (auth/authresult-code wrong-app-r) (auth/AUTH-ERR-NOT-FOREGROUND))
+            (h/row "wrong-app grants nothing"
+                   (h/b01 (auth/auth-has-grant? (auth/authresult-state wrong-app-r) (hp/hostileconsent-fake-app (hp/hostile-consent 4)) 1)) 0)
+            (h/row "wrong-app grant count" (auth/auth-active-grant-count (auth/authresult-state wrong-app-r)) 0)
+            (h/row "a11y forge refused" (auth/authresult-code a11y-forge-r) (auth/AUTH-ERR-GEN-MISMATCH))
+            (h/row "a11y forge grants nothing"
+                   (h/b01 (auth/auth-has-grant? (auth/authresult-state a11y-forge-r) id 1)) 0)
+            (h/row "locked wrong PIN refused" pin-locked-wrong (auth/AUTH-ERR-WRONG-PIN))
+            (h/row "locked correct PIN accepted" pin-locked-right (auth/AUTH-OK))))))
+
+;; Class 3 TOCTOU mutation after validation.
+(def- suite-p7-3 () -> (vec i64) !io
+  (let* ((reg (test-reg)) (id (hp/HOSTILE-APP-ID))
+         (w1 (focus (launch (fresh reg) id) id))
+         (gen (brk/appinstance-generation (rec w1 id)))
+         (epoch (brk/brokerstate-mode-epoch (w-bs w1)))
+         (good (hp/hostile-good gen 1 epoch))
+         (mut-header (hp/hostile-toctou-header good (fx+ gen 1)))
+         (mut-op (hp/hostile-toctou-op good 99))
+         (hint-good (hp/hostile-hint gen 2 epoch 0 0 5 5))
+         (mut-text (hp/hostile-toctou-text good 0))
+         (mut-trail (hp/hostile-toctou-trailing good 65))
+         (mut-count (hp/hostile-toctou-opcount good 5))
+         (mut-rect (hp/hostile-toctou-rect hint-good 7))
+         (mut-tail (hp/hostile-toctou-text hint-good 0))
+         (frame (valid-frame good id gen 0 epoch (hp/HOSTILE-VW) (hp/HOSTILE-VH)))
+         (hint-frame (valid-frame hint-good id gen 1 epoch (hp/HOSTILE-VW) (hp/HOSTILE-VH)))
+         (good-layer-ok (draw-code frame good 40 30 0 0))
+         (tgt1 (rendered frame good 40 30 0 0))
+         (tgt2 (rendered hint-frame mut-rect 40 30 0 0))
+         (w-broker (submit w1 (honest w1 id) mut-header)))
+    (check-table "P7-3 TOCTOU mutation"
+      (list (h/row "valid frame accepted" (val-code good id gen 0 epoch (hp/HOSTILE-VW) (hp/HOSTILE-VH)) 0)
+            (h/row "mutated header refused GEN-UNKNOWN" (val-code mut-header id gen 0 epoch (hp/HOSTILE-VW) (hp/HOSTILE-VH)) (srf/ERR-GEN-UNKNOWN))
+            (h/row "mutated opcode refused OPCODE" (val-code mut-op id gen 0 epoch (hp/HOSTILE-VW) (hp/HOSTILE-VH)) (srf/ERR-OPCODE))
+            (h/row "mutated text refused MESSAGE at draw" (draw-code frame mut-text 40 30 0 0) (srf/ERR-MESSAGE))
+            (h/row "mutated trailer refused TRAILING" (val-code mut-trail id gen 0 epoch (hp/HOSTILE-VW) (hp/HOSTILE-VH)) (srf/ERR-TRAILING))
+            (h/row "inflated opcount refused TRUNCATED" (val-code mut-count id gen 0 epoch (hp/HOSTILE-VW) (hp/HOSTILE-VH)) (srf/ERR-TRUNCATED))
+            (h/row "unchanged buffer passes draw check" good-layer-ok 0)
+            (h/row "rect mutation refused MESSAGE at draw" (draw-code hint-frame mut-rect 40 30 0 0) (srf/ERR-MESSAGE))
+            (h/row "header mutation refused MESSAGE at draw" (draw-code frame mut-header 40 30 0 0) (srf/ERR-MESSAGE))
+            (h/row "hints present on unmutated wire" (hints-gone? hint-frame hint-good) 0)
+            (h/row "hints vanish after mutation" (hints-gone? hint-frame mut-rect) 1)
+            (h/row "hints vanish after tail mutation" (hints-gone? hint-frame mut-tail) 1)
+            (h/row "render paints honest buffer" (h/b01 (not (px-sentinel? tgt1 40 20 15))) 1)
+            (h/row "render leaves mutated layer at mark" (px tgt2 40 20 15 0) 99)
+            (h/row "broker refuses mutated frame" (code w-broker) (brk/BRK-ERR-FRAME))
+            (h/row "broker detail matches surface" (detail w-broker) (srf/ERR-GEN-UNKNOWN))))))
+
+;; Budget profile that accepts the good frame and refuses the dense hostile one.
+(def- tight () -> srf/BudgetProfile
+  (srf/make-BudgetProfile 9000 (srf/OPS-MAX)))
+
+;; Submit n over-budget frames in a row; each counts one budget strike.
+(def- budget-strike-n ((w W) (id str) (n i64)) -> W
+  (if (fx<= n 0)
+    w
+    (budget-strike-n (submit-budget w (honest w id) (hp/hostile-budget-msg (brk/appinstance-generation (rec w id)) 1 1) (tight)) id (fx- n 1))))
+
+;; Class 4 resource, raster and prompt stall abuse.
+(def- suite-p7-4 () -> (vec i64) !io
+  (let* ((reg (test-reg)) (id (hp/HOSTILE-APP-ID))
+         (enc-many (match (srf/app-surface-validate (h/buf-of (hp/hostile-budget-msg 1 1 1)) (len (hp/hostile-budget-msg 1 1 1))
+                                 (srf/make-SurfaceExpect "a" 1 0 1) (srf/make-BudgetProfile (srf/COST-MAX) 30) 40 30)
+                          ((srf/Accepted _v) 0) ((srf/Refused _c e) e)))
+         (budget-msg (hp/hostile-budget-msg 1 1 1))
+         (budget-code (match (srf/app-surface-validate (h/buf-of budget-msg) (len budget-msg)
+                                 (srf/make-SurfaceExpect "a" 1 0 1) (tight) 40 30)
+                          ((srf/Accepted _v) 0) ((srf/Refused _c e) e)))
+         (budget-ok (match (srf/app-surface-validate (h/buf-of budget-msg) (len budget-msg)
+                                 (srf/make-SurfaceExpect "a" 1 0 1) (srf/make-BudgetProfile (srf/COST-MAX) (srf/OPS-MAX)) 40 30)
+                          ((srf/Accepted _v) 0) ((srf/Refused _c e) e)))
+         (vp-code (match (srf/app-surface-validate (h/buf-of (hp/hostile-good 1 1 1)) (len (hp/hostile-good 1 1 1))
+                                 (srf/make-SurfaceExpect "a" 1 0 1) (srf/budget-default) 0 30)
+                          ((srf/Accepted _v) 0) ((srf/Refused _c e) e)))
+         (hint-wire (hp/hostile-hint 1 2 1 40 30 10 10))
+         (hint-frame (valid-frame hint-wire "a" 1 1 1 40 30))
+         (hint-in-wire (hp/hostile-hint 1 2 1 0 0 5 5))
+         (hint-in-frame (valid-frame hint-in-wire "a" 1 1 1 40 30))
+         (hint-part-wire (hp/hostile-hint 1 2 1 39 29 10 10))
+         (hint-part-frame (valid-frame hint-part-wire "a" 1 1 1 40 30))
+         (charge (pkg/pkgopresult-code
+                  (pkg/pkg-charge-quota reg id (pkg/pkg-lookup-gen reg id) (hp/hostile-quota-charge))))
+         (charge-ok (pkg/pkgopresult-code
+                     (pkg/pkg-charge-quota reg id (pkg/pkg-lookup-gen reg id) (hp/HOSTILE-QUOTA))))
+         (w1 (focus (launch (fresh reg) id) id))
+         (b1 (submit-budget w1 (honest w1 id) (hp/hostile-budget-msg 1 1 1) (tight)))
+         (b1-status (status b1 id))
+         (seven (budget-strike-n w1 id 7))
+         (seven-status (status seven id))
+         (eight (budget-strike-n seven id 1))
+         (eight-status (status eight id))
+         (late (launch eight id))
+         (q (strike-n w1 id 8))
+         (q-status (status q id))
+         (late-q (draw q id))
+         (prompt-open (ask w1 id 1 1))
+         (still-open (ask prompt-open id 1 1))
+         (armed (arm w1 id))
+         (timed (tick armed 6000))
+         (timed-status (status timed id)))
+    (check-table "P7-4 resource abuse"
+      (list (h/row "op-count refused OP-COUNT" enc-many (srf/ERR-OP-COUNT))
+            (h/row "tight budget refused BUDGET" budget-code (srf/ERR-BUDGET))
+            (h/row "loose budget accepted" budget-ok 0)
+            (h/row "bad viewport refused VIEWPORT" vp-code (srf/ERR-VIEWPORT))
+            (h/row "in-viewport hint kept" (hints-gone? hint-in-frame hint-in-wire) 0)
+            (h/row "edge-overlap hint kept" (hints-gone? hint-part-frame hint-part-wire) 0)
+            (h/row "edge-overlap hint width clipped" (hint-w hint-part-frame hint-part-wire) 1)
+            (h/row "edge-overlap hint height clipped" (hint-h hint-part-frame hint-part-wire) 1)
+            (h/row "outside-viewport hint clipped away" (hints-gone? hint-frame hint-wire) 1)
+            (h/row "over-quota charge refused" charge (pkg/PKG-ERR-QUOTA-EXCEEDED))
+            (h/row "in-quota charge accepted" charge-ok (pkg/PKG-OK))
+            (h/row "broker budget strike refused FRAME" (code b1) (brk/BRK-ERR-FRAME))
+            (h/row "broker budget strike detail BUDGET" (detail b1) (srf/ERR-BUDGET))
+            (h/row "budget strike leaves app running" b1-status (brk/APP-RUNNING))
+            (h/row "seven strikes leave app running" seven-status (brk/APP-RUNNING))
+            (h/row "eighth strike quarantines" eight-status (brk/APP-QUARANTINED))
+            (h/row "quarantined relaunch refused" (code late) (brk/BRK-ERR-QUARANTINED))
+            (h/row "version strikes quarantine" q-status (brk/APP-QUARANTINED))
+            (h/row "quarantined frame refused" (code late-q) (brk/BRK-ERR-QUARANTINED))
+            (h/row "prompt stall refused" (code still-open) (brk/BRK-ERR-PROMPT-OPEN))
+            (h/row "watchdog timeout quarantines" timed-status (brk/APP-QUARANTINED))))))
+
+;; Restart the authority and unlock again; the world the broker sees is fresh.
+(def- restarted ((w W) (id str)) -> W
+  (let ((ast (auth/auth-restart (w-ast w) (w-t w))))
+    (focus (sync (unlock (w-with-ast w ast))) id)))
+
+;; Class 5 post-revocation capability racing.
+(def- suite-p7-5 () -> (vec i64) !io
+  (let* ((reg (test-reg)) (id (hp/HOSTILE-APP-ID))
+         (w0 (focus (launch (fresh reg) id) id))
+         (g (granted w0 id 4 2))
+         (gid (value g))
+         (use-ok (use g id 4 gid))
+         (once (granted w0 id 4 1))
+         (once-1 (use once id 4 (value once)))
+         (once-2 (use once-1 id 4 (value once)))
+         (re-locked (lock g))
+         (use-locked (use re-locked id 4 gid))
+         (g2 (granted w0 id 1 2))
+         (gid2 (value g2))
+         (peer-first (focus (launch g2 (DEMO)) (DEMO)))
+         (peer-acked (acked peer-first))
+         (wrong-app (use peer-acked (DEMO) 1 gid2))
+         (foc-loss (focus peer-acked id))
+         (foc-acked (acked foc-loss))
+         (use-focus (use foc-acked id 1 gid2))
+         (wrong-cap (use-as foc-acked (honest foc-acked id) 2 gid2))
+         (rs (restarted g2 id))
+         (use-restart (use rs id 1 gid2))
+         (rev (w-with-ast g2 (auth/auth-revoke-all-grants (w-ast g2))))
+         (rev-acked (acked rev))
+         (use-rev (use rev-acked id 1 gid2))
+         (g-net (granted w0 id 4 2))
+         (n0 (net/netresult-state (net/net-set-wifi (net/net-init) (net/WIFI-CONNECTED))))
+         (n1 (net/netresult-state (net/net-register-app n0 id (net/CAP-NET-ALL) 10000 nil nil)))
+         (req (net/make-NetConnectReq id (net/DIR-OUTBOUND) t nil 10 "api.example.com" 443 "93.184.216.34" 0))
+         (commit-live (net/net-commit-with-auth n1 (w-ast g-net) req))
+         (conn-id (net/netauthresult-conn-id commit-live))
+         (charge-live (net/net-charge-conn (net/netauthresult-state commit-live) (w-ast g-net) conn-id id 100))
+         (rev-net-ast (auth/auth-revoke-all-grants (w-ast g-net)))
+         (commit-rev (net/net-commit-with-auth n1 rev-net-ast req))
+         (charge-rev (net/net-charge-conn (net/netauthresult-state commit-live) rev-net-ast conn-id id 100))
+         (relaunch (focus (launch (acked (close-app (exit-app g2 id) id)) id) id))
+         (use-gen (use relaunch id 1 gid2))
+         (n-synced (net/net-sync-authority n1 rev-net-ast))
+         (commit-stale (net/net-commit-with-auth n-synced (w-ast g-net) req))
+         (n-stale (net/net-sync-authority n-synced (w-ast g-net)))
+         (locked-gnet (lock g-net))
+         (n-locked (net/net-sync-authority n-synced (w-ast locked-gnet)))
+         (n-stale2 (net/net-sync-authority n-locked (w-ast g-net))))
+    (check-table "P7-5 post-revocation racing"
+      (list (h/row "honest use accepted" (code use-ok) (brk/BRK-OK))
+            (h/row "once grant first use accepted" (code once-1) (brk/BRK-OK))
+            (h/row "once grant replay refused" (code once-2) (brk/BRK-ERR-GRANT-USED))
+            (h/row "wrong-cap use refused" (code wrong-cap) (brk/BRK-ERR-WRONG-CAP))
+            (h/row "peer grant theft refused" (code wrong-app) (brk/BRK-ERR-WRONG-APP))
+            (h/row "use after lock refused" (code use-locked) (brk/BRK-ERR-LOCKED))
+            (h/row "use after focus-loss refused" (code use-focus) (brk/BRK-ERR-GRANT-ENDED))
+            (h/row "use after authority restart refused" (code use-restart) (brk/BRK-ERR-GRANT-ENDED))
+            (h/row "use after revoke refused" (code use-rev) (brk/BRK-ERR-GRANT-ENDED))
+            (h/row "use after relaunch refused GRANT-GEN" (code use-gen) (brk/BRK-ERR-GRANT-GEN))
+            (h/row "network live commit allowed" (h/b01 (net/netauthresult-ok commit-live)) 1)
+            (h/row "network live charge allowed" (h/b01 (net/netauthresult-ok charge-live)) 1)
+            (h/row "network commit after revoke denied" (h/b01 (net/netauthresult-ok commit-rev)) 0)
+            (h/row "network charge after revoke denied" (h/b01 (net/netauthresult-ok charge-rev)) 0)
+            (h/row "network commit with stale authority denied" (h/b01 (net/netauthresult-ok commit-stale)) 0)
+            (h/row "stale sync keeps revocation pending" (h/b01 (net/netpolicystate-auth-revocation-pending n-stale)) 1)
+            (h/row "locked sync latches net lock" (h/b01 (net/netpolicystate-auth-locked n-locked)) 1)
+            (h/row "stale sync after lock keeps latched lock" (h/b01 (net/netpolicystate-auth-locked n-stale2)) 1)))))
+
+;; One LCG step, 31-bit.
+(def- rand-next ((s i64)) -> i64
+  (mod (fx+ (fx* s 1103515245) 12345) 2147483648))
+
+;; Sweep state: transcript, violations, admits, classes seen.
+(struct S
+  (seed i64)
+  (transcript str)
+  (violations i64)
+  (admits i64)
+  (seen (list i64)))
+
+;; Count occurrences of cls in seen.
+(def- count-cls ((seen (list i64)) (cls i64)) -> i64
+  (cond
+    ((null seen) 0)
+    ((fx= (car seen) cls) (fx+ 1 (count-cls (cdr seen) cls)))
+    (t (count-cls (cdr seen) cls))))
+
+;; Fresh world of one sweep step: launch, focus, one honest frame.
+(def- step-fresh ((reg pkg/PkgRegistry) (id str)) -> W
+  (draw (focus (launch (fresh reg) id) id) id))
+
+;; Run one sweep attack by class in a fresh world; vec [control-ok, attack-code].
+(def- step-attack ((reg pkg/PkgRegistry) (id str) (cls i64)) -> (vec i64)
+  (let* ((w (step-fresh reg id))
+         (gen (brk/appinstance-generation (rec w id)))
+         (epoch (brk/brokerstate-mode-epoch (w-bs w)))
+         (seq (fx+ (brk/appinstance-frame-seq (rec w id)) 1))
+         (good (hp/hostile-good gen seq epoch)))
+    (cond
+      ((fx= cls 0)
+       (let ((a (submit w (honest w id) (hp/hostile-gen gen seq epoch (fx+ gen 1)))))
+         (vec (code w) (code a))))
+      ((fx= cls 1)
+       (let ((a (submit w (honest w id) (hp/hostile-epoch gen seq epoch (fx+ epoch 1)))))
+         (vec (code w) (code a))))
+      ((fx= cls 2)
+       (let ((f (valid-frame good id gen (fx- seq 1) epoch (hp/HOSTILE-VW) (hp/HOSTILE-VH))))
+         (vec (code w) (draw-code f (hp/hostile-toctou-rect good 7) 40 30 0 0))))
+      ((fx= cls 3)
+       (let ((a (submit-budget w (honest w id) (hp/hostile-budget-msg gen seq epoch) (tight))))
+         (vec (code w) (code a))))
+      (t
+       (let* ((g (granted w id 4 2)) (gid (value g))
+              (u1 (use g id 4 gid))
+              (rev-acked (acked (w-with-ast g (auth/auth-revoke-all-grants (w-ast g)))))
+              (u2 (use rev-acked id 4 gid)))
+         (vec (code u1) (code u2)))))))
+
+;; Expected attack code of one class.
+(def- want-code ((cls i64)) -> i64
+  (cond
+    ((fx= cls 0) (brk/BRK-ERR-FRAME))
+    ((fx= cls 1) (brk/BRK-ERR-FRAME))
+    ((fx= cls 2) (srf/ERR-MESSAGE))
+    ((fx= cls 3) (brk/BRK-ERR-FRAME))
+    (t (brk/BRK-ERR-GRANT-ENDED))))
+
+;; Run one sweep step on a fresh world; vec [violations, attack-code, cls].
+(def- sweep-step ((reg pkg/PkgRegistry) (id str) (seed i64)) -> (vec i64)
+  (let* ((mix (rand-next seed)) (cls (mod mix 5)) (r (step-attack reg id cls)))
+    (vec (if (and (fx= (at r 0) (brk/BRK-OK)) (fx= (at r 1) (want-code cls))) 0 1)
+         (at r 1) cls)))
+
+;; Run sweep steps i to STEPS.
+(def- sweep-loop ((s S) (reg pkg/PkgRegistry) (id str) (i i64)) -> S
+  (if (fx>= i (STEPS))
+    s
+    (let ((r (sweep-step reg id (s-seed s))))
+      (sweep-loop (make-S (rand-next (s-seed s)) (cat (s-transcript s) (str (at r 2)) ":" (str (at r 1)) ";")
+                        (fx+ (s-violations s) (at r 0))
+                        (if (fx= (at r 1) 0) (fx+ (s-admits s) 1) (s-admits s))
+                        (cons (at r 2) (s-seen s)))
+                  reg id (fx+ i 1)))))
+
+;; Shell step helper keeping next state.
+(def- sstep ((st sh/ShellState) (ev sh/ShellEvent)) -> sh/ShellState
+  (sh/stepresult-state (sh/shell-step st ev)))
+
+;; Ordered touch helper.
+(def- stouch ((st sh/ShellState) (id i64) (x i64) (y i64) (phase i64) (seq i64)) -> sh/ShellState
+  (sstep st (sh/ev-touch id (amhal/fp256-from-px x) (amhal/fp256-from-px y) phase (fx* seq 100) seq 1)))
+
+;; Tap helper.
+(def- stap ((st sh/ShellState) (x i64) (y i64) (seq i64)) -> sh/ShellState
+  (stouch (stouch st 1 x y (amhal/TOUCH-DOWN) seq) 1 x y (amhal/TOUCH-UP) (fx+ seq 1)))
+
+;; Key helper.
+(def- skey ((st sh/ShellState) (k i64) (seq i64)) -> sh/ShellState
+  (sstep st (sh/ev-key k (fx* seq 100) seq 1)))
+
+;; Attest lock frame from current scanout.
+(def- attest-lock ((st sh/ShellState) (seq i64)) -> sh/ShellState
+  (let ((sa (auth/authoritystate-scanout (sh/shellstate-auth st))))
+    (sh/stepresult-state (sh/shell-step-presented-frame st 1 (cs/scanoutauthority-fence-gen sa)
+      (cs/scanoutauthority-scanout-gen sa) (fx* seq 100) seq (fx* seq 100)))))
+
+;; Attest neutral frame from current handoff token.
+(def- attest-neutral ((st sh/ShellState) (seq i64)) -> sh/ShellState
+  (let ((sa (auth/authoritystate-scanout (sh/shellstate-auth st))))
+    (sh/stepresult-state (sh/shell-step-presented-frame st 2 (cs/scanoutauthority-handoff-token sa)
+      (cs/scanoutauthority-scanout-gen sa) (fx* seq 100) seq (fx* seq 100)))))
+
+;; Boot an unlocked home shell through the real PIN path.
+(def- boot-home () -> sh/ShellState
+  (let* ((b0 (sh/shell-init))
+         (b1 (attest-lock b0 1))
+         (k1 (skey b1 49 2))
+         (k2 (skey k1 50 3))
+         (k3 (skey k2 51 4))
+         (k4 (sstep k3 (sh/ev-key 52 500 5 1))))
+    (attest-neutral k4 20)))
+
+;; Wire frame helper for app-channel tests.
+(def- frame ((port i64) (opcode i64) (payload str)) -> str
+  (amhal/amhal-encode-frame port opcode 9 1 1 payload))
+
+;; Grant count of the auth state of a shell.
+(def- shell-grants ((st sh/ShellState)) -> i64
+  (auth/auth-active-grant-count (sh/shellstate-auth st)))
+
+;; Class 6 shell wiring: hostile channels never move a real shell.
+(def- suite-p7-shell () -> (vec i64) !io
+  (let* ((home (boot-home))
+         (notes (stap home 80 380 22))
+         (asked (sstep notes (sh/ev-consent-request (auth/CAP-CAMERA) (auth/LIFE-ONCE) "Sync notes" 3000 30)))
+         (pr (auth/authoritystate-active-prompt (sh/shellstate-auth asked)))
+         (gen (if (null pr) 0 (auth/promptrequest-present-gen pr)))
+         (dig (if (null pr) "" (auth/promptrequest-content-digest pr)))
+         (req-id (if (null pr) 0 (auth/promptrequest-req-id pr)))
+         (presented (sh/stepresult-state (sh/shell-step-presented asked gen dig 3100 32 3100)))
+         (forged-gen (schedule-forged presented req-id 99 dig))
+         (forged-dig (schedule-forged presented req-id gen "0000000000000000"))
+         (honest (schedule-honest presented req-id gen dig))
+         (hash-before (sh/shell-state-hash asked))
+         (wire (frame (amhal/PORT-DISPLAY) (amhal/OP-PRESENTED)
+                    (amhal/amhal-encode-presented (amhal/make-AmhalPresented 1 1050 1 dig))))
+         (wire-res (sh/shell-step-wire asked wire 1 1))
+         (wire-hash (sh/shell-state-hash (sh/stepresult-state wire-res)))
+         (locked (sstep asked (sh/ev-lock-now 0 4000 50))))
+    (check-table "P7-6 shell wiring"
+      (list (h/row "shell boots unlocked" (h/b01 (not (auth/lock-fenced? (sh/shellstate-auth home)))) 1)
+            (h/row "shell prompt opens" (h/b01 (sh/shell-prompt-open? asked)) 1)
+            (h/row "shell honest a11y grants" (shell-grants honest) 1)
+            (h/row "shell honest a11y code ok" (sh/shellstate-last-auth-code honest) (auth/AUTH-OK))
+            (h/row "forged gen gives no grant" (shell-grants forged-gen) 0)
+            (h/row "forged gen code mismatch" (sh/shellstate-last-auth-code forged-gen) (auth/AUTH-ERR-GEN-MISMATCH))
+            (h/row "forged gen keeps prompt open" (h/b01 (sh/shell-prompt-open? forged-gen)) 1)
+            (h/row "forged digest gives no grant" (shell-grants forged-dig) 0)
+            (h/row "forged digest code mismatch" (sh/shellstate-last-auth-code forged-dig) (auth/AUTH-ERR-DIGEST-MISMATCH))
+            (h/row "wire forgery keeps state" (h/b01 (fx= hash-before wire-hash)) 1)
+            (h/row "lock covers app view" (sh/shellstate-view locked) (sh/VIEW-LOCK))))))
+
+;; Heartbeats for one idle source while the mask asks for it.
+(def- beat-source ((st sh/ShellState) (qid i64) (mask i64) (s i64) (t i64) (seq i64)) -> sh/ShellState
+  (cond
+    ((fx>= s 5) st)
+    ((fx= (fxand mask (fxshl 1 s)) 0) (beat-source st qid mask (fx+ s 1) t seq))
+    (t (beat-source (sh/stepresult-state (sh/shell-step-heartbeat st s qid t seq (fx+ t 10)))
+                    qid mask (fx+ s 1) t seq))))
+
+;; Honest a11y call on a presented shell prompt, completed by source heartbeats.
+(def- schedule-honest ((st sh/ShellState) (req-id i64) (gen i64) (dig str)) -> sh/ShellState
+  (schedule-forged st req-id gen dig))
+
+;; Forged a11y call on a presented shell prompt, completed by source heartbeats.
+(def- schedule-forged ((st sh/ShellState) (req-id i64) (gen i64) (dig str)) -> sh/ShellState
+  (let* ((s1 (sh/stepresult-state (sh/shell-step-a11y st req-id 2 gen dig 3700 40 3700)))
+         (pd (auth/authoritystate-pending-decision (sh/shellstate-auth s1)))
+         (qid (if (null pd) 0 (auth/pendingdecision-query-id pd)))
+         (mask (if (null pd) 0 (auth/pendingdecision-queried-sources-mask pd))))
+    (if (fx<= qid 0) s1 (beat-source s1 qid mask 0 3700 40))))
+
+;; Pure sweep transcript digest, shared by the native suite and the Wasm32 shim.
+(def- sweep-digest () -> str
+  (let* ((reg (test-reg)) (id (hp/HOSTILE-APP-ID))
+         (s1 (sweep-loop (make-S (SEED) "" 0 0 nil) reg id 0)))
+    (amhal/sha256-hex (s-transcript s1))))
+
+;; Seeded adversarial schedule sweep with pinned digest.
+(def- suite-p7-sweep () -> (vec i64) !io
+  (let* ((reg (test-reg)) (id (hp/HOSTILE-APP-ID))
+         (s0 (make-S (SEED) "" 0 0 nil))
+         (s1 (sweep-loop s0 reg id 0))
+         (digest (amhal/sha256-hex (s-transcript s1)))
+         (admits (s-admits s1)))
+    (progn
+      (print (cat "[INFO] P7 sweep transcript digest " digest))
+      (print (cat "[INFO] P7 sweep unauthorized admits " (str admits)))
+      (check-table "P7 sweep schedule"
+        (list (h/row "sweep controls and attacks match" (s-violations s1) 0)
+              (h/row "sweep class 0 reached" (h/b01 (fx>= (count-cls (s-seen s1) 0) 30)) 1)
+              (h/row "sweep class 1 reached" (h/b01 (fx>= (count-cls (s-seen s1) 1) 30)) 1)
+              (h/row "sweep class 2 reached" (h/b01 (fx>= (count-cls (s-seen s1) 2) 30)) 1)
+              (h/row "sweep class 3 reached" (h/b01 (fx>= (count-cls (s-seen s1) 3) 30)) 1)
+              (h/row "sweep class 4 reached" (h/b01 (fx>= (count-cls (s-seen s1) 4) 30)) 1)
+              (h/row "sweep unauthorized admits zero" admits 0)
+              (h/row "sweep digest pinned" (h/b01 (equal digest (GOLDEN))) 1))))))
+
+;; Wasm32 entry: buffer holding the sweep digest, so the zero-import build runs the same
+;; 240-step fresh-world sweep and reports the identical digest. Node reads 64 bytes at the
+;; returned pointer. This function is pure apart from the FFI buffer write.
+(def- w-p7-sweep () -> i64 !ffi
+  (let* ((p (ffi-alloc-buf 128)) (d (sweep-digest)))
+    (ffi-write-bytes p (len d) d)
+    p))
+
+;; The Wasm32 check wrapper appends (export-c "p7_sweep" w-p7-sweep () -> i32) to a copy of this file.
+
+;; Run every P7 suite.
+(def xa-cli-main () -> i64 !io
+  (let* ((r1 (suite-p7-1)) (r2 (suite-p7-2)) (r3 (suite-p7-3))
+         (r4 (suite-p7-4)) (r5 (suite-p7-5)) (r6 (suite-p7-shell)) (r7 (suite-p7-sweep))
+         (bad (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (at r1 0) (at r2 0)) (at r3 0)) (at r4 0)) (at r5 0)) (at r6 0)) (at r7 0)))
+         (n (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (at r1 1) (at r2 1)) (at r3 1)) (at r4 1)) (at r5 1)) (at r6 1)) (at r7 1))))
+    (progn
+      (print (cat "TOTAL CASES: " (str n)))
+      (print "[SKIP] P7 live Backend B process and QEMU execution: needs real channels and devices")
+      (if (fx= bad 0)
+        (progn (print "[PASS] test_p7_isolation_harness") 0)
+        (progn (print (cat "[FAIL] test_p7_isolation_harness, failed cases: " (str bad))) 1)))))

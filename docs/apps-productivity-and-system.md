@@ -6,8 +6,9 @@ upstream `os.*` libraries and verified against deterministic `360 x 800` RGBA re
 **Status:** A basic Settings view (`apps/settings.aln`), Clock (`apps/clock.aln`), Calculator (`apps/calc.aln`), and
 Notes (`apps/notes.aln`) run live in the `hal/web/` preview. `apps/terminal.aln`, `apps/files.aln`,
 `apps/clock_cal.aln`, `apps/app_store.aln`, and the full tabbed Settings UI are standalone host-tested modules not yet
-connected to the preview shell. Gate P7 (hostile-app process isolation) is not implemented yet; current sandbox checks
-enforce in-process policy only.
+connected to the preview shell. Gate P7 has an in-process isolation harness in
+`tests/workers/test_p7_isolation_harness.aln` (see docs/ARCHITECTURE.md Section 8.1); live hostile-app process
+isolation on device or emulator is still open, and current sandbox checks enforce in-process policy only.
 
 <p>
   <img alt="AlienMobile OS Terminal, Files, Clock and Calendar, App Store and Settings showcase" src="assets/mobileos-productivity-system.gif" width="380">
