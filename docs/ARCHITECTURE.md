@@ -514,6 +514,33 @@ itself. The policy keeps the field off whenever the live authority is lock-fence
 active or the setting is off, so transit gets no lock-screen exception. A confirmed payment gets one token for at most 30
 seconds on `CLOCK_BOOTTIME`, and every session ends in a step whose field-off teardown the future service must confirm
 before another grant. Tag bytes that aren't strict well-known text or https records don't reach an app.
+`hal/linux/factory_reset_wipe_policy.aln` is a pure Backend B policy (`--caps none`) that isn't wired into
+PID 1 yet. It owns the ordered factory-reset state machine and its crash-resume barrier: fence and quiesce,
+a durable wipe-pending marker outside `/data`, key slot destruction, discard and a clean reformat, and only
+then clearing the marker and rebooting into locked first-boot setup. Each step needs its matching step-id
+confirmed before the next one begins, and the owner passes the live authority with every reply, because the
+user path starts unlocked and stage 1 is what establishes the lock. A success claimed beside an unlocked
+phone confirms nothing, and while the wipe owns the phone without a fenced authority, the only effect on
+offer is a lock, usually an emergency lock, fence and halt that also holds quarantine, the reboot and setup.
+Ownership stays split three ways: `core/keychain.aln` owns key math, upstream `os.boot_ctl` owns A/B boot
+slots, and the wipe policy owns the sequence that destroys user data.
+
+A boot that finds the marker redoes all five steps and remembers the marker was read from disk, even though
+nothing is confirmed in the new run yet. Only a confirmed stage 5 clears that memory, so a second power cut
+during a resumed wipe or its quarantine resumes again instead of booting idle with unlocking allowed. Where a
+cut ate the marker reply itself, the disk probe settles the boot: a stage 2 marker that landed unconfirmed
+resumes the wipe, and a stage 5 clear that landed unconfirmed beside a fresh store reaches first-boot setup.
+Only a record the owner can prove absent or fully cleared counts as absent. Setup can't finish on a bare call
+either, since the owner must witness an enrolled PIN or boot credential it persisted durably, under an
+authority that's still locked.
+Three pieces the future PID 1 needs don't exist yet, so the header names them rather than pretending they're
+wired. It needs a PIN re-check that works on an unlocked phone (`auth-verify-pin` refuses the right PIN there
+today), plus a durable count of consecutive wrong PINs, because the authority's own counter returns to 0 at
+five. PID 1 or the persistent settings store must also restore durable `security.auto_wipe_enabled` from
+signed or otherwise authenticated non-volatile settings at boot, before arming or evaluating auto-wipe and
+before offering an unlock. Today's settings module defaults that setting to false and drops it in migration,
+so without the restore a reboot would silently turn auto-wipe off. The policy refuses an unrestored settings
+state by name, and the phone stays locked until the owner can supply the real setting.
 
 - Our `init` is PID 1. It mounts the minimum, opens devices, and starts each role with only the descriptors it needs.
 - **Display:** DRM/KMS atomic modesetting with dumb buffers, through `ioctl`. No Mesa, no Wayland.

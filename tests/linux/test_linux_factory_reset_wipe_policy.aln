@@ -1,0 +1,1002 @@
+#!/usr/bin/env alien-run
+;;; tests/linux/test_linux_factory_reset_wipe_policy.aln -- Tests for hal/linux/factory_reset_wipe_policy.aln.
+;;;
+;;; 1. Every exported constant, the happy paths, a fence the live authority has to prove, power cuts at
+;;;    every stage (double cuts and reply-lost marker edges included), and clock limits past 49.71 and
+;;;    366 days, with clamped readings refused.
+;;; 2. The real core.authority: ten wrong PINs across a lockout, the counter that resets at five, the PIN
+;;;    re-check an unlocked phone cannot do today, and a real settings state the user had to opt into.
+;;; 3. Exhaustive matrices over representative phases, callers, authority states, clocks, tokens, epochs,
+;;;    failure counts, stages, attempts and replies, all compared with an oracle below. The oracle keeps its
+;;;    own state as literals and never calls a policy decision function; it reads only the authority and the
+;;;    clock, because those are inputs.
+;;; 4. A seeded walk of 3,000 calls against that oracle, with a pinned SHA-256 digest and coverage floors, so
+;;;    agreement cannot be empty.
+;;; Output has no host data, so x86-64 and AArch64 runs must print the same bytes.
+
+(import os.consent_state :as cs)
+(import core.amhal :as amhal)
+(import core.authority :as auth)
+(import core.settings_schema_policy :as sp)
+(import hal.linux.clock_base :as cb)
+(import hal.linux.factory_reset_wipe_policy :as w)
+
+;; Print one result line and return 0 on pass or 1 on failure.
+(def- check ((label str) (ok bool)) -> i64 !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") label))
+    (if ok 0 1)))
+
+;; One table row: what it shows, the result and the expected result.
+(struct Row (name str) (got i64) (want i64))
+
+;; Print each wrong row and return how many there are.
+(def- bad-rows ((rows (list Row)) (bad i64)) -> i64 !io
+  (if (null rows) bad
+    (let* ((r (car rows)) (ok (fx= (row-got r) (row-want r))))
+      (if ok nil
+        (print (cat "[FAIL]   " (row-name r) ": got " (str (row-got r)) ", want " (str (row-want r)))))
+      (bad-rows (cdr rows) (if ok bad (fx+ bad 1))))))
+
+;; Check a whole table as one named test.
+(def- table ((label str) (rows (list Row))) -> i64 !io
+  (check (cat label " (" (str (len rows)) " cases)") (fx= (bad-rows rows 0) 0)))
+
+;; 1 for true and 0 for false, so a table can hold a predicate.
+(def- b01 ((v bool)) -> i64 (if v 1 0))
+
+;; ---------------------------------------------------------------------------
+;; Fixtures: real authority states, real settings, real clocks
+;; ---------------------------------------------------------------------------
+
+;; Unlock a through the trusted display: lock frame, PIN, neutral frame.
+(def- unlock ((a0 auth/AuthorityState) (t i64) (q i64)) -> auth/AuthorityState
+  (let* ((sa (auth/authoritystate-scanout a0))
+         (a1 (auth/auth-on-lock-frame-presented a0 (cs/scanoutauthority-fence-gen sa)
+                                                (cs/scanoutauthority-scanout-gen sa) t q))
+         (a2 (auth/authresult-state (auth/auth-verify-pin (auth/auth-advance-trusted-ms a1 (fx+ t 100))
+                                                          "9876" (fx+ t 100))))
+         (sb (auth/authoritystate-scanout a2)))
+    (auth/auth-on-neutral-frame-presented a2 (cs/scanoutauthority-handoff-token sb)
+                                          (cs/scanoutauthority-scanout-gen sb) (fx+ t 150) (fx+ q 1))))
+
+;; A state where the PIN passed but the neutral frame has not arrived, so the fence still holds.
+(def- unlocking-state () -> auth/AuthorityState
+  (let* ((a0 (auth/auth-init "9876")) (sa (auth/authoritystate-scanout a0))
+         (a1 (auth/auth-on-lock-frame-presented a0 (cs/scanoutauthority-fence-gen sa)
+                                                (cs/scanoutauthority-scanout-gen sa) 400 1)))
+    (auth/authresult-state (auth/auth-verify-pin (auth/auth-advance-trusted-ms a1 500) "9876" 500))))
+
+;; n wrong PINs in a row.
+(def- wrongs ((a auth/AuthorityState) (n i64)) -> auth/AuthorityState
+  (if (fx<= n 0) a (wrongs (auth/authresult-state (auth/auth-verify-pin a "0000" 0)) (fx- n 1))))
+
+;; Settings with auto-wipe on, written the way a user has to: unlocked, with a strong authentication.
+(def- settings-on () -> sp/SettingsState
+  (let ((r (sp/settings-write (sp/settings-set-locked (sp/settings-init) nil)
+                              (sp/make-SettingsCaller (sp/SETTINGS-APP-ID) t nil)
+                              "security.auto_wipe_enabled" "true")))
+    (sp/settings-set-locked (sp/settingsresult-state r) t)))
+
+;; Everything a test needs, built once: unlocked, locked, unlocking, unlocked in another app, unlocked
+;; again after a lock, and settings with auto-wipe on and off.
+(struct Fx
+  (u auth/AuthorityState) (l auth/AuthorityState) (g auth/AuthorityState)
+  (f auth/AuthorityState) (u2 auth/AuthorityState)
+  (son sp/SettingsState) (soff sp/SettingsState))
+
+;; Build the fixtures.
+(def- fixtures () -> Fx
+  (let* ((u (unlock (auth/auth-init "9876") 400 1))
+         (l (auth/auth-lock-immediate u nil 700)))
+    (make-Fx u (auth/auth-init "9876") (unlocking-state)
+             (auth/auth-focus-change u "app.notes" 600 3) (unlock l 1000 5)
+             (settings-on) (sp/settings-init))))
+
+;; Authority fixture by index: 0 unlocked, 1 locked, 2 unlocking, 3 another app, 4 unlocked again.
+(def- auth-of ((x Fx) (i i64)) -> auth/AuthorityState
+  (cond ((fx= i 0) (fx-u x)) ((fx= i 1) (fx-l x)) ((fx= i 2) (fx-g x)) ((fx= i 3) (fx-f x)) (t (fx-u2 x))))
+
+;; Feed one reading of ms milliseconds on clock id, and keep the whole outcome of that read.
+(def- step-ms ((c cb/ClockBase) (id i64) (ms i64)) -> cb/ClockStep
+  (cb/clock-base-observe c id (/ ms 1000) (fx* (mod ms 1000) 1000000)))
+
+;; The state one reading leaves behind, for chaining the next reading onto it.
+(def- observe-ms ((c cb/ClockBase) (id i64) (ms i64)) -> cb/ClockBase
+  (cb/clockstep-state (step-ms c id ms)))
+
+;; A CLOCK_BOOTTIME read anchored at boot, now reading ms past the anchor, outcome included.
+(def- boot-clock ((ms i64)) -> cb/ClockStep
+  (step-ms (observe-ms (cb/clock-base-init) (cb/CLOCK-BOOTTIME) 0) (cb/CLOCK-BOOTTIME) ms))
+
+;; Clock read by index: good readings, the exact token limit and one past it, a reading behind the token,
+;; CLOCK_MONOTONIC, no anchor, hand-built CLOCK-OK claims past the range and below zero, 366 days of
+;; uptime, a real clamped read (index 10, whose held uptime would otherwise confirm a token issued at
+;; 1000), real error reads, and a CLOCK-OK claim whose time disagrees with its own uptime.
+(def- clock-of ((i i64)) -> cb/ClockStep
+  (cond
+    ((fx= i 0) (boot-clock 1000))
+    ((fx= i 1) (boot-clock 61000))
+    ((fx= i 2) (boot-clock 61001))
+    ((fx= i 3) (boot-clock 0))
+    ((fx= i 4) (step-ms (observe-ms (cb/clock-base-init) (cb/CLOCK-MONOTONIC) 0) (cb/CLOCK-MONOTONIC) 1000))
+    ((fx= i 5) (cb/make-ClockStep (cb/clock-base-init) 0 0))
+    ((fx= i 6) (cb/make-ClockStep (cb/make-ClockBase 7 0 1000000000000000000 0 0 nil 0 0 (vec 0 0 0 0 0 0 0 0 0 0 0))
+                                  0 1000000000000000000))
+    ((fx= i 7) (cb/make-ClockStep (cb/make-ClockBase 7 0 -5 0 0 nil 0 0 (vec 0 0 0 0 0 0 0 0 0 0 0)) 0 -5))
+    ((fx= i 8) (boot-clock 31622400000))
+    ((fx= i 9) (boot-clock 999))
+    ((fx= i 10) (step-ms (cb/clockstep-state (boot-clock 1000)) (cb/CLOCK-BOOTTIME) 5))
+    ((fx= i 11) (step-ms (cb/clockstep-state (boot-clock 1000)) (cb/CLOCK-MONOTONIC) 2000))
+    ((fx= i 12) (cb/clock-base-observe (cb/clockstep-state (boot-clock 1000)) 7 1000000000000000 0))
+    (t (cb/make-ClockStep (cb/clockstep-state (boot-clock 1000)) 0 999))))
+
+;; ---------------------------------------------------------------------------
+;; The oracle. Literals throughout, and no policy function appears in it.
+;; ---------------------------------------------------------------------------
+
+;; Oracle state, field for field what the policy shows.
+(struct Ora
+  (phase i64) (stage i64) (trigger i64) (attempt i64) (pending i64) (nextstep i64) (nexttoken i64)
+  (ctoken i64) (csess i64) (cfocus i64) (cissued i64) (mask i64) (marker i64))
+
+;; Oracle result.
+(struct ORes (code i64) (o Ora) (token i64))
+
+;; A fresh oracle.
+(def- o-init () -> Ora (make-Ora 0 0 0 0 0 1 1 0 0 0 0 0 0))
+
+;; Oracle result with no token.
+(def- o-res ((code i64) (o Ora)) -> ORes (make-ORes code o 0))
+
+;; Idle, keeping both counters.
+(def- o-idle ((o Ora)) -> Ora
+  (make-Ora 0 0 0 0 0 (ora-nextstep o) (ora-nexttoken o) 0 0 0 0 0 0))
+
+;; Stage 1 of a wipe for trigger, with marker 1 only when a boot read the marker from disk.
+(def- o-start ((o Ora) (trigger i64) (marker i64)) -> Ora
+  (make-Ora 2 1 trigger 1 (ora-nextstep o) (fx+ (ora-nextstep o) 1) (ora-nexttoken o) 0 0 0 0 0 marker))
+
+;; True while a wipe or first-boot setup owns the phone.
+(def- o-owned? ((o Ora)) -> bool (fx>= (ora-phase o) 2))
+
+;; What a boot does: a marker resumes the wipe, a fresh store needs setup, anything else is idle.
+(def- o-boot ((marker bool) (fresh bool)) -> Ora
+  (cond (marker (o-start (o-init) 3 1))
+        (fresh (make-Ora 5 0 0 0 0 1 1 0 0 0 0 0 0))
+        (t (o-init))))
+
+;; Finish first-boot setup, which needs an enrolled credential witness as well as the lock.
+(def- o-finish ((o Ora) (caller i64) (a auth/AuthorityState) (enrolled bool)) -> ORes
+  (cond ((not (fx= caller 1)) (o-res 3 o))
+        ((not (fx= (ora-phase o) 5)) (o-res 19 o))
+        ((not (auth/lock-fenced? a)) (o-res 6 o))
+        ((not enrolled) (o-res 20 o))
+        (t (o-res 0 (o-idle o)))))
+
+;; Usable uptime of one read, or -1: outcome 0 (CLOCK-OK, so a clamped 1 never counts), a time matching
+;; its own anchored CLOCK_BOOTTIME uptime, within the range clock_base can produce.
+(def- o-now ((c cb/ClockStep)) -> i64
+  (let* ((st (cb/clockstep-state c)) (up (cb/clockbase-uptime-ms st)))
+    (if (and (fx= (cb/clockstep-status c) 0) (fx= (cb/clockstep-ms c) up)
+             (not (fx= (cb/clockbase-clock-id st) -1)) (fx= (cb/clockbase-clock-id st) 7)
+             (fx>= up 0) (fx<= up 999999999999999999))
+      up -1)))
+
+;; Begin a user reset.
+(def- o-begin ((o Ora) (caller i64) (a auth/AuthorityState) (pin bool) (c cb/ClockStep)) -> ORes
+  (let ((now (o-now c)))
+    (cond ((not (fx= caller 1)) (o-res 3 o))
+          ((not (fx= (ora-phase o) 0)) (o-res 4 o))
+          ((auth/lock-fenced? a) (o-res 5 o))
+          ((not pin) (o-res 7 o))
+          ((fx< now 0) (o-res 8 o))
+          (t (make-ORes 0
+                        (make-Ora 1 0 0 0 0 (ora-nextstep o) (fx+ (ora-nexttoken o) 1) (ora-nexttoken o)
+                                  (auth/authoritystate-session-epoch a) (auth/authoritystate-focus-epoch a)
+                                  now 0 0)
+                        (ora-nexttoken o))))))
+
+;; Confirm a user reset. Failures after the caller check spend the token.
+(def- o-confirm ((o Ora) (caller i64) (a auth/AuthorityState) (token i64) (epoch i64)
+                 (yes bool) (c cb/ClockStep)) -> ORes
+  (let ((now (o-now c)) (dead (o-idle o)))
+    (cond ((not (fx= caller 1)) (o-res 3 o))
+          ((o-owned? o) (o-res 4 o))
+          ((fx= (ora-phase o) 0) (o-res 9 o))
+          ((auth/lock-fenced? a) (o-res 5 dead))
+          ((not yes) (o-res 13 dead))
+          ((not (fx= token (ora-ctoken o))) (o-res 10 dead))
+          ((or (not (fx= epoch (ora-csess o)))
+               (not (fx= (auth/authoritystate-session-epoch a) (ora-csess o)))
+               (not (fx= (auth/authoritystate-focus-epoch a) (ora-cfocus o))))
+           (o-res 11 dead))
+          ((or (fx< now 0) (fx< now (ora-cissued o))) (o-res 8 dead))
+          ((fx> (fx- now (ora-cissued o)) 60000) (o-res 12 dead))
+          (t (o-res 0 (o-start o 1 0))))))
+
+;; Cancel a live confirmation.
+(def- o-cancel ((o Ora) (caller i64)) -> ORes
+  (cond ((not (fx= caller 1)) (o-res 3 o))
+        ((o-owned? o) (o-res 4 o))
+        ((fx= (ora-phase o) 0) (o-res 9 o))
+        (t (o-res 0 (o-idle o)))))
+
+;; Auto-wipe, given whether the settings state the harness chose has it on and whether the owner
+;; witnessed it as restored from authenticated non-volatile settings.
+(def- o-auto ((o Ora) (a auth/AuthorityState) (enabled bool) (restored bool) (fails i64)) -> ORes
+  (cond ((o-owned? o) (o-res 4 o))
+        ((not restored) (o-res 21 o))
+        ((not enabled) (o-res 14 o))
+        ((fx< fails 10) (o-res 15 o))
+        ((not (auth/lock-fenced? a)) (o-res 6 o))
+        (t (o-res 0 (o-start o 2 0)))))
+
+;; Bit of a stage in the confirmed mask.
+(def- o-bit ((stage i64)) -> i64
+  (cond ((fx= stage 1) 1) ((fx= stage 2) 2) ((fx= stage 3) 4) ((fx= stage 4) 8) ((fx= stage 5) 16) (t 0)))
+
+;; One effect reply beside the live authority. A success claimed while the authority is not lock-fenced
+;; is refused with nothing changed. A confirmed stage 2 sets the marker, a confirmed stage 5 is the only
+;; clear, and every other outcome, quarantine included, carries the marker through.
+(def- o-reply ((o Ora) (a auth/AuthorityState) (step i64) (ok bool)) -> ORes
+  (cond
+    ((fx= (ora-pending o) 0) (o-res 17 o))
+    ((not (fx= step (ora-pending o))) (o-res 16 o))
+    ((and ok (not (auth/lock-fenced? a))) (o-res 6 o))
+    (ok
+     (let* ((mask (fx+ (ora-mask o) (o-bit (ora-stage o))))
+            (marker (cond ((fx= (ora-stage o) 2) 1) ((fx= (ora-stage o) 5) 0) (t (ora-marker o)))))
+       (if (fx= (ora-stage o) 5)
+         (o-res 0 (make-Ora 4 0 (ora-trigger o) 0 0 (ora-nextstep o) (ora-nexttoken o) 0 0 0 0 mask marker))
+         (o-res 0 (make-Ora 2 (fx+ (ora-stage o) 1) (ora-trigger o) 1 (ora-nextstep o)
+                            (fx+ (ora-nextstep o) 1) (ora-nexttoken o) 0 0 0 0 mask marker)))))
+    ((fx< (ora-attempt o) 3)
+     (o-res 1 (make-Ora 2 (ora-stage o) (ora-trigger o) (fx+ (ora-attempt o) 1) (ora-nextstep o)
+                        (fx+ (ora-nextstep o) 1) (ora-nexttoken o) 0 0 0 0 (ora-mask o) (ora-marker o))))
+    (t (o-res 2 (make-Ora 3 (ora-stage o) (ora-trigger o) (ora-attempt o) 0 (ora-nextstep o)
+                          (ora-nexttoken o) 0 0 0 0 (ora-mask o) (ora-marker o))))))
+
+;; Retry a quarantined wipe on the stage that failed.
+(def- o-retry ((o Ora)) -> ORes
+  (if (not (fx= (ora-phase o) 3))
+    (o-res 18 o)
+    (o-res 0 (make-Ora 2 (ora-stage o) (ora-trigger o) 1 (ora-nextstep o) (fx+ (ora-nextstep o) 1)
+                       (ora-nexttoken o) 0 0 0 0 (ora-mask o) (ora-marker o)))))
+
+;; ---------------------------------------------------------------------------
+;; Comparing the policy with the oracle
+;; ---------------------------------------------------------------------------
+
+;; A policy state beside the oracle state it must equal.
+(struct Duo (st w/WipeState) (o Ora))
+
+;; One call run both ways: got code, state and token, then the oracle's.
+(struct Both (gc i64) (gs w/WipeState) (gt i64) (wc i64) (wo Ora) (wt i64))
+
+;; The pair a call leaves behind.
+(def- duo-of ((b Both)) -> Duo (make-Duo (both-gs b) (both-wo b)))
+
+;; Wrap a policy result and an oracle result.
+(def- both-of ((r w/WipeResult) (q ORes)) -> Both
+  (make-Both (w/wiperesult-code r) (w/wiperesult-state r) (w/wiperesult-token r)
+             (ores-code q) (ores-o q) (ores-token q)))
+
+;; Every visible value of a policy state as text, derived answers included. Both effects appear, the one
+;; a lock-fenced authority gets and the one an unlocked authority gets, because the emergency halt is
+;; exactly the difference between them.
+(def- st-text ((x Fx) (st w/WipeState)) -> str
+  (cat (str (w/wipestate-phase st)) "," (str (w/wipestate-stage st)) "," (str (w/wipestate-trigger st)) ","
+       (str (w/wipestate-attempt st)) "," (str (w/wipestate-pending-step-id st)) ","
+       (str (w/wipestate-next-step-id st)) "," (str (w/wipestate-next-token st)) ","
+       (str (w/wipestate-confirm-token st)) "," (str (w/wipestate-confirm-session-epoch st)) ","
+       (str (w/wipestate-confirm-focus-epoch st)) "," (str (w/wipestate-confirm-issued-ms st)) ","
+       (str (w/wipestate-confirmed-mask st)) "," (str (b01 (w/wipestate-marker-durable st))) ","
+       (str (w/wipe-effect st (fx-l x))) "," (str (w/wipe-effect st (fx-u x))) ","
+       (str (b01 (w/wipe-unlock-allowed? st))) "," (str (b01 (w/wipe-marker-durable? st))) ","
+       (str (b01 (w/wipe-keys-destroyed? st))) ","
+       (str (b01 (w/wipe-stage-confirmed? st 0))) (str (b01 (w/wipe-stage-confirmed? st 1)))
+       (str (b01 (w/wipe-stage-confirmed? st 2))) (str (b01 (w/wipe-stage-confirmed? st 3)))
+       (str (b01 (w/wipe-stage-confirmed? st 4))) (str (b01 (w/wipe-stage-confirmed? st 5)))
+       (str (b01 (w/wipe-stage-confirmed? st 6))) (str (b01 (w/wipe-stage-confirmed? st -1)))))
+
+;; The same text from the oracle, working the derived answers out from literals.
+(def- o-text ((o Ora)) -> str
+  (let* ((mask (ora-mask o))
+         (has (lambda ((bit i64)) -> i64 (b01 (not (fx= (fxand mask bit) 0)))))
+         (fenced (cond ((fx= (ora-phase o) 2) (ora-stage o)) ((fx= (ora-phase o) 4) 6) (t 0)))
+         (unlocked (if (and (fx>= (ora-phase o) 2)
+                            (not (and (fx= (ora-phase o) 2) (fx= (ora-stage o) 1))))
+                     7 fenced)))
+    (cat (str (ora-phase o)) "," (str (ora-stage o)) "," (str (ora-trigger o)) ","
+         (str (ora-attempt o)) "," (str (ora-pending o)) "," (str (ora-nextstep o)) ","
+         (str (ora-nexttoken o)) "," (str (ora-ctoken o)) "," (str (ora-csess o)) ","
+         (str (ora-cfocus o)) "," (str (ora-cissued o)) "," (str mask) "," (str (ora-marker o)) ","
+         (str fenced) "," (str unlocked) ","
+         (str (b01 (fx< (ora-phase o) 2))) "," (str (ora-marker o)) "," (str (has 4)) ","
+         "0" (str (has 1)) (str (has 2)) (str (has 4)) (str (has 8)) (str (has 16)) "00")))
+
+;; Rules every state must keep, checked on the policy state alone. The mask is a prefix of the five stages,
+;; a step is outstanding exactly while wiping, a token lives exactly while awaiting, keys are never gone
+;; before the marker stage, and the reformat never runs before the keys. A durable marker belongs only to
+;; a running or quarantined wipe, a resumed one always carries it until the wipe is done, and a confirmed
+;; stage 2 without a confirmed stage 5 implies it too. Nothing that owns the phone allows unlock, and an
+;; unlocked authority beside an owner gets a lock and nothing else (stage 1's own fence, else the halt).
+(def- invariants? ((x Fx) (st w/WipeState)) -> bool
+  (let ((phase (w/wipestate-phase st))
+        (mask (w/wipestate-confirmed-mask st)))
+    (and (not (null (member mask '(0 1 3 7 15 31))))
+      (equal (b01 (fx= phase 2)) (b01 (not (fx= (w/wipestate-pending-step-id st) 0))))
+      (equal (b01 (fx= phase 1)) (b01 (not (fx= (w/wipestate-confirm-token st) 0))))
+      (or (not (w/wipe-keys-destroyed? st)) (w/wipe-stage-confirmed? st 2))
+      (or (not (w/wipe-stage-confirmed? st 4)) (w/wipe-keys-destroyed? st))
+      (or (fx< phase 2) (not (w/wipe-unlock-allowed? st)))
+      (fx<= (w/wipestate-attempt st) 3)
+      (or (not (fx= phase 4)) (and (fx= mask 31) (not (w/wipe-marker-durable? st))))
+      (or (not (w/wipe-marker-durable? st)) (fx= phase 2) (fx= phase 3))
+      (or (not (and (fx= (w/wipestate-trigger st) 3) (or (fx= phase 2) (fx= phase 3))))
+          (w/wipe-marker-durable? st))
+      (or (not (and (w/wipe-stage-confirmed? st 2) (not (w/wipe-stage-confirmed? st 5))))
+          (w/wipe-marker-durable? st))
+      (or (fx< phase 2) (fx= (w/wipe-effect st (fx-u x)) 1) (fx= (w/wipe-effect st (fx-u x)) 7))
+      (or (fx= (w/wipe-effect st (fx-l x)) 0) (fx>= phase 2)))))
+
+;; True when both sides agree and the policy state keeps its rules.
+(def- both-ok? ((x Fx) (b Both)) -> bool
+  (and (fx= (both-gc b) (both-wc b)) (fx= (both-gt b) (both-wt b))
+       (equal (st-text x (both-gs b)) (o-text (both-wo b)))
+       (invariants? x (both-gs b))))
+
+;; 1 when a call disagreed, so a matrix can add them up.
+(def- bad-of ((x Fx) (b Both)) -> i64 (if (both-ok? x b) 0 1))
+
+;; Run begin both ways.
+(def- do-begin ((p Duo) (caller i64) (a auth/AuthorityState) (pin bool) (c cb/ClockStep)) -> Both
+  (both-of (w/wipe-begin-user (duo-st p) caller a pin c) (o-begin (duo-o p) caller a pin c)))
+
+;; Run confirm both ways.
+(def- do-confirm ((p Duo) (caller i64) (a auth/AuthorityState) (token i64) (epoch i64)
+                  (yes bool) (c cb/ClockStep)) -> Both
+  (both-of (w/wipe-confirm-user (duo-st p) caller a token epoch yes c)
+           (o-confirm (duo-o p) caller a token epoch yes c)))
+
+;; Run cancel both ways.
+(def- do-cancel ((p Duo) (caller i64)) -> Both
+  (both-of (w/wipe-cancel-confirm (duo-st p) caller) (o-cancel (duo-o p) caller)))
+
+;; Run auto-wipe both ways. The oracle gets the harness's own knowledge of the settings fixture, so a policy
+;; that reads the wrong key or the wrong caller disagrees with it.
+(def- do-auto ((x Fx) (p Duo) (a auth/AuthorityState) (enabled bool) (restored bool) (fails i64)) -> Both
+  (both-of (w/wipe-check-auto (duo-st p) a (if enabled (fx-son x) (fx-soff x)) restored fails)
+           (o-auto (duo-o p) a enabled restored fails)))
+
+;; Run one reply both ways, beside the live authority the owner would pass.
+(def- do-reply ((p Duo) (a auth/AuthorityState) (step i64) (ok bool)) -> Both
+  (both-of (w/wipe-on-effect-reply (duo-st p) a step ok) (o-reply (duo-o p) a step ok)))
+
+;; Run a quarantine retry both ways.
+(def- do-retry ((p Duo)) -> Both
+  (both-of (w/wipe-retry-quarantined (duo-st p)) (o-retry (duo-o p))))
+
+;; Run the end of first-boot setup both ways.
+(def- do-finish ((p Duo) (caller i64) (a auth/AuthorityState) (enrolled bool)) -> Both
+  (both-of (w/wipe-finish-first-boot (duo-st p) caller a enrolled) (o-finish (duo-o p) caller a enrolled)))
+
+;; Boot both ways.
+(def- do-boot ((marker bool) (fresh bool)) -> Both
+  (make-Both 0 (w/wipe-on-boot marker fresh) 0 0 (o-boot marker fresh) 0))
+
+;; ---------------------------------------------------------------------------
+;; Representative states
+;; ---------------------------------------------------------------------------
+
+;; Answer the outstanding step n times with the same verdict, beside authority a.
+(def- replies ((p Duo) (a auth/AuthorityState) (n i64) (ok bool)) -> Duo
+  (if (fx<= n 0) p (replies (duo-of (do-reply p a (ora-pending (duo-o p)) ok)) a (fx- n 1) ok)))
+
+;; A live confirmation issued at uptime 1000.
+(def- awaiting ((x Fx)) -> Duo
+  (duo-of (do-begin (make-Duo (w/wipe-init) (o-init)) 1 (fx-u x) t (clock-of 0))))
+
+;; A wipe the user started, at stage 1.
+(def- user-wiping ((x Fx)) -> Duo
+  (duo-of (do-confirm (awaiting x) 1 (fx-u x) 1 1 t (clock-of 0))))
+
+;; A wipe at stage, on attempt, which auto-wipe started.
+(def- at-stage ((x Fx) (stage i64) (attempt i64)) -> Duo
+  (let ((p (duo-of (do-auto x (make-Duo (w/wipe-init) (o-init)) (fx-l x) t t 10))))
+    (replies (replies p (fx-l x) (fx- stage 1) t) (fx-l x) (fx- attempt 1) nil)))
+
+;; A resumed wipe at stage, on attempt. Its marker came from disk, so replies here are where a mask-derived
+;; marker answer would disagree with the oracle.
+(def- resumed-at-stage ((x Fx) (stage i64) (attempt i64)) -> Duo
+  (replies (replies (duo-of (do-boot t t)) (fx-l x) (fx- stage 1) t) (fx-l x) (fx- attempt 1) nil))
+
+;; Representative state by index: idle, awaiting, wiping, marker durable, quarantined after the marker, done,
+;; first boot, quarantined before the marker, idle with a spent token behind it, a resumed wipe whose mask
+;; is 0 while its marker is durable, and that resumed wipe quarantined at stage 1.
+(def- state-of ((x Fx) (i i64)) -> Duo
+  (cond
+    ((fx= i 0) (make-Duo (w/wipe-init) (o-init)))
+    ((fx= i 1) (awaiting x))
+    ((fx= i 2) (user-wiping x))
+    ((fx= i 3) (at-stage x 3 1))
+    ((fx= i 4) (replies (at-stage x 3 3) (fx-l x) 1 nil))
+    ((fx= i 5) (replies (at-stage x 5 1) (fx-l x) 1 t))
+    ((fx= i 6) (duo-of (do-boot nil t)))
+    ((fx= i 7) (replies (at-stage x 1 3) (fx-l x) 1 nil))
+    ((fx= i 8) (duo-of (do-cancel (awaiting x) 1)))
+    ((fx= i 9) (duo-of (do-boot t t)))
+    (t (replies (duo-of (do-boot t nil)) (fx-l x) 3 nil))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Constants, happy paths, power cuts and clock limits
+;; ---------------------------------------------------------------------------
+
+;; Every exported constant at its literal value.
+(def- test-constants () -> i64 !io
+  (table "constants"
+    (list (make-Row "CONFIRM-TTL-MS" (w/CONFIRM-TTL-MS) 60000)
+          (make-Row "AUTO-WIPE-THRESHOLD" (w/AUTO-WIPE-THRESHOLD) 10)
+          (make-Row "MAX-STEP-ATTEMPTS" (w/MAX-STEP-ATTEMPTS) 3)
+          (make-Row "CALLER-SYSTEM-SETTINGS" (w/CALLER-SYSTEM-SETTINGS) 1)
+          (make-Row "CALLER-THIRD-PARTY" (w/CALLER-THIRD-PARTY) 2)
+          (make-Row "PHASE-IDLE" (w/PHASE-IDLE) 0)
+          (make-Row "PHASE-AWAITING-CONFIRM" (w/PHASE-AWAITING-CONFIRM) 1)
+          (make-Row "PHASE-WIPING" (w/PHASE-WIPING) 2)
+          (make-Row "PHASE-WIPE-INCOMPLETE-LOCKED" (w/PHASE-WIPE-INCOMPLETE-LOCKED) 3)
+          (make-Row "PHASE-WIPE-DONE-REBOOT" (w/PHASE-WIPE-DONE-REBOOT) 4)
+          (make-Row "PHASE-FIRST-BOOT-LOCKED" (w/PHASE-FIRST-BOOT-LOCKED) 5)
+          (make-Row "TRIGGER-NONE" (w/TRIGGER-NONE) 0)
+          (make-Row "TRIGGER-USER" (w/TRIGGER-USER) 1)
+          (make-Row "TRIGGER-AUTO" (w/TRIGGER-AUTO) 2)
+          (make-Row "TRIGGER-RESUMED" (w/TRIGGER-RESUMED) 3)
+          (make-Row "STAGE-NONE" (w/STAGE-NONE) 0)
+          (make-Row "STAGE-FENCE-QUIESCE" (w/STAGE-FENCE-QUIESCE) 1)
+          (make-Row "STAGE-WIPE-PENDING" (w/STAGE-WIPE-PENDING) 2)
+          (make-Row "STAGE-DESTROY-KEYS" (w/STAGE-DESTROY-KEYS) 3)
+          (make-Row "STAGE-DISCARD-REFORMAT" (w/STAGE-DISCARD-REFORMAT) 4)
+          (make-Row "STAGE-CLEAR-MARKER" (w/STAGE-CLEAR-MARKER) 5)
+          (make-Row "EFFECT-NONE" (w/EFFECT-NONE) 0)
+          (make-Row "EFFECT-FENCE-QUIESCE" (w/EFFECT-FENCE-QUIESCE) 1)
+          (make-Row "EFFECT-WRITE-MARKER" (w/EFFECT-WRITE-MARKER) 2)
+          (make-Row "EFFECT-DESTROY-KEY-SLOTS" (w/EFFECT-DESTROY-KEY-SLOTS) 3)
+          (make-Row "EFFECT-DISCARD-REFORMAT" (w/EFFECT-DISCARD-REFORMAT) 4)
+          (make-Row "EFFECT-CLEAR-MARKER" (w/EFFECT-CLEAR-MARKER) 5)
+          (make-Row "EFFECT-REBOOT" (w/EFFECT-REBOOT) 6)
+          (make-Row "EFFECT-LOCK-FENCE-HALT" (w/EFFECT-LOCK-FENCE-HALT) 7)
+          (make-Row "WIPE-OK" (w/WIPE-OK) 0)
+          (make-Row "WIPE-RETRY" (w/WIPE-RETRY) 1)
+          (make-Row "WIPE-QUARANTINED" (w/WIPE-QUARANTINED) 2)
+          (make-Row "ERR-UNAUTHORIZED" (w/ERR-UNAUTHORIZED) 3)
+          (make-Row "ERR-BUSY" (w/ERR-BUSY) 4)
+          (make-Row "ERR-LOCKED" (w/ERR-LOCKED) 5)
+          (make-Row "ERR-NOT-LOCKED" (w/ERR-NOT-LOCKED) 6)
+          (make-Row "ERR-PIN-REQUIRED" (w/ERR-PIN-REQUIRED) 7)
+          (make-Row "ERR-CLOCK" (w/ERR-CLOCK) 8)
+          (make-Row "ERR-NO-CONFIRM" (w/ERR-NO-CONFIRM) 9)
+          (make-Row "ERR-BAD-TOKEN" (w/ERR-BAD-TOKEN) 10)
+          (make-Row "ERR-EPOCH-MISMATCH" (w/ERR-EPOCH-MISMATCH) 11)
+          (make-Row "ERR-EXPIRED" (w/ERR-EXPIRED) 12)
+          (make-Row "ERR-CONFIRM-REQUIRED" (w/ERR-CONFIRM-REQUIRED) 13)
+          (make-Row "ERR-AUTO-DISABLED" (w/ERR-AUTO-DISABLED) 14)
+          (make-Row "ERR-THRESHOLD" (w/ERR-THRESHOLD) 15)
+          (make-Row "ERR-STALE-REPLY" (w/ERR-STALE-REPLY) 16)
+          (make-Row "ERR-NO-STEP" (w/ERR-NO-STEP) 17)
+          (make-Row "ERR-NOT-QUARANTINED" (w/ERR-NOT-QUARANTINED) 18)
+          (make-Row "ERR-NOT-FIRST-BOOT" (w/ERR-NOT-FIRST-BOOT) 19)
+          (make-Row "ERR-PIN-NOT-ENROLLED" (w/ERR-PIN-NOT-ENROLLED) 20)
+          (make-Row "ERR-SETTINGS-NOT-RESTORED" (w/ERR-SETTINGS-NOT-RESTORED) 21))))
+
+;; Rows for one state: phase, stage, trigger, attempt, step-id, mask, the effect a fenced authority gets,
+;; unlock, marker and keys. The fence test asks what an unlocked authority gets instead.
+(def- state-rows ((x Fx) (name str) (st w/WipeState) (want (vec i64))) -> (list Row)
+  (let ((got (vec (w/wipestate-phase st) (w/wipestate-stage st) (w/wipestate-trigger st)
+                  (w/wipestate-attempt st) (w/wipestate-pending-step-id st) (w/wipestate-confirmed-mask st)
+                  (w/wipe-effect st (fx-l x)) (b01 (w/wipe-unlock-allowed? st)) (b01 (w/wipe-marker-durable? st))
+                  (b01 (w/wipe-keys-destroyed? st)))))
+    (state-rows-from name got want 0 nil)))
+
+;; The rows of state-rows from i on.
+(def- state-rows-from ((name str) (got (vec i64)) (want (vec i64)) (i i64) (acc (list Row))) -> (list Row)
+  (if (fx>= i 10) (reverse acc)
+    (state-rows-from name got want (fx+ i 1)
+                     (cons (make-Row (cat name " field " (str i)) (at got i) (at want i)) acc))))
+
+;; The whole user path, stage by stage, with a stale reply and a duplicate thrown in, then the reboot, a fresh
+;; boot and the end of setup. The owner locks the phone to run stage 1, so every reply here arrives beside a
+;; fenced authority, and unlock stays refused from the first step until setup finishes.
+(def- test-user-path ((x Fx)) -> i64 !io
+  (let* ((p0 (awaiting x))
+         (b (do-confirm p0 1 (fx-u x) 1 1 t (clock-of 1)))
+         (p1 (duo-of b))
+         (stale (do-reply p1 (fx-l x) 99 t))
+         (p2 (replies p1 (fx-l x) 1 t))
+         (dup (do-reply p2 (fx-l x) 1 t))
+         (p3 (replies p2 (fx-l x) 1 t)) (p4 (replies p3 (fx-l x) 1 t))
+         (p5 (replies p4 (fx-l x) 1 t)) (pd (replies p5 (fx-l x) 1 t))
+         (late (do-reply pd (fx-l x) 5 t))
+         (fb (duo-of (do-boot nil t)))
+         (fin (do-finish fb 1 (fx-l x) t)))
+    (table "user path: five confirmed steps, then reboot and locked first boot"
+      (append (list (make-Row "token still works at exactly 60 s" (both-gc b) 0)
+                    (make-Row "reply for a step that never existed" (both-gc stale) 16)
+                    (make-Row "stale reply changed nothing" (b01 (equal (st-text x (both-gs stale)) (st-text x (duo-st p1)))) 1)
+                    (make-Row "duplicate reply for step 1" (both-gc dup) 16)
+                    (make-Row "reply after the wipe finished" (both-gc late) 17)
+                    (make-Row "cancel cannot call a wipe off" (both-gc (do-cancel p3 1)) 4)
+                    (make-Row "setup hands over a locked phone" (both-gc fin) 0)
+                    (make-Row "oracle agrees at the end" (bad-of x fin) 0))
+        (append (state-rows x "awaiting" (duo-st p0) (vec 1 0 0 0 0 0 0 1 0 0))
+          (append (state-rows x "stage 1 fence" (duo-st p1) (vec 2 1 1 1 1 0 1 0 0 0))
+            (append (state-rows x "stage 2 marker" (duo-st p2) (vec 2 2 1 1 2 1 2 0 0 0))
+              (append (state-rows x "stage 3 keys" (duo-st p3) (vec 2 3 1 1 3 3 3 0 1 0))
+                (append (state-rows x "stage 4 reformat" (duo-st p4) (vec 2 4 1 1 4 7 4 0 1 1))
+                  (append (state-rows x "stage 5 clear" (duo-st p5) (vec 2 5 1 1 5 15 5 0 1 1))
+                    (append (state-rows x "done" (duo-st pd) (vec 4 0 1 0 0 31 6 0 0 1))
+                      (append (state-rows x "first boot" (duo-st fb) (vec 5 0 0 0 0 0 0 0 0 0))
+                        (state-rows x "after setup" (both-gs fin) (vec 0 0 0 0 0 0 0 1 0 0))))))))))))))
+
+;; A step that fails: two retries under new step-ids, quarantine on the third, a late success from the first
+;; attempt, and a retry that goes back to the same stage.
+(def- test-failures ((x Fx)) -> i64 !io
+  (let* ((p (at-stage x 3 1))
+         (r1 (do-reply p (fx-l x) 3 nil)) (p1 (duo-of r1))
+         (late-ok (do-reply p1 (fx-l x) 3 t))
+         (r2 (do-reply p1 (fx-l x) 4 nil)) (p2 (duo-of r2))
+         (r3 (do-reply p2 (fx-l x) 5 nil)) (p3 (duo-of r3))
+         (again (do-retry p3)) (p4 (duo-of again))
+         (early (replies (at-stage x 1 3) (fx-l x) 1 nil)))
+    (table "failures: retry, quarantine, and no way back to an unlocked phone"
+      (append (list (make-Row "first failure retries" (both-gc r1) 1)
+                    (make-Row "late success from the failed attempt" (both-gc late-ok) 16)
+                    (make-Row "second failure retries" (both-gc r2) 1)
+                    (make-Row "third failure quarantines" (both-gc r3) 2)
+                    (make-Row "quarantine answers no reply" (both-gc (do-reply p3 (fx-l x) 5 t)) 17)
+                    (make-Row "retry works" (both-gc again) 0)
+                    (make-Row "auto-wipe cannot restart a quarantined wipe" (both-gc (do-auto x p3 (fx-l x) t t 99)) 4)
+                    (make-Row "a user reset cannot either" (both-gc (do-begin p3 1 (fx-u x) t (clock-of 0))) 4))
+        (append (state-rows x "attempt 2" (duo-st p1) (vec 2 3 2 2 4 3 3 0 1 0))
+          (append (state-rows x "quarantined" (duo-st p3) (vec 3 3 2 3 0 3 0 0 1 0))
+            (append (state-rows x "retried" (duo-st p4) (vec 2 3 2 1 6 3 3 0 1 0))
+              (state-rows x "quarantined before the marker" (duo-st early) (vec 3 1 2 3 0 0 0 0 0 0)))))))))
+
+;; The fence is proved by the live authority. The user path starts unlocked, so a stage 1 success claimed
+;; beside an unlocked phone confirms nothing, and three unlocked failures leave quarantine demanding the
+;; emergency halt on every ask instead of asking for nothing. Later steps, the reboot and setup get the
+;; same halt, and a fenced authority is the only thing that lifts it.
+(def- test-fence ((x Fx)) -> i64 !io
+  (let* ((u (fx-u x)) (l (fx-l x)) (p1 (user-wiping x))
+         (claimed (do-reply p1 u 1 t))
+         (q (replies p1 u 3 nil)) (retried (do-retry q))
+         (p3 (at-stage x 3 1)) (late3 (do-reply p3 u 3 t)) (q3 (replies p3 u 3 nil))
+         (pd (replies (at-stage x 5 1) l 1 t)) (fb (duo-of (do-boot nil t))))
+    (table "fence: unlocked success refused, unlocked quarantine halts until fenced"
+      (append
+        (list (make-Row "stage 1 running asks an unlocked phone for its own fence"
+                        (w/wipe-effect (duo-st p1) u) 1)
+              (make-Row "stage 1 success while unlocked" (both-gc claimed) 6)
+              (make-Row "and it changed nothing at all"
+                        (b01 (equal (st-text x (both-gs claimed)) (st-text x (duo-st p1)))) 1)
+              (make-Row "the oracle refuses it too" (bad-of x claimed) 0)
+              (make-Row "no attempt was spent on the claim" (w/wipestate-attempt (both-gs claimed)) 1)
+              (make-Row "the same success counts once the phone is fenced"
+                        (both-gc (do-reply p1 l 1 t)) 0)
+              (make-Row "an unlocking display is still fenced, so the halt lifts"
+                        (w/wipe-effect (duo-st q) (fx-g x)) 0)
+              (make-Row "quarantine after three unlocked stage 1 failures halts"
+                        (w/wipe-effect (duo-st q) u) 7)
+              (make-Row "and it keeps halting on the next ask" (w/wipe-effect (duo-st q) u) 7)
+              (make-Row "unlocking is refused there" (b01 (w/wipe-unlock-allowed? (duo-st q))) 0)
+              (make-Row "a fenced authority lifts the halt, quarantine asks nothing"
+                        (w/wipe-effect (duo-st q) l) 0)
+              (make-Row "retrying while unlocked asks for stage 1's fence again"
+                        (w/wipe-effect (both-gs retried) u) 1)
+              (make-Row "stage 3 success while unlocked" (both-gc late3) 6)
+              (make-Row "that refusal changed nothing either"
+                        (b01 (equal (st-text x (both-gs late3)) (st-text x (duo-st p3)))) 1)
+              (make-Row "a running stage 3 beside an unlocked phone halts first"
+                        (w/wipe-effect (duo-st p3) u) 7)
+              (make-Row "fenced again, the outstanding step is what runs"
+                        (w/wipe-effect (duo-st p3) l) 3)
+              (make-Row "stage 3 quarantine while unlocked halts, marker kept"
+                        (w/wipe-effect (duo-st q3) u) 7)
+              (make-Row "the reboot waits behind the halt too" (w/wipe-effect (duo-st pd) u) 7)
+              (make-Row "fenced, the reboot is owed" (w/wipe-effect (duo-st pd) l) 6)
+              (make-Row "first-boot setup beside an unlocked phone halts"
+                        (w/wipe-effect (duo-st fb) u) 7)
+              (make-Row "idle asks an unlocked phone for nothing"
+                        (w/wipe-effect (duo-st (state-of x 0)) u) 0)
+              (make-Row "a live confirmation does not halt either"
+                        (w/wipe-effect (duo-st (awaiting x)) u) 0))
+        (append (state-rows x "stage 1 quarantined, fenced view" (duo-st q) (vec 3 1 1 3 0 0 0 0 0 0))
+          (append (state-rows x "stage 1 retried" (both-gs retried) (vec 2 1 1 1 4 0 1 0 0 0))
+            (state-rows x "stage 3 quarantined" (duo-st q3) (vec 3 3 2 3 0 3 0 0 1 0))))))))
+
+;; Setup cannot finish on a bare call. The caller, the lock and an enrolled credential are all required,
+;; and every refusal leaves setup owning the phone with unlocking refused.
+(def- test-first-boot ((x Fx)) -> i64 !io
+  (let* ((fb (duo-of (do-boot nil t))) (bare (do-finish fb 1 (fx-l x) nil)))
+    (table "first boot: an enrolled credential, not a bare call"
+      (append
+        (list (make-Row "locked but nothing enrolled" (both-gc bare) 20)
+              (make-Row "the oracle refuses it too" (bad-of x bare) 0)
+              (make-Row "an app with an enrollment claim" (both-gc (do-finish fb 2 (fx-l x) t)) 3)
+              (make-Row "enrolled but unlocked" (both-gc (do-finish fb 1 (fx-u x) t)) 6)
+              (make-Row "unlocked and unenrolled reports the lock first"
+                        (both-gc (do-finish fb 1 (fx-u x) nil)) 6)
+              (make-Row "enrolled and fenced finishes setup" (both-gc (do-finish fb 1 (fx-l x) t)) 0)
+              (make-Row "an enrollment claim elsewhere is not setup"
+                        (both-gc (do-finish (state-of x 0) 1 (fx-l x) t)) 19))
+        (state-rows x "setup still owns the phone" (both-gs bare) (vec 5 0 0 0 0 0 0 0 0 0))))))
+
+;; One power cut: the owner probes the disk the policy described, with fresh saying what the store looks
+;; like, and the boot decides from that probe alone.
+(def- cut-of ((st w/WipeState) (fresh bool)) -> w/WipeState
+  (w/wipe-on-boot (w/wipe-marker-durable? st) fresh))
+
+;; What a power cut at each point boots into. The probe the owner makes is the marker the policy said should be
+;; on disk, plus a fresh store once stage 4 was confirmed, so the table cannot assume its own answer.
+(def- cut-row ((x Fx) (stage i64)) -> w/WipeState
+  (let ((st (if (fx= stage 6) (duo-st (replies (at-stage x 5 1) (fx-l x) 1 t)) (duo-st (at-stage x stage 1)))))
+    (cut-of st (w/wipe-stage-confirmed? st 4))))
+
+;; Power cuts with no marker on disk destroy nothing and boot idle. Every cut after it redoes all five steps
+;; with the mask back at 0 and the marker still durable, and a cut after a confirmed clear finds first-boot
+;; setup. The reply-lost edges get their own table below, because there the disk disagrees with the policy.
+(def- test-power-cuts ((x Fx)) -> i64 !io
+  (table "power cut at every stage"
+    (append (state-rows x "cut at stage 1" (cut-row x 1) (vec 0 0 0 0 0 0 0 1 0 0))
+      (append (state-rows x "cut at stage 2" (cut-row x 2) (vec 0 0 0 0 0 0 0 1 0 0))
+        (append (state-rows x "cut at stage 3" (cut-row x 3) (vec 2 1 3 1 1 0 1 0 1 0))
+          (append (state-rows x "cut at stage 4" (cut-row x 4) (vec 2 1 3 1 1 0 1 0 1 0))
+            (append (state-rows x "cut at stage 5, store already fresh" (cut-row x 5) (vec 2 1 3 1 1 0 1 0 1 0))
+              (append (state-rows x "cut after the marker was cleared" (cut-row x 6) (vec 5 0 0 0 0 0 0 0 0 0))
+                (list (make-Row "marker and fresh store together still wipe"
+                                (w/wipestate-phase (w/wipe-on-boot t t)) 2)
+                      (make-Row "an ordinary boot is idle" (w/wipestate-phase (w/wipe-on-boot nil nil)) 0)
+                      (make-Row "a resumed wipe finishes all five steps"
+                                (w/wipestate-confirmed-mask
+                                  (duo-st (replies (duo-of (do-boot t t)) (fx-l x) 5 t))) 31))))))))))
+
+;; Double cuts and the two reply-lost marker edges. A resumed wipe remembers the marker it was read from,
+;; so a second cut during the rerun or its quarantine resumes again and never boots idle with unlocking
+;; allowed; only a confirmed stage 5 clears it. Where the cut ate a marker reply, the disk probe (a torn
+;; or ambiguous record counts as present, per the header) settles the boot instead of the old policy state.
+(def- test-marker-edges ((x Fx)) -> i64 !io
+  (let* ((l (fx-l x)) (resumed (duo-of (do-boot t t)))
+         (r2 (replies resumed l 1 t)) (rq (replies resumed l 3 nil))
+         (rq3 (replies (replies resumed l 2 t) l 3 nil))
+         (r5 (replies resumed l 4 t)) (rdone (replies r5 l 1 t))
+         (s2 (at-stage x 2 1)) (s2q (replies s2 l 3 nil))
+         (s5 (at-stage x 5 1)) (s5q (replies s5 l 3 nil))
+         (refired (do-auto x (duo-of (do-boot nil nil)) l t t 10)))
+    (table "marker: double cuts resume, reply-lost edges follow the disk"
+      (append
+        (list (make-Row "a resumed mask is 0" (w/wipestate-confirmed-mask (duo-st resumed)) 0)
+              (make-Row "while its marker is durable" (b01 (w/wipe-marker-durable? (duo-st resumed))) 1)
+              (make-Row "still durable in resumed quarantine" (b01 (w/wipe-marker-durable? (duo-st rq))) 1)
+              (make-Row "still durable with stage 5 outstanding" (b01 (w/wipe-marker-durable? (duo-st r5))) 1)
+              (make-Row "only the confirmed clear removes it" (b01 (w/wipe-marker-durable? (duo-st rdone))) 0)
+              (make-Row "stage 2 unconfirmed knows no marker yet" (b01 (w/wipe-marker-durable? (duo-st s2))) 0)
+              (make-Row "its quarantine does not invent one" (b01 (w/wipe-marker-durable? (duo-st s2q))) 0)
+              (make-Row "stage 5 unconfirmed still carries the marker" (b01 (w/wipe-marker-durable? (duo-st s5))) 1)
+              (make-Row "auto-wipe fires again after a pre-marker cut" (both-gc refired) 0)
+              (make-Row "a cut after the confirmed clear reaches setup"
+                        (w/wipestate-phase (cut-of (duo-st rdone) t)) 5))
+        (append (state-rows x "second cut at resumed stage 1" (cut-of (duo-st resumed) t) (vec 2 1 3 1 1 0 1 0 1 0))
+          (append (state-rows x "second cut before stage 2 is reconfirmed" (cut-of (duo-st r2) t) (vec 2 1 3 1 1 0 1 0 1 0))
+            (append (state-rows x "second cut in resumed quarantine" (cut-of (duo-st rq) t) (vec 2 1 3 1 1 0 1 0 1 0))
+              (append (state-rows x "second cut in resumed stage 3 quarantine" (cut-of (duo-st rq3) t) (vec 2 1 3 1 1 0 1 0 1 0))
+                (append (state-rows x "resumed quarantine itself" (duo-st rq) (vec 3 1 3 3 0 0 0 0 1 0))
+                  (append (state-rows x "marker write landed, reply lost" (w/wipe-on-boot t nil) (vec 2 1 3 1 1 0 1 0 1 0))
+                    (append (state-rows x "marker write never landed" (w/wipe-on-boot nil nil) (vec 0 0 0 0 0 0 0 1 0 0))
+                      (append (state-rows x "marker clear landed, reply lost" (w/wipe-on-boot nil t) (vec 5 0 0 0 0 0 0 0 0 0))
+                        (append (state-rows x "marker still there beside a fresh store" (w/wipe-on-boot t t) (vec 2 1 3 1 1 0 1 0 1 0))
+                          (append (state-rows x "stage 2 quarantined, pre-marker" (duo-st s2q) (vec 3 2 2 3 0 1 0 0 0 0))
+                            (state-rows x "stage 5 quarantined, marker kept" (duo-st s5q) (vec 3 5 2 3 0 15 0 0 1 1))))))))))))))))
+
+;; Token limits at uptimes a 32-bit millisecond counter and a year both fail to hold, plus the largest uptime
+;; clock_base can produce. Auto-wipe and the steps take no clock, so the bad-clock rows use the states above.
+(def- test-clocks ((x Fx)) -> i64 !io
+  (let* ((big (list 4294967296 31622400000 999999999939999))
+         (rows (clock-rows x big nil))
+         (top (duo-of (do-begin (make-Duo (w/wipe-init) (o-init)) 1 (fx-u x) t
+                                 (boot-clock 999999999999999999))))
+         (clamped (clock-of 10)))
+    (table "clocks: full uptime range, and a bad clock blocks no wipe"
+      (append rows
+        (list (make-Row "token issued at the largest uptime" (w/wipestate-confirm-issued-ms (duo-st top))
+                        999999999999999999)
+              (make-Row "and confirmed there" (both-gc (do-confirm top 1 (fx-u x) 1 1 t
+                                                                    (boot-clock 999999999999999999))) 0)
+              (make-Row "49.71 days is 2^32 ms"
+                        (cb/clockbase-uptime-ms (cb/clockstep-state (boot-clock 4294967296))) 4294967296)
+              (make-Row "366 days" (cb/clockbase-uptime-ms (cb/clockstep-state (clock-of 8))) 31622400000)
+              (make-Row "a regressive reading is clamped by clock_base" (cb/clockstep-status clamped) 1)
+              (make-Row "and its held uptime is the token's own" (cb/clockstep-ms clamped) 1000)
+              (make-Row "so only the outcome can refuse it at confirm"
+                        (both-gc (do-confirm (awaiting x) 1 (fx-u x) 1 1 t clamped)) 8)
+              (make-Row "a clamped confirm spends the token"
+                        (w/wipestate-phase (both-gs (do-confirm (awaiting x) 1 (fx-u x) 1 1 t clamped))) 0)
+              (make-Row "a clamped read issues no token either"
+                        (both-gc (do-begin (state-of x 0) 1 (fx-u x) t clamped)) 8)
+              (make-Row "an error outcome, wrong clock after the anchor" (cb/clockstep-status (clock-of 11)) 3)
+              (make-Row "that error read confirms nothing"
+                        (both-gc (do-confirm (awaiting x) 1 (fx-u x) 1 1 t (clock-of 11))) 8)
+              (make-Row "an out-of-range read is an error too" (cb/clockstep-status (clock-of 12)) 2)
+              (make-Row "and it begins nothing" (both-gc (do-begin (state-of x 0) 1 (fx-u x) t (clock-of 12))) 8)
+              (make-Row "a CLOCK-OK claim that disagrees with its uptime"
+                        (both-gc (do-confirm (awaiting x) 1 (fx-u x) 1 1 t (clock-of 13))) 8)
+              (make-Row "an older snapshot is refused and spends the token"
+                        (both-gc (do-confirm (awaiting x) 1 (fx-u x) 1 1 t (clock-of 9))) 8)
+              (make-Row "CLOCK_MONOTONIC is not the anchor clock"
+                        (both-gc (do-begin (state-of x 0) 1 (fx-u x) t (clock-of 4))) 8)
+              (make-Row "no anchor" (both-gc (do-begin (state-of x 0) 1 (fx-u x) t (clock-of 5))) 8)
+              (make-Row "hand-built uptime past the range"
+                        (both-gc (do-begin (state-of x 0) 1 (fx-u x) t (clock-of 6))) 8)
+              (make-Row "hand-built negative uptime"
+                        (both-gc (do-begin (state-of x 0) 1 (fx-u x) t (clock-of 7))) 8))))))
+
+;; For each uptime: a token issued there works 60 s later and not a millisecond after that.
+(def- clock-rows ((x Fx) (ts (list i64)) (acc (list Row))) -> (list Row)
+  (if (null ts) (reverse acc)
+    (let* ((t0 (car ts))
+           (p (duo-of (do-begin (make-Duo (w/wipe-init) (o-init)) 1 (fx-u x) t (boot-clock t0)))))
+      (clock-rows x (cdr ts)
+                  (cons (make-Row (cat "expired past 60 s at " (str t0))
+                                  (both-gc (do-confirm p 1 (fx-u x) 1 1 t (boot-clock (fx+ t0 60001)))) 12)
+                        (cons (make-Row (cat "exactly 60 s at " (str t0))
+                                        (both-gc (do-confirm p 1 (fx-u x) 1 1 t (boot-clock (fx+ t0 60000)))) 0)
+                              (cons (make-Row (cat "issued at " (str t0))
+                                              (w/wipestate-confirm-issued-ms (duo-st p)) t0) acc)))))))
+
+;; Tokens are single-use and never reissued, and an app can neither spend nor cancel one.
+(def- test-tokens ((x Fx)) -> i64 !io
+  (let* ((p (awaiting x))
+         (app (do-confirm p 2 (fx-u x) 1 1 t (clock-of 0)))
+         (app-cancel (do-cancel p 2))
+         (wrong (do-confirm p 1 (fx-u x) 2 1 t (clock-of 0)))
+         (again (do-begin (duo-of wrong) 1 (fx-u x) t (clock-of 0)))
+         (old (do-confirm (duo-of again) 1 (fx-u x) 1 1 t (clock-of 0)))
+         (pf (duo-of (do-begin (state-of x 0) 1 (fx-f x) t (clock-of 0)))))
+    (table "tokens: single-use, and no app can touch one"
+      (list (make-Row "an app confirming" (both-gc app) 3)
+            (make-Row "and the token survives the app" (w/wipestate-phase (both-gs app)) 1)
+            (make-Row "an app cancelling" (both-gc app-cancel) 3)
+            (make-Row "and the token survives that too" (w/wipestate-phase (both-gs app-cancel)) 1)
+            (make-Row "an app beginning while locked learns only that it may not"
+                      (both-gc (do-begin (state-of x 0) 2 (fx-l x) nil (clock-of 5))) 3)
+            (make-Row "a wrong token" (both-gc wrong) 10)
+            (make-Row "spends the live one" (w/wipestate-phase (both-gs wrong)) 0)
+            (make-Row "the next token is a new number" (both-gt again) 2)
+            (make-Row "the old token does not work on it" (both-gc old) 10)
+            (make-Row "focus moved to another app"
+                      (both-gc (do-confirm p 1 (fx-f x) 1 1 t (clock-of 0))) 11)
+            (make-Row "a token at uptime 0"
+                      (both-gc (do-begin (state-of x 0) 1 (fx-u x) t (clock-of 3))) 0)
+            (make-Row "same focus, but a lock happened since the PIN"
+                      (both-gc (do-confirm pf 1 (fx-u2 x) 1 1 t (clock-of 0))) 11)
+            (make-Row "locked and unlocked again since the PIN"
+                      (both-gc (do-confirm p 1 (fx-u2 x) 1 1 t (clock-of 0))) 11)
+            (make-Row "the witness names another epoch"
+                      (both-gc (do-confirm p 1 (fx-u x) 1 2 t (clock-of 0))) 11)
+            (make-Row "no interactive confirmation"
+                      (both-gc (do-confirm p 1 (fx-u x) 1 1 nil (clock-of 0))) 13)
+            (make-Row "no PIN witness" (both-gc (do-begin (state-of x 0) 1 (fx-u x) nil (clock-of 0))) 7)
+            (make-Row "PIN passed but no neutral frame yet"
+                      (both-gc (do-begin (state-of x 0) 1 (fx-g x) t (clock-of 0))) 5)))))
+
+;; ---------------------------------------------------------------------------
+;; 2. The real authority and the real settings
+;; ---------------------------------------------------------------------------
+
+;; Ten wrong PINs on the real authority, which takes two lockouts, and the settings a user had to opt into.
+(def- test-integration ((x Fx)) -> i64 !io
+  (let* ((a0 (auth/auth-init "9876"))
+         (a5 (wrongs (auth/auth-advance-trusted-ms a0 1000) 5))
+         (a9 (wrongs (auth/auth-advance-trusted-ms a5 31000) 4))
+         (a10 (wrongs a9 1))
+         (noauth (sp/settings-write (sp/settings-set-locked (sp/settings-init) nil)
+                                    (sp/make-SettingsCaller (sp/SETTINGS-APP-ID) nil nil)
+                                    "security.auto_wipe_enabled" "true"))
+         (fired (do-auto x (state-of x 0) a10 t t 10)))
+    (table "real authority and settings: ten wrong PINs"
+      (append
+        (list (make-Row "five wrong PINs lock the phone out" (auth/authoritystate-lockout-until-ms a5) 31000)
+              (make-Row "and the authority counter goes back to 0" (auth/authoritystate-failed-attempts a5) 0)
+              (make-Row "nine wrong PINs" (auth/authoritystate-failed-attempts a9) 4)
+              (make-Row "ten, and the counter is 0 again" (auth/authoritystate-failed-attempts a10) 0)
+              (make-Row "so the counter can never show ten" (b01 (fx< (auth/authoritystate-failed-attempts a10) 10)) 1)
+              (make-Row "a PIN re-check on an unlocked phone is refused today"
+                        (auth/authresult-code (auth/auth-verify-pin (fx-u x) "9876" 600)) 3)
+              (make-Row "a wrong PIN there still locks it"
+                        (b01 (auth/lock-fenced? (auth/authresult-state (auth/auth-verify-pin (fx-u x) "0000" 600)))) 1)
+              (make-Row "a reboot's default settings are not read as off"
+                        (both-gc (do-auto x (state-of x 0) a10 nil nil 10)) 21)
+              (make-Row "nor are unrestored settings that happen to say on"
+                        (both-gc (do-auto x (state-of x 0) a10 t nil 10)) 21)
+              (make-Row "an unrestored check leaves the state alone"
+                        (b01 (equal (st-text x (both-gs (do-auto x (state-of x 0) a10 nil nil 10)))
+                                    (st-text x (duo-st (state-of x 0))))) 1)
+              (make-Row "auto-wipe is off once a restored state says so"
+                        (both-gc (do-auto x (state-of x 0) a10 nil t 10)) 14)
+              (make-Row "turning it on without a strong authentication" (sp/settingsresult-code noauth)
+                        (sp/ERR-AUTH-REQUIRED))
+              (make-Row "nine trusted failures do not fire it"
+                        (both-gc (do-auto x (state-of x 0) a9 t t 9)) 15)
+              (make-Row "ten fire it, locked out as the phone is" (both-gc fired) 0)
+              (make-Row "before first unlock too" (both-gc (do-auto x (state-of x 0) a0 t t 10)) 0)
+              (make-Row "an unlocked snapshot beside that count is not believed"
+                        (both-gc (do-auto x (state-of x 0) (fx-u x) t t 10)) 6)
+              (make-Row "the shell may read the private setting while locked"
+                        (sp/settingsresult-code (sp/settings-read (fx-son x) (sp/SETTINGS-SHELL-ID)
+                                                                  "security.auto_wipe_enabled")) 0))
+        (state-rows x "auto-wipe" (both-gs fired) (vec 2 1 2 1 1 0 1 0 0 0))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Exhaustive matrices against the oracle
+;; ---------------------------------------------------------------------------
+
+;; Begin over eleven states, four callers, five authority states, both PIN witnesses and six clock reads,
+;; a clamped one included.
+(def- matrix-begin ((x Fx) (n i64) (bad i64)) -> i64
+  (if (fx< n 0) bad
+    (let* ((c (mod n 6)) (n1 (/ n 6)) (pin (mod n1 2)) (n2 (/ n1 2)) (a (mod n2 5)) (n3 (/ n2 5))
+           (caller (at (vec 1 2 0 -1) (mod n3 4))) (st (/ n3 4)))
+      (matrix-begin x (fx- n 1)
+                    (fx+ bad (bad-of x (do-begin (state-of x st) caller (auth-of x a) (fx= pin 0)
+                                                 (clock-of (at (vec 0 4 5 6 8 10) c)))))))))
+
+;; Confirm over eleven states, two callers, five authority states, three tokens, three epochs, both
+;; confirmations and six clock reads, a clamped one included. Tokens and epochs are relative to the live
+;; one, so each state gets its own.
+(def- matrix-confirm ((x Fx) (n i64) (bad i64)) -> i64
+  (if (fx< n 0) bad
+    (let* ((c (mod n 6)) (n1 (/ n 6)) (yes (mod n1 2)) (n2 (/ n1 2)) (e (mod n2 3)) (n3 (/ n2 3))
+           (tk (mod n3 3)) (n4 (/ n3 3)) (a (mod n4 5)) (n5 (/ n4 5))
+           (caller (at (vec 1 2) (mod n5 2))) (p (state-of x (/ n5 2))) (o (duo-o p))
+           (token (cond ((fx= tk 0) (ora-ctoken o)) ((fx= tk 1) (fx+ (ora-ctoken o) 1)) (t 0)))
+           (epoch (cond ((fx= e 0) (ora-csess o)) ((fx= e 1) (fx+ (ora-csess o) 1)) (t 0))))
+      (matrix-confirm x (fx- n 1)
+                      (fx+ bad (bad-of x (do-confirm p caller (auth-of x a) token epoch (fx= yes 0)
+                                                     (clock-of (at (vec 0 1 2 9 4 10) c)))))))))
+
+;; Auto-wipe over eleven states, five authority states, both settings, both restoration witnesses and six
+;; failure counts.
+(def- matrix-auto ((x Fx) (n i64) (bad i64)) -> i64
+  (if (fx< n 0) bad
+    (let* ((fails (at (vec -1 0 9 10 11 1000000) (mod n 6))) (n1 (/ n 6))
+           (on (mod n1 2)) (n2 (/ n1 2)) (restored (mod n2 2)) (n3 (/ n2 2)) (a (mod n3 5)))
+      (matrix-auto x (fx- n 1)
+                   (fx+ bad (bad-of x (do-auto x (state-of x (/ n3 5)) (auth-of x a) (fx= on 0)
+                                               (fx= restored 0) fails)))))))
+
+;; Replies over a fresh wipe and a resumed one, five stages, three attempts, five step-ids, both verdicts
+;; and three live authorities: locked, unlocked, and unlocking with the fence still holding.
+(def- matrix-reply ((x Fx) (n i64) (bad i64)) -> i64
+  (if (fx< n 0) bad
+    (let* ((ok (mod n 2)) (n1 (/ n 2)) (d (mod n1 5)) (n2 (/ n1 5))
+           (a (at (vec 1 0 2) (mod n2 3))) (n3 (/ n2 3))
+           (attempt (fx+ (mod n3 3) 1)) (n4 (/ n3 3)) (stage (fx+ (mod n4 5) 1))
+           (p (if (fx= (/ n4 5) 0) (at-stage x stage attempt) (resumed-at-stage x stage attempt)))
+           (pend (ora-pending (duo-o p)))
+           (step (cond ((fx= d 0) pend) ((fx= d 1) (fx- pend 1)) ((fx= d 2) (fx+ pend 1))
+                       ((fx= d 3) 0) (t -99))))
+      (matrix-reply x (fx- n 1) (fx+ bad (bad-of x (do-reply p (auth-of x a) step (fx= ok 0))))))))
+
+;; Cancel, retry, the end of setup (both enrollment witnesses) and a success reply over every state,
+;; caller and authority state.
+(def- matrix-rest ((x Fx) (n i64) (bad i64)) -> i64
+  (if (fx< n 0) bad
+    (let* ((enrolled (mod n 2)) (n1 (/ n 2)) (a (mod n1 5)) (n2 (/ n1 5))
+           (caller (at (vec 1 2 0) (mod n2 3))) (p (state-of x (/ n2 3))))
+      (matrix-rest x (fx- n 1)
+                   (fx+ bad (fx+ (bad-of x (do-cancel p caller))
+                                 (fx+ (bad-of x (do-retry p))
+                                      (fx+ (bad-of x (do-finish p caller (auth-of x a) (fx= enrolled 0)))
+                                           (bad-of x (do-reply p (auth-of x a)
+                                                               (ora-pending (duo-o p)) t))))))))))
+
+;; Every boot probe, and the marker answer that follows each one.
+(def- test-boots ((x Fx)) -> i64
+  (fx+ (bad-of x (do-boot t t))
+       (fx+ (bad-of x (do-boot t nil)) (fx+ (bad-of x (do-boot nil t)) (bad-of x (do-boot nil nil))))))
+
+;; All matrices, with their case counts in the labels.
+(def- test-matrices ((x Fx)) -> i64 !io
+  (+ (check "matrix: begin, 2640 cases" (fx= (matrix-begin x 2639 0) 0))
+     (check "matrix: confirm, 11880 cases" (fx= (matrix-confirm x 11879 0) 0))
+     (check "matrix: auto-wipe, 1320 cases" (fx= (matrix-auto x 1319 0) 0))
+     (check "matrix: replies, 900 cases" (fx= (matrix-reply x 899 0) 0))
+     (check "matrix: cancel, retry, setup and reply, 1320 cases" (fx= (matrix-rest x 329 0) 0))
+     (check "matrix: every boot probe" (fx= (test-boots x) 0))))
+
+;; ---------------------------------------------------------------------------
+;; 4. The seeded walk
+;; ---------------------------------------------------------------------------
+
+;; Next state of a 32-bit xorshift generator. Every draw uses its own step.
+(def- rnd ((v i64)) -> i64
+  (let* ((a (fxand (fxxor v (fxshl v 13)) 4294967295))
+         (b (fxxor a (fxshr a 17))))
+    (fxand (fxxor b (fxshl b 5)) 4294967295)))
+
+;; A number 0..n-1 from the high bits of v.
+(def- pick ((v i64) (n i64)) -> i64 (mod (fxshr v 8) n))
+
+;; Walk state: the pair, wrong steps, the chained digest, and masks of the codes, phases, triggers and
+;; effects seen.
+(struct Walk (p Duo) (bad i64) (dig str) (codes i64) (phases i64) (triggers i64) (effects i64))
+
+;; One random call. Inputs lean towards the useful ones, because a walk of refusals would agree on nothing:
+;; the live token, the outstanding step and a locked phone for auto-wipe all come up most of the time.
+(def- walk-call ((x Fx) (p Duo) (k i64) (r1 i64) (r2 i64) (r3 i64)) -> Both
+  (let* ((o (duo-o p))
+         (caller (if (fx= (pick r1 4) 0) 2 1))
+         (clock (clock-of (at (vec 0 0 0 1 2 3 4 5 8 10) (pick r2 10))))
+         (mostly (not (fx= (pick r3 4) 0))))
+    (cond
+      ((fx< k 3)
+       (do-begin p caller (auth-of x (if mostly 0 (pick r2 5)))
+                 (not (fx= (pick r1 5) 0)) (if mostly (clock-of 0) clock)))
+      ((fx< k 6)
+       (do-confirm p caller (auth-of x (if mostly 0 (pick r2 5)))
+                   (if (fx= (pick r1 4) 1) (fx+ (ora-ctoken o) 1) (ora-ctoken o))
+                   (if (fx= (pick r3 3) 0) 0 (ora-csess o)) mostly (clock-of (at (vec 0 1 2 0 9 10) (pick r2 6)))))
+      ((fx< k 8)
+       (do-auto x p (auth-of x (if mostly 1 (pick r2 5))) mostly (not (fx= (pick r1 3) 0))
+                (at (vec 9 10 10 12 0) (pick r2 5))))
+      ((fx< k 14)
+       (do-reply p (if (fx= (pick r2 4) 3) (fx-u x) (fx-l x))
+                 (if mostly (ora-pending o) (fx+ (ora-pending o) 1)) (not (fx= (pick r2 4) 0))))
+      ((fx= k 14) (do-cancel p caller))
+      ((fx= k 15) (do-retry p))
+      ((fx= k 16) (do-finish p caller (auth-of x (if mostly 1 (pick r2 5))) (not (fx= (pick r1 3) 0))))
+      ((fx= k 17) (do-boot (fx= (pick r2 2) 0) (fx= (pick r3 2) 0)))
+      (t (do-reply p (fx-l x) (ora-pending o) t)))))
+
+;; Run the walk from step i, comparing every call and chaining every result into the digest.
+(def- walk-from ((x Fx) (wk Walk) (i i64) (r i64)) -> Walk
+  (if (fx>= i 3000) wk
+    (let* ((r1 (rnd r)) (r2 (rnd r1)) (r3 (rnd r2)) (r4 (rnd r3))
+           (k (pick r1 20))
+           (b (walk-call x (walk-p wk) k r2 r3 r4))
+           (st (both-gs b)))
+      (walk-from x
+                 (make-Walk (duo-of b)
+                            (fx+ (walk-bad wk) (bad-of x b))
+                            (amhal/sha256-hex (cat (walk-dig wk) "\n" (str k) " " (str (both-gc b)) " "
+                                                  (str (both-gt b)) " " (st-text x st)))
+                            (fxor (walk-codes wk) (fxshl 1 (both-gc b)))
+                            (fxor (walk-phases wk) (fxshl 1 (w/wipestate-phase st)))
+                            (fxor (walk-triggers wk) (fxshl 1 (w/wipestate-trigger st)))
+                            (fxor (walk-effects wk)
+                                  (fxor (fxshl 1 (w/wipe-effect st (fx-l x)))
+                                        (fxshl 1 (w/wipe-effect st (fx-u x))))))
+                 (fx+ i 1) r4))))
+
+;; Digest of the walk. Both architectures must reproduce it.
+(def- golden () -> str "05f67469967965e154592063f69e7a8c318f225c80ae595c483babe0132a385c")
+
+;; The walk, with coverage floors: every phase, trigger and effect, and the codes a random walk can reach.
+(def- test-walk ((x Fx)) -> i64 !io
+  (let ((wk (walk-from x (make-Walk (make-Duo (w/wipe-init) (o-init)) 0 "" 0 0 0 0) 0 2654435769)))
+    (print (cat "[INFO] walk digest " (walk-dig wk) " codes " (str (walk-codes wk))
+                " phases " (str (walk-phases wk)) " triggers " (str (walk-triggers wk))
+                " effects " (str (walk-effects wk))))
+    (+ (check "walk: 3000 calls agree with the oracle" (fx= (walk-bad wk) 0))
+       (check "walk: every phase occurs" (fx= (walk-phases wk) 63))
+       (check "walk: every trigger occurs" (fx= (walk-triggers wk) 15))
+       (check "walk: every effect occurs, halt included" (fx= (walk-effects wk) 255))
+       (check "walk: every result code occurs" (fx= (walk-codes wk) 4194303))
+       (check "walk: digest equals the pinned value" (equal (walk-dig wk) (golden))))))
+
+;; Run every test; exit nonzero on any failure.
+(def xa-cli-main () -> i64 !io
+  (let* ((x (fixtures))
+         (failures (+ (test-constants) (test-user-path x) (test-failures x) (test-fence x)
+                      (test-first-boot x) (test-power-cuts x) (test-marker-edges x) (test-clocks x)
+                      (test-tokens x) (test-integration x) (test-matrices x) (test-walk x))))
+    (if (fx= failures 0) (progn (print "[PASS] test_linux_factory_reset_wipe_policy") 0)
+      (progn (print (cat "[FAIL] test_linux_factory_reset_wipe_policy: " (str failures) " failed")) 1))))

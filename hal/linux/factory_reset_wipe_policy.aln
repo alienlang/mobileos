@@ -1,0 +1,591 @@
+;;; hal/linux/factory_reset_wipe_policy.aln -- Backend B factory-reset wipe policy (pure, --caps none).
+;;;
+;;; Ownership: this module owns only the ordered wipe state machine and its crash-resume barrier. It has one
+;;; serialized effect owner, the future PID 1, which executes the one outstanding effect and replies with that
+;;; effect's step-id. core/keychain.aln owns key math, upstream os.boot_ctl owns A/B boot slots, and
+;;; core/authority.aln owns PIN checks and the shared lock rule. Nothing here is wired into PID 1 yet, and no
+;;; code in this file touches a disk, a key slot or a process.
+;;;
+;;; Trust boundary: the API is not app-facing. The owner keeps the WipeState, keeps the state every call returns
+;;; (an old snapshot could replay a step), and calls these functions itself. It maps a caller to
+;;; CALLER-SYSTEM-SETTINGS only from the transport identity of the built-in Settings surface, never from a
+;;; package name an installed app could claim. Confirm tokens are sequential and are not secrets; their job is
+;;; to bind one interactive confirmation to one PIN check, one authority epoch and one minute, and that only
+;;; works while apps cannot reach this API at all.
+;;;
+;;; Three duties the owner still has to build, because the modules it will call cannot supply them today:
+;;;   - A strong PIN re-authentication witness. auth/auth-verify-pin cannot re-check a PIN on an unlocked phone:
+;;;     the right PIN returns AUTH-ERR-BARRIER-PENDING, because it tries an unlock handoff that already
+;;;     happened. Wiring needs an authority or keychain check that charges wrong PINs, locks on failure and
+;;;     reports success without moving the display state.
+;;;   - A durable consecutive-failure counter. authoritystate-failed-attempts goes back to 0 at five failures,
+;;;     so it can never show ten. The keychain or the owner must count consecutive wrong PINs across lockouts
+;;;     and reboots, clear the count only on a successful unlock, and report it here at boot before offering
+;;;     an unlock. This module never reads the authority's own counter.
+;;;   - Durable settings restored at boot. Today's settings module defaults security.auto_wipe_enabled to
+;;;     false, and its migration drops that guarded setting, so a reboot would silently turn auto-wipe off
+;;;     and skip a wipe the user asked for. PID 1 or the persistent settings store MUST restore the durable
+;;;     security.auto_wipe_enabled from signed or otherwise authenticated non-volatile settings at boot,
+;;;     BEFORE it arms or evaluates auto-wipe and before it offers an unlock. It passes the restored
+;;;     SettingsState here with durable-settings-restored true only for that authenticated state or one the
+;;;     broker derived from it through authorized writes in this boot; a fresh,
+;;;     migrated, missing or unauthenticated state gets false, the check refuses it, and the phone stays
+;;;     locked until the owner can restore the real setting. Rebooting must never become a way to reset
+;;;     auto_wipe_enabled to false.
+;;;
+;;; The five steps, and what the owner must have done before it may confirm each one:
+;;;   1. Fence and quiesce: lock the screen, revoke every app grant and worker, and stop writers to /data.
+;;;      Confirm only after each service acknowledged or its teardown was confirmed.
+;;;   2. Durable wipe-pending marker: write the marker outside /data (a misc or metadata area the reformat
+;;;      cannot erase), fsync the file and its directory, and read it back.
+;;;   3. Key slot destruction: remove the fscrypt master keys from the kernel, zeroize the keychain root key
+;;;      slot and every key-encryption key slot, fsync, and read back that the slots are gone.
+;;;   4. Discard and reformat: BLKDISCARD or zeroize the /data range, make a clean ext4, bootstrap a fresh
+;;;      empty store that boots locked, fsync, and verify the result by reading it back.
+;;;   5. Clear the marker and fsync. Only then does the policy emit the reboot effect.
+;;; BLKDISCARD on flash is a hint to the device, not proof that cells were erased. Step 3 is the step the
+;;; confidentiality claim rests on, which is why it is confirmed durable before any discard begins.
+;;;
+;;; The fence is proved, never assumed. The user path starts unlocked, so stage 1 is what establishes the
+;;; lock, and the owner passes the live AuthorityState with every effect reply: a success reply for any
+;;; stage is refused while auth/lock-fenced? is still false, and the same step stays outstanding for the
+;;; owner to run again. wipe-effect also takes the live authority. While a wipe or first-boot setup owns the
+;;; phone and the authority is not lock-fenced, the only effect it asks for is a lock (stage 1 itself while
+;;; that step is running, otherwise EFFECT-LOCK-FENCE-HALT), so a stage 1 quarantine after three failures
+;;; on an unlocked phone keeps demanding an emergency lock, fence and halt instead of asking for nothing.
+;;; The halt covers the reboot and setup too: the owner locks the screen, revokes every grant and worker,
+;;; halts writers to /data, and runs no outstanding step, reboot or setup finish until auth/lock-fenced?
+;;; holds again. It then asks wipe-effect again and re-runs whatever step is outstanding, because a step
+;;; that ran beside an unlocked phone is not evidence. Calling a state locked is not what locks a phone.
+;;;
+;;; Clocks: only the user confirmation reads a clock, and both of its timestamp reads take the ClockStep
+;;; that hal/linux/clock_base.aln just returned for a fresh read, not a bare or older ClockBase snapshot. The policy accepts
+;;; the read only when its outcome is CLOCK-OK, its time matches the anchored CLOCK_BOOTTIME uptime, and
+;;; that uptime lies in the module's full range. A CLOCK-CLAMPED reading is refused rather than silently
+;;; reused, since a clock that went back holds the old uptime and would stretch a token's real lifetime,
+;;; and every error outcome is refused the same way. Auto-wipe and every wipe step take no timestamp at
+;;; all, so a bad, missing or regressive clock cannot block a wipe that has started and cannot stop
+;;; auto-wipe from firing. That is a property of the signatures, not a check that might be removed.
+;;;
+;;; Crash behaviour: the marker records intent, never progress. A boot that finds it starts again at step 1
+;;; and redoes every step, so no stored stage can talk the policy into skipping key destruction, and the
+;;; steps must therefore be idempotent. That resumed wipe remembers the marker was read from disk, even
+;;; though its confirmed mask starts at 0, and marker-durable stays true through the rerun and through
+;;; quarantine until stage 5 clearing the marker is explicitly confirmed. A second power cut during a
+;;; resumed wipe or its quarantine therefore finds the marker again and resumes again; it never boots idle
+;;; with unlocking allowed. Only a confirmed stage 5 clears the remembered marker.
+;;;
+;;; Two reply-lost marker edges remain, and both are settled by the disk probe at boot, not by what the
+;;; policy had confirmed before the cut:
+;;;   - A cut while stage 2 is writing the marker, before its fsync and read-back were confirmed, can leave
+;;;     the marker on disk even though the reply never arrived. The boot probe then finds it and resumes
+;;;     the wipe. When the marker really is absent nothing was destroyed yet, the phone boots locked as
+;;;     usual, and auto-wipe fires again from the restored setting and durable failure count before an
+;;;     unlock is offered, while a user reset has to be asked for again.
+;;;   - A cut while stage 5 is clearing the marker, before that clear was confirmed, can leave the marker
+;;;     gone beside the fresh store, and that boot goes to locked first-boot setup. When the marker is
+;;;     still there beside the fresh store, the marker wins and the wipe redoes all five steps.
+;;; The owner resolves torn writes before it answers the probe: only a record it can prove absent or fully
+;;; cleared counts as absent, and a valid, partial or otherwise ambiguous record counts as present. A cut
+;;; after a confirmed stage 5 finds a fresh store and boots locked into first-boot setup, and setup cannot
+;;; finish on a bare call: the owner must also witness a PIN or boot credential that setup enrolled and
+;;; persisted durably, under an authority that is still lock-fenced.
+
+(module hal.linux.factory_reset_wipe_policy
+  (export
+    CONFIRM-TTL-MS AUTO-WIPE-THRESHOLD MAX-STEP-ATTEMPTS CALLER-SYSTEM-SETTINGS CALLER-THIRD-PARTY
+    PHASE-IDLE PHASE-AWAITING-CONFIRM PHASE-WIPING PHASE-WIPE-INCOMPLETE-LOCKED PHASE-WIPE-DONE-REBOOT
+    PHASE-FIRST-BOOT-LOCKED
+    TRIGGER-NONE TRIGGER-USER TRIGGER-AUTO TRIGGER-RESUMED
+    STAGE-NONE STAGE-FENCE-QUIESCE STAGE-WIPE-PENDING STAGE-DESTROY-KEYS STAGE-DISCARD-REFORMAT
+    STAGE-CLEAR-MARKER
+    EFFECT-NONE EFFECT-FENCE-QUIESCE EFFECT-WRITE-MARKER EFFECT-DESTROY-KEY-SLOTS
+    EFFECT-DISCARD-REFORMAT EFFECT-CLEAR-MARKER EFFECT-REBOOT EFFECT-LOCK-FENCE-HALT
+    WIPE-OK WIPE-RETRY WIPE-QUARANTINED
+    ERR-UNAUTHORIZED ERR-BUSY ERR-LOCKED ERR-NOT-LOCKED ERR-PIN-REQUIRED ERR-CLOCK ERR-NO-CONFIRM
+    ERR-BAD-TOKEN ERR-EPOCH-MISMATCH ERR-EXPIRED ERR-CONFIRM-REQUIRED ERR-AUTO-DISABLED ERR-THRESHOLD
+    ERR-STALE-REPLY ERR-NO-STEP ERR-NOT-QUARANTINED ERR-NOT-FIRST-BOOT ERR-PIN-NOT-ENROLLED
+    ERR-SETTINGS-NOT-RESTORED
+    WipeState wipestate-p
+    wipestate-phase wipestate-stage wipestate-trigger wipestate-attempt wipestate-pending-step-id
+    wipestate-next-step-id wipestate-next-token wipestate-confirm-token wipestate-confirm-session-epoch
+    wipestate-confirm-focus-epoch wipestate-confirm-issued-ms wipestate-confirmed-mask
+    wipestate-marker-durable
+    WipeResult wiperesult-p wiperesult-code wiperesult-state wiperesult-token
+    wipe-init wipe-on-boot wipe-begin-user wipe-confirm-user wipe-cancel-confirm wipe-check-auto
+    wipe-on-effect-reply wipe-retry-quarantined wipe-finish-first-boot
+    wipe-effect wipe-unlock-allowed? wipe-stage-confirmed? wipe-marker-durable? wipe-keys-destroyed?)
+
+  (import core.authority :as auth)
+  (import core.settings_schema_policy :as sp)
+  (import hal.linux.clock_base :as cb)
+
+  ;; How long a confirmation token stays valid after the PIN check, in CLOCK_BOOTTIME milliseconds. The token
+  ;; still works at exactly this age and not one millisecond later.
+  (def CONFIRM-TTL-MS () -> i64 60000)
+
+  ;; Consecutive wrong PINs that fire auto-wipe when the user turned it on.
+  (def AUTO-WIPE-THRESHOLD () -> i64 10)
+
+  ;; Attempts at one step before the wipe stops in quarantine. A step that keeps failing is a hardware or
+  ;; owner fault, and spinning on it forever would hide that.
+  (def MAX-STEP-ATTEMPTS () -> i64 3)
+
+  ;; Caller: the built-in Settings surface, as the transport proved it to the owner.
+  (def CALLER-SYSTEM-SETTINGS () -> i64 1)
+
+  ;; Caller: anything else, installed apps included. Every value but 1 is refused the same way.
+  (def CALLER-THIRD-PARTY () -> i64 2)
+
+  ;; Phase: no wipe, and the wipe puts no fence on unlocking.
+  (def PHASE-IDLE () -> i64 0)
+
+  ;; Phase: a PIN check passed and one confirmation token is live.
+  (def PHASE-AWAITING-CONFIRM () -> i64 1)
+
+  ;; Phase: a wipe is running and one step is outstanding.
+  (def PHASE-WIPING () -> i64 2)
+
+  ;; Phase: a step failed its last attempt. Unlocking stays refused, and wipe-effect keeps demanding the
+  ;; emergency halt until the live authority is lock-fenced, so the name holds only once the owner obeyed.
+  (def PHASE-WIPE-INCOMPLETE-LOCKED () -> i64 3)
+
+  ;; Phase: every step was confirmed and the marker is gone. The owner reboots.
+  (def PHASE-WIPE-DONE-REBOOT () -> i64 4)
+
+  ;; Phase: a fresh store at boot. Unlocking stays refused until first-boot setup finishes, and an
+  ;; unlocked authority here draws the emergency halt.
+  (def PHASE-FIRST-BOOT-LOCKED () -> i64 5)
+
+  ;; Trigger: none, because no wipe is running.
+  (def TRIGGER-NONE () -> i64 0)
+
+  ;; Trigger: the user asked for a factory reset and confirmed it.
+  (def TRIGGER-USER () -> i64 1)
+
+  ;; Trigger: too many consecutive wrong PINs with auto-wipe turned on.
+  (def TRIGGER-AUTO () -> i64 2)
+
+  ;; Trigger: a wipe-pending marker was found at boot. The original trigger is not trusted, so it is not kept.
+  (def TRIGGER-RESUMED () -> i64 3)
+
+  ;; Stage: none.
+  (def STAGE-NONE () -> i64 0)
+
+  ;; Stage 1: lock, revoke grants and workers, stop writers.
+  (def STAGE-FENCE-QUIESCE () -> i64 1)
+
+  ;; Stage 2: write and fsync the wipe-pending marker.
+  (def STAGE-WIPE-PENDING () -> i64 2)
+
+  ;; Stage 3: destroy the key slots and confirm they are gone.
+  (def STAGE-DESTROY-KEYS () -> i64 3)
+
+  ;; Stage 4: discard, reformat /data, bootstrap a fresh store and verify it.
+  (def STAGE-DISCARD-REFORMAT () -> i64 4)
+
+  ;; Stage 5: clear the marker and fsync.
+  (def STAGE-CLEAR-MARKER () -> i64 5)
+
+  ;; Effect: the owner has nothing to do.
+  (def EFFECT-NONE () -> i64 0)
+
+  ;; Effect: fence and quiesce.
+  (def EFFECT-FENCE-QUIESCE () -> i64 1)
+
+  ;; Effect: write the wipe-pending marker outside /data.
+  (def EFFECT-WRITE-MARKER () -> i64 2)
+
+  ;; Effect: destroy every key-encryption key slot.
+  (def EFFECT-DESTROY-KEY-SLOTS () -> i64 3)
+
+  ;; Effect: discard the /data range and make a clean, verified, empty store.
+  (def EFFECT-DISCARD-REFORMAT () -> i64 4)
+
+  ;; Effect: clear the wipe-pending marker.
+  (def EFFECT-CLEAR-MARKER () -> i64 5)
+
+  ;; Effect: reboot. It is owed after step 5 was confirmed and the authority is fenced, and nothing
+  ;; confirms it back, because the next boot's probe decides what happened.
+  (def EFFECT-REBOOT () -> i64 6)
+
+  ;; Effect: emergency lock, fence and halt. The owner locks the screen, revokes every grant and worker and
+  ;; halts writers to /data, and it keeps getting this effect, ahead of any step, reboot or setup, until
+  ;; the live authority is lock-fenced again. No step-id confirms it, because the next wipe-effect call
+  ;; with the live authority is what proves the lock.
+  (def EFFECT-LOCK-FENCE-HALT () -> i64 7)
+
+  ;; The call did what was asked.
+  (def WIPE-OK () -> i64 0)
+
+  ;; A step failed and the same step is outstanding again under a new step-id.
+  (def WIPE-RETRY () -> i64 1)
+
+  ;; A step failed its last attempt, so the wipe stopped in quarantine. The live authority, not this code,
+  ;; decides whether wipe-effect still owes the emergency lock, fence and halt.
+  (def WIPE-QUARANTINED () -> i64 2)
+
+  ;; The caller is not the built-in Settings surface.
+  (def ERR-UNAUTHORIZED () -> i64 3)
+
+  ;; A wipe or first-boot setup already owns the phone, or a confirmation is already live.
+  (def ERR-BUSY () -> i64 4)
+
+  ;; The phone is lock-fenced, so the user path may not run.
+  (def ERR-LOCKED () -> i64 5)
+
+  ;; The phone is not lock-fenced where the call needs it to be.
+  (def ERR-NOT-LOCKED () -> i64 6)
+
+  ;; No strong PIN confirmation came with the request.
+  (def ERR-PIN-REQUIRED () -> i64 7)
+
+  ;; The clock read was not CLOCK-OK (clamped and error outcomes included), or it is unanchored, is not
+  ;; CLOCK_BOOTTIME, disagrees with its own uptime, is out of range, or reads behind the token.
+  (def ERR-CLOCK () -> i64 8)
+
+  ;; No confirmation token is live.
+  (def ERR-NO-CONFIRM () -> i64 9)
+
+  ;; The token is not the live one.
+  (def ERR-BAD-TOKEN () -> i64 10)
+
+  ;; The authority epoch moved, or the epoch in the witness is not the one the token was issued under.
+  (def ERR-EPOCH-MISMATCH () -> i64 11)
+
+  ;; The token is older than CONFIRM-TTL-MS.
+  (def ERR-EXPIRED () -> i64 12)
+
+  ;; The user did not interactively confirm.
+  (def ERR-CONFIRM-REQUIRED () -> i64 13)
+
+  ;; security.auto_wipe_enabled is off.
+  (def ERR-AUTO-DISABLED () -> i64 14)
+
+  ;; The trusted consecutive-failure count is below the threshold.
+  (def ERR-THRESHOLD () -> i64 15)
+
+  ;; A reply names a step-id that is not outstanding: late, duplicate, or from an earlier attempt.
+  (def ERR-STALE-REPLY () -> i64 16)
+
+  ;; A reply arrived while no step is outstanding.
+  (def ERR-NO-STEP () -> i64 17)
+
+  ;; The wipe is not in quarantine, so there is nothing to retry.
+  (def ERR-NOT-QUARANTINED () -> i64 18)
+
+  ;; The phone is not in first-boot setup.
+  (def ERR-NOT-FIRST-BOOT () -> i64 19)
+
+  ;; First-boot setup offered no witness of an enrolled, durably persisted PIN or boot credential.
+  (def ERR-PIN-NOT-ENROLLED () -> i64 20)
+
+  ;; The settings state was not restored from authenticated non-volatile settings at boot, so its
+  ;; security.auto_wipe_enabled (a default false, most likely) must not decide anything.
+  (def ERR-SETTINGS-NOT-RESTORED () -> i64 21)
+
+  ;; Whole policy state. There is no exported constructor, so a caller cannot forge a wipe that skipped a
+  ;; step. confirmed-mask holds one bit per stage confirmed in this run, and a resumed wipe starts it at 0
+  ;; because it redoes every step. marker-durable is separate on purpose: a marker read from disk at boot
+  ;; stays durable across that rerun and its quarantine, and only a confirmed stage 5 clears it, so a
+  ;; second cut cannot model as idle. Step-ids and tokens only ever rise within a boot.
+  (struct WipeState
+    (phase i64)
+    (stage i64)
+    (trigger i64)
+    (attempt i64)
+    (pending-step-id i64)
+    (next-step-id i64)
+    (next-token i64)
+    (confirm-token i64)
+    (confirm-session-epoch i64)
+    (confirm-focus-epoch i64)
+    (confirm-issued-ms i64)
+    (confirmed-mask i64)
+    (marker-durable bool))
+
+  ;; Result of a call. token is the confirmation token a successful wipe-begin-user issued, and 0 otherwise.
+  (struct WipeResult (code i64) (state WipeState) (token i64))
+
+  ;; Result with no token.
+  (def- res ((code i64) (st WipeState)) -> WipeResult
+    (make-WipeResult code st 0))
+
+  ;; Bit of stage in confirmed-mask, or 0 for a stage that does not exist.
+  (def- stage-bit ((stage i64)) -> i64
+    (if (or (fx< stage 1) (fx> stage 5)) 0 (fxshl 1 (fx- stage 1))))
+
+  ;; State with no live confirmation. The token counter keeps its value, so a spent token is never reissued.
+  (def- drop-confirm ((st WipeState)) -> WipeState
+    (wipestate-with-confirm-issued-ms
+      (wipestate-with-confirm-focus-epoch
+        (wipestate-with-confirm-session-epoch (wipestate-with-confirm-token st 0) 0) 0) 0))
+
+  ;; Idle state that keeps the rising counters of st. No caller reaches idle with a durable marker (a
+  ;; confirmation carries none, and setup follows a confirmed clear), and clearing it here keeps that
+  ;; rule true by construction rather than by the callers remembering it.
+  (def- to-idle ((st WipeState)) -> WipeState
+    (drop-confirm
+      (wipestate-with-marker-durable
+        (wipestate-with-confirmed-mask
+          (wipestate-with-pending-step-id
+            (wipestate-with-attempt
+              (wipestate-with-trigger (wipestate-with-stage (wipestate-with-phase st (PHASE-IDLE)) 0) 0) 0) 0) 0)
+        nil)))
+
+  ;; Start stage 1 of a wipe for trigger, with a fresh step-id and nothing confirmed in this run yet.
+  ;; marker says whether a wipe-pending marker is already on disk, which only a boot resume can claim.
+  (def- start-wipe ((st WipeState) (trigger i64) (marker bool)) -> WipeState
+    (let ((id (wipestate-next-step-id st)))
+      (drop-confirm
+        (wipestate-with-marker-durable
+          (wipestate-with-confirmed-mask
+            (wipestate-with-next-step-id
+              (wipestate-with-pending-step-id
+                (wipestate-with-attempt
+                  (wipestate-with-trigger
+                    (wipestate-with-stage (wipestate-with-phase st (PHASE-WIPING)) 1) trigger) 1) id)
+              (fx+ id 1)) 0)
+          marker))))
+
+  ;; True while a wipe or first-boot setup owns the phone, so no new trigger may run.
+  (def- owned? ((st WipeState)) -> bool
+    (fx>= (wipestate-phase st) (PHASE-WIPING)))
+
+  ;; State before a boot probe. Only wipe-on-boot should decide what a boot does.
+  (def wipe-init () -> WipeState
+    (make-WipeState (PHASE-IDLE) 0 0 0 0 1 1 0 0 0 0 0 nil))
+
+  ;; Decide a boot from the owner's storage probe. A wipe-pending marker wins over everything, a fresh store
+  ;; included, because a power cut between the reformat and clearing the marker shows exactly that pair, and
+  ;; so does a marker whose stage 2 reply the cut ate. The wipe then redoes all five steps under
+  ;; TRIGGER-RESUMED while marker-durable stays true, because the marker was read from disk and a second
+  ;; cut must find it again. The owner counts only a record it can prove absent or fully cleared as absent.
+  ;; Without a marker, a fresh store boots locked into first-boot setup (a stage 5 clear whose reply the cut
+  ;; ate looks exactly like that) and an ordinary store is idle, still locked until a PIN.
+  (def wipe-on-boot ((marker-present bool) (store-fresh bool)) -> WipeState
+    (cond
+      (marker-present (start-wipe (wipe-init) (TRIGGER-RESUMED) t))
+      (store-fresh (wipestate-with-phase (wipe-init) (PHASE-FIRST-BOOT-LOCKED)))
+      (t (wipe-init))))
+
+  ;; Finish first-boot setup. A bare call is not enough: pin-enrolled-durable witnesses that setup enrolled
+  ;; a PIN or boot credential, persisted its keychain slot durably (fsync and read-back, not a demo or
+  ;; default credential), and built this authority from that credential. The authority must also still be
+  ;; lock-fenced, because setup enrolls a PIN and does not unlock anything: the phone that setup hands
+  ;; over is locked, and the enrolled PIN is what opens it. The owner sets the witness only from its own
+  ;; enrollment record, never from a request, and a refusal leaves setup owning the phone.
+  (def wipe-finish-first-boot ((st WipeState) (caller i64) (a auth/AuthorityState)
+                               (pin-enrolled-durable bool)) -> WipeResult
+    (cond
+      ((not (fx= caller (CALLER-SYSTEM-SETTINGS))) (res (ERR-UNAUTHORIZED) st))
+      ((not (fx= (wipestate-phase st) (PHASE-FIRST-BOOT-LOCKED))) (res (ERR-NOT-FIRST-BOOT) st))
+      ((not (auth/lock-fenced? a)) (res (ERR-NOT-LOCKED) st))
+      ((not pin-enrolled-durable) (res (ERR-PIN-NOT-ENROLLED) st))
+      (t (res (WIPE-OK) (to-idle st)))))
+
+  ;; CLOCK_BOOTTIME uptime of one clock read in milliseconds, or -1. The read is the ClockStep the owner
+  ;; just got from clock-base-observe, and only a CLOCK-OK outcome counts: CLOCK-CLAMPED holds the old
+  ;; uptime after the clock went back, so accepting it would stretch a token's real lifetime, and an error
+  ;; outcome has no time at all. A ClockStep can be built by hand, so its time must also match its own
+  ;; anchored CLOCK_BOOTTIME uptime, range-checked against the largest value clock_base can produce.
+  (def- boot-now ((c cb/ClockStep)) -> i64
+    (let* ((st (cb/clockstep-state c)) (up (cb/clockbase-uptime-ms st)))
+      (if (and (fx= (cb/clockstep-status c) (cb/CLOCK-OK))
+               (fx= (cb/clockstep-ms c) up)
+               (fx= (cb/clockbase-clock-id st) (cb/CLOCK-BOOTTIME))
+               (fx>= up 0)
+               (fx<= up (fx+ (fx* (cb/CLOCK-MAX-SEC) 1000) 999)))
+        up -1)))
+
+  ;; Begin a user factory reset: check the caller, the lock and the PIN witness, then issue one token bound
+  ;; to the authority's session and focus epochs and to this CLOCK_BOOTTIME reading. The caller is checked
+  ;; first, so an app learns nothing about the lock or the wipe. Nothing is fenced yet: a token is a question
+  ;; on screen, not a wipe.
+  (def wipe-begin-user ((st WipeState) (caller i64) (a auth/AuthorityState)
+                        (pin-confirmed bool) (c cb/ClockStep)) -> WipeResult
+    (let ((now (boot-now c)))
+      (cond
+        ((not (fx= caller (CALLER-SYSTEM-SETTINGS))) (res (ERR-UNAUTHORIZED) st))
+        ((not (fx= (wipestate-phase st) (PHASE-IDLE))) (res (ERR-BUSY) st))
+        ((auth/lock-fenced? a) (res (ERR-LOCKED) st))
+        ((not pin-confirmed) (res (ERR-PIN-REQUIRED) st))
+        ((fx< now 0) (res (ERR-CLOCK) st))
+        (t
+         (let ((tok (wipestate-next-token st)))
+           (make-WipeResult
+             (WIPE-OK)
+             (wipestate-with-confirm-issued-ms
+               (wipestate-with-confirm-focus-epoch
+                 (wipestate-with-confirm-session-epoch
+                   (wipestate-with-confirm-token
+                     (wipestate-with-next-token (wipestate-with-phase st (PHASE-AWAITING-CONFIRM))
+                                                (fx+ tok 1))
+                     tok)
+                   (auth/authoritystate-session-epoch a))
+                 (auth/authoritystate-focus-epoch a))
+               now)
+             tok))))))
+
+  ;; Confirm a user factory reset with the interactive witness. The token, the session epoch it names and
+  ;; both current authority epochs must match, the phone must still be unlocked, and the token must be at
+  ;; most CONFIRM-TTL-MS old. Every failure after the caller check spends the token, so a wrong guess, a lock
+  ;; or a bad clock sends the user back through the PIN instead of leaving a live token to probe. An
+  ;; unauthorized caller changes nothing, because an app must not be able to cancel a user's reset either.
+  (def wipe-confirm-user ((st WipeState) (caller i64) (a auth/AuthorityState) (token i64)
+                          (auth-epoch i64) (interactive-confirm bool) (c cb/ClockStep)) -> WipeResult
+    (let ((now (boot-now c)) (dead (to-idle st)))
+      (cond
+        ((not (fx= caller (CALLER-SYSTEM-SETTINGS))) (res (ERR-UNAUTHORIZED) st))
+        ((owned? st) (res (ERR-BUSY) st))
+        ((fx= (wipestate-phase st) (PHASE-IDLE)) (res (ERR-NO-CONFIRM) st))
+        ((auth/lock-fenced? a) (res (ERR-LOCKED) dead))
+        ((not interactive-confirm) (res (ERR-CONFIRM-REQUIRED) dead))
+        ((not (fx= token (wipestate-confirm-token st))) (res (ERR-BAD-TOKEN) dead))
+        ((or (not (fx= auth-epoch (wipestate-confirm-session-epoch st)))
+             (not (fx= (auth/authoritystate-session-epoch a) (wipestate-confirm-session-epoch st)))
+             (not (fx= (auth/authoritystate-focus-epoch a) (wipestate-confirm-focus-epoch st))))
+         (res (ERR-EPOCH-MISMATCH) dead))
+        ((fx< now (wipestate-confirm-issued-ms st)) (res (ERR-CLOCK) dead))
+        ((fx> (fx- now (wipestate-confirm-issued-ms st)) (CONFIRM-TTL-MS)) (res (ERR-EXPIRED) dead))
+        (t (res (WIPE-OK) (start-wipe st (TRIGGER-USER) nil))))))
+
+  ;; Cancel a live confirmation, for example when the user backs out of the screen. A running wipe has no
+  ;; cancel at all, which is the point: nothing can call it off once it started.
+  (def wipe-cancel-confirm ((st WipeState) (caller i64)) -> WipeResult
+    (cond
+      ((not (fx= caller (CALLER-SYSTEM-SETTINGS))) (res (ERR-UNAUTHORIZED) st))
+      ((owned? st) (res (ERR-BUSY) st))
+      ((fx= (wipestate-phase st) (PHASE-IDLE)) (res (ERR-NO-CONFIRM) st))
+      (t (res (WIPE-OK) (to-idle st)))))
+
+  ;; True when security.auto_wipe_enabled is on. The policy reads the real settings state as the shell, which
+  ;; may read a private setting while the phone is locked, instead of trusting a boolean from a caller.
+  (def- auto-enabled? ((settings sp/SettingsState)) -> bool
+    (let ((r (sp/settings-read settings (sp/SETTINGS-SHELL-ID) "security.auto_wipe_enabled")))
+      (and (fx= (sp/settingsresult-code r) (sp/SETTINGS-OK)) (equal (sp/settingsresult-text r) "true"))))
+
+  ;; Fire auto-wipe when the user turned it on and the trusted consecutive-failure count reached the
+  ;; threshold. durable-settings-restored must witness that settings is the state PID 1 restored at boot
+  ;; from signed or otherwise authenticated non-volatile settings, or a broker successor of it from
+  ;; authorized writes in this boot, and the restore happens before arming auto-wipe or offering an
+  ;; unlock: today's settings module defaults security.auto_wipe_enabled to false and drops it in
+  ;; migration, so an unrestored state would let a reboot skip the wipe, and it is refused by name instead
+  ;; of read as off. The authority must be lock-fenced, because ten wrong PINs lock a phone: an unlocked
+  ;; snapshot beside that count is stale or forged. That still covers locked, before-first-unlock and
+  ;; lockdown states, and there is no clock here to be wrong. A live user confirmation is dropped when
+  ;; auto-wipe fires, and left alone when it does not.
+  (def wipe-check-auto ((st WipeState) (a auth/AuthorityState) (settings sp/SettingsState)
+                        (durable-settings-restored bool) (consecutive-failures i64)) -> WipeResult
+    (cond
+      ((owned? st) (res (ERR-BUSY) st))
+      ((not durable-settings-restored) (res (ERR-SETTINGS-NOT-RESTORED) st))
+      ((not (auto-enabled? settings)) (res (ERR-AUTO-DISABLED) st))
+      ((fx< consecutive-failures (AUTO-WIPE-THRESHOLD)) (res (ERR-THRESHOLD) st))
+      ((not (auth/lock-fenced? a)) (res (ERR-NOT-LOCKED) st))
+      (t (res (WIPE-OK) (start-wipe st (TRIGGER-AUTO) nil)))))
+
+  ;; Advance past a confirmed stage. Stage 2 makes the marker durable and stage 5, explicitly confirmed, is
+  ;; the only place that clears it again; every other stage carries it through unchanged, which is what
+  ;; keeps a resumed wipe's marker alive. Stage 5 was also the last one, so the wipe is done and the reboot
+  ;; effect is the only thing left; any other stage issues the next stage under a fresh step-id.
+  (def- advance ((st WipeState)) -> WipeState
+    (let* ((stage (wipestate-stage st))
+           (mask (fxor (wipestate-confirmed-mask st) (stage-bit stage)))
+           (marker (cond ((fx= stage (STAGE-WIPE-PENDING)) t)
+                         ((fx= stage (STAGE-CLEAR-MARKER)) nil)
+                         (t (wipestate-marker-durable st))))
+           (s1 (wipestate-with-marker-durable (wipestate-with-confirmed-mask st mask) marker)))
+      (if (fx= stage (STAGE-CLEAR-MARKER))
+        (wipestate-with-pending-step-id
+          (wipestate-with-attempt (wipestate-with-stage (wipestate-with-phase s1 (PHASE-WIPE-DONE-REBOOT)) 0) 0) 0)
+        (let ((id (wipestate-next-step-id s1)))
+          (wipestate-with-next-step-id
+            (wipestate-with-pending-step-id
+              (wipestate-with-attempt (wipestate-with-stage s1 (fx+ stage 1)) 1) id)
+            (fx+ id 1))))))
+
+  ;; Answer a failed step: the same stage again under a new step-id, or quarantine when the attempts ran out.
+  ;; A new step-id per attempt is what makes a late success reply from an earlier attempt stale. Quarantine
+  ;; keeps marker-durable as it was, and wipe-effect, given the live authority, decides whether the
+  ;; emergency halt is still owed.
+  (def- failed ((st WipeState)) -> WipeResult
+    (if (fx< (wipestate-attempt st) (MAX-STEP-ATTEMPTS))
+      (let ((id (wipestate-next-step-id st)))
+        (res (WIPE-RETRY)
+             (wipestate-with-next-step-id
+               (wipestate-with-pending-step-id
+                 (wipestate-with-attempt st (fx+ (wipestate-attempt st) 1)) id)
+               (fx+ id 1))))
+      (res (WIPE-QUARANTINED)
+           (wipestate-with-pending-step-id (wipestate-with-phase st (PHASE-WIPE-INCOMPLETE-LOCKED)) 0))))
+
+  ;; Take the owner's reply for step-id, beside the live authority. Only the outstanding step-id counts, so a
+  ;; late, duplicate or out-of-order reply changes nothing. A success reply counts only while
+  ;; auth/lock-fenced? holds: the user path starts unlocked and stage 1 is what establishes the lock, so a
+  ;; stage 1 success claimed beside an unlocked phone proves nothing, and a later step that ran beside an
+  ;; unlocked phone is not evidence either. The refusal changes nothing and spends no attempt, which keeps
+  ;; the same step outstanding for the owner to lock the phone and run that step again. Failure retries the
+  ;; same stage or quarantines, unlocked failures included, because wipe-effect then owes the emergency
+  ;; halt. There is no path from here back to an unlocked phone.
+  (def wipe-on-effect-reply ((st WipeState) (a auth/AuthorityState) (step-id i64) (ok bool)) -> WipeResult
+    (cond
+      ((fx= (wipestate-pending-step-id st) 0) (res (ERR-NO-STEP) st))
+      ((not (fx= step-id (wipestate-pending-step-id st))) (res (ERR-STALE-REPLY) st))
+      ((and ok (not (auth/lock-fenced? a))) (res (ERR-NOT-LOCKED) st))
+      (ok (res (WIPE-OK) (advance st)))
+      (t (failed st))))
+
+  ;; Put a quarantined wipe back to work on the stage that failed, with a fresh attempt count and step-id.
+  ;; The owner calls this after it fixed what it can, or it reboots and the marker resumes the wipe. A retry
+  ;; does not lift an emergency halt, because wipe-effect still asks for the halt (or for stage 1's own
+  ;; fence) until the live authority is lock-fenced. Before stage 2 is confirmed on a fresh wipe there may
+  ;; be no durable marker to resume from, and a marker write that itself keeps failing cannot be made
+  ;; durable by any policy, so the halt in this boot and the boot probe after a cut are what hold.
+  (def wipe-retry-quarantined ((st WipeState)) -> WipeResult
+    (if (not (fx= (wipestate-phase st) (PHASE-WIPE-INCOMPLETE-LOCKED)))
+      (res (ERR-NOT-QUARANTINED) st)
+      (let ((id (wipestate-next-step-id st)))
+        (res (WIPE-OK)
+             (wipestate-with-next-step-id
+               (wipestate-with-pending-step-id
+                 (wipestate-with-attempt (wipestate-with-phase st (PHASE-WIPING)) 1) id)
+               (fx+ id 1))))))
+
+  ;; The one effect the owner should be running, judged against the live authority. While a wipe or
+  ;; first-boot setup owns the phone and the authority is not lock-fenced, the only answer is a lock:
+  ;; stage 1 asks for its own fence and quiesce, and everything else, quarantine after three unlocked
+  ;; stage 1 failures included, keeps asking for EFFECT-LOCK-FENCE-HALT ahead of any step, reboot or
+  ;; setup until auth/lock-fenced? holds. Once fenced, a running wipe asks for its stage, a finished one
+  ;; asks for the reboot, and quarantine and setup ask for nothing, because the owner decides when to
+  ;; retry and the user drives setup.
+  (def wipe-effect ((st WipeState) (a auth/AuthorityState)) -> i64
+    (cond
+      ((and (owned? st) (not (auth/lock-fenced? a))
+            (not (and (fx= (wipestate-phase st) (PHASE-WIPING))
+                      (fx= (wipestate-stage st) (STAGE-FENCE-QUIESCE)))))
+       (EFFECT-LOCK-FENCE-HALT))
+      ((fx= (wipestate-phase st) (PHASE-WIPING)) (wipestate-stage st))
+      ((fx= (wipestate-phase st) (PHASE-WIPE-DONE-REBOOT)) (EFFECT-REBOOT))
+      (t (EFFECT-NONE))))
+
+  ;; True when the wipe puts no fence on unlocking. It is false for the whole wipe, in quarantine, while the
+  ;; reboot is owed and during first-boot setup. True does not mean unlocked: the authority is still locked
+  ;; until a PIN opens it, and this only says the wipe is not the thing standing in the way.
+  (def wipe-unlock-allowed? ((st WipeState)) -> bool
+    (not (owned? st)))
+
+  ;; True when stage was confirmed in this run.
+  (def wipe-stage-confirmed? ((st WipeState) (stage i64)) -> bool
+    (not (fx= (fxand (wipestate-confirmed-mask st) (stage-bit stage)) 0)))
+
+  ;; True while the wipe-pending marker is known to be on disk: read from disk by a boot resume or written
+  ;; in a confirmed stage 2, and not yet cleared by a confirmed stage 5. It isn't derived from the
+  ;; confirmed mask, because a resumed wipe redoes every step with that mask at 0 and must still remember
+  ;; the marker, through quarantine as well, or a second cut would look like an ordinary boot.
+  (def wipe-marker-durable? ((st WipeState)) -> bool
+    (wipestate-marker-durable st))
+
+  ;; True once the owner confirmed the key slots are gone in this run.
+  (def wipe-keys-destroyed? ((st WipeState)) -> bool
+    (wipe-stage-confirmed? st (STAGE-DESTROY-KEYS))))
