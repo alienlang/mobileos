@@ -807,6 +807,40 @@ state by name, and the phone stays locked until the owner can supply the real se
   hosts expire after seven days without use on `CLOCK_BOOTTIME`, signature failures are rate limited per host
   and globally, and revoke-all empties the key table without needing a clock. The socket, the CSPRNG, signature
   verification, and the prompt UI stay with the caller, and no debug daemon runs yet.
+- **USB-C accessory and data-role policy:** `hal/linux/usb_c_accessory_policy.aln` is the standalone pure
+  (`--caps none`) Linux PAL policy for general USB-C data-role admission, and it is ready for future `typec` and
+  `usb_gadget` backend wiring. It owns which ports may enumerate data, which class may survive a lock, which
+  prompt may enable a mode, and which teardown must be confirmed first. Every port boots as
+  `USB-MODE-CHARGE-ONLY` with data lines disabled, and so does every unknown descriptor and every BFU,
+  lockdown, quarantine, or revocation observation. An unknown descriptor, or a new descriptor arriving while
+  data is live, fences that port instead of being refused in place: refusing while the port stays enumerated
+  would leave data on. While locked, no new accessory is enumerated or authorized, and an already-authorized
+  passive audio headset from the same unlocked session may survive a plain AFU lock only with its exact
+  `(port-id, conn-gen, serial-hash)` and a single-class `CLASS-AUDIO` mask, while HID, storage, MTP, network,
+  and Alt-Mode tear down at once. Any data mode needs an unlocked, non-BFU, non-lockdown, non-quarantined
+  `AuthorityState` over `core/authority.aln` (a plain lock keeps the audio survivor, while a pending
+  revocation, owed teardown, or display quarantine fences everything), an exact
+  `(port-id, conn-gen, vid, pid, class-mask, serial-hash)` binding, and explicit live consent bound to
+  `(prompt-nonce, session-epoch, focus-epoch, barrier-gen, conn-gen, requested-mode)` inside a 30-second
+  `CLOCK_BOOTTIME` window from `hal/linux/clock_base.aln`; a composite descriptor such as
+  `CLASS-AUDIO | CLASS-HID` is granted only when consent names that exact mask. Reconnecting a port drops
+  its prompt, so a swapped device is probed again instead of spending a prompt issued for another device.
+  Every disconnect, downgrade, lock, BFU, lockdown, quarantine, and revocation sets `teardown-pending` with a
+  fresh generation, and no data is enabled until `usb-c-confirm-teardown` confirms the exact
+  `(port-id, teardown-gen)`. Seen session, focus, and barrier watermarks never move back; a newer observed
+  session or barrier with data still enabled means a lock or revocation was missed, so every data mode tears
+  down at once. A bad clock never keeps data alive, and a charge-only request downgrades a live port instead
+  of reporting success while data stays on. Lifecycle events are epoch-bound: the caller passes the
+  authority's current `session-epoch` as the third `usb-c-lifecycle` argument, so a `USB-C-EVENT-LOCK`
+  always names its episode exactly (`core/authority.aln` advances the epoch on lock and keeps it on unlock)
+  and the poll and the signal of one episode commute in either order. A signal at or below the highest
+  observed unlocked epoch is a late signal from an already-unlocked episode and is ignored; a signal at the
+  latched lock epoch is the same episode and is idempotent; a signal above it is a genuinely new episode, so
+  the next unlock always succeeds and a saved pre-lock snapshot is refused as stale for every later operation.
+  `USB-C-EVENT-SLEEP` and `USB-C-EVENT-SHUTDOWN` always tear down every port, including passive audio, and
+  latch locked. The teardown counter never wraps: once the largest generation has been consumed the counter
+  is exhausted and stays fail-closed, so a fresh disconnect or downgrade reports `USB-C-ERR-FULL` instead of
+  reusing the largest generation.
 - **Modem and Wi-Fi:** ModemManager and NetworkManager as separate daemons over D-Bus. Optional, sandboxed, and not in
   Milestone 1.
   `hal/linux/wifi_probe_privacy_policy.aln` already holds the pure Wi-Fi rules that daemon must obey: wildcard probes from a rotating random MAC, one stable MAC per saved SSID, and a WPA3/PMF floor that refuses downgrades. Joining is two steps: `wifi-join` authorizes only and `wifi-complete-join` enrolls or ratchets after the handshake. Scan records name their epoch, so a late callback cannot leak into the next listener's buffer. Policy state is volatile across a host restart; `wifi-init` starts empty.

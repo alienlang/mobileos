@@ -1,0 +1,2241 @@
+#!/usr/bin/env alien-run
+;;; tests/linux/test_linux_usb_c_accessory_policy.aln -- Tests for hal/linux/usb_c_accessory_policy.aln.
+;;; Boundary tables cover boot charge-only posture, BFU, lockdown and quarantine fences, BadUSB composite
+;;; descriptors, descriptor-swap and unknown-descriptor fences, AFU lock survival of an exact passive audio
+;;; headset from the session that authorized it, consent nonce and epoch binding with a strict
+;;; CLOCK_BOOTTIME TTL, the teardown confirmation fence, bad-clock and missed-lock teardown, revocation
+;;; fences for every mode including audio, and stale authority.
+;;; Real AuthorityState values go through lock, neutral-frame and unlock transitions. A seeded 2,000-step
+;;; walk then compares every status, id and visible table with a reference oracle in this file that calls
+;;; no policy decision function, and pins a SHA-256 digest of the whole trace. No host data is printed, so
+;;; native and AArch64 must agree byte for byte.
+
+(import str :as s)
+(import result :as res)
+(import os.consent_state :as cs)
+(import core.amhal :as amhal)
+(import core.authority :as auth)
+(import hal.linux.clock_base :as cb)
+(import hal.linux.usb_c_accessory_policy :as u)
+
+;; Print one result line and return 0 on pass or 1 on failure.
+(def- check ((label str) (ok bool)) -> i64 !io
+  (progn (print (cat (if ok "[PASS] " "[FAIL] ") label)) (if ok 0 1)))
+;; One table row.
+(struct Row (name str) (got i64) (want i64))
+;; Print each wrong row and return how many there are.
+(def- bad-rows ((rows (list Row)) (bad i64)) -> i64 !io
+  (if (null rows) bad
+    (let* ((r (car rows)) (ok (fx= (row-got r) (row-want r))))
+      (if ok nil
+        (print (cat "[FAIL]   " (row-name r) ": got " (str (row-got r)) ", want " (str (row-want r)))))
+      (bad-rows (cdr rows) (if ok bad (fx+ bad 1))))))
+;; Check a whole table as one named test.
+(def- table ((label str) (rows (list Row))) -> i64 !io
+  (check (cat label " (" (str (len rows)) " cases)") (fx= (bad-rows rows 0) 0)))
+;; A row.
+(def- row ((name str) (got i64) (want i64)) -> Row (make-Row name got want))
+;; 1 for true and 0 for false.
+(def- b01 ((v bool)) -> i64 (if v 1 0))
+;; True when a's display scanout is quarantined: a display quarantine has no public authority transition,
+;; so the scanout is elected directly. The policy path is checked with the service-quarantine authority.
+(def- disp-quar-p ((a auth/AuthorityState)) -> bool
+  (let ((sa (auth/authoritystate-scanout a)))
+    (match (cs/os-consent-elect-quarantine sa 7)
+      ((res/Ok q) (cs/os-consent-quarantined-p q))
+      ((res/Err _) nil))))
+
+;; ---------------------------------------------------------------------------
+;; Real authority fixtures and small builders
+;; ---------------------------------------------------------------------------
+
+;; A fresh locked authority, before any display attestation.
+(def- locked-auth () -> auth/AuthorityState (auth/auth-init "1357"))
+;; Unlock through lock frame, PIN, and neutral frame at time t and event sequence q.
+(def- unlock ((a auth/AuthorityState) (t i64) (q i64)) -> auth/AuthorityState
+  (let* ((sa (auth/authoritystate-scanout a))
+         (a1 (auth/auth-on-lock-frame-presented a (cs/scanoutauthority-fence-gen sa)
+                                                (cs/scanoutauthority-scanout-gen sa) t q))
+         (a2 (auth/authresult-state (auth/auth-verify-pin (auth/auth-advance-trusted-ms a1 (fx+ t 1))
+                                                          "1357" (fx+ t 1))))
+         (sb (auth/authoritystate-scanout a2)))
+    (auth/auth-on-neutral-frame-presented a2 (cs/scanoutauthority-handoff-token sb)
+                                          (cs/scanoutauthority-scanout-gen sb) (fx+ t 2) (fx+ q 1))))
+;; An unlocked epoch-1 authority.
+(def- open-auth () -> auth/AuthorityState (unlock (locked-auth) 1000 1))
+;; An environment with an explicit authority and postures.
+(def- env-of ((a auth/AuthorityState) (bfu bool) (lockdown bool) (quar bool) (now i64)) -> u/UsbCEnv
+  (u/make-UsbCEnv a bfu lockdown quar now))
+;; The usual unlocked environment at now.
+(def- en ((now i64)) -> u/UsbCEnv (env-of (open-auth) nil nil nil now))
+;; A locked (AFU) environment at now.
+(def- locked-env ((now i64)) -> u/UsbCEnv (env-of (locked-auth) nil nil nil now))
+;; A BFU environment at now.
+(def- bfu-env ((now i64)) -> u/UsbCEnv (env-of (open-auth) t nil nil now))
+;; A lockdown environment at now.
+(def- lockdown-env ((now i64)) -> u/UsbCEnv (env-of (open-auth) nil t nil now))
+;; A quarantined environment at now.
+(def- quar-env ((now i64)) -> u/UsbCEnv (env-of (open-auth) nil nil t now))
+;; The unlocked authority after a missed lock plus unlock: epoch 2, no fence.
+(def- reopened-auth ((a auth/AuthorityState)) -> auth/AuthorityState
+  (unlock (auth/auth-lock-immediate a nil 2000) 3000 10))
+;; An unlocked authority whose barrier advanced without any lock: a bare revocation fence.
+(def- revoked-auth ((a auth/AuthorityState)) -> auth/AuthorityState (auth/auth-revoke-all-grants a))
+;; A locked authority with a pending revocation barrier.
+(def- barrier-auth ((a auth/AuthorityState)) -> auth/AuthorityState
+  (auth/auth-lock-immediate a (list 1) 2000))
+;; An unlocked authority after a focus change: the prompt dies, data lives.
+(def- focused-auth ((a auth/AuthorityState)) -> auth/AuthorityState
+  (auth/auth-focus-change a "com.example.other" 10000 5))
+;; The status of a result.
+(def- stt ((r u/UsbCResult)) -> i64 (u/usbcresult-status r))
+;; The state of a result.
+(def- rst ((r u/UsbCResult)) -> u/UsbCState (u/usbcresult-state r))
+;; The id of a result.
+(def- rid ((r u/UsbCResult)) -> i64 (u/usbcresult-id r))
+;; Serial hash number n.
+(def- ser ((n i64)) -> str (amhal/sha256-hex (cat "usb-c-test-serial|" (str n))))
+;; A descriptor for port p, connection gen g, class mask m, serial n.
+(def- desc ((p i64) (g i64) (m i64) (n i64)) -> u/UsbCDescriptor
+  (u/make-UsbCDescriptor p g 1000 2000 m (ser n)))
+;; A descriptor with explicit vid, pid, and serial text.
+(def- desc-raw ((p i64) (g i64) (vid i64) (pid i64) (m i64) (sh str)) -> u/UsbCDescriptor
+  (u/make-UsbCDescriptor p g vid pid m sh))
+;; Connect d at now on the default unlocked environment.
+(def- conn ((st u/UsbCState) (now i64) (d u/UsbCDescriptor)) -> u/UsbCResult
+  (u/usb-c-connect st (en now) d))
+;; Find the open prompt, which fixtures check to exist.
+(def- must-prompt ((st u/UsbCState)) -> u/UsbCPrompt
+  (let ((q (u/usb-c-pending-prompt st))) (if (null q) (error "missing prompt") q)))
+;; Build the honest consent for st's open prompt, issued at issued.
+(def- good-consent ((st u/UsbCState) (issued i64)) -> u/UsbCConsent
+  (let ((q (must-prompt st)))
+    (u/make-UsbCConsent (u/usbcprompt-nonce q) (u/usbcprompt-session-epoch q) (u/usbcprompt-focus-epoch q)
+                        (u/usbcprompt-barrier-gen q) (u/usbcprompt-conn-gen q) (u/usbcprompt-mode q)
+                        (u/usbcprompt-port-id q) (u/usbcprompt-vid q) (u/usbcprompt-pid q)
+                        (u/usbcprompt-class-mask q) (u/usbcprompt-serial-hash q) issued)))
+;; Answer st's prompt, or report the refusal when none is open. A regressed policy must fail the rows below,
+;; never crash the cycle chain, so the run stays a [FAIL] and not an error.
+(def- safe-answer ((st u/UsbCState) (env u/UsbCEnv) (now i64)) -> u/UsbCResult
+  (if (null (u/usb-c-pending-prompt st))
+    (u/usb-c-answer-prompt st env (u/make-UsbCConsent 1 1 1 1 1 1 0 1000 2000 16 (ser 1) now) t)
+    (u/usb-c-answer-prompt st env (good-consent st now) t)))
+;; Connect port p with mask m, request mode, and approve with an honest consent issued at now.
+(def- enable-mode ((st u/UsbCState) (now i64) (p i64) (g i64) (m i64) (n i64) (mode i64))
+    -> u/UsbCResult
+  (let* ((a (conn st now (desc p g m n)))
+         (b (u/usb-c-request (rst a) (en now) p mode)))
+    (u/usb-c-answer-prompt (rst b) (en now) (good-consent (rst b) now) t)))
+;; Daemon charge-only code for the four ports, one base-10 digit per port from mode 0..6.
+(def- mode-code ((st u/UsbCState)) -> i64
+  (fx+ (fx* (u/usb-c-mode st 0) 1000)
+       (fx+ (fx* (u/usb-c-mode st 1) 100) (fx+ (fx* (u/usb-c-mode st 2) 10) (u/usb-c-mode st 3)))))
+;; Data-enabled bits for ports 0..3 as one number 0..15.
+(def- data-code ((st u/UsbCState)) -> i64
+  (fx+ (fx* (b01 (u/usb-c-data-enabled? st 0)) 8)
+       (fx+ (fx* (b01 (u/usb-c-data-enabled? st 1)) 4)
+            (fx+ (fx* (b01 (u/usb-c-data-enabled? st 2)) 2) (b01 (u/usb-c-data-enabled? st 3))))))
+;; Teardown-pending bits for ports 0..3 as one number 0..15.
+(def- pend-code ((st u/UsbCState)) -> i64
+  (fx+ (fx* (b01 (u/usb-c-teardown-pending? st 0)) 8)
+       (fx+ (fx* (b01 (u/usb-c-teardown-pending? st 1)) 4)
+            (fx+ (fx* (b01 (u/usb-c-teardown-pending? st 2)) 2) (b01 (u/usb-c-teardown-pending? st 3))))))
+;; Whether any of the four ports has a descriptor, as one number 0..15.
+(def- desc-code ((st u/UsbCState)) -> i64
+  (fx+ (fx* (b01 (u/usb-c-has-descriptor? st 0)) 8)
+       (fx+ (fx* (b01 (u/usb-c-has-descriptor? st 1)) 4)
+            (fx+ (fx* (b01 (u/usb-c-has-descriptor? st 2)) 2) (b01 (u/usb-c-has-descriptor? st 3))))))
+;; Switches as one number: data bits plus a prompt bit plus pending bits.
+(def- live-code ((st u/UsbCState)) -> i64
+  (fx+ (fx* (data-code st) 100) (fx+ (fx* (b01 (not (null (u/usb-c-pending-prompt st)))) 10)
+                                  (pend-code st))))
+
+;; The pinned constants, a fresh policy, and the sealed representation.
+(def- test-init () -> i64 !io
+  (let* ((st (u/usb-c-init)) (live (rst (enable-mode (u/usb-c-init) 10000 0 1 8 1 1))))
+    (table "constants, fresh state, and sealed state"
+      (list (row "charge-only" (u/USB-MODE-CHARGE-ONLY) 0) (row "mtp" (u/USB-MODE-MTP) 1)
+            (row "storage" (u/USB-MODE-STORAGE) 2) (row "hid" (u/USB-MODE-HID) 3)
+            (row "net" (u/USB-MODE-NET) 4) (row "audio" (u/USB-MODE-AUDIO) 5)
+            (row "alt-dp" (u/USB-MODE-ALT-DP) 6) (row "class none" (u/CLASS-NONE) 0)
+            (row "class hid" (u/CLASS-HID) 1) (row "class storage" (u/CLASS-STORAGE) 2)
+            (row "class net" (u/CLASS-NET) 4) (row "class mtp" (u/CLASS-MTP) 8)
+            (row "class audio" (u/CLASS-AUDIO) 16) (row "class alt-dp" (u/CLASS-ALT-DP) 32)
+            (row "known mask" (u/CLASS-KNOWN-MASK) 63) (row "ok" (u/USB-C-OK) 0)
+            (row "prompt" (u/USB-C-PROMPT) 1) (row "bad input" (u/USB-C-ERR-BAD-INPUT) 2)
+            (row "bad clock" (u/USB-C-ERR-BAD-CLOCK) 3) (row "fenced" (u/USB-C-ERR-FENCED) 4)
+            (row "bfu" (u/USB-C-ERR-BFU) 5) (row "lockdown" (u/USB-C-ERR-LOCKDOWN) 6)
+            (row "quarantined" (u/USB-C-ERR-QUARANTINED) 7) (row "locked" (u/USB-C-ERR-LOCKED) 8)
+            (row "bad port" (u/USB-C-ERR-BAD-PORT) 9)
+            (row "teardown pending" (u/USB-C-ERR-TEARDOWN-PENDING) 10)
+            (row "no teardown" (u/USB-C-ERR-NO-TEARDOWN) 11)
+            (row "no prompt" (u/USB-C-ERR-NO-PROMPT) 12) (row "expired" (u/USB-C-ERR-EXPIRED) 13)
+            (row "stale" (u/USB-C-ERR-STALE-AUTHORITY) 14)
+            (row "binding" (u/USB-C-ERR-BINDING-MISMATCH) 15) (row "denied" (u/USB-C-ERR-DENIED) 16)
+            (row "busy" (u/USB-C-ERR-BUSY) 17) (row "no connection" (u/USB-C-ERR-NO-CONNECTION) 18)
+            (row "unknown" (u/USB-C-ERR-UNKNOWN-DESCRIPTOR) 19) (row "full" (u/USB-C-ERR-FULL) 20)
+            (row "max ports" (u/USB-C-MAX-PORTS) 4)
+            (row "max boottime" (u/USB-C-MAX-BOOTTIME-MS) 999999999999999999)
+            (row "consent ttl" (u/USB-C-CONSENT-TTL-MS) 30000)
+            (row "max id" (u/USB-C-MAX-ID) 72057594037927935)
+            (row "event lock" (u/USB-C-EVENT-LOCK) 1) (row "event bfu" (u/USB-C-EVENT-BFU) 2)
+            (row "event lockdown" (u/USB-C-EVENT-LOCKDOWN) 3)
+            (row "event quarantine" (u/USB-C-EVENT-QUARANTINE) 4)
+            (row "event revoke" (u/USB-C-EVENT-REVOKE) 5)
+            (row "event sleep" (u/USB-C-EVENT-SLEEP) 6)
+            (row "event shutdown" (u/USB-C-EVENT-SHUTDOWN) 7)
+            (row "fresh modes" (mode-code st) 0) (row "fresh data" (data-code st) 0)
+            (row "fresh pending" (pend-code st) 0) (row "fresh desc" (desc-code st) 0)
+            (row "fresh prompt" (u/usb-c-prompt-nonce st) 0) (row "fresh prompt mode" (u/usb-c-prompt-mode st) -1)
+            (row "fresh last ms" (u/usb-c-last-ms st) -1)
+            (row "fresh seen session" (u/usb-c-seen-session-epoch st) 0)
+            (row "fresh unlocked session" (u/usb-c-unlocked-session-epoch st) 0)
+            (row "fresh lock session" (u/usb-c-lock-session st) 0)
+            (row "fresh latch locked" (b01 (u/usb-c-seen-locked? st)) 0)
+            (row "fresh seen focus" (u/usb-c-seen-focus-epoch st) 0)
+            (row "fresh seen barrier" (u/usb-c-seen-barrier-gen st) 0)
+            (row "fresh state type" (b01 (u/usbcstate-p st)) 1)
+            (row "sealed text has no serial" (b01 (s/contains (str live) (ser 1))) 0)
+            (row "sealed text is short" (b01 (fx< (len (str live)) 90)) 1)
+            (row "mode names"
+                 (fx+ (fx* (b01 (fx= (len (u/usb-c-mode-name 0)) 11)) 100) (b01 (fx= (len (u/usb-c-class-name 1)) 3))) 101)
+            (row "charge-only check" (b01 (u/usb-c-charge-only? st 0)) 1)
+            (row "bad port mode" (u/usb-c-mode st 4) -1)
+            (row "negative port mode" (u/usb-c-mode st -1) -1)
+            (row "connect while fresh needs charge-only record"
+                 (stt (conn st 0 (desc 0 1 8 1))) 0)
+            (row "request with no descriptor" (stt (u/usb-c-request st (en 0) 0 1)) 18)
+            (row "answer with no prompt"
+                 (stt (u/usb-c-answer-prompt (rst (conn st 0 (desc 0 1 8 1))) (en 0)
+                        (u/make-UsbCConsent 1 1 1 0 1 1 0 1000 2000 8 (ser 1) 0) t)) 12)
+            (row "tick while fresh" (stt (u/usb-c-tick st (en 0))) 0)))))
+
+;; Connect shapes, unknown descriptors, and the bounded port table.
+(def- test-connect () -> i64 !io
+  (let* ((on (u/usb-c-init)) (good (conn on 10000 (desc 0 1 8 1)))
+         (live (rst (enable-mode on 10000 0 1 8 1 1)))
+         (gone (rst (u/usb-c-disconnect live 0)))
+         (confirmed (rst (u/usb-c-confirm-teardown gone 0 (u/usb-c-teardown-gen gone 0)))))
+    (table "connect shapes and the port table"
+      (list (row "mtp descriptor" (stt good) 0) (row "connect id" (rid good) 0)
+            (row "stored descriptor" (desc-code (rst good)) 8)
+            (row "stored class mask" (u/usb-c-class-mask (rst good) 0) 8)
+            (row "stored conn gen" (u/usb-c-conn-gen (rst good) 0) 1)
+            (row "stored serial" (b01 (equal (u/usb-c-serial-hash (rst good) 0) (ser 1))) 1)
+            (row "stored is charge-only" (b01 (u/usb-c-charge-only? (rst good) 0)) 1)
+            (row "composite descriptor connects"
+                 (stt (conn on 10000 (desc 1 2 17 5))) 0)
+            (row "all classes connect"
+                 (stt (conn confirmed 10000 (desc 1 7 63 6))) 0)
+            (row "zero mask is unknown" (stt (conn on 10000 (desc 0 1 0 1))) 19)
+            (row "unknown stays charge-only" (desc-code (rst (conn on 10000 (desc 0 1 0 1)))) 0)
+            (row "bit 64 is unknown" (stt (conn on 10000 (desc 0 1 64 1))) 19)
+            (row "bit 128 is unknown" (stt (conn on 10000 (desc 0 1 128 1))) 19)
+            (row "bit above is unknown" (stt (conn on 10000 (desc 0 1 65 1))) 19)
+            (row "zero conn gen" (stt (conn on 10000 (desc 0 0 8 1))) 19)
+            (row "negative conn gen" (stt (conn on 10000 (desc 0 -1 8 1))) 19)
+            (row "vid above" (stt (conn on 10000 (desc-raw 0 1 65536 2000 8 (ser 1)))) 19)
+            (row "vid negative" (stt (conn on 10000 (desc-raw 0 1 -1 2000 8 (ser 1)))) 19)
+            (row "pid above" (stt (conn on 10000 (desc-raw 0 1 1000 65536 8 (ser 1)))) 19)
+            (row "pid negative" (stt (conn on 10000 (desc-raw 0 1 1000 -1 8 (ser 1)))) 19)
+            (row "vid max connects" (stt (conn on 10000 (desc-raw 0 1 65535 65535 8 (ser 1)))) 0)
+            (row "bad serial short" (stt (conn on 10000 (desc-raw 0 1 1000 2000 8 "abc"))) 19)
+            (row "all-zero serial connects" (stt (conn on 10000 (desc-raw 0 1 1000 2000 8
+                        "0000000000000000000000000000000000000000000000000000000000000000"))) 0)
+            (row "port 4" (stt (conn on 10000 (desc 4 1 8 1))) 9)
+            (row "port negative" (stt (conn on 10000 (desc -1 1 8 1))) 9)
+            (row "port 3" (stt (conn on 10000 (desc 3 1 8 1))) 0)
+            (row "connect while data on" (stt (conn live 10000 (desc 0 2 8 2))) 10)
+            (row "connect while data on tears data down"
+                 (data-code (rst (conn live 10000 (desc 0 2 8 2)))) 0)
+            (row "disconnect owes teardown" (pend-code gone) 8)
+            (row "disconnect clears descriptor" (desc-code gone) 0)
+            (row "disconnect is charge-only" (b01 (u/usb-c-charge-only? gone 0)) 1)
+            (row "connect while pending"
+                 (fx+ (fx* (stt (conn gone 10000 (desc 0 3 8 3))) 10) (pend-code gone)) 108)
+            (row "confirm with the right gen" (stt (u/usb-c-confirm-teardown gone 0 (u/usb-c-teardown-gen gone 0))) 0)
+            (row "connect after confirm" (stt (conn confirmed 10000 (desc 0 9 8 9))) 0)
+            (row "bad port disconnect" (stt (u/usb-c-disconnect on 4)) 9)
+            (row "bad port confirm" (stt (u/usb-c-confirm-teardown on 9 1)) 9)
+            (row "request with no descriptor" (stt (u/usb-c-request on (en 10000) 1 1)) 18)
+            (row "charge-only request is free" (stt (u/usb-c-request (rst good) (en 10000) 0 0)) 0)
+            (row "unknown on a live port reports unknown"
+                 (stt (conn live 10000 (desc 0 2 64 2))) 19)
+            (row "unknown on a live port tears data down"
+                 (data-code (rst (conn live 10000 (desc 0 2 64 2)))) 0)
+            (row "unknown on a live port owes teardown"
+                 (pend-code (rst (conn live 10000 (desc 0 2 64 2)))) 8)
+            (row "a changed descriptor fences a live port"
+                 (fx+ (fx* (stt (conn live 10000 (desc 0 2 1 2))) 10)
+                      (data-code (rst (conn live 10000 (desc 0 2 1 2))))) 100)
+            (row "an uppercase serial is unknown"
+                 (stt (conn on 10000 (desc-raw 0 1 1000 2000 8
+                        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))) 19)))))
+
+;; Swap one field of an honest consent for st.
+(def- swapped ((st u/UsbCState) (field i64) (v i64)) -> u/UsbCConsent
+  (let ((c (good-consent st 10000)))
+    (cond ((fx= field 0) (u/make-UsbCConsent v (u/usbcconsent-session-epoch c) (u/usbcconsent-focus-epoch c)
+                                            (u/usbcconsent-barrier-gen c) (u/usbcconsent-conn-gen c)
+                                            (u/usbcconsent-requested-mode c) (u/usbcconsent-port-id c)
+                                            (u/usbcconsent-vid c) (u/usbcconsent-pid c)
+                                            (u/usbcconsent-class-mask c) (u/usbcconsent-serial-hash c)
+                                            (u/usbcconsent-issued-ms c)))
+          ((fx= field 1) (u/make-UsbCConsent (u/usbcconsent-nonce c) v (u/usbcconsent-focus-epoch c)
+                                            (u/usbcconsent-barrier-gen c) (u/usbcconsent-conn-gen c)
+                                            (u/usbcconsent-requested-mode c) (u/usbcconsent-port-id c)
+                                            (u/usbcconsent-vid c) (u/usbcconsent-pid c)
+                                            (u/usbcconsent-class-mask c) (u/usbcconsent-serial-hash c)
+                                            (u/usbcconsent-issued-ms c)))
+          ((fx= field 2) (u/make-UsbCConsent (u/usbcconsent-nonce c) (u/usbcconsent-session-epoch c) v
+                                            (u/usbcconsent-barrier-gen c) (u/usbcconsent-conn-gen c)
+                                            (u/usbcconsent-requested-mode c) (u/usbcconsent-port-id c)
+                                            (u/usbcconsent-vid c) (u/usbcconsent-pid c)
+                                            (u/usbcconsent-class-mask c) (u/usbcconsent-serial-hash c)
+                                            (u/usbcconsent-issued-ms c)))
+          ((fx= field 3) (u/make-UsbCConsent (u/usbcconsent-nonce c) (u/usbcconsent-session-epoch c)
+                                            (u/usbcconsent-focus-epoch c) v (u/usbcconsent-conn-gen c)
+                                            (u/usbcconsent-requested-mode c) (u/usbcconsent-port-id c)
+                                            (u/usbcconsent-vid c) (u/usbcconsent-pid c)
+                                            (u/usbcconsent-class-mask c) (u/usbcconsent-serial-hash c)
+                                            (u/usbcconsent-issued-ms c)))
+          ((fx= field 4) (u/make-UsbCConsent (u/usbcconsent-nonce c) (u/usbcconsent-session-epoch c)
+                                            (u/usbcconsent-focus-epoch c) (u/usbcconsent-barrier-gen c) v
+                                            (u/usbcconsent-requested-mode c) (u/usbcconsent-port-id c)
+                                            (u/usbcconsent-vid c) (u/usbcconsent-pid c)
+                                            (u/usbcconsent-class-mask c) (u/usbcconsent-serial-hash c)
+                                            (u/usbcconsent-issued-ms c)))
+          ((fx= field 5) (u/make-UsbCConsent (u/usbcconsent-nonce c) (u/usbcconsent-session-epoch c)
+                                            (u/usbcconsent-focus-epoch c) (u/usbcconsent-barrier-gen c)
+                                            (u/usbcconsent-conn-gen c) v (u/usbcconsent-port-id c)
+                                            (u/usbcconsent-vid c) (u/usbcconsent-pid c)
+                                            (u/usbcconsent-class-mask c) (u/usbcconsent-serial-hash c)
+                                            (u/usbcconsent-issued-ms c)))
+          (t (u/make-UsbCConsent (u/usbcconsent-nonce c) (u/usbcconsent-session-epoch c)
+                                 (u/usbcconsent-focus-epoch c) (u/usbcconsent-barrier-gen c)
+                                 (u/usbcconsent-conn-gen c) (u/usbcconsent-requested-mode c)
+                                 (u/usbcconsent-port-id c) (u/usbcconsent-vid c) (u/usbcconsent-pid c)
+                                 v (u/usbcconsent-serial-hash c) (u/usbcconsent-issued-ms c))))))
+
+;; Every data mode, consent binding, composite rejection, and the five mutant kills.
+(def- test-consent () -> i64 !io
+  (let* ((fresh (rst (conn (u/usb-c-init) 10000 (desc 0 1 8 1))))
+         (req (u/usb-c-request fresh (en 10000) 0 1))
+         (live (rst (enable-mode (u/usb-c-init) 10000 0 1 8 1 1)))
+         (composite (rst (conn (u/usb-c-init) 10000 (desc 0 1 17 7))))
+         (comp-req (u/usb-c-request composite (en 10000) 0 5))
+         (comp-live (rst (enable-mode (u/usb-c-init) 10000 0 1 17 7 5)))
+         (other (rst (conn (u/usb-c-init) 10000 (desc 1 1 8 2))))
+         (busy (rst (u/usb-c-request other (en 10000) 1 1))))
+    (table "consent binding and composite rejection"
+      (list (row "prompt status" (stt req) 1) (row "prompt nonce" (rid req) 1)
+            (row "prompt mode" (u/usb-c-prompt-mode (rst req)) 1)
+            (row "mtp enables" (stt (enable-mode (u/usb-c-init) 10000 0 1 8 1 1)) 0)
+            (row "mtp data on" (data-code live) 8) (row "mtp mode" (u/usb-c-mode live 0) 1)
+            (row "storage enables" (stt (enable-mode (u/usb-c-init) 10000 0 1 2 1 2)) 0)
+            (row "hid enables" (stt (enable-mode (u/usb-c-init) 10000 0 1 1 1 3)) 0)
+            (row "net enables" (stt (enable-mode (u/usb-c-init) 10000 0 1 4 1 4)) 0)
+            (row "audio enables" (stt (enable-mode (u/usb-c-init) 10000 0 1 16 1 5)) 0)
+            (row "alt-dp enables" (stt (enable-mode (u/usb-c-init) 10000 0 1 32 1 6)) 0)
+            (row "mode without its class" (stt (u/usb-c-request fresh (en 10000) 0 3)) 15)
+            (row "mode zero is free" (stt (u/usb-c-request fresh (en 10000) 0 0)) 0)
+            (row "mode seven is bad input" (stt (u/usb-c-request fresh (en 10000) 0 7)) 2)
+            (row "composite opens an audio prompt" (stt comp-req) 1)
+            (row "composite exact mask enables"
+                 (fx+ (fx* (stt (u/usb-c-answer-prompt (rst comp-req) (en 10000)
+                                         (good-consent (rst comp-req) 10000) t)) 10)
+                      (u/usb-c-mode (rst (u/usb-c-answer-prompt (rst comp-req) (en 10000)
+                                            (good-consent (rst comp-req) 10000) t)) 0)) 5)
+            (row "composite exact data on" (data-code comp-live) 8)
+            (row "mutant hidden HID: audio-only consent on AUDIO|HID must fail"
+                 (stt (u/usb-c-answer-prompt (rst comp-req) (en 10000)
+                        (u/make-UsbCConsent 1 1 1 0 1 5 0 1000 2000 16 (ser 7) 10000) t)) 15)
+            (row "mutant hidden HID: it stays charge-only"
+                 (u/usb-c-mode (rst (u/usb-c-answer-prompt (rst comp-req) (en 10000)
+                        (u/make-UsbCConsent 1 1 1 0 1 5 0 1000 2000 16 (ser 7) 10000) t)) 0) 0)
+            (row "mutant hidden HID: prompt burned" (b01 (null (u/usb-c-pending-prompt
+                 (rst (u/usb-c-answer-prompt (rst comp-req) (en 10000)
+                        (u/make-UsbCConsent 1 1 1 0 1 5 0 1000 2000 16 (ser 7) 10000) t))))) 1)
+            (row "hid-only consent on AUDIO|HID must fail"
+                 (stt (u/usb-c-answer-prompt (rst comp-req) (en 10000)
+                        (u/make-UsbCConsent 1 1 1 0 1 3 0 1000 2000 1 (ser 7) 10000) t)) 15)
+            (row "wrong nonce"
+                 (stt (u/usb-c-answer-prompt (rst req) (en 10000) (swapped (rst req) 0 77) t)) 15)
+            (row "wrong vid"
+                 (stt (u/usb-c-answer-prompt (rst req) (en 10000)
+                        (u/make-UsbCConsent 1 1 1 0 1 1 0 1001 2000 8 (ser 1) 10000) t)) 15)
+            (row "wrong pid"
+                 (stt (u/usb-c-answer-prompt (rst req) (en 10000)
+                        (u/make-UsbCConsent 1 1 1 0 1 1 0 1000 2001 8 (ser 1) 10000) t)) 15)
+            (row "consent for another port is refused"
+                 (stt (u/usb-c-answer-prompt (rst req) (en 10000)
+                        (u/make-UsbCConsent 1 1 1 0 1 1 1 1000 2000 8 (ser 1) 10000) t)) 15)
+            (row "consent for another port burns the prompt"
+                 (b01 (null (u/usb-c-pending-prompt
+                        (rst (u/usb-c-answer-prompt (rst req) (en 10000)
+                              (u/make-UsbCConsent 1 1 1 0 1 1 1 1000 2000 8 (ser 1) 10000) t))))) 1)
+            (row "consent for an invalid port burns the prompt"
+                 (stt (u/usb-c-answer-prompt (rst req) (en 10000)
+                        (u/make-UsbCConsent 1 1 1 0 1 1 99 1000 2000 8 (ser 1) 10000) t)) 15)
+            (row "a reconnected port cannot spend its old prompt"
+                 (stt (u/usb-c-answer-prompt
+                        (rst (conn (rst req) 10000 (desc 0 1 17 2))) (en 10000)
+                        (u/make-UsbCConsent 1 1 1 0 1 5 0 1000 2000 16 (ser 1) 10000) t)) 12)
+            (row "a reconnected port drops its prompt"
+                 (b01 (null (u/usb-c-pending-prompt (rst (conn (rst req) 10000 (desc 0 1 17 2)))))) 1)
+            (row "downgrade clears its prompt"
+                 (b01 (null (u/usb-c-pending-prompt (rst (u/usb-c-downgrade (rst req) 0))))) 1)
+            (row "downgrade elsewhere keeps the prompt"
+                 (b01 (not (null (u/usb-c-pending-prompt (rst (u/usb-c-downgrade (rst req) 1)))))) 1)
+            (row "wrong session epoch"
+                 (stt (u/usb-c-answer-prompt (rst req) (en 10000) (swapped (rst req) 1 9) t)) 15)
+            (row "wrong focus epoch"
+                 (stt (u/usb-c-answer-prompt (rst req) (en 10000) (swapped (rst req) 2 9) t)) 15)
+            (row "wrong barrier gen"
+                 (stt (u/usb-c-answer-prompt (rst req) (en 10000) (swapped (rst req) 3 9) t)) 15)
+            (row "wrong conn gen"
+                 (stt (u/usb-c-answer-prompt (rst req) (en 10000) (swapped (rst req) 4 9) t)) 15)
+            (row "wrong requested mode"
+                 (stt (u/usb-c-answer-prompt (rst req) (en 10000) (swapped (rst req) 5 3) t)) 15)
+            (row "wrong class mask"
+                 (stt (u/usb-c-answer-prompt (rst req) (en 10000) (swapped (rst req) 6 1) t)) 15)
+            (row "wrong serial"
+                 (stt (u/usb-c-answer-prompt (rst req) (en 10000)
+                        (u/make-UsbCConsent 1 1 1 0 1 1 0 1000 2000 8 (ser 9) 10000) t)) 15)
+            (row "future issued"
+                 (stt (u/usb-c-answer-prompt (rst req) (en 10000)
+                        (u/make-UsbCConsent 1 1 1 0 1 1 0 1000 2000 8 (ser 1) 10001) t)) 15)
+            (row "issued before the prompt"
+                 (stt (u/usb-c-answer-prompt (rst req) (en 10000)
+                        (u/make-UsbCConsent 1 1 1 0 1 1 0 1000 2000 8 (ser 1) 9999) t)) 15)
+            (row "binding failure burns the prompt"
+                 (b01 (null (u/usb-c-pending-prompt
+                        (rst (u/usb-c-answer-prompt (rst req) (en 10000) (swapped (rst req) 0 77) t))))) 1)
+            (row "binding failure enables nothing"
+                 (u/usb-c-mode (rst (u/usb-c-answer-prompt (rst req) (en 10000) (swapped (rst req) 0 77) t)) 0) 0)
+            (row "deny" (stt (u/usb-c-answer-prompt (rst req) (en 10000) (good-consent (rst req) 10000) nil)) 16)
+            (row "deny enables nothing"
+                 (u/usb-c-mode (rst (u/usb-c-answer-prompt (rst req) (en 10000) (good-consent (rst req) 10000) nil)) 0) 0)
+            (row "deny clears the prompt"
+                 (b01 (null (u/usb-c-pending-prompt
+                        (rst (u/usb-c-answer-prompt (rst req) (en 10000) (good-consent (rst req) 10000) nil))))) 1)
+            (row "answer at 29999" (stt (u/usb-c-answer-prompt (rst req) (en 39999) (good-consent (rst req) 39999) t)) 0)
+            (row "mutant expired consent: answer at 30000"
+                 (stt (u/usb-c-answer-prompt (rst req) (en 40000) (good-consent (rst req) 40000) t)) 13)
+            (row "mutant expired consent: it enables nothing"
+                 (u/usb-c-mode (rst (u/usb-c-answer-prompt (rst req) (en 40000) (good-consent (rst req) 40000) t)) 0) 0)
+            (row "expired clears the prompt"
+                 (b01 (null (u/usb-c-pending-prompt
+                        (rst (u/usb-c-answer-prompt (rst req) (en 40000) (good-consent (rst req) 40000) t))))) 1)
+            (row "stale issued at the edge"
+                 (stt (u/usb-c-answer-prompt (rst req) (en 40000)
+                        (u/make-UsbCConsent 1 1 1 0 1 1 0 1000 2000 8 (ser 1) 10000) t)) 13)
+            (row "second prompt is busy" (stt (u/usb-c-request busy (en 10000) 1 1)) 17)
+            (row "no prompt open" (stt (u/usb-c-answer-prompt (u/usb-c-init) (en 10000) (good-consent (rst req) 10000) t)) 12)
+            (row "idempotent re-request"
+                 (stt (u/usb-c-request live (en 10000) 0 1)) 0)
+            (row "other mode on live port" (stt (u/usb-c-request live (en 10000) 0 3)) 15)
+            (row "a consumed prompt cannot answer twice"
+                 (stt (u/usb-c-answer-prompt live (en 10000) (good-consent (rst req) 10000) t)) 12)))))
+
+;; AFU lock survival, BFU, lockdown, and quarantine tearing down data.
+(def- test-lock () -> i64 !io
+  (let* ((audio (rst (enable-mode (u/usb-c-init) 10000 0 1 16 1 5)))
+         (hid (rst (enable-mode (u/usb-c-init) 10000 0 1 1 1 3)))
+         (mtp (rst (enable-mode (u/usb-c-init) 10000 0 1 8 1 1)))
+         (stor (rst (enable-mode (u/usb-c-init) 10000 0 1 2 1 2)))
+         (net (rst (enable-mode (u/usb-c-init) 10000 0 1 4 1 4)))
+         (alt (rst (enable-mode (u/usb-c-init) 10000 0 1 32 1 6)))
+         (comp (rst (enable-mode (u/usb-c-init) 10000 0 1 17 7 5)))
+         (locked-audio (rst (u/usb-c-tick audio (locked-env 10000))))
+         (locked-hid (rst (u/usb-c-tick hid (locked-env 10000))))
+         (locked-mtp (rst (u/usb-c-tick mtp (locked-env 10000))))
+         (locked-stor (rst (u/usb-c-tick stor (locked-env 10000))))
+         (locked-net (rst (u/usb-c-tick net (locked-env 10000))))
+         (locked-alt (rst (u/usb-c-tick alt (locked-env 10000))))
+         (locked-comp (rst (u/usb-c-tick comp (locked-env 10000))))
+         (good-fresh (rst (conn (u/usb-c-init) 10000 (desc 0 1 8 1)))))
+    (table "AFU lock survival and hard fences"
+      (list (row "audio fixture" (data-code audio) 8)
+            (row "audio survives AFU lock" (data-code locked-audio) 8)
+            (row "audio mode survives" (u/usb-c-mode locked-audio 0) 5)
+            (row "audio survivor owes no teardown" (pend-code locked-audio) 0)
+            (row "audio survivor keeps its gen" (u/usb-c-conn-gen locked-audio 0) 1)
+            (row "locked tick status" (stt (u/usb-c-tick audio (locked-env 10000))) 8)
+            (row "hid torn down on lock" (data-code locked-hid) 0)
+            (row "hid charge-only on lock" (u/usb-c-mode locked-hid 0) 0)
+            (row "hid owes teardown on lock" (pend-code locked-hid) 8)
+            (row "mtp torn down on lock" (data-code locked-mtp) 0)
+            (row "mtp owes teardown on lock" (pend-code locked-mtp) 8)
+            (row "storage torn down on lock" (data-code locked-stor) 0)
+            (row "net torn down on lock" (data-code locked-net) 0)
+            (row "alt-dp torn down on lock" (data-code locked-alt) 0)
+            (row "composite audio torn down on lock" (data-code locked-comp) 0)
+            (row "composite owes teardown on lock" (pend-code locked-comp) 8)
+            (row "mutant HID under lock: connect must fail"
+                 (stt (u/usb-c-connect (rst (u/usb-c-disconnect hid 0)) (locked-env 10000) (desc 0 1 1 1))) 8)
+            (row "mutant HID under lock: request must fail"
+                 (stt (u/usb-c-request hid (locked-env 10000) 0 3)) 8)
+            (row "mutant HID under lock: lifecycle still fences"
+                 (data-code (rst (u/usb-c-lifecycle hid 1 2))) 0)
+            (row "bfu tears audio down"
+                 (fx+ (fx* (data-code (rst (u/usb-c-tick audio (bfu-env 10000)))) 10)
+                      (pend-code (rst (u/usb-c-tick audio (bfu-env 10000))))) 15)
+            (row "bfu status" (stt (u/usb-c-tick audio (bfu-env 10000))) 5)
+            (row "lockdown tears audio down" (data-code (rst (u/usb-c-tick audio (lockdown-env 10000)))) 0)
+            (row "lockdown status" (stt (u/usb-c-tick audio (lockdown-env 10000))) 6)
+            (row "quarantine tears audio down" (data-code (rst (u/usb-c-tick audio (quar-env 10000)))) 0)
+            (row "quarantine status" (stt (u/usb-c-tick audio (quar-env 10000))) 7)
+            (row "lockdown lifecycle tears audio"
+                 (data-code (rst (u/usb-c-lifecycle audio 3 1))) 0)
+            (row "bfu lifecycle tears audio" (data-code (rst (u/usb-c-lifecycle audio 2 1))) 0)
+            (row "quarantine lifecycle tears audio"
+                 (data-code (rst (u/usb-c-lifecycle audio 4 1))) 0)
+            (row "revoke lifecycle tears audio" (data-code (rst (u/usb-c-lifecycle audio 5 1))) 0)
+            (row "unknown lifecycle" (stt (u/usb-c-lifecycle audio 8 1)) 2)
+            (row "unknown lifecycle keeps data" (data-code (rst (u/usb-c-lifecycle audio 8 1))) 8)
+            (row "locked connect refused" (stt (u/usb-c-connect audio (locked-env 10000) (desc 2 1 8 1))) 8)
+            (row "bfu connect refused" (stt (u/usb-c-connect audio (bfu-env 10000) (desc 2 1 8 1))) 5)
+            (row "lockdown connect refused" (stt (u/usb-c-connect audio (lockdown-env 10000) (desc 2 1 8 1))) 6)
+            (row "quarantined connect refused" (stt (u/usb-c-connect audio (quar-env 10000) (desc 2 1 8 1))) 7)
+            (row "mutant bad-clock lock: hid torn down anyway"
+                 (data-code (rst (u/usb-c-tick hid (env-of (locked-auth) nil nil nil -1)))) 0)
+            (row "mutant bad-clock lock: pending owed"
+                 (pend-code (rst (u/usb-c-tick hid (env-of (locked-auth) nil nil nil -1)))) 15)
+            (row "mutant bad-clock lock: reports bad clock"
+                 (stt (u/usb-c-tick hid (env-of (locked-auth) nil nil nil -1))) 3)
+            (row "bad-clock bfu tears hid down"
+                 (data-code (rst (u/usb-c-tick hid (env-of (open-auth) t nil nil -1)))) 0)
+            (row "bad-clock lockdown tears audio"
+                 (data-code (rst (u/usb-c-tick audio (env-of (open-auth) nil t nil -5)))) 0)
+            (row "bad-clock quarantine tears audio"
+                 (data-code (rst (u/usb-c-tick audio (env-of (open-auth) nil nil t -5)))) 0)
+            (row "audio survives a lifecycle lock" (data-code (rst (u/usb-c-lifecycle audio 1 2))) 8)
+            (row "a charge-only request tears hid down"
+                 (data-code (rst (u/usb-c-request hid (en 10000) 0 0))) 0)
+            (row "a charge-only request owes teardown on hid"
+                 (pend-code (rst (u/usb-c-request hid (en 10000) 0 0))) 8)
+            (row "a charge-only request leaves a charge-only port alone"
+                 (pend-code (rst (u/usb-c-request good-fresh (en 10000) 0 0))) 0)
+            (row "a bad clock alone tears audio down"
+                 (data-code (rst (u/usb-c-tick audio (env-of (open-auth) nil nil nil -1)))) 0)
+            (row "a bad clock alone owes teardown"
+                 (pend-code (rst (u/usb-c-tick audio (env-of (open-auth) nil nil nil -1)))) 15)
+            (row "a bad clock alone reports bad clock"
+                 (stt (u/usb-c-tick audio (env-of (open-auth) nil nil nil -1))) 3)
+            (row "a repeated fence keeps the teardown gen"
+                 (u/usb-c-teardown-gen (rst (u/usb-c-tick (rst (u/usb-c-tick hid (locked-env 10000)))
+                                                         (locked-env 10000))) 0) 1)
+            (row "a repeated fence's gen still confirms"
+                 (stt (u/usb-c-confirm-teardown
+                        (rst (u/usb-c-tick (rst (u/usb-c-tick hid (locked-env 10000))) (locked-env 10000)))
+                        0 (u/usb-c-teardown-gen (rst (u/usb-c-tick (rst (u/usb-c-tick hid (locked-env 10000)))
+                                                                 (locked-env 10000))) 0))) 0)))))
+
+;; The teardown confirmation fence.
+(def- test-teardown () -> i64 !io
+  (let* ((live (rst (enable-mode (u/usb-c-init) 10000 0 1 8 1 1)))
+         (gone (rst (u/usb-c-disconnect live 0)))
+         (gen (u/usb-c-teardown-gen gone 0))
+         (confirmed (rst (u/usb-c-confirm-teardown gone 0 gen)))
+         (downgraded (rst (u/usb-c-downgrade live 0)))
+         (dgen (u/usb-c-teardown-gen downgraded 0))
+         (locked (rst (u/usb-c-tick live (locked-env 10000))))
+         (lgen (u/usb-c-teardown-gen locked 0))
+         (fresh (rst (conn (u/usb-c-init) 10000 (desc 0 1 8 1))))
+         (req (rst (u/usb-c-request fresh (en 10000) 0 1))))
+    (table "teardown confirmation fence"
+      (list (row "fixture data" (data-code live) 8)
+            (row "disconnect status" (stt (u/usb-c-disconnect live 0)) 0)
+            (row "disconnect clears data" (data-code gone) 0)
+            (row "disconnect owes gen 1" gen 1)
+            (row "mutant bypass fence: request while pending"
+                 (stt (u/usb-c-request gone (en 10000) 0 1)) 10)
+            (row "mutant bypass fence: connect while pending"
+                 (stt (u/usb-c-connect gone (en 10000) (desc 0 2 8 2))) 10)
+            (row "mutant bypass fence: still charge-only"
+                 (u/usb-c-mode (rst (u/usb-c-request gone (en 10000) 0 1)) 0) 0)
+            (row "answer with no prompt on pending port"
+                 (fx+ (fx* (stt (u/usb-c-answer-prompt gone (en 10000) (good-consent req 10000) t)) 10)
+                      (u/usb-c-mode gone 0)) 120)
+            (row "wrong gen can't confirm" (stt (u/usb-c-confirm-teardown gone 0 (fx+ gen 1))) 2)
+            (row "wrong gen keeps pending" (pend-code (rst (u/usb-c-confirm-teardown gone 0 (fx+ gen 1)))) 8)
+            (row "zero gen can't confirm" (stt (u/usb-c-confirm-teardown gone 0 0)) 2)
+            (row "negative gen can't confirm" (stt (u/usb-c-confirm-teardown gone 0 -1)) 2)
+            (row "right gen confirms" (stt (u/usb-c-confirm-teardown gone 0 gen)) 0)
+            (row "confirm clears pending" (pend-code confirmed) 0)
+            (row "connect after confirm" (stt (conn confirmed 10000 (desc 0 5 8 5))) 0)
+            (row "request after confirm"
+                 (fx+ (fx* (stt (u/usb-c-request (rst (conn confirmed 10000 (desc 0 5 8 5))) (en 10000) 0 1)) 10)
+                      (pend-code confirmed)) 10)
+            (row "double confirm" (stt (u/usb-c-confirm-teardown confirmed 0 gen)) 11)
+            (row "double confirm keeps no pending" (pend-code (rst (u/usb-c-confirm-teardown confirmed 0 gen))) 0)
+            (row "teardown gen reads 0 after confirm" (u/usb-c-teardown-gen confirmed 0) 0)
+            (row "confirm with nothing owed" (stt (u/usb-c-confirm-teardown live 0 0)) 11)
+            (row "downgrade clears data" (data-code downgraded) 0)
+            (row "downgrade keeps descriptor" (desc-code downgraded) 8)
+            (row "downgrade owes teardown" (pend-code downgraded) 8)
+            (row "downgrade gen" dgen 1)
+            (row "request while downgraded"
+                 (fx+ (fx* (stt (u/usb-c-request downgraded (en 10000) 0 1)) 10) (data-code downgraded)) 100)
+            (row "lock teardown gen" lgen 1)
+            (row "lock confirm" (stt (u/usb-c-confirm-teardown locked 0 lgen)) 0)
+            (row "disconnect a fresh port still owes" (pend-code (rst (u/usb-c-disconnect (u/usb-c-init) 2))) 2)
+            (row "disconnect bad port" (stt (u/usb-c-disconnect (u/usb-c-init) 7)) 9)
+            (row "downgrade bad port" (stt (u/usb-c-downgrade (u/usb-c-init) -1)) 9)
+            (row "prompt port teardown clears its prompt"
+                 (b01 (null (u/usb-c-pending-prompt (rst (u/usb-c-disconnect req 0))))) 1)
+            (row "a charge-only request needs no new prompt"
+                 (stt (u/usb-c-request live (en 10000) 0 0)) 0)
+            (row "a charge-only request tears a live port down"
+                 (data-code (rst (u/usb-c-request live (en 10000) 0 0))) 0)
+            (row "a charge-only request owes a teardown"
+                 (pend-code (rst (u/usb-c-request live (en 10000) 0 0))) 8)
+            (row "a charge-only request's gen confirms"
+                 (stt (u/usb-c-confirm-teardown
+                        (rst (u/usb-c-request live (en 10000) 0 0)) 0
+                        (u/usb-c-teardown-gen (rst (u/usb-c-request live (en 10000) 0 0)) 0))) 0)))))
+
+;; A clock_base read step of the given kind, anchored at anchor and then read at raw milliseconds.
+(def- step-at ((kind i64) (anchor i64) (raw i64)) -> cb/ClockStep
+  (cb/clock-base-observe
+    (cb/clockstep-state (cb/clock-base-observe (cb/clock-base-init) kind (/ anchor 1000)
+                                               (fx* (mod anchor 1000) 1000000)))
+    kind (/ raw 1000) (fx* (mod raw 1000) 1000000)))
+
+;; CLOCK_BOOTTIME comes from clock_base, and the whole uptime range is usable.
+(def- test-clock () -> i64 !io
+  (let* ((big 999999999999999999)
+         (boot (step-at (cb/CLOCK-BOOTTIME) 5000000 5060000))
+         (mono (step-at (cb/CLOCK-MONOTONIC) 5000000 5060000))
+         (env (u/usb-c-env-from-clock (open-auth) nil nil nil boot))
+         (clamped (step-at (cb/CLOCK-BOOTTIME) 5000000 4000000))
+         (frozen (u/usb-c-env-from-clock (open-auth) nil nil nil clamped))
+         (invalid (cb/clock-base-observe (cb/clock-base-init) (cb/CLOCK-BOOTTIME) 1000000000000000 0))
+         (wrong (cb/clock-base-observe (cb/clock-base-init) 99 1 0))
+         (at-max (rst (enable-mode (u/usb-c-init) big 0 1 8 1 1)))
+         (live (rst (enable-mode (u/usb-c-init) 10000 0 1 8 1 1))))
+    (table "clock_base integration and clock range"
+      (list (row "boottime read accepted" (cb/clockstep-status boot) (cb/CLOCK-OK))
+            (row "boottime uptime" (u/usbcenv-boottime-ms env) 60000)
+            (row "monotonic boottime is bad"
+                 (u/usbcenv-boottime-ms (u/usb-c-env-from-clock (open-auth) nil nil nil mono)) -1)
+            (row "invalid read is bad"
+                 (u/usbcenv-boottime-ms (u/usb-c-env-from-clock (open-auth) nil nil nil invalid)) -1)
+            (row "wrong clock read is bad"
+                 (u/usbcenv-boottime-ms (u/usb-c-env-from-clock (open-auth) nil nil nil wrong)) -1)
+            (row "clamped read is bad" (u/usbcenv-boottime-ms frozen) -1)
+            (row "tick from boottime" (stt (u/usb-c-tick (u/usb-c-init) env)) 0)
+            (row "tick from monotonic"
+                 (stt (u/usb-c-tick (u/usb-c-init)
+                                        (u/usb-c-env-from-clock (open-auth) nil nil nil mono))) 3)
+            (row "tick from a clamped read" (stt (u/usb-c-tick (u/usb-c-init) frozen)) 3)
+            (row "frozen time keeps last ms" (u/usb-c-last-ms (rst (u/usb-c-tick (u/usb-c-init) frozen))) -1)
+            (row "negative time" (stt (u/usb-c-tick (u/usb-c-init) (en -1))) 3)
+            (row "zero time" (stt (u/usb-c-tick (u/usb-c-init) (en 0))) 0)
+            (row "largest time" (stt (u/usb-c-tick (u/usb-c-init) (en big))) 0)
+            (row "past largest time" (stt (u/usb-c-tick (u/usb-c-init) (en (fx+ big 1)))) 3)
+            (row "enable at largest time" (u/usb-c-mode at-max 0) 1)
+            (row "regressed time tears data down"
+                 (fx+ (fx* (stt (u/usb-c-tick live (en 9999))) 10) (data-code (rst (u/usb-c-tick live (en 9999))))) 30)
+            (row "regressed time keeps last ms" (u/usb-c-last-ms (rst (u/usb-c-tick live (en 9999)))) 10000)
+            (row "bad clock refuses new data"
+                 (fx+ (fx* (stt (u/usb-c-request (rst (conn (u/usb-c-init) 10000 (desc 0 1 8 1))) (en -1) 0 1)) 10)
+                      (u/usb-c-mode (rst (u/usb-c-request (rst (conn (u/usb-c-init) 10000 (desc 0 1 8 1))) (en -1) 0 1)) 0)) 30)
+            (row "same time is fine" (stt (u/usb-c-tick live (en 10000))) 0)
+            (row "authority before clock on lock"
+                 (data-code (rst (u/usb-c-tick live (locked-env -1)))) 0)))))
+
+;; Real authority transitions: display fences, revocation barriers, missed locks, and stale snapshots.
+(def- test-authority () -> i64 !io
+  (let* ((open (open-auth))
+         (locked (auth/auth-lock-immediate open nil 2000))
+         (reopened (unlock locked 3000 10))
+         (barrier (auth/auth-lock-immediate open (list 1) 2000))
+         (sa (auth/authoritystate-scanout (locked-auth)))
+         (latched (auth/auth-on-lock-frame-presented (locked-auth) (cs/scanoutauthority-fence-gen sa)
+                                                     (cs/scanoutauthority-scanout-gen sa) 1000 1))
+         (handoff (auth/authresult-state (auth/auth-verify-pin
+                                           (auth/auth-advance-trusted-ms latched 1001) "1357" 1001)))
+         (live2 (rst (enable-mode (u/usb-c-init) 10000 0 1 8 1 1)))
+         (audio2 (rst (enable-mode (u/usb-c-init) 10000 0 1 16 1 5)))
+         (revoked (auth/auth-revoke-all-grants open))
+         (quar-svc (let ((q1 (auth/authresult-state (auth/auth-quarantine-service
+                                                   (auth/auth-lock-immediate open (list 1) 2000) 1 1))))
+                   (auth/authresult-state (auth/auth-confirm-service-teardown q1 1 1))))
+         (missed (u/usb-c-tick live2 (env-of reopened nil nil nil 10000))))
+    (table "real AuthorityState integration"
+      (list (row "open isn't fenced" (b01 (auth/lock-fenced? open)) 0)
+            (row "locked is fenced" (b01 (auth/lock-fenced? locked)) 1)
+            (row "lock bumps the epoch" (auth/authoritystate-session-epoch locked) 2)
+            (row "reopened isn't fenced" (b01 (auth/lock-fenced? reopened)) 0)
+            (row "reopened epoch" (auth/authoritystate-session-epoch reopened) 2)
+            (row "revocation barrier is fenced" (b01 (auth/lock-fenced? barrier)) 1)
+            (row "pin without neutral frame is fenced" (b01 (auth/lock-fenced? handoff)) 1)
+            (row "connect while locked"
+                 (stt (u/usb-c-connect (u/usb-c-init) (env-of locked nil nil nil 10000) (desc 0 1 8 1))) 8)
+            (row "connect during a barrier"
+                 (stt (u/usb-c-connect (u/usb-c-init) (env-of barrier nil nil nil 10000) (desc 0 1 8 1))) 4)
+            (row "a revocation barrier tears audio down"
+                 (data-code (rst (u/usb-c-tick audio2 (env-of barrier nil nil nil 10000)))) 0)
+            (row "a revocation barrier reports fenced"
+                 (stt (u/usb-c-tick audio2 (env-of barrier nil nil nil 10000))) 4)
+            (row "a revoked barrier with no lock fences"
+                 (data-code (rst (u/usb-c-tick live2 (env-of revoked nil nil nil 10000)))) 0)
+            (row "a revoked barrier reports fenced"
+                 (stt (u/usb-c-tick live2 (env-of revoked nil nil nil 10000))) 4)
+            (row "a quarantined service tears audio down"
+                 (data-code (rst (u/usb-c-tick audio2 (env-of quar-svc nil nil nil 10000)))) 0)
+            (row "a quarantined service reports quarantined"
+                 (stt (u/usb-c-tick audio2 (env-of quar-svc nil nil nil 10000))) 7)
+            (row "a missed lock reports locked" (stt missed) 8)
+            (row "a missed lock tears data down" (data-code (rst missed)) 0)
+            (row "a missed lock owes teardown" (pend-code (rst missed)) 15)
+            (row "a rolled-back barrier is stale"
+                 (stt (u/usb-c-tick (rst (u/usb-c-tick (u/usb-c-init) (env-of barrier nil nil nil 10000))) (en 10000))) 14)
+            (row "a rolled-back focus is stale"
+                 (stt (u/usb-c-tick (rst (u/usb-c-tick (u/usb-c-init)
+                                          (env-of (auth/auth-focus-change open "com.example.other" 10000 5) nil nil nil 10000))) (en 10000))) 14)
+            (row "a stale snapshot under BFU still fences"
+                 (stt (u/usb-c-tick (rst missed) (env-of open t nil nil 10000))) 5)
+            (row "a stale snapshot under BFU fences live data"
+                 (data-code (rst (u/usb-c-tick live2 (env-of open t nil nil 10000)))) 0)
+            (row "audio survives the first lock"
+                 (data-code (rst (u/usb-c-tick audio2 (env-of locked nil nil nil 10000)))) 8)
+            (row "audio dies at the second lock with no unlock between"
+                 (data-code (rst (u/usb-c-tick (rst (u/usb-c-tick audio2 (env-of locked nil nil nil 10000)))
+                                             (env-of (auth/auth-lock-immediate reopened nil 4000)
+                                                     nil nil nil 10005)))) 0)
+            (row "connect before the neutral frame"
+                 (stt (u/usb-c-connect (u/usb-c-init) (env-of handoff nil nil nil 10000) (desc 0 1 8 1))) 8)
+            (row "connect at bfu"
+                 (stt (u/usb-c-connect (u/usb-c-init) (env-of open t nil nil 0) (desc 0 1 8 1))) 5)
+            (row "connect in lockdown"
+                 (stt (u/usb-c-connect (u/usb-c-init) (env-of open nil t nil 0) (desc 0 1 8 1))) 6)
+            (row "a real lock tears data down" (data-code (rst (u/usb-c-tick live2 (env-of locked nil nil nil 10000)))) 0)
+            (row "a muted focus gap: prompt dies on focus change"
+                 (b01 (null (u/usb-c-pending-prompt
+                        (rst (u/usb-c-tick (rst (u/usb-c-request (rst (conn (u/usb-c-init) 10000 (desc 0 1 8 1))) (en 10000) 0 1))
+                                       (env-of (auth/auth-focus-change (open-auth) "com.example.other" 10000 5) nil nil nil 10000)))))) 1)
+            (row "a focus change keeps live data"
+                 (data-code (rst (u/usb-c-tick live2
+                        (env-of (auth/auth-focus-change (open-auth) "com.example.other" 10000 5) nil nil nil 10000)))) 8)
+            (row "the old unlocked snapshot is stale" (stt (u/usb-c-tick (rst missed) (en 10000))) 14)
+            (row "stale changes nothing"
+                 (fx+ (fx* (data-code (rst (u/usb-c-tick (rst missed) (en 10000)))) 10)
+                      (u/usb-c-last-ms (rst (u/usb-c-tick (rst missed) (en 10000))))) 10000)
+            (row "stale with a bad clock fences and reports bad clock"
+                 (stt (u/usb-c-tick (rst missed) (en -1))) 3)
+            (row "a missed lock with a negative clock tears down"
+                 (data-code (rst (u/usb-c-tick live2 (env-of reopened nil nil nil -1)))) 0)
+            (row "same epoch on a regressed clock tears down"
+                 (data-code (rst (u/usb-c-tick live2 (en 9999)))) 0)
+            (row "seen session advances" (u/usb-c-seen-session-epoch (rst missed)) 2)
+            (row "a lock with no data still records the epoch"
+                 (stt (u/usb-c-tick (rst (u/usb-c-tick (u/usb-c-init) (env-of locked nil nil nil -1))) (en 0))) 14)
+            (row "barrier watermark advances"
+                 (b01 (fx>= (u/usb-c-seen-barrier-gen (rst (u/usb-c-tick (u/usb-c-init) (env-of barrier nil nil nil 10000)))) (auth/authoritystate-barrier-gen barrier))) 1)
+            (row "focus watermark advances"
+                 (b01 (fx= (u/usb-c-seen-focus-epoch (rst (u/usb-c-tick (u/usb-c-init) (en 10000)))) 1)) 1)))))
+
+;; Round-3 directed tests: descriptor swaps, binding invalidation, missed fences under lock,
+;; bad clocks, repeated polls of the same lock, and generation preservation.
+(def- test-r3 () -> i64 !io
+  (let* ((open (open-auth))
+         (locked (auth/auth-lock-immediate open nil 2000))
+         (locked2 (auth/auth-lock-immediate (unlock locked 3000 10) nil 4000))
+         (reopened (unlock locked 3000 10))
+         (rev-locked (auth/auth-lock-immediate (auth/auth-revoke-all-grants open) nil 2000))
+         (audio (rst (enable-mode (u/usb-c-init) 10000 0 1 16 1 5)))
+         (mtp (rst (enable-mode (u/usb-c-init) 10000 0 1 8 1 1)))
+         (swap-hidden (u/usb-c-connect audio (env-of locked nil nil nil 10005) (desc 0 2 1 2)))
+         (swap-unknown (u/usb-c-connect audio (env-of locked nil nil nil 10005) (desc 0 2 64 2)))
+         (tick1 (rst (u/usb-c-tick audio (env-of locked nil nil nil 10000))))
+         (tick2 (rst (u/usb-c-tick tick1 (env-of locked nil nil nil 10005))))
+         (tick3 (rst (u/usb-c-tick tick2 (env-of locked nil nil nil 10010))))
+         (bad-tick (u/usb-c-tick audio (env-of locked nil nil nil -1)))
+         (bad-regressed (u/usb-c-tick audio (env-of locked nil nil nil 9999)))
+         (missed1 (rst (u/usb-c-tick audio (env-of locked2 nil nil nil 10000))))
+         (missed2 (rst (u/usb-c-tick audio (env-of rev-locked nil nil nil 10000))))
+         (unknown-live (rst (conn mtp 10000 (desc 0 2 64 2))))
+         (unknown-confirmed (rst (u/usb-c-confirm-teardown unknown-live 0
+                                    (u/usb-c-teardown-gen unknown-live 0))))
+         (known-swap (rst (conn (rst (enable-mode (u/usb-c-init) 10000 0 1 8 1 1)) 10000 (desc 0 2 1 2))))
+         (known-confirmed (rst (u/usb-c-confirm-teardown known-swap 0
+                                    (u/usb-c-teardown-gen known-swap 0)))))
+    (table "round-3 directed fixes"
+      (list (row "C1 changed descriptor under lock fences data" (data-code (rst swap-hidden)) 0)
+            (row "C1 changed descriptor under lock reports locked" (stt swap-hidden) 8)
+            (row "C1 changed descriptor owes teardown" (pend-code (rst swap-hidden)) 8)
+            (row "C1 changed descriptor clears binding" (desc-code (rst swap-hidden)) 0)
+            (row "C1 unknown under lock fences data" (data-code (rst swap-unknown)) 0)
+            (row "C1 unknown under lock reports locked" (stt swap-unknown) 8)
+            (row "C1 unknown owes teardown" (pend-code (rst swap-unknown)) 8)
+            (row "C1 unknown clears binding" (desc-code (rst swap-unknown)) 0)
+            (row "C1 unlock after swap stays fenced"
+                 (data-code (rst (u/usb-c-tick (rst swap-hidden) (env-of reopened nil nil nil 10010)))) 0)
+            (row "C1 same descriptor under lock keeps survivor"
+                 (fx+ (fx* (stt (u/usb-c-connect audio (env-of locked nil nil nil 10005) (desc 0 1 16 1))) 10)
+                      (data-code (rst (u/usb-c-connect audio (env-of locked nil nil nil 10005) (desc 0 1 16 1))))) 88)
+            (row "C2 unknown after confirm has no connection"
+                 (stt (u/usb-c-request unknown-confirmed (env-of reopened nil nil nil 10010) 0 1)) 18)
+            (row "C2 unknown prompt never opens"
+                 (b01 (null (u/usb-c-pending-prompt unknown-confirmed))) 1)
+            (row "C2 known swap after confirm has no connection"
+                 (stt (u/usb-c-request known-confirmed (env-of reopened nil nil nil 10010) 0 1)) 18)
+            (row "C2 known swap keeps no stale serial"
+                 (b01 (equal (u/usb-c-serial-hash known-confirmed 0) "")) 1)
+            (row "C3 missed multi-lock fences audio" (data-code missed1) 0)
+            (row "C3 missed multi-lock reports locked"
+                 (stt (u/usb-c-tick audio (env-of locked2 nil nil nil 10000))) 8)
+            (row "C3 missed revocation under lock fences audio" (data-code missed2) 0)
+            (row "C3 missed revocation reports fenced"
+                 (stt (u/usb-c-tick audio (env-of rev-locked nil nil nil 10000))) 4)
+            (row "C3 missed revocation owes teardown" (pend-code missed2) 15)
+            (row "C3 unlock after missed revocation stays fenced"
+                 (data-code (rst (u/usb-c-tick missed2 (env-of reopened nil nil nil 10010)))) 0)
+            (row "C3 stale lock after unlock keeps fenced data"
+                 (stt (u/usb-c-tick missed2 (env-of (unlock locked 3000 10) nil nil nil 10010))) 14)
+            (row "H1 bad clock under lock fences audio" (data-code (rst bad-tick)) 0)
+            (row "H1 bad clock under lock reports bad clock" (stt bad-tick) 3)
+            (row "H1 bad clock under lock owes teardown" (pend-code (rst bad-tick)) 15)
+            (row "H1 regressed clock fences audio" (data-code (rst bad-regressed)) 0)
+            (row "H1 regressed clock reports bad clock" (stt bad-regressed) 3)
+            (row "H2 first poll keeps survivor" (data-code tick1) 8)
+            (row "H2 second poll keeps survivor" (data-code tick2) 8)
+            (row "H2 third poll keeps survivor" (data-code tick3) 8)
+            (row "H2 repeated polls owe no teardown" (pend-code tick3) 0)
+            (row "H2 lifecycle same epoch after tick is idempotent [kill]"
+                 (data-code (rst (u/usb-c-lifecycle tick1 1 2))) 8)
+            (row "H2 lifecycle same epoch owes nothing [kill]"
+                 (pend-code (rst (u/usb-c-lifecycle tick1 1 2))) 0)
+            (row "H2 lifecycle same epoch keeps session [kill]"
+                 (u/usb-c-lock-session (rst (u/usb-c-lifecycle tick1 1 2))) 2)
+            (row "H2 lifecycle second epoch tears down [kill]"
+                 (data-code (rst (u/usb-c-lifecycle tick1 1 3))) 0)
+            (row "H2 lifecycle second epoch owes all [kill]"
+                 (pend-code (rst (u/usb-c-lifecycle tick1 1 3))) 15)
+            (row "H2 lifecycle second epoch raises session [kill]"
+                 (u/usb-c-lock-session (rst (u/usb-c-lifecycle tick1 1 3))) 3)
+            (row "H2 second lock owes all [kill]"
+                 (pend-code (rst (u/usb-c-tick tick1 (env-of locked2 nil nil nil 10005)))) 15)
+            (row "H2 second lock tears survivor"
+                 (data-code (rst (u/usb-c-tick tick1 (env-of locked2 nil nil nil 10005)))) 0)
+            (row "generation repeated fence preserves gen"
+                 (u/usb-c-teardown-gen (rst (u/usb-c-tick (rst (u/usb-c-tick mtp (env-of locked nil nil nil 10000)))
+                                                         (env-of locked nil nil nil 10005))) 0) 1)
+            (row "unknown on pending preserves gen"
+                 (u/usb-c-teardown-gen (rst (u/usb-c-connect (rst (u/usb-c-disconnect mtp 0)) (en 10000)
+                                                              (desc 0 2 64 2))) 0) 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Reference oracle. This is an independent restatement of the contract in the
+;; module header. It calls no policy decision function and shares only the pinned
+;; constant values (which the boundary table checks against literals). Each gate
+;; mirrors what the contract says, not how the policy spells it.
+;; ---------------------------------------------------------------------------
+
+;; Oracle port row.
+(struct OPort (port-id i64) (conn-gen i64) (vid i64) (pid i64) (mask i64) (serial str)
+              (has bool) (mode i64) (data bool) (pend bool) (gen i64) (epoch i64))
+;; Oracle prompt.
+(struct OPrompt (nonce i64) (port-id i64) (conn-gen i64) (vid i64) (pid i64) (mask i64)
+                 (serial str) (mode i64) (created i64) (session i64) (focus i64) (barrier i64))
+;; Oracle environment: fence is 0 open, 1 plain lock, 2 BFU, 3 lockdown, 4 quarantine posture,
+;; 5 revoked-and-unlocked (barrier advanced), 6 revoked-and-locked (pending revocation),
+;; 7 reopened after a missed lock and unlock, 8 focus change, 9 second lock, 10 revocation while
+;; already locked, 11 plain lock, 12 reopened second lock. session, focus and barrier are
+;; copied from the real AuthorityState, so the oracle and policy read the same epochs.
+(struct OEnv (fence i64) (session i64) (focus i64) (barrier i64) (now i64))
+;; Everything the oracle remembers. seen-locked records that the current lock episode has been entered,
+;; unlocked-session is the highest observed unlocked session epoch, lock-session is the highest observed
+;; lock session epoch (lifecycle signals name their epoch explicitly, so no episode is ever guessed), and
+;; gen-exhausted latches once the largest teardown generation has been consumed.
+(struct Oracle (ports (list OPort)) (prompt (? OPrompt)) (last-ms i64)
+               (seen-session i64) (seen-focus i64) (seen-barrier i64)
+               (next-nonce i64) (next-gen i64)
+               (seen-locked bool) (unlocked-session i64) (lock-session i64)
+               (gen-exhausted bool))
+;; Oracle outcome.
+(struct ORes (oracle Oracle) (status i64) (id i64))
+;; Oracle environment-gate outcome.
+(struct OPrep (oracle Oracle) (status i64))
+
+;; One fresh oracle row.
+(def- o-port ((id i64)) -> OPort (make-OPort id 0 0 0 0 "" nil 0 nil nil 0 0))
+;; A fresh oracle.
+(def- o-init () -> Oracle (make-Oracle (list (o-port 0) (o-port 1) (o-port 2) (o-port 3))
+                                       nil -1 0 0 0 1 1 nil 0 0 nil))
+;; Oracle result.
+(def- o-res ((o Oracle) (status i64) (id i64)) -> ORes (make-ORes o status id))
+;; The oracle row for port p.
+(def- o-at ((xs (list OPort)) (p i64)) -> OPort
+  (cond ((fx= p 1) (car (cdr xs)))
+        ((fx= p 2) (car (cdr (cdr xs))))
+        ((fx= p 3) (car (cdr (cdr (cdr xs)))))
+        (t (car xs))))
+;; xs with the row for p replaced by v.
+(def- o-with ((xs (list OPort)) (p i64) (v OPort)) -> (list OPort)
+  (if (null xs) nil
+    (cons (if (fx= (oport-port-id (car xs)) p) v (car xs)) (o-with (cdr xs) p v))))
+;; A charge-only copy of v that owes gen.
+(def- o-charged ((v OPort) (gen i64)) -> OPort
+  (make-OPort (oport-port-id v) (oport-conn-gen v) (oport-vid v) (oport-pid v) (oport-mask v)
+              (oport-serial v) (oport-has v) 0 nil t gen (oport-epoch v)))
+;; A charge-only copy of v that owes gen with the descriptor binding invalidated.
+(def- o-cleared ((v OPort) (gen i64)) -> OPort
+  (make-OPort (oport-port-id v) 0 0 0 0 "" nil 0 nil t gen 0))
+;; Saturate a generation at the id bound.
+(def- o-clamp ((g i64)) -> i64 (if (fx> g 72057594037927935) 72057594037927935 g))
+;; True once the largest teardown generation has been consumed.
+(def- o-gen-exhausted? ((o Oracle)) -> bool (oracle-gen-exhausted o))
+;; Advance the generation counter without passing the bound, latching exhaustion when the bound
+;; is used. Matches adv-gen in the policy.
+(def- o-adv ((o Oracle) (n i64)) -> Oracle
+  (let* ((old (o-clamp (oracle-next-gen o)))
+         (nxt (o-clamp (fx+ old n))))
+    (oracle-with-gen-exhausted (oracle-with-next-gen o nxt)
+      (or (oracle-gen-exhausted o) (fx>= (fx+ old (fx- n 1)) 72057594037927935)))))
+;; Record one timed observation of the authority on o. lock-session is strictly monotonic and never
+;; rolls back, so a replayed older locked snapshot can never lower it from 2 to 1 or 3 to 2. An unlocked
+;; observation raises unlocked-session to its session, which is how a late signal from that same
+;; already-unlocked episode is later recognized and ignored. Matches with-lock in the policy.
+(def- o-with-lock ((o Oracle) (locked bool) (lsess i64)) -> Oracle
+  (oracle-with-unlocked-session
+    (oracle-with-lock-session
+      (oracle-with-seen-locked o locked)
+      (if (fx> (oracle-lock-session o) lsess) (oracle-lock-session o) lsess))
+    (if locked (oracle-unlocked-session o)
+      (if (fx> lsess (oracle-unlocked-session o)) lsess (oracle-unlocked-session o)))))
+;; Drop the prompt when it names port p.
+(def- o-drop-prompt-on ((o Oracle) (p i64)) -> Oracle
+  (let ((q (oracle-prompt o)))
+    (if (and (not (null q)) (fx= (oprompt-port-id q) p)) (oracle-with-prompt o nil) o)))
+;; Charge one port with a fresh generation and drop its prompt. A port that already owes keeps its gen.
+(def- o-fence-port ((o Oracle) (p i64)) -> Oracle
+  (let* ((slot (o-at (oracle-ports o) p))
+         (gen (if (oport-pend slot) (oport-gen slot) (o-clamp (oracle-next-gen o)))))
+    (o-adv (o-drop-prompt-on (oracle-with-ports o
+      (o-with (oracle-ports o) p (o-charged slot gen))) p) 1)))
+;; Charge one port and invalidate its descriptor binding, for a refused or changed descriptor.
+(def- o-fence-port-cleared ((o Oracle) (p i64)) -> Oracle
+  (let* ((slot (o-at (oracle-ports o) p))
+         (gen (if (oport-pend slot) (oport-gen slot) (o-clamp (oracle-next-gen o)))))
+    (o-adv (o-drop-prompt-on (oracle-with-ports o
+      (o-with (oracle-ports o) p (o-cleared slot gen))) p) 1)))
+;; One hard fence step: a row already owing a teardown keeps its generation.
+(def- o-fence-one ((v OPort) (gen i64)) -> OPort
+  (if (oport-pend v) v (o-charged v (o-clamp gen))))
+;; True for the exact passive audio survivor of the locked session. The port must have been authorized
+;; in the locked session or the one before; repeated polls of the same lock keep it.
+(def- o-survives? ((v OPort) (session i64)) -> bool
+  (and (oport-has v) (oport-data v) (fx= (oport-mode v) 5) (fx= (oport-mask v) 16)
+       (or (fx= (oport-epoch v) session) (fx= (oport-epoch v) (fx- session 1)))))
+;; One plain-lock fence step: survivors, idle rows, and already-pending rows keep their place.
+(def- o-lock-step ((v OPort) (gen i64) (session i64)) -> OPort
+  (cond ((o-survives? v session) v)
+        ((oport-pend v) v)
+        ((and (fx= (oport-mode v) 0) (not (oport-data v))) v)
+        (t (o-charged v (o-clamp gen)))))
+;; Tear every port down and owe a teardown on each one.
+(def- o-all ((o Oracle)) -> Oracle
+  (let ((g (oracle-next-gen o)))
+    (o-adv (oracle-with-prompt
+      (oracle-with-ports o (list (o-fence-one (car (oracle-ports o)) g)
+                                (o-fence-one (car (cdr (oracle-ports o))) (fx+ g 1))
+                                (o-fence-one (car (cdr (cdr (oracle-ports o)))) (fx+ g 2))
+                                (o-fence-one (car (cdr (cdr (cdr (oracle-ports o))))) (fx+ g 3)))) nil) 4)))
+;; Tear every non-audio port down for a plain lock.
+(def- o-lock ((o Oracle) (session i64)) -> Oracle
+  (let ((g (oracle-next-gen o)))
+    (o-adv (oracle-with-prompt
+      (oracle-with-ports o (list (o-lock-step (car (oracle-ports o)) g session)
+                                (o-lock-step (car (cdr (oracle-ports o))) (fx+ g 1) session)
+                                (o-lock-step (car (cdr (cdr (oracle-ports o)))) (fx+ g 2) session)
+                                (o-lock-step (car (cdr (cdr (cdr (oracle-ports o))))) (fx+ g 3) session))) nil) 4)))
+;; Drop the prompt when its epochs no longer match the live authority.
+(def- o-unbound ((o Oracle) (e OEnv)) -> Oracle
+  (let ((q (oracle-prompt o)))
+    (if (or (null q)
+          (and (fx= (oprompt-session q) (oenv-session e))
+            (fx= (oprompt-focus q) (oenv-focus e))
+            (fx= (oprompt-barrier q) (oenv-barrier e))))
+      o
+      (oracle-with-prompt o nil))))
+;; Drop a prompt whose window has passed.
+(def- o-drop ((o Oracle) (now i64)) -> Oracle
+  (let ((q (oracle-prompt o)))
+    (if (and (not (null q)) (fx>= (fx- now (oprompt-created q)) 30000))
+      (oracle-with-prompt o nil) o)))
+;; True for a bad CLOCK_BOOTTIME uptime after the last accepted one.
+(def- o-bad-clock ((o Oracle) (now i64)) -> bool
+  (or (fx< now 0) (fx> now 999999999999999999) (fx< now (oracle-last-ms o))))
+;; Raise the watermarks without ever lowering them.
+(def- o-synced ((o Oracle) (e OEnv)) -> Oracle
+  (let ((ss (oenv-session e)) (ff (oenv-focus e)) (bb (oenv-barrier e)))
+    (oracle-with-seen-barrier
+      (oracle-with-seen-focus
+        (oracle-with-seen-session o (if (fx> ss (oracle-seen-session o)) ss (oracle-seen-session o)))
+        (if (fx> ff (oracle-seen-focus o)) ff (oracle-seen-focus o)))
+      (if (fx> bb (oracle-seen-barrier o)) bb (oracle-seen-barrier o)))))
+;; True when the fence codes a posture rather than a lock.
+(def- o-posture? ((e OEnv)) -> bool
+  (or (fx= (oenv-fence e) 2) (fx= (oenv-fence e) 3) (fx= (oenv-fence e) 4)))
+;; The refusal a posture answers with.
+(def- o-posture-status ((o Oracle) (e OEnv)) -> i64
+  (cond
+    ((o-bad-clock o (oenv-now e)) 3)
+    ((fx= (oenv-fence e) 3) 6)
+    ((fx= (oenv-fence e) 2) 5)
+    (t 7)))
+;; The refusal a rolled-back snapshot that still fences answers with: bad clock first, then posture,
+;; then the hard fence, then the plain lock.
+(def- o-stale-status ((o Oracle) (e OEnv)) -> i64
+  (cond
+    ((o-bad-clock o (oenv-now e)) 3)
+    ((o-posture? e) (o-posture-status o e))
+    ((fx= (oenv-fence e) 6) 4)
+    ((fx= (oenv-fence e) 1) 8)
+    ((fx= (oenv-fence e) 9) 8)
+    ((fx= (oenv-fence e) 10) 8)
+    (t 8)))
+;; True when any port has data lines enabled at all.
+(def- o-any-data ((o Oracle)) -> bool
+  (or (oport-data (o-at (oracle-ports o) 0)) (oport-data (o-at (oracle-ports o) 1))
+      (oport-data (o-at (oracle-ports o) 2)) (oport-data (o-at (oracle-ports o) 3))))
+;; True for one live port authorized before the locked session and the one before it.
+(def- o-stale-row? ((v OPort) (session i64)) -> bool
+  (and (oport-data v) (not (fx= (oport-epoch v) session))
+       (not (fx= (oport-epoch v) (fx- session 1)))))
+;; True when any live port predates the current lock episode: a lock was missed.
+(def- o-any-stale? ((o Oracle) (session i64)) -> bool
+  (or (o-stale-row? (o-at (oracle-ports o) 0) session)
+      (o-stale-row? (o-at (oracle-ports o) 1) session)
+      (o-stale-row? (o-at (oracle-ports o) 2) session)
+      (o-stale-row? (o-at (oracle-ports o) 3) session)))
+;; True when any port has data lines enabled outside session: a lock was missed.
+(def- o-outside? ((o Oracle) (session i64)) -> bool
+  (or (and (oport-data (o-at (oracle-ports o) 0)) (not (fx= (oport-epoch (o-at (oracle-ports o) 0)) session)))
+      (and (oport-data (o-at (oracle-ports o) 1)) (not (fx= (oport-epoch (o-at (oracle-ports o) 1)) session)))
+      (and (oport-data (o-at (oracle-ports o) 2)) (not (fx= (oport-epoch (o-at (oracle-ports o) 2)) session)))
+      (and (oport-data (o-at (oracle-ports o) 3)) (not (fx= (oport-epoch (o-at (oracle-ports o) 3)) session)))))
+;; The environment gate from the contract: a rolled-back authority (an epoch below seen-session or below
+;; lock-session) never raises watermarks, except that a posture, fence, lock, or bad clock still tears data
+;; down. The posture, hard-fence, and bad-clock fences run above the retrograde check, so a BFU, lockdown,
+;; quarantine, revocation, or bad clock after a signalled lock fences everything without rolling
+;; lock-session back. A saved pre-lock snapshot, locked or unlocked, after a signalled lock is rolled back
+;; the same way and enables no new data, and its replay never rolls lock-session back. A barrier advance
+;; past seen is a revocation and never stale: it fences everything and raises seen-barrier even under a
+;; signalled lock. A bad clock always tears everything down. A newer session or barrier with data still live
+;; means a missed lock or revocation and always wins over a plain lock; only the first observation of a new
+;; lock (session above seen) keeps the exact audio survivor across its own one barrier step, and any barrier
+;; advance while already locked tears everything down. Every good-clock observation records its uptime. A
+;; plain lock keys the survivor to the locked session; a second lock observed by poll while the previous
+;; episode is still locked tears down everything including passive audio, the same epoch is idempotent, and
+;; an unlocked observation raises unlocked-session to its session.
+(def- o-prep ((o0 Oracle) (e OEnv)) -> OPrep
+  (let* ((now (oenv-now e)) (ss (oenv-session e)) (ff (oenv-focus e)) (bb (oenv-barrier e)))
+    (if (or (fx< ss 1) (fx< ss (oracle-seen-session o0))
+            (fx< ff (oracle-seen-focus o0)) (fx< bb (oracle-seen-barrier o0))
+            (fx< ss (oracle-lock-session o0)))
+      (cond
+        ((and (fx> bb (oracle-seen-barrier o0)) (fx= ss (oracle-seen-session o0)))
+         (make-OPrep
+           (o-all
+             (if (o-bad-clock o0 now) (o-synced o0 e)
+               (oracle-with-last-ms (o-synced o0 e) now)))
+           (cond ((o-bad-clock o0 now) 3)
+                 ((o-posture? e) (o-posture-status o0 e))
+                 ((fx= (oenv-fence e) 6) 4)
+                 ((or (fx= (oenv-fence e) 1) (fx= (oenv-fence e) 9)
+                       (fx= (oenv-fence e) 10) (fx= (oenv-fence e) 11)) 8)
+                 (t 4))))
+        ((or (o-posture? e) (o-bad-clock o0 now) (fx= (oenv-fence e) 6))
+         (make-OPrep (o-all o0) (o-stale-status o0 e)))
+        ((fx< ss (oracle-lock-session o0))
+         (make-OPrep o0 14))
+        ((or (fx= (oenv-fence e) 1) (fx= (oenv-fence e) 6) (fx= (oenv-fence e) 9)
+              (fx= (oenv-fence e) 10) (fx= (oenv-fence e) 11))
+         (make-OPrep (o-all o0) (o-stale-status o0 e)))
+        (t (make-OPrep o0 14)))
+      (let* ((in (o-unbound o0 e)) (base (o-synced in e))
+             (locked (or (fx= (oenv-fence e) 1) (fx= (oenv-fence e) 9)
+                         (fx= (oenv-fence e) 10) (fx= (oenv-fence e) 11)))
+             (tb (if (o-bad-clock o0 now) base (oracle-with-last-ms base now))))
+        (cond
+          ((o-posture? e) (make-OPrep (o-with-lock (o-all tb) locked ss) (o-posture-status o0 e)))
+          ((fx= (oenv-fence e) 6)
+           (make-OPrep (o-with-lock (o-all tb) locked ss)
+                       (if (o-bad-clock o0 now) 3 4)))
+          ((o-bad-clock o0 now)
+           (make-OPrep (o-with-lock (o-all base) locked ss) 3))
+          ((and (fx> ss (oracle-seen-session in)) (not locked) (o-outside? in ss))
+           (make-OPrep (o-with-lock (o-all tb) locked ss) 8))
+          ((and locked (o-any-stale? in ss))
+           (make-OPrep (o-with-lock (o-all tb) locked ss) 8))
+          ((and (o-any-data in)
+                (fx> bb (fx+ (oracle-seen-barrier in)
+                             (if (and locked (fx> ss (oracle-seen-session in))) 1 0))))
+           (make-OPrep (o-with-lock (o-all tb) locked ss) 4))
+          ;; A second lock observed by poll while the previous episode is still locked tears down
+          ;; every port including passive audio, exactly like a second signal above lock-session.
+          ((and locked (fx> ss (oracle-lock-session in)) (oracle-seen-locked in)
+                (fx> (oracle-lock-session in) 0))
+           (make-OPrep (o-with-lock (o-all tb) t ss) 8))
+          (locked
+           (make-OPrep (o-with-lock (o-lock tb ss) t ss) 8))
+          (t (make-OPrep (o-with-lock tb nil ss) 0)))))))
+;; True for a valid bounded port id.
+(def- o-port-ok? ((p i64)) -> bool (and (fx>= p 0) (fx< p 4)))
+;; The class bit a data mode needs, or -1.
+(def- o-class ((mode i64)) -> i64
+  (cond ((fx= mode 1) 8) ((fx= mode 2) 2) ((fx= mode 3) 1)
+        ((fx= mode 4) 4) ((fx= mode 5) 16) ((fx= mode 6) 32) (t -1)))
+;; True when the serial is 64 lowercase hex characters.
+(def- o-hex? ((s str) (i i64)) -> bool
+  (or (fx>= i (len s))
+      (let ((c (byte s i)))
+        (and (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102))) (o-hex? s (fx+ i 1))))))
+;; True for a known descriptor.
+(def- o-desc-ok ((g i64) (vid i64) (pid i64) (mask i64) (ser str)) -> bool
+  (and (fx>= g 1) (fx>= vid 0) (fx<= vid 65535) (fx>= pid 0) (fx<= pid 65535)
+       (fx> mask 0) (fx= (fxand mask 63) mask) (fx= (len ser) 64) (o-hex? ser 0)))
+;; True when the stored oracle row differs from the incoming descriptor in any binding field.
+(def- o-differs? ((v OPort) (g i64) (vid i64) (pid i64) (mask i64) (ser str)) -> bool
+  (or (not (fx= (oport-conn-gen v) g)) (not (fx= (oport-vid v) vid))
+      (not (fx= (oport-pid v) pid)) (not (fx= (oport-mask v) mask))
+      (not (equal (oport-serial v) ser))))
+;; Connect in the oracle. A refused or changed descriptor invalidates the old binding even when the
+;; observation is already refused, and a live or pending replacement never keeps data enabled.
+(def- o-connect ((o Oracle) (e OEnv) (p i64) (g i64) (vid i64) (pid i64) (mask i64) (ser str)) -> ORes
+  (let* ((pre (o-prep o e)) (me (oprep-oracle pre))
+         (a (if (fx= (oprep-status pre) 0) (o-drop me (oenv-now e)) me))
+         (slot (o-at (oracle-ports a) p)))
+    (cond
+      ((and (o-port-ok? p) (not (o-desc-ok g vid pid mask ser)))
+       (if (fx= (oprep-status pre) 0) (o-res (o-fence-port-cleared a p) 19 p)
+         (o-res (o-fence-port-cleared a p) (oprep-status pre) 0)))
+      ((not (fx= (oprep-status pre) 0))
+       (if (and (o-port-ok? p) (oport-has slot) (o-differs? slot g vid pid mask ser))
+         (o-res (o-fence-port-cleared a p) (oprep-status pre) 0)
+         (o-res a (oprep-status pre) 0)))
+      ;; A changed descriptor on a live port always fences, even when generations are exhausted.
+      ((and (o-port-ok? p) (oport-has slot) (o-differs? slot g vid pid mask ser)
+            (or (oport-data slot) (not (fx= (oport-mode slot) 0))))
+       (o-res (o-fence-port-cleared a p) 10 p))
+      ((o-gen-exhausted? a) (o-res a 20 0))
+      ((not (o-port-ok? p)) (o-res a 9 p))
+      ((and (oport-has slot) (o-differs? slot g vid pid mask ser) (oport-pend slot))
+       (o-res (o-fence-port-cleared a p) 10 p))
+      ((oport-pend slot) (o-res a 10 p))
+      ((or (oport-data slot) (not (fx= (oport-mode slot) 0)))
+       (o-res (o-fence-port-cleared a p) 10 p))
+      (t (o-res (o-drop-prompt-on (oracle-with-ports a (o-with (oracle-ports a) p
+                  (make-OPort p g vid pid mask ser t 0 nil nil (oport-gen slot) (oport-epoch slot)))) p) 0 p)))))
+;; Request in the oracle. A charge-only request is a downgrade, even while locked.
+(def- o-request ((o Oracle) (e OEnv) (p i64) (mode i64)) -> ORes
+  (let* ((pre (o-prep o e)) (me (oprep-oracle pre))
+         (a (if (fx= (oprep-status pre) 0) (o-drop me (oenv-now e)) me))
+         (slot (o-at (oracle-ports a) p)) (nonce (oracle-next-nonce a)))
+    (cond
+      ((and (fx= mode 0) (o-port-ok? p) (oport-data slot))
+       (o-res (o-fence-port a p) 0 p))
+      ((not (fx= (oprep-status pre) 0)) (o-res a (oprep-status pre) 0))
+      ((not (o-port-ok? p)) (o-res a 9 p))
+      ((oport-pend slot) (o-res a 10 p))
+      ((not (oport-has slot)) (o-res a 18 p))
+      ((fx= mode 0)
+       (o-res (if (oport-data slot) (o-fence-port a p) (o-drop-prompt-on a p)) 0 p))
+      ((o-gen-exhausted? a) (o-res a 20 0))
+      ((or (fx< mode 1) (fx> mode 6)) (o-res a 2 p))
+      ((fx= (fxand (oport-mask slot) (o-class mode)) 0) (o-res a 15 p))
+      ((not (null (oracle-prompt a))) (o-res a 17 p))
+      ((fx> nonce 72057594037927935) (o-res a 20 0))
+      ((oport-data slot)
+       (if (fx= (oport-mode slot) mode) (o-res a 0 p) (o-res a 15 p)))
+      (t (o-res (oracle-with-next-nonce
+                  (oracle-with-prompt a
+                    (make-OPrompt nonce p (oport-conn-gen slot) (oport-vid slot) (oport-pid slot)
+                                  (oport-mask slot) (oport-serial slot) mode (oenv-now e)
+                                  (oenv-session e) (oenv-focus e) (oenv-barrier e)))
+                  (fx+ nonce 1)) 1 nonce)))))
+;; True when consent names the open prompt, the live authority, and the live descriptor exactly.
+(def- o-consent-ok ((o Oracle) (e OEnv) (nonce i64) (ss i64) (ff i64) (bb i64) (cg i64) (md i64)
+                   (p i64) (vid i64) (pid i64) (mask i64) (ser str) (issued i64)) -> bool
+  (let* ((q (oracle-prompt o)) (slot (if (null q) nil (o-at (oracle-ports o) p))) (now (oenv-now e)))
+    (and (not (null q)) (o-port-ok? p)
+         (fx= nonce (oprompt-nonce q)) (fx= p (oprompt-port-id q))
+         (fx= ss (oenv-session e)) (fx= ss (oprompt-session q))
+         (fx= ff (oenv-focus e)) (fx= ff (oprompt-focus q))
+         (fx= bb (oenv-barrier e)) (fx= bb (oprompt-barrier q))
+         (fx= cg (oprompt-conn-gen q)) (fx= md (oprompt-mode q))
+         (fx= vid (oprompt-vid q)) (fx= pid (oprompt-pid q))
+         (fx= mask (oprompt-mask q)) (equal ser (oprompt-serial q))
+         (not (null slot)) (oport-has slot)
+         (fx= (oport-conn-gen slot) (oprompt-conn-gen q))
+         (fx= (oport-vid slot) (oprompt-vid q)) (fx= (oport-pid slot) (oprompt-pid q))
+         (fx= (oport-mask slot) (oprompt-mask q)) (equal (oport-serial slot) (oprompt-serial q))
+         (fx>= issued (oprompt-created q)) (fx<= issued now)
+         (fx< (fx- now issued) 30000))))
+;; Answer in the oracle. Every failure after the prompt check burns it.
+(def- o-answer ((o Oracle) (e OEnv) (nonce i64) (ss i64) (ff i64) (bb i64) (cg i64) (md i64)
+                (p i64) (vid i64) (pid i64) (mask i64) (ser str) (issued i64) (approve bool)) -> ORes
+  (let* ((pre (o-prep o e)) (a (oprep-oracle pre)) (q (oracle-prompt a)) (now (oenv-now e)))
+    (cond
+      ((not (fx= (oprep-status pre) 0)) (o-res a (oprep-status pre) 0))
+      ((o-gen-exhausted? a) (o-res a 20 0))
+      ((null q) (o-res a 12 0))
+      ((fx>= (fx- now (oprompt-created q)) 30000) (o-res (oracle-with-prompt a nil) 13 0))
+      ((not (o-port-ok? p)) (o-res (oracle-with-prompt a nil) 15 p))
+      ((not (fx= p (oprompt-port-id q))) (o-res (oracle-with-prompt a nil) 15 p))
+      ((oport-pend (o-at (oracle-ports a) (oprompt-port-id q)))
+       (o-res (oracle-with-prompt a nil) 10 p))
+      ((not (o-consent-ok a e nonce ss ff bb cg md p vid pid mask ser issued))
+       (o-res (oracle-with-prompt a nil) 15 p))
+      ((not approve) (o-res (oracle-with-prompt a nil) 16 p))
+      (t (o-res (oracle-with-prompt
+                  (oracle-with-ports a (o-with (oracle-ports a) (oprompt-port-id q)
+                    (make-OPort (oprompt-port-id q) (oprompt-conn-gen q) (oprompt-vid q)
+                                (oprompt-pid q) (oprompt-mask q) (oprompt-serial q) t
+                                (oprompt-mode q) t nil
+                                (oport-gen (o-at (oracle-ports a) (oprompt-port-id q))) (oenv-session e)))) nil) 0 (oprompt-port-id q))))))
+;; Confirm in the oracle.
+(def- o-confirm ((o Oracle) (p i64) (gen i64)) -> ORes
+  (let ((slot (o-at (oracle-ports o) p)))
+    (cond ((not (o-port-ok? p)) (o-res o 9 p))
+          ((not (oport-pend slot)) (o-res o 11 p))
+          ((not (fx= gen (oport-gen slot))) (o-res o 2 p))
+          (t (o-res (oracle-with-ports o (o-with (oracle-ports o) p
+                       (make-OPort p (oport-conn-gen slot) (oport-vid slot) (oport-pid slot)
+                                   (oport-mask slot) (oport-serial slot) (oport-has slot)
+                                   0 nil nil (oport-gen slot) (oport-epoch slot)))) 0 p)))))
+;; Disconnect in the oracle. A port that already owes keeps its generation. On an exhausted counter an
+;; idle port fails closed with 20 instead of reusing the largest generation; an already-owed debt or live
+;; data still goes through the fence. Matches usb-c-disconnect.
+(def- o-disconnect ((o Oracle) (p i64)) -> ORes
+  (if (not (o-port-ok? p)) (o-res o 9 p)
+    (let ((slot (o-at (oracle-ports o) p)))
+      (if (and (o-gen-exhausted? o) (not (oport-pend slot)) (fx= (oport-mode slot) 0) (not (oport-data slot)))
+        (o-res o 20 p)
+        (let* ((gen (if (oport-pend slot) (oport-gen slot)
+                        (o-clamp (oracle-next-gen o)))))
+          (o-res (o-adv (o-drop-prompt-on (oracle-with-ports o
+            (o-with (oracle-ports o) p (make-OPort p 0 0 0 0 "" nil 0 nil t gen 0))) p) 1) 0 p))))))
+;; Downgrade in the oracle. A port that already owes keeps its generation. On an exhausted counter an
+;; idle downgrade fails closed with 20 instead of reusing the largest generation. Matches usb-c-downgrade.
+(def- o-downgrade ((o Oracle) (p i64)) -> ORes
+  (if (not (o-port-ok? p)) (o-res o 9 p)
+    (let ((slot (o-at (oracle-ports o) p)))
+      (if (and (o-gen-exhausted? o) (not (oport-pend slot)) (fx= (oport-mode slot) 0) (not (oport-data slot)))
+        (o-res o 20 p)
+        (let* ((gen (if (oport-pend slot) (oport-gen slot) (o-clamp (oracle-next-gen o)))))
+          (o-res (o-adv (o-drop-prompt-on (oracle-with-ports o
+            (o-with (oracle-ports o) p (o-charged slot gen))) p) 1) 0 p))))))
+;; Lifecycle in the oracle. Every event takes the authority's current session-epoch as s, so a LOCK always
+;; names its episode exactly and matches the timed poll of the same epoch (either order reaches the same
+;; state): a malformed s (zero or less) fails closed with everything torn down and locked; a signal at or
+;; below unlocked-session belongs to an already-unlocked episode and is ignored; a signal at the current
+;; lock-session while locked is the same episode and is idempotent; any other LOCK above lock-session opens a
+;; genuinely new episode (everything tears down when the previous episode is still locked, otherwise only
+;; non-audio ports are fenced). SLEEP (6) and SHUTDOWN (7) always tear down every port and latch locked.
+;; It matches usb-c-lifecycle exactly.
+(def- o-lifecycle ((o Oracle) (event i64) (s i64)) -> ORes
+  (cond
+    ((fx= event 1)
+     (cond
+       ((fx<= s 0) (o-res (o-with-lock (o-all o) t s) 8 0))
+       ((fx<= s (oracle-unlocked-session o)) (o-res o 0 0))
+       ((and (fx= s (oracle-lock-session o)) (oracle-seen-locked o)) (o-res o 0 0))
+       ((fx< s (oracle-lock-session o)) (o-res o 0 0))
+       ((and (oracle-seen-locked o) (fx> (oracle-lock-session o) 0))
+        (o-res (o-with-lock (o-all o) t s) 0 0))
+       (t (o-res (o-with-lock (o-lock o s) t s) 0 0))))
+    ((or (fx= event 6) (fx= event 7)) (o-res (o-with-lock (o-all o) t s) 0 0))
+    ((or (fx= event 2) (fx= event 3) (fx= event 4) (fx= event 5)) (o-res (o-all o) 0 0))
+    (t (o-res o 2 0))))
+;; Tick in the oracle.
+(def- o-tick ((o Oracle) (e OEnv)) -> ORes
+  (let ((pre (o-prep o e)))
+    (if (fx= (oprep-status pre) 0) (o-res (o-drop (oprep-oracle pre) (oenv-now e)) 0 0)
+      (o-res (oprep-oracle pre) (oprep-status pre) 0))))
+
+;; ---------------------------------------------------------------------------
+;; The seeded walk
+;; ---------------------------------------------------------------------------
+
+;; Ports as text, from the policy.
+(def- ports-text ((xs (list u/UsbCPort))) -> str
+  (if (null xs) ""
+    (let ((p (car xs)))
+      (cat (str (u/usbcport-port-id p)) ":" (str (u/usbcport-conn-gen p)) ":" (str (u/usbcport-vid p))
+           ":" (str (u/usbcport-pid p)) ":" (str (u/usbcport-class-mask p)) ":"
+           (u/usbcport-serial-hash p) ":" (str (b01 (u/usbcport-has-desc p))) ":"
+           (str (u/usbcport-mode p)) ":" (str (b01 (u/usbcport-data-enabled p))) ":"
+           (str (b01 (u/usbcport-teardown-pending p))) ":" (str (u/usbcport-teardown-gen p)) ":"
+           (str (u/usbcport-session-epoch p)) ";" (ports-text (cdr xs))))))
+;; Everything visible about a policy state.
+(def- seen ((st u/UsbCState)) -> str
+  (let ((q (u/usb-c-pending-prompt st)))
+    (cat (ports-text (u/usb-c-ports st))
+         "|" (if (null q) "-"
+               (cat (str (u/usbcprompt-nonce q)) ":" (str (u/usbcprompt-port-id q)) ":"
+                    (str (u/usbcprompt-conn-gen q)) ":" (str (u/usbcprompt-vid q)) ":"
+                    (str (u/usbcprompt-pid q)) ":" (str (u/usbcprompt-class-mask q)) ":"
+                    (u/usbcprompt-serial-hash q) ":" (str (u/usbcprompt-mode q)) ":"
+                    (str (u/usbcprompt-created-ms q)) ":" (str (u/usbcprompt-session-epoch q)) ":"
+                    (str (u/usbcprompt-focus-epoch q)) ":" (str (u/usbcprompt-barrier-gen q))))
+         "|" (str (u/usb-c-last-ms st)) ":" (str (u/usb-c-seen-session-epoch st)) ":"
+         (str (u/usb-c-seen-focus-epoch st)) ":" (str (u/usb-c-seen-barrier-gen st)) ":"
+         (str (b01 (u/usb-c-seen-locked? st))) ":" (str (u/usb-c-unlocked-session-epoch st)) ":"
+         (str (u/usb-c-lock-session st)) ":" (str (b01 (u/usb-c-gen-exhausted? st))))))
+;; The same ports as text, from the oracle.
+(def- o-ports-text ((xs (list OPort))) -> str
+  (if (null xs) ""
+    (let ((p (car xs)))
+      (cat (str (oport-port-id p)) ":" (str (oport-conn-gen p)) ":" (str (oport-vid p)) ":"
+           (str (oport-pid p)) ":" (str (oport-mask p)) ":" (oport-serial p) ":"
+           (str (b01 (oport-has p))) ":" (str (oport-mode p)) ":" (str (b01 (oport-data p))) ":"
+           (str (b01 (oport-pend p))) ":" (str (oport-gen p)) ":" (str (oport-epoch p)) ";"
+           (o-ports-text (cdr xs))))))
+;; Everything the oracle expects to be visible.
+(def- o-seen ((o Oracle)) -> str
+  (let ((q (oracle-prompt o)))
+    (cat (o-ports-text (oracle-ports o))
+         "|" (if (null q) "-"
+               (cat (str (oprompt-nonce q)) ":" (str (oprompt-port-id q)) ":"
+                    (str (oprompt-conn-gen q)) ":" (str (oprompt-vid q)) ":"
+                    (str (oprompt-pid q)) ":" (str (oprompt-mask q)) ":"
+                    (oprompt-serial q) ":" (str (oprompt-mode q)) ":"
+                    (str (oprompt-created q)) ":" (str (oprompt-session q)) ":"
+                    (str (oprompt-focus q)) ":" (str (oprompt-barrier q))))
+         "|" (str (oracle-last-ms o)) ":" (str (oracle-seen-session o)) ":"
+         (str (oracle-seen-focus o)) ":" (str (oracle-seen-barrier o)) ":"
+         (str (b01 (oracle-seen-locked o))) ":" (str (oracle-unlocked-session o)) ":"
+         (str (oracle-lock-session o)) ":" (str (b01 (oracle-gen-exhausted o))))))
+
+;; The walk's xorshift.
+(def- rnd ((x i64)) -> i64
+  (let* ((a (fxand (fxxor x (fxshl x 13)) 4294967295)) (b (fxxor a (fxshr a 17))))
+    (fxand (fxxor b (fxshl b 5)) 4294967295)))
+;; A number 0..n-1 from x.
+(def- pick ((x i64) (n i64)) -> i64 (mod (fxshr x 8) n))
+;; The walk in flight. Counts hold one total per status. Live counts steps with data enabled, promps
+;; counts opened prompts, and appr counts approved consents.
+(struct Walk (state u/UsbCState) (oracle Oracle) (now i64) (serial i64) (gen i64)
+             (bad i64) (digest str) (counts (vec i64)) (live i64) (promps i64) (appr i64))
+;; The thirteen real authorities the walk steps through, one per fence code: open, plain lock,
+;; postures, revoked-and-unlocked, revoked-and-locked, reopened after a missed lock, a focus change,
+;; a second lock, a revocation issued while already locked, and a reopened second lock.
+(def- walk-auths ((open auth/AuthorityState)) -> (list auth/AuthorityState)
+  (let ((locked2 (auth/auth-lock-immediate (unlock (auth/auth-lock-immediate open nil 2000) 3000 10) nil 4000)))
+    (list open (locked-auth) open open open (revoked-auth open) (barrier-auth open)
+          (reopened-auth open) (focused-auth open) locked2
+          (auth/auth-revoke-all-grants (auth/auth-lock-immediate open nil 2000))
+          (auth/auth-lock-immediate open nil 2000) (unlock locked2 5000 11))))
+;; Which real authority and postures a fence code means.
+(def- walk-env ((auths (list auth/AuthorityState)) (e OEnv)) -> u/UsbCEnv
+  (env-of (at auths (oenv-fence e)) (fx= (oenv-fence e) 2) (fx= (oenv-fence e) 3)
+          (fx= (oenv-fence e) 4) (oenv-now e)))
+;; How far time moves on this step. The huge jumps stay rare, or nothing would ever stay live.
+(def- step-delta ((x i64)) -> i64
+  (cond ((fx< x 12) 0) ((fx< x 18) 1) ((fx< x 24) 1000) ((fx< x 27) 29999) ((fx= x 27) 30000)
+        ((fx= x 28) 300000) (t 1000)))
+;; One generated operation. Kind 0 connect, 1 request, 2 answer, 3 confirm, 4 disconnect,
+;; 5 downgrade, 6 lifecycle, and 7 tick.
+(struct Op (kind i64) (env OEnv) (a i64) (b i64) (c i64) (d i64) (text str) (flag bool))
+;; Run op against the policy.
+(def- run-policy ((st u/UsbCState) (op Op) (auths (list auth/AuthorityState))) -> u/UsbCResult
+  (let ((env (walk-env auths (op-env op))) (k (op-kind op)))
+    (cond
+      ((fx= k 0) (u/usb-c-connect st env (u/make-UsbCDescriptor (op-a op) (op-b op) 1000 2000 (op-c op) (op-text op))))
+      ((fx= k 1) (u/usb-c-request st env (op-a op) (op-b op)))
+      ((fx= k 2) (let ((q (u/usb-c-pending-prompt st)))
+                   (if (null q) (u/usb-c-answer-prompt st env
+                                          (u/make-UsbCConsent (op-a op) (op-b op) (op-c op) (op-d op)
+                                                           (fx+ 1 (mod (op-a op) 3)) 1 (op-a op)
+                                                           1000 2000 8 (op-text op) (oenv-now (op-env op)))
+                                          (op-flag op))
+                     (u/usb-c-answer-prompt st env
+                                          (u/make-UsbCConsent (op-a op) (op-b op) (op-c op) (op-d op)
+                                                           (u/usbcprompt-conn-gen q) (u/usbcprompt-mode q)
+                                                           (u/usbcprompt-port-id q) (u/usbcprompt-vid q)
+                                                           (u/usbcprompt-pid q) (u/usbcprompt-class-mask q)
+                                                           (u/usbcprompt-serial-hash q) (oenv-now (op-env op)))
+                                          (op-flag op)))))
+      ((fx= k 3) (u/usb-c-confirm-teardown st (op-a op) (op-b op)))
+      ((fx= k 4) (u/usb-c-disconnect st (op-a op)))
+      ((fx= k 5) (u/usb-c-downgrade st (op-a op)))
+      ((fx= k 6) (u/usb-c-lifecycle st (op-a op) (op-b op)))
+      (t (u/usb-c-tick st env)))))
+;; Run the same op against the oracle.
+(def- run-oracle ((o Oracle) (op Op)) -> ORes
+  (let ((e (op-env op)) (k (op-kind op)))
+    (cond
+      ((fx= k 0) (o-connect o e (op-a op) (op-b op) 1000 2000 (op-c op) (op-text op)))
+      ((fx= k 1) (o-request o e (op-a op) (op-b op)))
+      ((fx= k 2) (let ((q (oracle-prompt o)))
+                   (if (null q) (o-answer o e (op-a op) (op-b op) (op-c op) (op-d op)
+                                          (fx+ 1 (mod (op-a op) 3)) 1 (op-a op) 1000 2000 8 (op-text op)
+                                          (oenv-now e) (op-flag op))
+                     (o-answer o e (op-a op) (op-b op) (op-c op) (op-d op)
+                               (oprompt-conn-gen q) (oprompt-mode q) (oprompt-port-id q)
+                               (oprompt-vid q) (oprompt-pid q) (oprompt-mask q)
+                               (oprompt-serial q) (oenv-now e) (op-flag op)))))
+      ((fx= k 3) (o-confirm o (op-a op) (op-b op)))
+      ((fx= k 4) (o-disconnect o (op-a op)))
+      ((fx= k 5) (o-downgrade o (op-a op)))
+      ((fx= k 6) (o-lifecycle o (op-a op) (op-b op)))
+      (t (o-tick o e)))))
+;; Fold one comparison into the walk, printing the first kind of difference it finds.
+(def- fold-step ((w Walk) (op Op) (got u/UsbCResult) (want ORes)) -> Walk !io
+  (let* ((seen-text (seen (rst got))) (want-text (o-seen (ores-oracle want)))
+         (ok (and (fx= (stt got) (ores-status want)) (fx= (rid got) (ores-id want))
+                  (equal seen-text want-text))))
+    (if (or ok (fx> (walk-bad w) 0)) nil
+      (print (cat "[FAIL]   walk kind " (str (op-kind op)) " status " (str (stt got)) "/"
+                  (str (ores-status want)) " id " (str (rid got)) "/" (str (ores-id want))
+                  "\n[FAIL]   got  " seen-text "\n[FAIL]   want " want-text)))
+    (make-Walk (rst got) (ores-oracle want) (walk-now w) (walk-serial w) (walk-gen w)
+               (if ok (walk-bad w) (fx+ (walk-bad w) 1))
+               (amhal/sha256-hex (cat (walk-digest w) (str (op-kind op)) ":" (str (stt got)) ":"
+                                      (str (rid got)) ":" seen-text "\n"))
+               (vec-set (walk-counts w) (stt got) (fx+ (at (walk-counts w) (stt got)) 1))
+               (if (fx> (data-code (rst got)) 0) (fx+ (walk-live w) 1) (walk-live w))
+               (if (and (fx= (op-kind op) 1) (fx= (stt got) 1)) (fx+ (walk-promps w) 1) (walk-promps w))
+               (if (and (fx= (op-kind op) 2) (fx= (stt got) 0) (op-flag op)) (fx+ (walk-appr w) 1) (walk-appr w)))))
+;; Which operation a roll means, biased toward connecting, requesting, and answering.
+(def- op-of-roll ((r i64)) -> i64
+  (cond ((fx< r 2) r) ((fx< r 7) 0) ((fx< r 11) 1) ((fx< r 14) 2) ((fx< r 17) 3) ((fx= r 17) 4)
+        ((fx= r 18) 5) ((fx= r 19) 6) (t 7)))
+;; A connect op, usually well shaped, with every class mask in turn plus two unknown ones.
+(def- connect-op ((e OEnv) (p i64) (g i64) (m i64) (ser str) (r i64)) -> Op
+  (make-Op 0 e (if (fx= r 0) 4 p) (if (fx= r 1) 0 (fx+ 1 (mod g 3)))
+            (cond ((fx= m 0) 63) ((fx= m 1) 16) ((fx= m 2) 1) ((fx= m 3) 8) ((fx= m 4) 17)
+                  ((fx= m 5) 2) ((fx= m 6) 32) ((fx= m 7) 4) ((fx= m 8) 0) (t 64)) 0
+            (if (fx= r 5) "short" ser) t))
+;; A request op, usually for a real mode.
+(def- request-op ((e OEnv) (p i64) (r i64)) -> Op
+  (make-Op 1 e p (cond ((fx= r 0) 0) ((fx= r 1) 7) (t (fx+ 1 (mod r 6)))) 0 0 "" t))
+;; A data mode whose class bit is in mask, or 1 when none matches. Composite masks vary by r, and
+;; audio is picked often enough that the walk exercises lock survival.
+(def- mode-for-mask ((mask i64) (r i64)) -> i64
+  (cond ((and (fx> (fxand mask 16) 0) (fx= (mod r 2) 0)) 5)
+        ((and (fx> (fxand mask 8) 0) (not (fx= (mod r 2) 0))) 1)
+        ((fx> (fxand mask 8) 0) 1)
+        ((fx> (fxand mask 2) 0) 2)
+        ((fx> (fxand mask 1) 0) 3)
+        ((fx> (fxand mask 4) 0) 4)
+        ((fx> (fxand mask 16) 0) 5)
+        ((fx> (fxand mask 32) 0) 6)
+        (t 1)))
+;; A request op naming a mode the stored descriptor can actually grant, so prompts open.
+(def- request-op-smart ((o Oracle) (e OEnv) (p i64) (r i64)) -> Op
+  (let ((slot (o-at (oracle-ports o) p)))
+    (if (or (not (oport-has slot)) (oport-pend slot)) (request-op e p r)
+      (make-Op 1 e p (if (fx= r 0) 0 (mode-for-mask (oport-mask slot) r)) 0 0 "" t))))
+;; The unlocked fence whose real authority shares the open prompt's epochs, or -1 when none does.
+(def- matching-fence ((auths (list auth/AuthorityState)) (o Oracle)) -> i64
+  (let ((q (oracle-prompt o)))
+    (if (null q) -1
+      (let* ((ss (oprompt-session q)) (ff (oprompt-focus q)) (bb (oprompt-barrier q))
+             (try (lambda ((idx i64))
+                    (let ((a (at auths idx)))
+                      (and (fx= (auth/authoritystate-session-epoch a) ss)
+                           (fx= (auth/authoritystate-focus-epoch a) ff)
+                           (fx= (auth/authoritystate-barrier-gen a) bb)
+                           (not (auth/authoritystate-locked a)))))))
+        (cond ((try 0) 0) ((try 7) 7) ((try 8) 8) ((try 12) 12) (t -1))))))
+;; An answer op built from the oracle's prompt, usually the honest consent.
+(def- answer-op ((o Oracle) (e OEnv) (r i64)) -> Op
+  (let ((q (oracle-prompt o)))
+    (if (null q)
+      (make-Op 2 e (fx+ r 1) 1 1 0 (ser 1) t)
+      (make-Op 2 e (if (fx= r 0) (fx+ (oprompt-nonce q) 1) (oprompt-nonce q))
+               (oprompt-session q) (if (fx= r 1) (fx+ 1 (oprompt-focus q)) (oprompt-focus q))
+               (oprompt-barrier q) (oprompt-serial q) (not (fx= r 2))))))
+;; A confirm op, usually for the pending generation.
+(def- confirm-op ((o Oracle) (e OEnv) (r i64)) -> Op
+  (let ((p (mod r 5)))
+    (make-Op 3 e p (if (fx= r 1) 0 (if (fx< p 4) (oport-gen (o-at (oracle-ports o) p)) (fx+ 1 (mod r 4)))) 0 0 "" t)))
+;; The first port owing a teardown, or -1 when none does.
+(def- first-pending ((o Oracle)) -> i64
+  (cond ((oport-pend (o-at (oracle-ports o) 0)) 0)
+        ((oport-pend (o-at (oracle-ports o) 1)) 1)
+        ((oport-pend (o-at (oracle-ports o) 2)) 2)
+        ((oport-pend (o-at (oracle-ports o) 3)) 3)
+        (t -1)))
+;; A confirm op for a pending port, so teardowns drain and prompts can open.
+(def- confirm-pending-op ((o Oracle) (e OEnv) (r i64)) -> Op
+  (let* ((p0 (first-pending o)) (p (if (fx>= p0 0) p0 (mod r 5))))
+    (make-Op 3 e p (if (fx>= p0 0) (oport-gen (o-at (oracle-ports o) p))
+                     (if (fx= r 1) 0 (fx+ 1 (mod r 4)))) 0 0 "" t)))
+;; One walk step: move time, make an environment, generate, and compare. Requests name a mode the
+;; stored descriptor can grant, and answers stay bound to the open prompt's epochs so approvals happen.
+(def- walk-step ((w Walk) (x i64) (auths (list auth/AuthorityState))) -> Walk !io
+  (let* ((x1 (rnd x))
+         (x2 (rnd x1))
+         (x3 (rnd x2))
+         (x4 (rnd x3))
+         (x5 (rnd x4))
+         (x6 (rnd x5))
+         (x7 (rnd x6))
+         (x8 (rnd x7))
+         (now (fx+ (walk-now w) (step-delta (pick x1 32))))
+         (fence-roll (pick x2 48))
+         (seen-now (oracle-seen-session (walk-oracle w)))
+         (roll (op-of-roll (pick x5 20)))
+         (follow (cond ((not (null (oracle-prompt (walk-oracle w)))) (if (fx< (pick x8 10) 7) 2 roll))
+                       ((fx>= (first-pending (walk-oracle w)) 0) (if (fx< (pick x8 10) 6) 3 roll))
+                       (t roll)))
+         (k0 follow)
+         (sticky (if (fx= k0 2) (matching-fence auths (walk-oracle w)) -1))
+         (fence
+           (cond
+             ((fx>= sticky 0) sticky)
+             ((fx>= seen-now 2)
+              (cond ((fx< fence-roll 34) 12) ((fx< fence-roll 35) 6) ((fx< fence-roll 36) 10)
+                    ((fx< fence-roll 37) 11) ((fx< fence-roll 38) 9) ((fx< fence-roll 39) 2)
+                    ((fx< fence-roll 40) 3) ((fx< fence-roll 41) 4) ((fx< fence-roll 43) 8)
+                    ((fx< fence-roll 46) 0) ((fx< fence-roll 47) 1) (t 5)))
+             ((fx< fence-roll 36) 0)
+             ((fx< fence-roll 37) 1)
+             ((fx< fence-roll 38) 2)
+             ((fx< fence-roll 39) 3)
+             ((fx< fence-roll 40) 4)
+             ((fx< fence-roll 41) 5)
+             ((fx< fence-roll 42) 6)
+             ((fx< fence-roll 44) 7)
+             ((fx< fence-roll 46) 8)
+             ((fx< fence-roll 47) 10)
+             (t 11)))
+         (auth (at auths fence))
+         (env (make-OEnv fence (auth/authoritystate-session-epoch auth)
+                         (auth/authoritystate-focus-epoch auth) (auth/authoritystate-barrier-gen auth)
+                         (if (fx>= sticky 0) now
+                           (cond ((fx= (pick x4 23) 0) (fx- now 1)) ((fx= (pick x4 23) 1) -1) (t now)))))
+         (r (pick x7 10))
+         (k k0)
+         (p (pick x6 4))
+         (op (cond
+               ((fx= k 0) (connect-op env p (walk-gen w) r (ser (walk-serial w)) r))
+               ((fx= k 1) (request-op-smart (walk-oracle w) env p r))
+               ((fx= k 2) (answer-op (walk-oracle w) env r))
+               ((fx= k 3) (confirm-pending-op (walk-oracle w) env r))
+               ((fx= k 4) (make-Op 4 env p 0 0 0 "" t))
+               ((fx= k 5) (make-Op 5 env p 0 0 0 "" t))
+               ;; A lifecycle signal names the session its environment observed, so the walk drives the
+               ;; exact same epoch through the policy and the oracle.
+               ((fx= k 6) (make-Op 6 env (pick x7 8) (oenv-session env) 0 0 "" t))
+               (t (make-Op 7 env 0 0 0 0 "" t))))
+         (moved (make-Walk (walk-state w) (walk-oracle w) now
+                           (if (fx= k 0) (fx+ (walk-serial w) 1) (walk-serial w))
+                           (if (fx= k 0) (fx+ (walk-gen w) 1) (walk-gen w))
+                           (walk-bad w) (walk-digest w) (walk-counts w)
+                           (walk-live w) (walk-promps w) (walk-appr w))))
+    (fold-step moved op (run-policy (walk-state w) op auths) (run-oracle (walk-oracle w) op))))
+;; Run n steps, carrying the generator.
+(def- walk-run ((w Walk) (x i64) (n i64) (auths (list auth/AuthorityState))) -> Walk !io
+  (if (fx<= n 0) w (walk-run (walk-step w x auths) (rnd (rnd (rnd (rnd (rnd (rnd (rnd (rnd x))))))))
+                             (fx- n 1) auths)))
+;; How many statuses never happened.
+(def- missing-statuses ((counts (vec i64)) (i i64) (n i64)) -> i64
+  (if (fx>= i 21) n (missing-statuses counts (fx+ i 1) (if (fx= (at counts i) 0) (fx+ n 1) n))))
+;; Digest of the whole walk trace. Both architectures must reproduce it.
+(def- golden () -> str "12bc2e193dfade393f0966a1aff3a78b453834212eec90e91ec423bf2f2d2d1e")
+
+;; 2,000 generated operations against the oracle.
+(def- test-walk () -> i64 !io
+  (let* ((w (walk-run (make-Walk (u/usb-c-init) (o-init) 0 1 1 0 ""
+                                (vec 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) 0 0 0)
+                     987654319 2000 (walk-auths (open-auth)))))
+    (print (cat "[INFO] walk status counts " (str (walk-counts w))))
+    (print (cat "[INFO] walk live steps " (str (walk-live w)) " prompts " (str (walk-promps w))
+                " approved " (str (walk-appr w))))
+    (print (cat "[INFO] walk digest " (walk-digest w)))
+    (fx+ (check "walk: 2000 steps agree with the oracle" (fx= (walk-bad w) 0))
+         (fx+ (check "walk: approvals enable data"
+                    (and (fx> (walk-appr w) 0) (fx> (walk-promps w) 0) (fx> (walk-live w) 0)))
+              (fx+ (check "walk: the trace is rich" (fx<= (missing-statuses (walk-counts w) 0 0) 6))
+                   (check "walk: digest equals the pinned value" (equal (walk-digest w) (golden))))))))
+
+;; Round-4 directed tests: revocation under an already observed lock, a second lifecycle lock,
+;; charge-only downgrade while locked, teardown-generation monotonicity, stale fences, locked clock
+;; regression, and isolated guard checks that must each fail when removed.
+(def- test-r4 () -> i64 !io
+  (let* ((open (open-auth))
+         (locked (auth/auth-lock-immediate open nil 2000))
+         (reopened (unlock locked 3000 10))
+         (locked2 (auth/auth-lock-immediate reopened nil 4000))
+         (rev-after-lock (auth/auth-revoke-all-grants locked))
+         (audio (rst (enable-mode (u/usb-c-init) 10000 0 1 16 1 5)))
+         (mtp (rst (enable-mode (u/usb-c-init) 10000 0 1 8 1 1)))
+         (lock-tick (rst (u/usb-c-tick audio (env-of locked nil nil nil 10000))))
+         (rev-tick (u/usb-c-tick lock-tick (env-of rev-after-lock nil nil nil 10005)))
+         (rev-unlock (u/usb-c-tick (rst rev-tick) (env-of reopened nil nil nil 10010)))
+         (clock-lock (rst (u/usb-c-tick audio (env-of locked nil nil nil 20000))))
+         (clock-reg (u/usb-c-tick clock-lock (env-of locked nil nil nil 15000)))
+         (unlock-tick (rst (u/usb-c-tick lock-tick (env-of reopened nil nil nil 10005))))
+         (life-second (rst (u/usb-c-lifecycle unlock-tick 1 3)))
+         (life-first (rst (u/usb-c-lifecycle audio 1 2)))
+         (charge-locked (rst (u/usb-c-request lock-tick (env-of locked nil nil nil 10005) 0 0)))
+         (charge-status (stt (u/usb-c-request lock-tick (env-of locked nil nil nil 10005) 0 0)))
+         (down1 (rst (u/usb-c-downgrade mtp 0)))
+         (down2 (rst (u/usb-c-downgrade down1 0)))
+         (disc1 (rst (u/usb-c-disconnect mtp 0)))
+         (disc2 (rst (u/usb-c-disconnect disc1 0)))
+         (disc-conf (rst (u/usb-c-confirm-teardown disc1 0 (u/usb-c-teardown-gen disc1 0))))
+         (disc-next (rst (u/usb-c-disconnect disc-conf 0)))
+         (focused (auth/auth-focus-change open "com.example.other" 10000 5))
+         (live-focus (rst (u/usb-c-tick mtp (env-of focused nil nil nil 10000))))
+         (stale-lock (u/usb-c-tick live-focus (locked-env 10005)))
+         (focused2 (auth/auth-focus-change focused "com.example.other2" 10001 6))
+         (live-focus2 (rst (u/usb-c-tick live-focus (env-of focused2 nil nil nil 10001))))
+         (barrier (auth/auth-lock-immediate open (list 1) 2000))
+         (stale-revoke (u/usb-c-tick live-focus2 (env-of barrier nil nil nil 10005)))
+         (fresh (rst (conn (u/usb-c-init) 10000 (desc 0 1 8 1))))
+         (prompted (rst (u/usb-c-request fresh (en 10000) 0 1)))
+         (idle-charge (rst (u/usb-c-request prompted (en 10005) 0 0)))
+         (two (rst (conn (rst (conn (u/usb-c-init) 10000 (desc 0 1 8 1))) 10000 (desc 1 1 8 1))))
+         (two-req (rst (u/usb-c-request two (en 10000) 0 1)))
+         (q (must-prompt two-req))
+         (wrong (u/make-UsbCConsent (u/usbcprompt-nonce q) (u/usbcprompt-session-epoch q)
+                                     (u/usbcprompt-focus-epoch q) (u/usbcprompt-barrier-gen q)
+                                     (u/usbcprompt-conn-gen q) (u/usbcprompt-mode q) 1 1000 2000 8
+                                     (u/usbcprompt-serial-hash q) 10000))
+         (wrong-ans (stt (u/usb-c-answer-prompt two-req (en 10000) wrong t)))
+         (gen-only (rst (u/usb-c-connect down1 (en 10005) (desc 0 2 8 1))))
+         (mask-only (rst (u/usb-c-connect down1 (en 10005) (desc 0 1 9 1)))))
+    (table "round-4 directed fixes"
+      (list (row "rev-after-lock keeps survivor on first lock" (data-code lock-tick) 8)
+            (row "rev-after-lock fences survivor" (data-code (rst rev-tick)) 0)
+            (row "rev-after-lock reports fenced" (stt rev-tick) 4)
+            (row "rev-after-lock owes teardown" (pend-code (rst rev-tick)) 15)
+            (row "rev-after-lock unlock stays fenced" (data-code (rst rev-unlock)) 0)
+            (row "locked clock records uptime" (u/usb-c-last-ms clock-lock) 20000)
+            (row "locked clock regression fences" (data-code (rst clock-reg)) 0)
+            (row "locked clock regression reports bad clock" (stt clock-reg) 3)
+            (row "lifecycle first lock keeps survivor" (data-code life-first) 8)
+            (row "lifecycle second lock fences survivor" (data-code life-second) 0)
+            (row "lifecycle second lock owes teardown" (pend-code life-second) 8)
+            (row "charge-only while locked drops survivor" (data-code charge-locked) 0)
+            (row "charge-only while locked owes teardown" (pend-code charge-locked) 8)
+            (row "charge-only while locked returns ok" charge-status 0)
+            (row "duplicate downgrade preserves gen" (u/usb-c-teardown-gen down2 0) 1)
+            (row "duplicate downgrade keeps first gen" (b01 (fx= (u/usb-c-teardown-gen down1 0)
+                 (u/usb-c-teardown-gen down2 0))) 1)
+            (row "duplicate disconnect preserves gen" (u/usb-c-teardown-gen disc2 0) 1)
+            (row "teardown gen advances after confirm" (u/usb-c-teardown-gen disc-next 0) 2)
+            (row "stale locked snapshot fences live data" (data-code (rst stale-lock)) 0)
+            (row "stale locked snapshot reports locked" (stt stale-lock) 8)
+            (row "stale revoke snapshot fences live data" (data-code (rst stale-revoke)) 0)
+            (row "stale revoke snapshot reports fenced" (stt stale-revoke) 4)
+            (row "stale revoke keeps seen session" (u/usb-c-seen-session-epoch (rst stale-revoke)) 1)
+            (row "idle charge-only drops prompt"
+                 (b01 (null (u/usb-c-pending-prompt idle-charge))) 1)
+            (row "idle charge-only owes no teardown" (pend-code idle-charge) 0)
+            (row "wrong-port answer on identical descriptors fails" wrong-ans 15)
+            (row "wrong-port answer enables nothing" (data-code (rst (u/usb-c-answer-prompt two-req (en 10000) wrong t))) 0)
+            (row "conn-gen-only swap clears binding" (desc-code gen-only) 0)
+            (row "mask-only swap clears binding" (desc-code mask-only) 0)))))
+
+;; Round-5 directed tests: epoch-bound lifecycle lock episodes. A duplicate LOCK at the latched epoch is
+;; the same episode and is idempotent; a LOCK at a higher epoch is a genuinely new episode and tears every
+;; port down; a saved pre-lock authority and a lock repeat after a timed observation behave the same. Plus
+;; teardown generation monotonicity with stale ack rejection. Ceiling exhaustion fails closed so the largest
+;; generation is never reused.
+(def- test-r5 () -> i64 !io
+  (let* ((open (open-auth))
+         (locked (auth/auth-lock-immediate open nil 2000))
+         (reopened (unlock locked 3000 10))
+         (audio1 (rst (enable-mode (u/usb-c-init) 10000 0 1 16 1 5)))
+         (life1a (rst (u/usb-c-lifecycle audio1 1 2)))
+         (life1b (rst (u/usb-c-lifecycle life1a 1 2)))
+         (life1c (rst (u/usb-c-lifecycle life1b 1 2)))
+         (life1d (rst (u/usb-c-lifecycle life1b 1 3)))
+         (env2 (env-of reopened nil nil nil 10000))
+         (a2conn (rst (u/usb-c-connect (u/usb-c-init) env2 (desc 0 1 16 1))))
+         (a2req (rst (u/usb-c-request a2conn env2 0 5)))
+         (audio2 (rst (u/usb-c-answer-prompt a2req env2 (good-consent a2req 10000) t)))
+         (life2a (rst (u/usb-c-lifecycle audio2 1 3)))
+         (life2b (rst (u/usb-c-lifecycle life2a 1 3)))
+         (life2d (rst (u/usb-c-lifecycle life2a 1 4)))
+         (pre (open-auth))
+         (pre-env (env-of pre nil nil nil 10005))
+         (stale-conn (u/usb-c-connect life1a pre-env (desc 1 1 8 2)))
+         (stale-req (u/usb-c-request life1a pre-env 1 1))
+         (conn1 (rst (conn audio1 10005 (desc 1 1 8 2))))
+         (prompted (rst (u/usb-c-request conn1 (en 10005) 1 1)))
+         (saved-c (good-consent prompted 10005))
+         (after-life (rst (u/usb-c-lifecycle prompted 1 2)))
+         (stale-ans (u/usb-c-answer-prompt after-life pre-env saved-c t))
+         (lock-tick (rst (u/usb-c-tick audio1 (env-of locked nil nil nil 10000))))
+         (idem (rst (u/usb-c-lifecycle lock-tick 1 2)))
+         (unlock-tick (rst (u/usb-c-tick idem (env-of reopened nil nil nil 10005))))
+         (life-after-unlock (rst (u/usb-c-lifecycle unlock-tick 1 3)))
+         (mtp (rst (enable-mode (u/usb-c-init) 10000 0 1 8 1 1)))
+         (disc1 (rst (u/usb-c-disconnect mtp 0)))
+         (conf1 (rst (u/usb-c-confirm-teardown disc1 0 (u/usb-c-teardown-gen disc1 0))))
+         (rec (rst (conn conf1 10005 (desc 0 2 8 2))))
+         (req2 (rst (u/usb-c-request rec (en 10005) 0 1)))
+         (ans2 (rst (u/usb-c-answer-prompt req2 (en 10005) (good-consent req2 10005) t)))
+         (disc2 (rst (u/usb-c-disconnect ans2 0)))
+         (stale-ack (u/usb-c-confirm-teardown disc2 0 1))
+         (good-ack (u/usb-c-confirm-teardown disc2 0 (u/usb-c-teardown-gen disc2 0))))
+    (table "round-5 directed fixes"
+      (list (row "r5 lock first keeps s1 survivor" (data-code life1a) 8)
+            (row "r5 lock first names epoch [kill]" (u/usb-c-lock-session life1a) 2)
+            (row "r5 lock first notes unlocked" (u/usb-c-unlocked-session-epoch life1a) 1)
+            (row "r5 duplicate lock is idempotent [kill]" (data-code life1b) 8)
+            (row "r5 duplicate lock owes nothing [kill]" (pend-code life1b) 0)
+            (row "r5 duplicate lock keeps epoch [kill]" (u/usb-c-lock-session life1b) 2)
+            (row "r5 repeat lock is idempotent [kill]" (data-code life1c) 8)
+            (row "r5 new epoch tears down [kill]" (data-code life1d) 0)
+            (row "r5 new epoch owes all [kill]" (pend-code life1d) 15)
+            (row "r5 new epoch raises session [kill]" (u/usb-c-lock-session life1d) 3)
+            (row "r5 lock first keeps s2 survivor" (data-code life2a) 8)
+            (row "r5 lock first names s2 epoch" (u/usb-c-lock-session life2a) 3)
+            (row "r5 duplicate lock is idempotent s2 [kill]" (data-code life2b) 8)
+            (row "r5 duplicate lock owes nothing s2 [kill]" (pend-code life2b) 0)
+            (row "r5 new epoch tears down s2 [kill]" (data-code life2d) 0)
+            (row "r5 new epoch owes all s2 [kill]" (pend-code life2d) 15)
+            (row "r5 pre-lock connect is stale" (stt stale-conn) 14)
+            (row "r5 pre-lock connect enables nothing" (data-code (rst stale-conn)) 8)
+            (row "r5 pre-lock prompt is stale" (stt stale-req) 14)
+            (row "r5 pre-lock prompt stays closed" (u/usb-c-prompt-nonce (rst stale-req)) 0)
+            (row "r5 pre-lock approve is stale" (stt stale-ans) 14)
+            (row "r5 pre-lock approve enables nothing" (data-code (rst stale-ans)) 8)
+            (row "r5 timed lock keeps survivor" (data-code lock-tick) 8)
+            (row "r5 signal after timed poll is idempotent [kill]" (data-code idem) 8)
+            (row "r5 signal after timed poll owes nothing [kill]" (pend-code idem) 0)
+            (row "r5 signal after timed poll keeps epoch [kill]" (u/usb-c-lock-session idem) 2)
+            (row "r5 signal after timed poll latches locked"
+                 (b01 (and (u/usb-c-seen-locked? idem) (fx= (u/usb-c-unlocked-session-epoch idem) 1))) 1)
+            (row "r5 older unlock after signal keeps session" (u/usb-c-lock-session unlock-tick) 2)
+            (row "r5 older unlock raises unlocked" (u/usb-c-unlocked-session-epoch unlock-tick) 2)
+            (row "r5 lock after unlock fences" (data-code life-after-unlock) 0)
+            (row "r5 lock after unlock owes live port" (pend-code life-after-unlock) 8)
+            (row "r5 first debt gen" (u/usb-c-teardown-gen disc1 0) 1)
+            (row "r5 second debt gen advances" (u/usb-c-teardown-gen disc2 0) 2)
+            (row "r5 debt gens differ" (b01 (fx> (u/usb-c-teardown-gen disc2 0) (u/usb-c-teardown-gen disc1 0))) 1)
+            (row "r5 stale ack is bad input" (stt stale-ack) 2)
+            (row "r5 stale ack keeps debt" (pend-code (rst stale-ack)) 8)
+            (row "r5 fresh ack clears debt" (stt good-ack) 0)
+            (row "r5 ceiling not reached" (b01 (u/usb-c-gen-exhausted? (rst good-ack))) 0)))))
+
+;; Round-6 directed tests: a revocation barrier after a signalled lock fences audio instead of going
+;; stale, and a replayed older locked snapshot is stale without rolling lock-session back or latching
+;; lock-timed, so the next signalled lock still tears audio down and replayed opens stay stale.
+(def- test-r6 () -> i64 !io
+  (let* ((o1 (open-auth)) (o2 (unlock (auth/auth-lock-immediate o1 nil 2000) 3000 10))
+         (locked1 (locked-auth)) (locked2 (auth/auth-lock-immediate o1 nil 2000))
+         (rev1 (revoked-auth o1)) (rev2 (revoked-auth o2))
+         (audio1 (rst (enable-mode (u/usb-c-init) 10000 0 1 16 1 5)))
+         (env2 (env-of o2 nil nil nil 10000))
+         (a2conn (rst (u/usb-c-connect (u/usb-c-init) env2 (desc 0 1 16 1))))
+         (a2req (rst (u/usb-c-request a2conn env2 0 5)))
+         (audio2 (rst (u/usb-c-answer-prompt a2req env2 (good-consent a2req 10000) t)))
+         (life1a (rst (u/usb-c-lifecycle audio1 1 2)))
+         (life2a (rst (u/usb-c-lifecycle audio2 1 3)))
+         (rev-tick1 (u/usb-c-tick life1a (env-of rev1 nil nil nil 10005)))
+         (rev-tick2 (u/usb-c-tick life2a (env-of rev2 nil nil nil 10005)))
+         (replay1 (u/usb-c-tick life1a (env-of locked1 nil nil nil 10005)))
+         (replay1-life (rst (u/usb-c-lifecycle (rst replay1) 1 2)))
+         (open1-tick1 (u/usb-c-tick life1a (env-of o1 nil nil nil 10005)))
+         (replay2 (u/usb-c-tick life2a (env-of locked2 nil nil nil 10005)))
+         (replay2-life (rst (u/usb-c-lifecycle (rst replay2) 1 3)))
+         (open2-tick2 (u/usb-c-tick life2a (env-of o2 nil nil nil 10005)))
+         (life1b (rst (u/usb-c-lifecycle life1a 1 2)))
+         (replay3 (u/usb-c-tick life1b (env-of locked2 nil nil nil 10005)))
+         (open2-tick3 (u/usb-c-tick life1b (env-of o2 nil nil nil 10005)))
+         (open2-conn3 (u/usb-c-connect life1b (env-of o2 nil nil nil 10005) (desc 1 1 8 2)))
+         (replay-bfu (u/usb-c-tick life1a (env-of locked1 t nil nil 10005))))
+    (table "round-6 directed fixes"
+      (list (row "r6 rev after lifecycle fences s1" (stt rev-tick1) 4)
+            (row "r6 rev after lifecycle drops s1 audio" (data-code (rst rev-tick1)) 0)
+            (row "r6 rev after lifecycle owes s1" (b01 (fx> (pend-code (rst rev-tick1)) 0)) 1)
+            (row "r6 rev after lifecycle seen barrier s1" (u/usb-c-seen-barrier-gen (rst rev-tick1)) 1)
+            (row "r6 rev after lifecycle fences s2" (stt rev-tick2) 4)
+            (row "r6 rev after lifecycle drops s2 audio" (data-code (rst rev-tick2)) 0)
+            (row "r6 rev after lifecycle owes s2" (b01 (fx> (pend-code (rst rev-tick2)) 0)) 1)
+            (row "r6 rev after lifecycle seen barrier s2" (u/usb-c-seen-barrier-gen (rst rev-tick2)) 2)
+            (row "r6 replay locked1 is stale" (stt replay1) 14)
+            (row "r6 replay locked1 keeps lock session" (u/usb-c-lock-session (rst replay1)) 2)
+            (row "r6 replay locked1 keeps unlocked" (u/usb-c-unlocked-session-epoch (rst replay1)) 1)
+            (row "r6 replay locked1 keeps audio" (data-code (rst replay1)) 8)
+            (row "r6 replay then same-epoch lock is idempotent" (data-code replay1-life) 8)
+            (row "r6 replay then same-epoch lock owes nothing" (pend-code replay1-life) 0)
+            (row "r6 replay then new-epoch lock tears s1"
+                 (data-code (rst (u/usb-c-lifecycle (rst replay1) 1 3))) 0)
+            (row "r6 replay then new-epoch lock owes s1"
+                 (pend-code (rst (u/usb-c-lifecycle (rst replay1) 1 3))) 15)
+            (row "r6 reopen open1 after replay is stale" (stt open1-tick1) 14)
+            (row "r6 replay locked2 is stale" (stt replay2) 14)
+            (row "r6 replay locked2 keeps lock session" (u/usb-c-lock-session (rst replay2)) 3)
+            (row "r6 replay locked2 keeps unlocked" (u/usb-c-unlocked-session-epoch (rst replay2)) 2)
+            (row "r6 replay then same-epoch lock keeps s2" (data-code replay2-life) 8)
+            (row "r6 reopen open2 after replay is stale" (stt open2-tick2) 14)
+            (row "r6 double locked2 reconciles" (stt replay3) 8)
+            (row "r6 double locked2 keeps session" (u/usb-c-lock-session (rst replay3)) 2)
+            (row "r6 double locked2 latches locked" (b01 (u/usb-c-seen-locked? (rst replay3))) 1)
+            (row "r6 reopen open2 after double reports locked [kill]" (stt open2-tick3) 8)
+            (row "r6 reopen open2 connect reports locked" (stt open2-conn3) 8)
+            (row "r6 replay locked1 bfu fences" (stt replay-bfu) 5)
+            (row "r6 replay locked1 bfu drops data" (data-code (rst replay-bfu)) 0)
+            (row "r6 replay locked1 bfu owes" (pend-code (rst replay-bfu)) 15)
+            (row "r6 replay locked1 bfu keeps session" (u/usb-c-lock-session (rst replay-bfu)) 2)
+            (row "r6 replay locked1 bfu keeps unlocked" (u/usb-c-unlocked-session-epoch (rst replay-bfu)) 1)))))
+
+;; Round-7 directed tests: after one signalled lock, a BFU, lockdown, quarantine, or bad clock fences
+;; everything and returns its posture or clock error without rolling lock-session back, while a plain
+;; replayed snapshot stays stale and keeps the passive audio survivor and second lock.
+(def- test-r7 () -> i64 !io
+  (let* ((o1 (open-auth)) (locked1 (locked-auth))
+         (audio1 (rst (enable-mode (u/usb-c-init) 10000 0 1 16 1 5)))
+         (life1a (rst (u/usb-c-lifecycle audio1 1 2)))
+         (big 999999999999999999)
+         (invalid (cb/clock-base-observe (cb/clock-base-init) (cb/CLOCK-BOOTTIME) 1000000000000000 0))
+         (r-bfu (u/usb-c-tick life1a (env-of o1 t nil nil 10005)))
+         (r-ld (u/usb-c-tick life1a (env-of o1 nil t nil 10005)))
+         (r-q (u/usb-c-tick life1a (env-of o1 nil nil t 10005)))
+         (r-clkneg (u/usb-c-tick life1a (env-of o1 nil nil nil -1)))
+         (r-clkregr (u/usb-c-tick life1a (env-of o1 nil nil nil 9999)))
+         (r-clkmax (u/usb-c-tick life1a (env-of o1 nil nil nil (fx+ big 1))))
+         (r-clkstep (u/usb-c-tick life1a (u/usb-c-env-from-clock o1 nil nil nil invalid)))
+         (r-reqbfu (u/usb-c-request life1a (env-of o1 t nil nil 10005) 0 5))
+         (r-connbfu (u/usb-c-connect life1a (env-of o1 t nil nil 10005) (desc 1 1 8 2)))
+         (r-lkld (u/usb-c-tick life1a (env-of locked1 nil t nil 10005)))
+         (r-lkclk (u/usb-c-tick life1a (env-of locked1 nil nil nil -1)))
+         (r-f2bfu (u/usb-c-tick life1a (env-of (focused-auth o1) t nil nil 10005)))
+         (r-plain (u/usb-c-tick life1a (env-of locked1 nil nil nil 10005)))
+         (r-rbfu (u/usb-c-tick life1a (env-of locked1 t nil nil 10005))))
+    (table "round-7 directed posture fences above stale"
+      (list (row "r7 life1 bfu status" (stt r-bfu) 5)
+            (row "r7 life1 bfu data" (data-code (rst r-bfu)) 0)
+            (row "r7 life1 bfu pend" (pend-code (rst r-bfu)) 15)
+            (row "r7 life1 lockdown status" (stt r-ld) 6)
+            (row "r7 life1 lockdown data" (data-code (rst r-ld)) 0)
+            (row "r7 life1 lockdown pend" (pend-code (rst r-ld)) 15)
+            (row "r7 life1 quar status" (stt r-q) 7)
+            (row "r7 life1 quar data" (data-code (rst r-q)) 0)
+            (row "r7 life1 quar pend" (pend-code (rst r-q)) 15)
+            (row "r7 life1 clkneg status" (stt r-clkneg) 3)
+            (row "r7 life1 clkneg data" (data-code (rst r-clkneg)) 0)
+            (row "r7 life1 clkneg pend" (pend-code (rst r-clkneg)) 15)
+            (row "r7 life1 clkregr status" (stt r-clkregr) 3)
+            (row "r7 life1 clkregr data" (data-code (rst r-clkregr)) 0)
+            (row "r7 life1 clkregr pend" (pend-code (rst r-clkregr)) 15)
+            (row "r7 life1 clkmax status" (stt r-clkmax) 3)
+            (row "r7 life1 clkmax data" (data-code (rst r-clkmax)) 0)
+            (row "r7 life1 clkmax pend" (pend-code (rst r-clkmax)) 15)
+            (row "r7 life1 clkstep status" (stt r-clkstep) 3)
+            (row "r7 life1 clkstep data" (data-code (rst r-clkstep)) 0)
+            (row "r7 life1 clkstep pend" (pend-code (rst r-clkstep)) 15)
+            (row "r7 life1 req bfu status" (stt r-reqbfu) 5)
+            (row "r7 life1 req bfu data" (data-code (rst r-reqbfu)) 0)
+            (row "r7 life1 req bfu pend" (pend-code (rst r-reqbfu)) 15)
+            (row "r7 life1 conn bfu status" (stt r-connbfu) 5)
+            (row "r7 life1 conn bfu data" (data-code (rst r-connbfu)) 0)
+            (row "r7 life1 conn bfu pend" (pend-code (rst r-connbfu)) 15)
+            (row "r7 life1 lk1 ld status" (stt r-lkld) 6)
+            (row "r7 life1 lk1 ld data" (data-code (rst r-lkld)) 0)
+            (row "r7 life1 lk1 ld pend" (pend-code (rst r-lkld)) 15)
+            (row "r7 life1 lk1 clk status" (stt r-lkclk) 3)
+            (row "r7 life1 lk1 clk data" (data-code (rst r-lkclk)) 0)
+            (row "r7 life1 lk1 clk pend" (pend-code (rst r-lkclk)) 15)
+            (row "r7 life1 f2 bfu status" (stt r-f2bfu) 5)
+            (row "r7 life1 f2 bfu data" (data-code (rst r-f2bfu)) 0)
+            (row "r7 life1 f2 bfu pend" (pend-code (rst r-f2bfu)) 15)
+            (row "r7 replay locked1 status" (stt r-plain) 14)
+            (row "r7 replay locked1 data" (data-code (rst r-plain)) 8)
+            (row "r7 replay locked1 pend" (pend-code (rst r-plain)) 0)
+            (row "r7 replay locked1 session" (u/usb-c-lock-session (rst r-plain)) 2)
+            (row "r7 replay locked1 unlocked" (u/usb-c-unlocked-session-epoch (rst r-plain)) 1)
+            (row "r7 replay locked1 bfu status" (stt r-rbfu) 5)
+            (row "r7 replay locked1 bfu data" (data-code (rst r-rbfu)) 0)
+            (row "r7 replay locked1 bfu pend" (pend-code (rst r-rbfu)) 15)
+            (row "r7 replay locked1 bfu session" (u/usb-c-lock-session (rst r-rbfu)) 2)
+            (row "r7 replay locked1 bfu unlocked" (u/usb-c-unlocked-session-epoch (rst r-rbfu)) 1)))))
+
+;; Round-8 directed tests: after a signalled lock or a timed plain lock, a pending revocation, a restarted
+;; service that still owes teardown, or a service quarantine fences passive audio to charge-only instead of
+;; going stale, while a plain replayed snapshot stays stale and keeps the survivor.
+(def- test-r8 () -> i64 !io
+  (let* ((o1 (open-auth)) (o2 (unlock (auth/auth-lock-immediate o1 nil 2000) 3000 10))
+         (lk2 (auth/auth-lock-immediate o2 nil 4000))
+         (bar1 (auth/auth-lock-immediate o1 (list 1) 2000))
+         (q1-half (auth/authresult-state (auth/auth-quarantine-service bar1 1 1)))
+         (q1 (auth/auth-service-restarted q1-half 1))
+         (quar-svc (auth/authresult-state (auth/auth-confirm-service-teardown q1-half 1 1)))
+         (locked1 (locked-auth)) (locked2 (auth/auth-lock-immediate o1 nil 2000))
+         (audio1 (rst (enable-mode (u/usb-c-init) 10000 0 1 16 1 5)))
+         (env2 (env-of o2 nil nil nil 10000))
+         (a2conn (rst (u/usb-c-connect (u/usb-c-init) env2 (desc 0 1 16 1))))
+         (a2req (rst (u/usb-c-request a2conn env2 0 5)))
+         (audio2 (rst (u/usb-c-answer-prompt a2req env2 (good-consent a2req 10000) t)))
+         (life1a (rst (u/usb-c-lifecycle audio1 1 2)))
+         (life2a (rst (u/usb-c-lifecycle audio2 1 3)))
+         (timed2 (rst (u/usb-c-tick audio2 (env-of lk2 nil nil nil 10005))))
+         (r-bt (u/usb-c-tick life2a (env-of bar1 nil nil nil 10005)))
+         (r-br (u/usb-c-request life2a (env-of bar1 nil nil nil 10005) 0 5))
+         (r-bc (u/usb-c-connect life2a (env-of bar1 nil nil nil 10005) (desc 1 1 8 2)))
+         (r-qt (u/usb-c-tick life2a (env-of q1 nil nil nil 10005)))
+         (r-qr (u/usb-c-request life2a (env-of q1 nil nil nil 10005) 0 5))
+         (r-qc (u/usb-c-connect life2a (env-of q1 nil nil nil 10005) (desc 1 1 8 2)))
+         (r-tbt (u/usb-c-tick timed2 (env-of bar1 nil nil nil 10010)))
+         (r-tqt (u/usb-c-tick timed2 (env-of q1 nil nil nil 10010)))
+         (r-qs (u/usb-c-tick life2a (env-of quar-svc nil nil nil 10005)))
+         (r-p1 (u/usb-c-tick life1a (env-of locked1 nil nil nil 10005)))
+         (r-p2 (u/usb-c-tick life2a (env-of locked2 nil nil nil 10005))))
+    (table "round-8 directed hard fences above stale"
+      (list (row "r8 bar1 tick status" (stt r-bt) 4)
+            (row "r8 bar1 tick data" (data-code (rst r-bt)) 0)
+            (row "r8 bar1 tick pend" (pend-code (rst r-bt)) 15)
+            (row "r8 bar1 request status" (stt r-br) 4)
+            (row "r8 bar1 request data" (data-code (rst r-br)) 0)
+            (row "r8 bar1 request pend" (pend-code (rst r-br)) 15)
+            (row "r8 bar1 connect status" (stt r-bc) 4)
+            (row "r8 bar1 connect data" (data-code (rst r-bc)) 0)
+            (row "r8 bar1 connect pend" (pend-code (rst r-bc)) 15)
+            (row "r8 q1 tick status" (stt r-qt) 4)
+            (row "r8 q1 tick data" (data-code (rst r-qt)) 0)
+            (row "r8 q1 tick pend" (pend-code (rst r-qt)) 15)
+            (row "r8 q1 request status" (stt r-qr) 4)
+            (row "r8 q1 request data" (data-code (rst r-qr)) 0)
+            (row "r8 q1 request pend" (pend-code (rst r-qr)) 15)
+            (row "r8 q1 connect status" (stt r-qc) 4)
+            (row "r8 q1 connect data" (data-code (rst r-qc)) 0)
+            (row "r8 q1 connect pend" (pend-code (rst r-qc)) 15)
+            (row "r8 timed bar1 tick status" (stt r-tbt) 4)
+            (row "r8 timed bar1 tick data" (data-code (rst r-tbt)) 0)
+            (row "r8 timed bar1 tick pend" (pend-code (rst r-tbt)) 15)
+            (row "r8 timed q1 tick status" (stt r-tqt) 4)
+            (row "r8 timed q1 tick data" (data-code (rst r-tqt)) 0)
+            (row "r8 timed q1 tick pend" (pend-code (rst r-tqt)) 15)
+            (row "r8 quar tick status" (stt r-qs) 7)
+            (row "r8 quar tick data" (data-code (rst r-qs)) 0)
+            (row "r8 quar tick pend" (pend-code (rst r-qs)) 15)
+            (row "r8 display scanout quarantined" (b01 (disp-quar-p o1)) 1)
+            (row "r8 locked1 replay status" (stt r-p1) 14)
+            (row "r8 locked1 replay data" (data-code (rst r-p1)) 8)
+            (row "r8 locked1 replay session" (u/usb-c-lock-session (rst r-p1)) 2)
+            (row "r8 locked1 replay unlocked" (u/usb-c-unlocked-session-epoch (rst r-p1)) 1)
+            (row "r8 locked2 replay status" (stt r-p2) 14)
+            (row "r8 locked2 replay data" (data-code (rst r-p2)) 8)
+            (row "r8 locked2 replay session" (u/usb-c-lock-session (rst r-p2)) 3)
+            (row "r8 locked2 replay unlocked" (u/usb-c-unlocked-session-epoch (rst r-p2)) 2)))))
+
+;; Round-9 directed tests: epoch-bound lifecycle lock episodes. A signal at the latched epoch is the same
+;; episode as the timed poll (either order) and is idempotent, so the matching unlock always succeeds; a
+;; signal at a higher epoch is a genuinely new episode and tears every port down; a fresh LOCK names session
+;; 2 so a saved session-1 snapshot can never enable data. The gen-exhausted latch cannot be built from the
+;; public API, so the swapped-descriptor fence is pinned through the oracle, which mirrors the policy arm
+;; line for line.
+(def- test-r9 () -> i64 !io
+  (let* ((o1 (open-auth)) (lk2 (auth/auth-lock-immediate o1 nil 2000))
+         (o2 (unlock lk2 3000 10)) (lk3 (auth/auth-lock-immediate o2 nil 4000))
+         (o3 (unlock lk3 5000 11)) (lk4 (auth/auth-lock-immediate o3 nil 6000))
+         (o4 (unlock lk4 7000 12)) (lk5 (auth/auth-lock-immediate o4 nil 8000))
+         (o5 (unlock lk5 9000 13)) (lk6 (auth/auth-lock-immediate o5 nil 10000))
+         (o6 (unlock lk6 11000 14)) (lk7 (auth/auth-lock-immediate o6 nil 12000))
+         (o7 (unlock lk7 13000 15))
+         (audio (rst (enable-mode (u/usb-c-init) 10000 0 1 16 1 5)))
+         (t-a (u/usb-c-tick audio (env-of lk2 nil nil nil 10005)))
+         (la1 (rst (u/usb-c-lifecycle (rst t-a) 1 2)))
+         (la2 (rst (u/usb-c-lifecycle la1 1 2)))
+         (la3 (rst (u/usb-c-lifecycle la1 1 3)))
+         (lb1 (rst (u/usb-c-lifecycle audio 1 2)))
+         (t-b (u/usb-c-tick lb1 (env-of lk2 nil nil nil 10005)))
+         (lb2 (rst (u/usb-c-lifecycle (rst t-b) 1 2)))
+         (lb3 (rst (u/usb-c-lifecycle lb1 1 3)))
+         (m1 (rst (u/usb-c-lifecycle audio 1 2)))
+         (m2 (rst (u/usb-c-lifecycle m1 1 2)))
+         (m2lk (u/usb-c-tick m2 (env-of lk2 nil nil nil 20000)))
+         (m2ul (u/usb-c-tick (rst m2lk) (env-of o2 nil nil nil 20005)))
+         (m2d (rst (u/usb-c-disconnect (rst m2ul) 0)))
+         (m2c (rst (u/usb-c-confirm-teardown m2d 0 (u/usb-c-teardown-gen m2d 0))))
+         (c1s (rst (u/usb-c-lifecycle m2c 1 3)))
+         (c1k (u/usb-c-tick c1s (env-of lk3 nil nil nil 22000)))
+         (c1u (u/usb-c-tick (rst c1k) (env-of o3 nil nil nil 22005)))
+         (c1n (u/usb-c-connect (rst c1u) (env-of o3 nil nil nil 22010) (desc 0 1 16 1)))
+         (c1r (u/usb-c-request (rst c1n) (env-of o3 nil nil nil 22015) 0 5))
+         (c1a (safe-answer (rst c1r) (env-of o3 nil nil nil 22015) 22015))
+         (c1d (rst (u/usb-c-disconnect (rst c1a) 0)))
+         (c1f (rst (u/usb-c-confirm-teardown c1d 0 (u/usb-c-teardown-gen c1d 0))))
+         (c2s (rst (u/usb-c-lifecycle c1f 1 4)))
+         (c2k (u/usb-c-tick c2s (env-of lk4 nil nil nil 23000)))
+         (c2u (u/usb-c-tick (rst c2k) (env-of o4 nil nil nil 23005)))
+         (c2n (u/usb-c-connect (rst c2u) (env-of o4 nil nil nil 23010) (desc 0 2 16 2)))
+         (c2r (u/usb-c-request (rst c2n) (env-of o4 nil nil nil 23015) 0 5))
+         (c2a (safe-answer (rst c2r) (env-of o4 nil nil nil 23015) 23015))
+         (c2d (rst (u/usb-c-disconnect (rst c2a) 0)))
+         (c2f (rst (u/usb-c-confirm-teardown c2d 0 (u/usb-c-teardown-gen c2d 0))))
+         (c3s (rst (u/usb-c-lifecycle c2f 1 5)))
+         (c3k (u/usb-c-tick c3s (env-of lk5 nil nil nil 24000)))
+         (c3u (u/usb-c-tick (rst c3k) (env-of o5 nil nil nil 24005)))
+         (c3n (u/usb-c-connect (rst c3u) (env-of o5 nil nil nil 24010) (desc 0 3 16 3)))
+         (c3r (u/usb-c-request (rst c3n) (env-of o5 nil nil nil 24015) 0 5))
+         (c3a (safe-answer (rst c3r) (env-of o5 nil nil nil 24015) 24015))
+         (c3d (rst (u/usb-c-disconnect (rst c3a) 0)))
+         (c3f (rst (u/usb-c-confirm-teardown c3d 0 (u/usb-c-teardown-gen c3d 0))))
+         (c4s (rst (u/usb-c-lifecycle c3f 1 6)))
+         (c4k (u/usb-c-tick c4s (env-of lk6 nil nil nil 25000)))
+         (c4u (u/usb-c-tick (rst c4k) (env-of o6 nil nil nil 25005)))
+         (c4n (u/usb-c-connect (rst c4u) (env-of o6 nil nil nil 25010) (desc 0 4 16 4)))
+         (c4r (u/usb-c-request (rst c4n) (env-of o6 nil nil nil 25015) 0 5))
+         (c4a (safe-answer (rst c4r) (env-of o6 nil nil nil 25015) 25015))
+         (c4d (rst (u/usb-c-disconnect (rst c4a) 0)))
+         (c4f (rst (u/usb-c-confirm-teardown c4d 0 (u/usb-c-teardown-gen c4d 0))))
+         (c5s (rst (u/usb-c-lifecycle c4f 1 7)))
+         (c5k (u/usb-c-tick c5s (env-of lk7 nil nil nil 26000)))
+         (c5u (u/usb-c-tick (rst c5k) (env-of o7 nil nil nil 26005)))
+         (c5n (u/usb-c-connect (rst c5u) (env-of o7 nil nil nil 26010) (desc 0 5 16 5)))
+         (c5r (u/usb-c-request (rst c5n) (env-of o7 nil nil nil 26015) 0 5))
+         (c5a (safe-answer (rst c5r) (env-of o7 nil nil nil 26015) 26015))
+         (c5d (rst (u/usb-c-disconnect (rst c5a) 0)))
+         (c5f (u/usb-c-confirm-teardown c5d 0 (u/usb-c-teardown-gen c5d 0)))
+         (b2t (u/usb-c-tick audio (env-of lk2 nil nil nil 30000)))
+         (b2u (u/usb-c-tick (rst b2t) (env-of o2 nil nil nil 30005)))
+         (b2l (rst (u/usb-c-lifecycle (rst b2u) 1 3)))
+         (b2lk (u/usb-c-tick b2l (env-of lk3 nil nil nil 30010)))
+         (b2ul (u/usb-c-tick (rst b2lk) (env-of o3 nil nil nil 30015)))
+         (c0 (rst (u/usb-c-lifecycle (u/usb-c-init) 1 2)))
+         (cc (u/usb-c-connect c0 (env-of o1 nil nil nil 40000) (desc 1 1 8 2)))
+         (ct (u/usb-c-tick c0 (env-of o1 nil nil nil 40005)))
+         (cr (u/usb-c-request c0 (env-of o1 nil nil nil 40010) 1 1))
+         (dt (u/usb-c-tick audio (env-of lk2 nil nil nil 50000)))
+         (dl2 (rst (u/usb-c-lifecycle (rst dt) 1 2)))
+         (ds (u/usb-c-connect dl2 (env-of o2 nil nil nil 50005) (desc 1 1 8 2)))
+         (dreq (u/usb-c-request (rst ds) (env-of o2 nil nil nil 50005) 1 1))
+         (dans (safe-answer (rst dreq) (env-of o2 nil nil nil 50005) 50005))
+         (lx (o-connect
+               (oracle-with-gen-exhausted
+                 (make-Oracle (list (make-OPort 0 1 1000 2000 8 (ser 1) t 1 t nil 1 1)
+                                     (o-port 1) (o-port 2) (o-port 3))
+                               nil 10000 1 1 1 1 5 nil 0 0 nil)
+                 t)
+               (make-OEnv 0 1 1 1 10010) 0 2 1000 2000 1 (ser 2))))
+    (table "round-9 directed fixes"
+      (list (row "r9 h1A timed lock keeps survivor" (data-code (rst t-a)) 8)
+            (row "r9 h1A signal after timed poll is idempotent [kill]" (data-code la1) 8)
+            (row "r9 h1A signal after timed poll owes nothing [kill]" (pend-code la1) 0)
+            (row "r9 h1A signal after timed poll keeps epoch [kill]" (u/usb-c-lock-session la1) 2)
+            (row "r9 h1A signal after timed poll latches locked" (b01 (u/usb-c-seen-locked? la1)) 1)
+            (row "r9 h1A second signal is idempotent [kill]" (data-code la2) 8)
+            (row "r9 h1A second signal owes nothing" (pend-code la2) 0)
+            (row "r9 h1A second signal keeps epoch" (u/usb-c-lock-session la2) 2)
+            (row "r9 h1A new-epoch signal tears down [kill]" (data-code la3) 0)
+            (row "r9 h1A new-epoch signal owes all [kill]" (pend-code la3) 15)
+            (row "r9 h1A new-epoch signal raises epoch [kill]" (u/usb-c-lock-session la3) 3)
+            (row "r9 h1B signal keeps survivor" (data-code lb1) 8)
+            (row "r9 h1B timed lock keeps survivor" (data-code (rst t-b)) 8)
+            (row "r9 h1B second signal is idempotent [kill]" (data-code lb2) 8)
+            (row "r9 h1B second signal owes nothing" (pend-code lb2) 0)
+            (row "r9 h1B second signal keeps epoch" (u/usb-c-lock-session lb2) 2)
+            (row "r9 h1B new-epoch signal tears down [kill]" (data-code lb3) 0)
+            (row "r9 h1B new-epoch signal owes all [kill]" (pend-code lb3) 15)
+            (row "r9 h1B new-epoch signal raises epoch [kill]" (u/usb-c-lock-session lb3) 3)
+            (row "r9 m1 first signal names epoch" (u/usb-c-lock-session m1) 2)
+            (row "r9 m1 duplicate is idempotent [kill]" (data-code m2) 8)
+            (row "r9 m1 duplicate keeps epoch [kill]" (u/usb-c-lock-session m2) 2)
+            (row "r9 m1 timed lock reconciles" (stt m2lk) 8)
+            (row "r9 m1 unlock observes clean" (stt m2ul) 0)
+            (row "r9 m1 unlock raises unlocked" (u/usb-c-unlocked-session-epoch (rst m2ul)) 2)
+            (row "r9 m1 cycle 1 epoch" (u/usb-c-lock-session c1s) 3)
+            (row "r9 m1 cycle 1 connect" (stt c1n) 0)
+            (row "r9 m1 cycle 1 data" (data-code (rst c1a)) 8)
+            (row "r9 m1 cycle 2 epoch" (u/usb-c-lock-session c2s) 4)
+            (row "r9 m1 cycle 2 connect" (stt c2n) 0)
+            (row "r9 m1 cycle 2 data" (data-code (rst c2a)) 8)
+            (row "r9 m1 cycle 3 epoch" (u/usb-c-lock-session c3s) 5)
+            (row "r9 m1 cycle 3 connect" (stt c3n) 0)
+            (row "r9 m1 cycle 3 data" (data-code (rst c3a)) 8)
+            (row "r9 m1 cycle 4 epoch" (u/usb-c-lock-session c4s) 6)
+            (row "r9 m1 cycle 4 connect" (stt c4n) 0)
+            (row "r9 m1 cycle 4 data" (data-code (rst c4a)) 8)
+            (row "r9 m1 cycle 5 epoch" (u/usb-c-lock-session c5s) 7)
+            (row "r9 m1 cycle 5 connect" (stt c5n) 0)
+            (row "r9 m1 cycle 5 data" (data-code (rst c5a)) 8)
+            (row "r9 m1 cycle 5 confirm drains" (stt c5f) 0)
+            (row "r9 b2 late lock names epoch [kill]" (u/usb-c-lock-session b2l) 3)
+            (row "r9 b2 late lock fences" (data-code b2l) 0)
+            (row "r9 b2 real lock reconciles" (stt b2lk) 8)
+            (row "r9 b2 unlock observes clean" (stt b2ul) 0)
+            (row "r9 b2 connect no wedge" (stt (u/usb-c-connect (rst b2ul) (env-of o3 nil nil nil 40000) (desc 1 1 8 2))) 0)
+            (row "r9 m2c fresh lock names session 2 [kill]" (u/usb-c-lock-session c0) 2)
+            (row "r9 m2c saved snapshot is stale [kill]" (stt cc) 14)
+            (row "r9 m2c saved snapshot enables nothing [kill]" (data-code (rst cc)) 0)
+            (row "r9 m2c saved tick is stale" (stt ct) 14)
+            (row "r9 m2d signal after timed poll is idempotent [kill]" (data-code dl2) 8)
+            (row "r9 m2d signal after timed poll owes nothing [kill]" (pend-code dl2) 0)
+            (row "r9 m2d signal after timed poll keeps epoch [kill]" (u/usb-c-lock-session dl2) 2)
+            (row "r9 m2d current connect works [kill]" (stt ds) 0)
+            (row "r9 m2d current prompt works [kill]" (stt dreq) 1)
+            (row "r9 m2d current answer works [kill]" (stt dans) 0)
+            (row "r9 m2d current answer enables data" (data-code (rst dans)) 12)
+            (row "r9 l3 exhausted live swap fences [kill]" (ores-status lx) 10)
+            (row "r9 l3 exhausted live swap drops data" (b01 (oport-data (o-at (oracle-ports (ores-oracle lx)) 0))) 0)))))
+
+;; Cycle carry: the state after one recovery cycle, and how many of its rows failed.
+(struct Cycl (state u/UsbCState) (bad i64))
+;; Enable audio on port 0 from the state st under the unlocked authority op at now.
+(def- enable-at ((st u/UsbCState) (op auth/AuthorityState) (now i64) (g i64) (sn i64)) -> u/UsbCState
+  (let* ((e0 (env-of op nil nil nil now))
+         (c (rst (u/usb-c-connect st e0 (desc 0 g 16 sn))))
+         (r (rst (u/usb-c-request c e0 0 5))))
+    (rst (u/usb-c-answer-prompt r e0 (good-consent r now) t))))
+;; One full lock cycle to session ss: the audio survivor is live at ss - 1, the poll and the signal of
+;; session ss arrive in the order before? selects, the unlock is observed, a fresh MTP enable must
+;; succeed, and both ports drain. Returns the drained state and the rows it failed.
+(def- one-cycle ((st u/UsbCState) (lk auth/AuthorityState) (op auth/AuthorityState) (now i64) (ss i64)
+                 (before? bool) (g i64) (sn i64)) -> Cycl !io
+  (let* ((locked (if before? (rst (u/usb-c-tick st (env-of lk nil nil nil (fx+ now 200))))
+                            (rst (u/usb-c-lifecycle st 1 ss))))
+         (lkd (if before? (rst (u/usb-c-lifecycle locked 1 ss))
+                        (rst (u/usb-c-tick locked (env-of lk nil nil nil (fx+ now 250))))))
+         (ul (rst (u/usb-c-tick lkd (env-of op nil nil nil (fx+ now 300)))))
+         (fresh (rst (u/usb-c-connect ul (env-of op nil nil nil (fx+ now 400)) (desc 1 g 8 (fx+ sn 100)))))
+         (req (rst (u/usb-c-request fresh (env-of op nil nil nil (fx+ now 450)) 1 1)))
+         (ans (rst (u/usb-c-answer-prompt req (env-of op nil nil nil (fx+ now 450)) (good-consent req (fx+ now 450)) t)))
+         (bad (table (cat "cycle " (str ss) " recovery")
+                  (list (row "cycle pre survivor data" (data-code st) 8)
+                        (row "cycle lock names epoch" (u/usb-c-lock-session lkd) ss)
+                        (row "cycle unlocked before lock" (u/usb-c-unlocked-session-epoch lkd) (fx- ss 1))
+                        (row "cycle lock keeps survivor data" (data-code lkd) 8)
+                        (row "cycle unlock ok" (stt (u/usb-c-tick lkd (env-of op nil nil nil (fx+ now 300)))) 0)
+                        (row "cycle survivor after unlock" (data-code ul) 8)
+                        (row "cycle unlock raises unlocked" (u/usb-c-unlocked-session-epoch ul) ss)
+                        (row "cycle lock holds" (u/usb-c-lock-session ul) ss)
+                        (row "cycle fresh connect" (stt (u/usb-c-connect ul (env-of op nil nil nil (fx+ now 400)) (desc 1 g 8 (fx+ sn 100)))) 0)
+                        (row "cycle fresh prompt" (stt (u/usb-c-request fresh (env-of op nil nil nil (fx+ now 450)) 1 1)) 1)
+                        (row "cycle fresh answer" (stt (u/usb-c-answer-prompt req (env-of op nil nil nil (fx+ now 450)) (good-consent req (fx+ now 450)) t)) 0)
+                        (row "cycle fresh data both ports" (data-code ans) 12))))
+         (d0 (rst (u/usb-c-disconnect ans 0)))
+         (c0 (rst (u/usb-c-confirm-teardown d0 0 (u/usb-c-teardown-gen d0 0))))
+         (d1 (rst (u/usb-c-disconnect c0 1)))
+         (c1 (rst (u/usb-c-confirm-teardown d1 1 (u/usb-c-teardown-gen d1 1)))))
+    (make-Cycl c1 bad)))
+;; Run every cycle in lks/ops from session ss, re-enabling audio in the observed unlocked session
+;; between cycles. Returns the total failure count.
+(def- run-cycles ((st u/UsbCState) (lks (list auth/AuthorityState)) (ops (list auth/AuthorityState))
+                  (now i64) (ss i64) (before? bool) (g i64) (sn i64)) -> i64 !io
+  (if (null lks) 0
+    (let* ((c (one-cycle st (car lks) (car ops) now ss before? g sn))
+           (next (enable-at (cycl-state c) (car ops) (fx+ now 1000) (fx+ g 10) (fx+ sn 10))))
+      (fx+ (cycl-bad c) (run-cycles next (cdr lks) (cdr ops) (fx+ now 1000) (fx+ ss 1) before? (fx+ g 10) (fx+ sn 10))))))
+
+;; Round-11 directed tests: the epoch-bound fix for the two review Mediums. Poll-then-signal and
+;; signal-then-poll recover identically over six cycles each; two correct LOCK signals still refuse a
+;; saved pre-lock snapshot; a second real lock tears down passive audio at once; a late signal from an
+;; already-unlocked epoch is ignored; the boot epoch unlocks; a malformed signal fails closed; sleep and
+;; shutdown fence everything; exhaustion never reuses the largest teardown generation.
+(def- test-r11 () -> i64 !io
+  (let* ((o1 (open-auth)) (lk2 (auth/auth-lock-immediate o1 nil 2000))
+         (o2 (unlock lk2 3000 10)) (lk3 (auth/auth-lock-immediate o2 nil 4000))
+         (o3 (unlock lk3 5000 11)) (lk4 (auth/auth-lock-immediate o3 nil 6000))
+         (o4 (unlock lk4 7000 12)) (lk5 (auth/auth-lock-immediate o4 nil 8000))
+         (o5 (unlock lk5 9000 13)) (lk6 (auth/auth-lock-immediate o5 nil 10000))
+         (o6 (unlock lk6 11000 14)) (lk7 (auth/auth-lock-immediate o6 nil 12000))
+         (o7 (unlock lk7 13000 15))
+         (audio (rst (enable-mode (u/usb-c-init) 10000 0 1 16 1 5)))
+         (poll-first (run-cycles audio (list lk2 lk3 lk4 lk5 lk6 lk7) (list o2 o3 o4 o5 o6 o7) 20000 2 t 1 1))
+         (signal-first (run-cycles audio (list lk2 lk3 lk4 lk5 lk6 lk7) (list o2 o3 o4 o5 o6 o7) 60000 2 nil 100 1000))
+         (m1-l2 (rst (u/usb-c-lifecycle audio 1 2)))
+         (m1-l3 (rst (u/usb-c-lifecycle m1-l2 1 3)))
+         (m1-sc (u/usb-c-connect m1-l3 (env-of o2 nil nil nil 70000) (desc 1 1 8 2)))
+         (m1-sr (u/usb-c-request m1-l3 (env-of o2 nil nil nil 70005) 1 1))
+         (m1-sa (u/usb-c-answer-prompt m1-l3 (env-of o2 nil nil nil 70005)
+                                      (u/make-UsbCConsent 1 1 1 0 1 1 0 1000 2000 8 (ser 2) 70005) t))
+         (r8-t2 (rst (u/usb-c-tick audio (env-of lk2 nil nil nil 71000))))
+         (r8-l3 (rst (u/usb-c-lifecycle r8-t2 1 3)))
+         (r8-sc (u/usb-c-connect r8-l3 (env-of o2 nil nil nil 71005) (desc 1 1 8 2)))
+         (comm-a (rst (u/usb-c-lifecycle (rst (u/usb-c-tick audio (env-of lk2 nil nil nil 72000))) 1 2)))
+         (comm-b (rst (u/usb-c-tick (rst (u/usb-c-lifecycle audio 1 2)) (env-of lk2 nil nil nil 72000))))
+         (late-a (rst (u/usb-c-lifecycle audio 1 2)))
+         (late-b (rst (u/usb-c-tick late-a (env-of lk2 nil nil nil 73000))))
+         (late-c (rst (u/usb-c-tick late-b (env-of o2 nil nil nil 73005))))
+         (late-d (rst (u/usb-c-lifecycle late-c 1 2)))
+         (boot-t (rst (u/usb-c-tick audio (env-of (locked-auth) nil nil nil 74000))))
+         (boot-l (rst (u/usb-c-lifecycle boot-t 1 1)))
+         (boot-u (u/usb-c-tick boot-l (env-of o1 nil nil nil 74005)))
+         (bad (u/usb-c-lifecycle audio 1 0))
+         (only2 (rst (u/usb-c-tick (u/usb-c-init) (env-of lk2 nil nil nil 76000))))
+         (only3 (rst (u/usb-c-tick only2 (env-of lk3 nil nil nil 76100))))
+         (slp (u/usb-c-lifecycle audio 6 2))
+         (shd (u/usb-c-lifecycle audio 7 5))
+         (slp0 (u/usb-c-lifecycle audio 6 0))
+         (maxid 72057594037927935)
+         (exh (oracle-with-gen-exhausted
+                (make-Oracle (list (make-OPort 0 1 1000 2000 8 (ser 1) t 0 nil t maxid 1)
+                                   (o-port 1) (o-port 2) (o-port 3))
+                             nil 10000 1 1 1 1 maxid nil 0 0 nil) t))
+         (exh-conf (o-confirm exh 0 maxid))
+         (exh-disc (o-disconnect (ores-oracle exh-conf) 0))
+         (exh-down (o-downgrade (ores-oracle exh-conf) 0))
+         (exh-pend (o-disconnect exh 0)))
+    (fx+ (fx+ poll-first signal-first) (table "round-11 epoch-bound locks"
+      (list (row "r11 commute equal state [kill]" (b01 (equal (seen comm-a) (seen comm-b))) 1)
+            (row "r11 commute poll-first keeps survivor" (data-code comm-a) 8)
+            (row "r11 commute signal-first keeps survivor" (data-code comm-b) 8)
+            (row "r11 commute poll-first lock epoch" (u/usb-c-lock-session comm-a) 2)
+            (row "r11 commute signal-first lock epoch" (u/usb-c-lock-session comm-b) 2)
+            (row "r11 m1 first lock keeps survivor" (data-code m1-l2) 8)
+            (row "r11 m1 second lock tears down [kill]" (data-code m1-l3) 0)
+            (row "r11 m1 second lock owes all [kill]" (pend-code m1-l3) 15)
+            (row "r11 m1 second lock names epoch [kill]" (u/usb-c-lock-session m1-l3) 3)
+            (row "r11 m1 replay connect is stale [kill]" (stt m1-sc) 14)
+            (row "r11 m1 replay prompt is stale [kill]" (stt m1-sr) 14)
+            (row "r11 m1 replay approve is stale [kill]" (stt m1-sa) 14)
+            (row "r11 m1 replay enables no data [kill]" (data-code (rst m1-sc)) 0)
+            (row "r11 r8h timed lock keeps survivor" (data-code r8-t2) 8)
+            (row "r11 r8h second signal tears down [kill]" (data-code r8-l3) 0)
+            (row "r11 r8h second signal owes all [kill]" (pend-code r8-l3) 15)
+            (row "r11 r8h second signal names epoch [kill]" (u/usb-c-lock-session r8-l3) 3)
+            (row "r11 r8h replay is stale [kill]" (stt r8-sc) 14)
+            (row "r11 late signal statuses ok [kill]" (stt (u/usb-c-lifecycle late-c 1 2)) 0)
+            (row "r11 late signal keeps survivor [kill]" (data-code late-d) 8)
+            (row "r11 late signal keeps epoch [kill]" (u/usb-c-lock-session late-d) 2)
+            (row "r11 late signal keeps unlocked [kill]" (u/usb-c-unlocked-session-epoch late-d) 2)
+            (row "r11 late signal keeps latch open [kill]" (b01 (u/usb-c-seen-locked? late-d)) 0)
+            (row "r11 boot lock names epoch" (u/usb-c-lock-session boot-l) 1)
+            (row "r11 boot signal is idempotent" (data-code boot-l) 8)
+            (row "r11 boot unlock ok [kill]" (stt boot-u) 0)
+            (row "r11 boot unlock raises unlocked [kill]" (u/usb-c-unlocked-session-epoch (rst boot-u)) 1)
+            (row "r11 boot unlock keeps epoch [kill]" (u/usb-c-lock-session (rst boot-u)) 1)
+            (row "r11 malformed signal is locked [kill]" (stt bad) 8)
+            (row "r11 malformed signal tears down [kill]" (data-code (rst bad)) 0)
+            (row "r11 malformed signal owes all [kill]" (pend-code (rst bad)) 15)
+            (row "r11 malformed signal latches locked [kill]" (b01 (u/usb-c-seen-locked? (rst bad))) 1)
+            (row "r11 malformed signal keeps epoch [kill]" (u/usb-c-lock-session (rst bad)) 1)
+            (row "r11 malformed signal keeps unlocked [kill]" (u/usb-c-unlocked-session-epoch (rst bad)) 1)
+            (row "r11 polled second lock stays charge-only" (data-code only3) 0)
+            (row "r11 polled second lock owes all [kill]" (pend-code only3) 15)
+            (row "r11 polled second lock names epoch [kill]" (u/usb-c-lock-session only3) 3)
+            (row "r11 sleep statuses ok" (stt slp) 0)
+            (row "r11 sleep tears down" (data-code (rst slp)) 0)
+            (row "r11 sleep owes all" (pend-code (rst slp)) 15)
+            (row "r11 sleep names epoch" (u/usb-c-lock-session (rst slp)) 2)
+            (row "r11 sleep latches locked" (b01 (u/usb-c-seen-locked? (rst slp))) 1)
+            (row "r11 shutdown tears down" (data-code (rst shd)) 0)
+            (row "r11 shutdown owes all" (pend-code (rst shd)) 15)
+            (row "r11 shutdown names epoch" (u/usb-c-lock-session (rst shd)) 5)
+            (row "r11 zero-epoch sleep tears down" (data-code (rst slp0)) 0)
+            (row "r11 zero-epoch sleep keeps epoch" (u/usb-c-lock-session (rst slp0)) 1)
+            (row "r11 confirm of largest generation clears [kill]" (ores-status exh-conf) 0)
+            (row "r11 disconnected after confirm fails closed [kill]" (ores-status exh-disc) 20)
+            (row "r11 disconnect owes nothing new [kill]"
+                 (b01 (oport-pend (o-at (oracle-ports (ores-oracle exh-disc)) 0))) 0)
+            (row "r11 downgrade after confirm fails closed [kill]" (ores-status exh-down) 20)
+            (row "r11 downgrade owes nothing new [kill]"
+                 (b01 (oport-pend (o-at (oracle-ports (ores-oracle exh-down)) 0))) 0)
+            (row "r11 disconnect on owed debt still works [kill]" (ores-status exh-pend) 0)
+            (row "r11 owed debt keeps its generation [kill]"
+                 (b01 (oport-pend (o-at (oracle-ports (ores-oracle exh-pend)) 0))) 1)
+            (row "r11 owed debt keeps largest generation [kill]"
+                 (oport-gen (o-at (oracle-ports (ores-oracle exh-pend)) 0)) maxid))))))
+
+;; Run every test; exit nonzero on any failure.
+(def xa-cli-main () -> i64 !io
+  (let ((failures (+ (test-init) (test-connect) (test-consent) (test-lock) (test-teardown)
+                     (test-clock) (test-authority) (test-r3) (test-r4) (test-r5) (test-r6) (test-r7) (test-r8) (test-r9) (test-r11) (test-walk))))
+    (if (fx= failures 0) (progn (print "[PASS] test_linux_usb_c_accessory_policy") 0)
+      (progn (print (cat "[FAIL] test_linux_usb_c_accessory_policy: " (str failures) " failed")) 1))))
