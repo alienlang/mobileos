@@ -1,0 +1,1418 @@
+#!/usr/bin/env alien-run
+;;; App-package mount policy tests: exact scenarios for the mount flags, the filesystems, the order of seal, hash and
+;;; attach, the package generations, the ids, the mountpoints, the loop devices, the cgroup of each worker, the built-in
+;;; inventory, the startup scan, the lock and the clock, and a randomized walk.
+;;; A scenario is a list of timed events from a start. Its expected text covers the result code, the actions and every
+;;; mount. Packages are really signed and installed in core.pkg_sandbox, so authorization comes from the registry itself.
+;;; A refused request is one fault away from REQ, which is accepted.
+;;; The walk compares every step with a reference model built another way: a list of live packages with the number of
+;;; passed checks and one entry per worker, where the state of a mount is not stored but follows from those and from
+;;; "doomed", an own list of what is installed, and ordered refusal rules. It also checks every state and every action
+;;; directly for what must never happen.
+;;; The digests are fixed, so an x86-64 run and a qemu-aarch64 run must agree byte for byte.
+
+(import core.pkg_sandbox :as sb)
+(import crypto :as c)
+(import hal.linux.pkg_mount_policy :as pm)
+(import result :as res)
+(import str :as s)
+
+;; Fixed PRNG seed, printed with every run so any failure reproduces exactly.
+(def SEED () -> i64 20261428)
+;; Number of planned steps in the randomized walk. A mismatch ends it earlier.
+(def WALK-STEPS () -> i64 1500)
+
+;; Expected chained SHA-256 over every generated event; it moves when the generator changes.
+(def- GOLD-INPUT () -> str
+  "170cea1bbdf6eb13ec76456d68c8219bb840e7c5e1c57d11e278d033eb15c021")
+;; Expected chained SHA-256 over every result of the walk, with the state after it.
+(def- GOLD-TRACE () -> str
+  "cc10fd3c9b5dbdde472d1ae632e8df155ef027786a93a45d08356b9bdc8debc6")
+;; Expected number of walk results per code 0..27, then of actions per kind 1..7, then of events per kind 0..11, then of
+;; revocations and of lockdowns that were carried out with a bad clock, then of registry changes.
+(def- GOLD-HISTOGRAM () -> str
+  "844 130 9 12 5 31 7 8 6 15 44 6 23 37 29 36 5 6 4 17 131 15 2 38 7 15 9 9 78 91 261 109 98 265 29 21 395 128 120 106 406 145 32 42 64 12 29 3 1 68")
+
+;; ---------------------------------------------------------------------------
+;; Case counting
+;; ---------------------------------------------------------------------------
+
+;; Executed cases and the names of the failed ones, newest first.
+(struct Tally (cases i64) (failed (list str)))
+
+;; One executed case under a name that a failure prints.
+(def- check ((name str) (ok bool)) -> Tally (make-tally 1 (if ok nil (list name))))
+
+;; One executed case that compares text, and prints both sides when they differ.
+(def- same ((name str) (got str) (want str)) -> Tally
+  (check (cat name " got <" got "> want <" want ">") (equal got want)))
+
+;; One executed case that compares numbers.
+(def- num= ((name str) (got i64) (want i64)) -> Tally (same name (str got) (str want)))
+
+;; Add up two tallies.
+(def- add ((a Tally) (b Tally)) -> Tally
+  (make-tally (fx+ (tally-cases a) (tally-cases b)) (append (tally-failed b) (tally-failed a))))
+
+;; Add up tallies into acc.
+(def- sum-into ((xs (list Tally)) (acc Tally)) -> Tally (if (null xs) acc (sum-into (cdr xs) (add acc (car xs)))))
+
+;; Add up a list of tallies.
+(def- sum ((xs (list Tally))) -> Tally (sum-into xs (make-tally 0 nil)))
+
+;; f of each item of xs.
+(def- (over a b) ((f (fn (a) b)) (xs (list a))) -> (list b)
+  (if (null xs) nil (cons (funcall f (car xs)) (over f (cdr xs)))))
+
+;; Add up f(i) for i from lo to hi - 1.
+(def- each ((lo i64) (hi i64) (f (fn (i64) Tally)) (acc Tally)) -> Tally
+  (if (fx>= lo hi) acc (each (fx+ lo 1) hi f (add acc (funcall f lo)))))
+
+;; Print one group with its case count and its first failed cases, and pass the tally up.
+(def- group ((label str) (r Tally)) -> Tally !io
+  (let ((bad (tally-failed r)))
+    (print (cat (if (null bad) "[PASS] " "[FAIL] ") label " (" (str (tally-cases r)) " cases)"
+                (if (null bad) "" (cat ": " (str (len bad)) " failed, last: " (car bad)))))
+    r))
+
+;; Lower-case hex SHA-256.
+(def- digest ((x str)) -> str (s/bytes-to-hex (sha256 x)))
+
+;; "1" for true and "0" for false.
+(def- bit ((b bool)) -> str (if b "1" "0"))
+
+;; Single byte 0..255 as a string, so this source stays 7-bit ASCII.
+(def- byte-str ((b i64)) -> str (sub (bytes-u32 b) 0 1))
+
+;; x written n times.
+(def- times ((x str) (n i64)) -> str (if (fx<= n 0) "" (cat x (times x (fx- n 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Packages, the registry and the built-in inventory
+;; ---------------------------------------------------------------------------
+
+;; Test-only Ed25519 seeds of the two publishers.
+(def- KEY-A () -> str "mobileos-pkg-mount-test-key-a-01")
+;; The second one, which some tests revoke.
+(def- KEY-B () -> str "mobileos-pkg-mount-test-key-b-02")
+
+;; The digest of version ver of package id. Its image stands for the payload that the publisher signed.
+(def- image-text ((id str) (ver i64)) -> str (cat "image of " id " version " (str ver)))
+;; Lower-case hex SHA-256 of that image.
+(def- image-dig ((id str) (ver i64)) -> str (digest (image-text id ver)))
+
+;; An empty registry that trusts both publishers.
+(def- empty-reg () -> sb/PkgRegistry
+  (let ((pub (lambda ((k str)) -> str (res/result-unwrap-or (c/ed25519-public-key k) ""))))
+    (sb/pkgopresult-registry
+      (sb/pkg-keyring-add
+        (sb/pkgopresult-registry (sb/pkg-keyring-add (sb/pkg-registry-init) "key-a" (funcall pub (KEY-A)) "Key A"))
+        "key-b" (funcall pub (KEY-B)) "Key B"))))
+
+;; Sign version ver of package id, then install it or update to it. A refusal leaves the registry as it was, and the test
+;; of the registries would show it.
+(def- install ((reg sb/PkgRegistry) (id str) (ver i64) (by-b bool)) -> sb/PkgRegistry
+  (let* ((m (sb/make-pkgmanifest id ver 1 0 4096 (image-dig id ver) (if by-b "key-b" "key-a")))
+         (sig (res/result-unwrap-or (sb/pkg-sign-manifest-ed25519 (if by-b (KEY-B) (KEY-A)) m) "")))
+    (sb/pkgopresult-registry (sb/pkg-install reg (sb/pkg-manifest-encode m) (image-text id ver) sig))))
+
+;; Install version 1 of every package in ids.
+(def- install-all ((reg sb/PkgRegistry) (ids (list str))) -> sb/PkgRegistry
+  (if (null ids) reg (install-all (install reg (car ids) 1 nil) (cdr ids))))
+
+;; An id of 65 bytes, which is the first length above 64.
+(def- ID65 () -> str (cat "com." (times "a" 61)))
+;; An id of 128 bytes, the longest that the registry takes.
+(def- ID128A () -> str (cat "org." (times "long-name." 12) "abca"))
+;; Another one that differs in the last byte only.
+(def- ID128B () -> str (cat "org." (times "long-name." 12) "abcb"))
+
+;; Names of the packages com.m0 to com.m<n-1>.
+(def- m-ids ((n i64)) -> (list str) (if (fx<= n 0) nil (append (m-ids (fx- n 1)) (list (cat "com.m" (str (fx- n 1)))))))
+
+;; The registries of the scenarios. In v1 everything has version 1. v2 is v1 after an update of com.a, removed is v1
+;; without com.a, back is removed with com.a installed again, and revoked is v1 after the publisher lost its key.
+(struct World (v1 sb/PkgRegistry) (v2 sb/PkgRegistry) (removed sb/PkgRegistry) (back sb/PkgRegistry) (revoked sb/PkgRegistry))
+
+;; Build the registries once.
+(def- make-regs () -> World
+  (let* ((v1 (install-all (empty-reg) (append (list "com.a" "com.b" "com.c" "com.d" "com.x" (ID65) (ID128A) (ID128B)) (m-ids 32))))
+         (removed (sb/pkgopresult-registry (sb/pkg-uninstall v1 "com.a"))))
+    (make-world v1 (install v1 "com.a" 2 nil) removed (install removed "com.a" 1 nil)
+                (sb/pkgopresult-registry (sb/pkg-keyring-revoke v1 "key-a")))))
+
+;; The built-in inventory of the scenarios: a small image and one of the largest size.
+(def- INVENTORY () -> (list pm/BuiltinPkg)
+  (list (pm/make-builtinpkg "app.s" 3 8192 (image-dig "app.s" 3)) (pm/make-builtinpkg "app.t" 1 536870912 (image-dig "app.t" 1))))
+
+;; The installed generation of package id, read from the registry without the policy. An unknown package gives zeros.
+(def- gen-in ((reg sb/PkgRegistry) (id str)) -> pm/PkgGen
+  (let ((a (sb/pkg-lookup-installed reg id)))
+    (if (null a) (pm/make-pkggen 0 0 "")
+      (pm/make-pkggen (sb/installedapp-install-gen a) (sb/installedapp-version-code a) (sb/installedapp-payload-sha256 a)))))
+
+;; A generation as text, with the start of the digest.
+(def- gen-text ((g pm/PkgGen)) -> str
+  (let ((d (pm/pkggen-sha256 g)))
+    (cat (str (pm/pkggen-install-gen g)) "/" (str (pm/pkggen-version-code g)) "/" (if (fx> (len d) 8) (sub d 0 8) d))))
+
+;; ---------------------------------------------------------------------------
+;; Scenarios
+;; ---------------------------------------------------------------------------
+
+;; One event at time `now`.
+(struct At (now i64) (ev pm/PkgEvent))
+
+;; State after all of evs with the registry reg, starting from st.
+(def- after ((st pm/PkgMounts) (reg sb/PkgRegistry) (evs (list At))) -> pm/PkgMounts
+  (if (null evs) st (after (pm/pkgstep-state (pm/pkg-mount-step st reg (at-ev (car evs)) (at-now (car evs)))) reg (cdr evs))))
+
+;; State after evs from a start.
+(def- booted ((w World) (evs (list At))) -> pm/PkgMounts (after (pm/pkg-mounts-init (INVENTORY)) (world-v1 w) evs))
+
+;; Name of an action.
+(def- action-name ((k i64)) -> str
+  (cond ((fx= k 1) "MOUNT") ((fx= k 2) "KILL") ((fx= k 3) "UMOUNT") ((fx= k 4) "SEAL") ((fx= k 5) "HASH") ((fx= k 6) "START")
+        ((fx= k 7) "DETACH") (t "?")))
+
+;; Actions as "MOUNT id loop #token" and so on in order, or "-". Token 0 is left out.
+(def- actions-text ((xs (list pm/PkgAction))) -> str
+  (if (null xs) "-"
+    (let* ((a (car xs)) (tok (pm/pkgaction-token a)))
+      (cat (action-name (pm/pkgaction-kind a)) " " (pm/pkgaction-pkg-id a) " " (str (pm/pkgaction-loop-dev a))
+           (if (fx= tok 0) "" (cat " #" (str tok))) (if (null (cdr xs)) "" (cat ", " (actions-text (cdr xs))))))))
+
+;; Name of a state.
+(def- state-name ((x i64)) -> str
+  (cond ((fx= x 1) "active") ((fx= x 2) "drain") ((fx= x 3) "detach") ((fx= x 4) "seal") ((fx= x 5) "hash") ((fx= x 6) "attach") (t "?")))
+
+;; Mounts from slot i on, each as "[loop id kind state workers]". The kind is "3p" or "sys". The loop number comes from the
+;; record, so a record in a wrong slot shows.
+(def- mounts-text ((st pm/PkgMounts) (i i64)) -> str
+  (if (fx>= i (len (pm/pkgmounts-table st))) ""
+    (let ((m (at (pm/pkgmounts-table st) i)))
+      (cat (if (null m) ""
+             (cat "[" (str (pm/pkgmount-loop-dev m)) " " (pm/pkgmount-pkg-id m) (if (pm/pkgmount-third-party m) " 3p " " sys ")
+                  (state-name (pm/pkgmount-state m)) " " (str (length (pm/pkgmount-workers m))) "]"))
+           (mounts-text st (fx+ i 1))))))
+
+;; A step as "code actions mounts".
+(def- step-text ((r pm/PkgStep)) -> str
+  (cat (str (pm/pkgstep-code r)) " " (actions-text (pm/pkgstep-actions r)) " " (mounts-text (pm/pkgstep-state r) 0)))
+
+;; Run setup from a start, then compare the step that `last` makes with the registry reg.
+(def- row-in ((w World) (reg sb/PkgRegistry) (name str) (setup (list At)) (last At) (want str)) -> Tally
+  (same name (step-text (pm/pkg-mount-step (booted w setup) reg (at-ev last) (at-now last))) want))
+
+;; The same while the registry stays as it is.
+(def- row ((w World) (name str) (setup (list At)) (last At) (want str)) -> Tally (row-in w (world-v1 w) name setup last want))
+
+;; The generation that a request or a launch of package id names: the one of the inventory or of the registry v1.
+(def- gen1 ((w World) (id str)) -> pm/PkgGen
+  (cond ((equal id "app.s") (pm/make-pkggen 0 3 (image-dig id 3)))
+        ((equal id "app.t") (pm/make-pkggen 0 1 (image-dig id 1)))
+        (t (gen-in (world-v1 w) id))))
+
+;; A request for package id on loop device dev that every rule accepts: squashfs and flags 15.
+(def- req ((w World) (id str) (dev i64)) -> pm/MountReq (pm/make-mountreq id (gen1 w id) (cat "/mnt/apps/" id) "squashfs" 15 dev))
+
+;; Event shorthands, each at time `now`. A clean startup scan.
+(def- scan ((now i64)) -> At (make-at now (pm/EVENT-RECONCILE nil 0 0)))
+;; A package is requested.
+(def- mount ((w World) (id str) (dev i64) (now i64)) -> At (make-at now (pm/EVENT-MOUNT (req w id dev))))
+;; The sealed copy of package id is ready. Its inode number is 100 and the loop device.
+(def- sealed ((id str) (dev i64) (tok i64) (now i64)) -> At (make-at now (pm/EVENT-SEAL-CHECK id tok (fx+ 100 dev) 0 15)))
+;; It was hashed, and everything is as the trusted record says.
+(def- hashed ((w World) (id str) (dev i64) (tok i64) (now i64)) -> At
+  (let ((n (cond ((equal id "app.s") 8192) ((equal id "app.t") 536870912) (t 4096))))
+    (make-at now (pm/EVENT-IMAGE-HASHED id tok (fx+ 100 dev) n n (pm/pkggen-sha256 (gen1 w id))))))
+;; It is attached and mounted.
+(def- attached ((id str) (dev i64) (tok i64) (now i64)) -> At (make-at now (pm/EVENT-ATTACH-RESULT id tok (fx+ 100 dev) 1)))
+;; The whole way of a package to an active mount, with the tokens tok, tok + 1 and tok + 2.
+(def- up ((w World) (id str) (dev i64) (tok i64) (now i64)) -> (list At)
+  (list (mount w id dev now) (sealed id dev tok now) (hashed w id dev (fx+ tok 1) now) (attached id dev (fx+ tok 2) now)))
+;; A worker starts on the generation in the registry v1.
+(def- launch ((w World) (id str) (now i64)) -> At (make-at now (pm/EVENT-LAUNCH-WORKER id (gen1 w id))))
+;; Worker tok ended, and its cgroup is empty.
+(def- gone ((id str) (tok i64) (now i64)) -> At (make-at now (pm/EVENT-WORKER-EXIT id tok 0)))
+;; Ordinary unmount.
+(def- umount ((id str) (now i64)) -> At (make-at now (pm/EVENT-UMOUNT id)))
+;; Forced revocation.
+(def- revoke ((id str) (now i64)) -> At (make-at now (pm/EVENT-FORCE-REVOKE-PKG id)))
+;; The kernel let go.
+(def- detached ((id str) (now i64)) -> At (make-at now (pm/EVENT-DETACHED id)))
+;; Lockdown.
+(def- lockdown ((now i64)) -> At (make-at now (pm/EVENT-LOCKDOWN)))
+;; Full unlock.
+(def- unlock ((now i64)) -> At (make-at now (pm/EVENT-UNLOCK)))
+
+;; Scanned and unlocked at 1000.
+(def- OPEN () -> (list At) (list (scan 1000) (unlock 1000)))
+;; com.a is mounted from loop 3. The next token is 4.
+(def- SOLO ((w World)) -> (list At) (append (OPEN) (up w "com.a" 3 1 1000)))
+;; It also has the workers 4 and 5. The next token is 6.
+(def- BUSY ((w World)) -> (list At) (append (SOLO w) (list (launch w "com.a" 1000) (launch w "com.a" 1000))))
+
+;; Result code of one request on an unlocked phone with nothing mounted. An accepted one asks for the sealed copy and for
+;; nothing else. A refusal must leave nothing behind.
+(def- req-code ((w World) (r pm/MountReq)) -> i64
+  (let* ((x (pm/pkg-mount-step (booted w (OPEN)) (world-v1 w) (pm/EVENT-MOUNT r) 1000)) (as (pm/pkgstep-actions x))
+         (n (pm/pkg-mount-count (pm/pkgstep-state x))))
+    (cond
+      ((fx= (pm/pkgstep-code x) 0) (if (and (fx= n 1) (fx= (length as) 1) (fx= (pm/pkgaction-kind (car as)) 4)) 0 -1))
+      ((and (fx= n 0) (null as)) (pm/pkgstep-code x))
+      (t -2))))
+
+;; One request and its result code.
+(def- code-row ((w World) (name str) (r pm/MountReq) (want i64)) -> Tally (num= name (req-code w r) want))
+
+;; ---------------------------------------------------------------------------
+;; Groups
+;; ---------------------------------------------------------------------------
+
+;; Every limit, kernel number and code as a literal, so a changed constant fails here first.
+(def- test-constants () -> Tally
+  (let ((nums (lambda ((xs (list i64))) -> str (s/join-nonempty (over (lambda ((x i64)) -> str (str x)) xs) " "))))
+    (sum (list
+      (same "limits" (funcall nums (list (pm/MAX-MOUNTS) (pm/MAX-LOOP-DEVS) (pm/MAX-WORKERS) (pm/MAX-PKG-ID-LEN) (pm/IMAGE-ALIGN)
+                                         (pm/MIN-IMAGE-BYTES) (pm/MAX-IMAGE-BYTES)))
+            "32 32 64 128 4096 4096 536870912")
+      (num= "MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC" (pm/REQUIRED-MOUNT-FLAGS) 15)
+      (same "mount root" (pm/MOUNT-ROOT) "/mnt/apps/")
+      (same "mountpoint" (pm/pkg-mountpoint "com.a") "/mnt/apps/com.a")
+      (same "states" (funcall nums (list (pm/STATE-NONE) (pm/STATE-ACTIVE) (pm/STATE-DRAINING) (pm/STATE-DETACHING) (pm/STATE-SEALING)
+                                         (pm/STATE-HASHING) (pm/STATE-ATTACHING))) "0 1 2 3 4 5 6")
+      (same "locks" (funcall nums (list (pm/LOCK-BFU) (pm/LOCK-AFU) (pm/LOCK-LOCKDOWN))) "1 2 3")
+      (same "startup" (funcall nums (list (pm/BOOT-UNSCANNED) (pm/BOOT-CLEARING) (pm/BOOT-READY))) "1 2 3")
+      (same "attach results" (funcall nums (list (pm/ATTACH-MOUNTED) (pm/ATTACH-LOOP-ONLY) (pm/ATTACH-NOTHING))) "1 2 3")
+      (same "actions" (funcall nums (list (pm/ACTION-ATTACH-LOOP-AND-MOUNT) (pm/ACTION-KILL-PKG-WORKERS) (pm/ACTION-UMOUNT-AND-DETACH-LOOP)
+                                          (pm/ACTION-SEAL-IMAGE) (pm/ACTION-HASH-IMAGE) (pm/ACTION-START-WORKER) (pm/ACTION-DETACH-LOOP)))
+            "1 2 3 4 5 6 7")
+      (same "codes"
+            (funcall nums
+              (list (pm/PKG-MOUNT-OK) (pm/ERR-BAD-CLOCK) (pm/ERR-LOCKED) (pm/ERR-BAD-PKG-ID) (pm/ERR-BAD-MOUNTPOINT) (pm/ERR-MOUNT-UNSAFE)
+                    (pm/ERR-UNVERIFIED-PKG) (pm/ERR-BAD-IMAGE-SIZE) (pm/ERR-BAD-LOOP) (pm/ERR-ALREADY-MOUNTED) (pm/ERR-TOO-MANY-MOUNTS)
+                    (pm/ERR-LOOP-BUSY) (pm/ERR-NOT-MOUNTED) (pm/ERR-DRAINING) (pm/ERR-TOO-MANY-WORKERS) (pm/ERR-NO-WORKER) (pm/ERR-MOUNT-BUSY)
+                    (pm/ERR-NOT-DETACHING) (pm/ERR-NOT-RECONCILED) (pm/ERR-BAD-SCAN) (pm/ERR-NOT-CURRENT) (pm/ERR-STALE-GEN)
+                    (pm/ERR-NOT-SEALED) (pm/ERR-STALE-TOKEN) (pm/ERR-IMAGE-SWAPPED) (pm/ERR-UNIT-POPULATED) (pm/ERR-NOT-ACTIVE)
+                    (pm/ERR-ATTACH-FAILED)))
+            "0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27")))))
+
+;; The registries are what their names say, so no later case passes because an install failed.
+(def- test-regs ((w World)) -> Tally
+  (let ((g (lambda ((r sb/PkgRegistry)) -> str (gen-text (gen-in r "com.a")))) (d1 (sub (image-dig "com.a" 1) 0 8)) (d2 (sub (image-dig "com.a" 2) 0 8)))
+    (sum (list
+      (num= "40 packages in v1" (sb/pkg-installed-count (world-v1 w)) 40)
+      (same "com.a in v1" (funcall g (world-v1 w)) (cat "1/1/" d1))
+      (same "an update keeps the install generation" (funcall g (world-v2 w)) (cat "1/2/" d2))
+      (same "com.a is removed" (funcall g (world-removed w)) "0/0/")
+      (same "a new install of the same version gets a new one" (funcall g (world-back w)) (cat "42/1/" d1))
+      (check "key-a is revoked"
+             (let ((k (sb/pkg-keyring-lookup (world-revoked w) "key-a"))) (and (not (null k)) (sb/trustedkey-revoked k))))
+      (num= "the long ids have 65 bytes" (len (ID65)) 65)
+      (num= "and 128 bytes" (len (ID128A)) 128)
+      (num= "both" (len (ID128B)) 128)))))
+
+;; 2 to the power k.
+(def- pow2 ((k i64)) -> i64 (fxshl 1 k))
+
+;; Of all flag words 0..1023, and 15 with one more bit, only 15 itself mounts.
+(def- test-flags ((w World)) -> Tally
+  (let ((r (req w "com.a" 0)))
+    (sum (list
+      (code-row w "without MS_RDONLY" (pm/mountreq-with-flags r 14) 5)
+      (code-row w "without MS_NOSUID" (pm/mountreq-with-flags r 13) 5)
+      (code-row w "without MS_NODEV" (pm/mountreq-with-flags r 11) 5)
+      (code-row w "without MS_NOEXEC" (pm/mountreq-with-flags r 7) 5)
+      (code-row w "with MS_REMOUNT and MS_BIND" (pm/mountreq-with-flags r 4143) 5)
+      (code-row w "all bits" (pm/mountreq-with-flags r -1) 5)
+      (each 0 1024 (lambda ((i i64)) -> Tally (code-row w (cat "flags " (str i)) (pm/mountreq-with-flags r i) (if (fx= i 15) 0 5)))
+            (make-tally 0 nil))
+      (each 4 59 (lambda ((k i64)) -> Tally (code-row w (cat "flags 15 and bit " (str k)) (pm/mountreq-with-flags r (fx+ 15 (pow2 k))) 5))
+            (make-tally 0 nil))))))
+
+;; Only the two read-only filesystems mount, under their exact names. The names joined by any separator are no name. The
+;; model of the walk must judge every name the same way.
+(def- test-fs ((w World)) -> Tally
+  (let* ((r (req w "com.a" 0))
+         (f (lambda ((fs str) (want i64)) -> Tally
+              (sum (list (code-row w (cat "fs <" fs ">") (pm/mountreq-with-fs-type r fs) want)
+                         (check (cat "model: fs <" fs ">") (equal (model-fs? fs) (fx= want 0)))))))
+         (no (lambda ((fs str)) -> Tally (funcall f fs 5))))
+    (sum (append (list (f "squashfs" 0) (f "erofs" 0) (f "squashfs/erofs" 5) (f "erofs/squashfs" 5))
+                 (over no '("ext4" "ext2" "btrfs" "vfat" "overlay" "tmpfs" "proc" "fuse" "xfs" "f2fs" "none" "" "Squashfs" "EROFS" "squashfs "
+                           " erofs" "squashfs3" "squashf" "erof" "squashfs,erofs" "squashfs erofs" "squashfs|erofs" "squashfserofs"
+                           "/squashfs" "squashfs/" "/erofs/" "/" "fuse.squashfs"))))))
+
+;; Exactly the four seals on a descriptor that is open for reading only.
+(def- test-seals () -> Tally
+  (let ((b (lambda ((name str) (fl i64) (seals i64) (want bool)) -> Tally
+             (check (cat "backing: " name) (equal (pm/pkg-backing-sealed-ro? fl seals) want)))))
+    (sum (list
+      (b "read-only and all four seals" 0 15 t)
+      (b "O_LARGEFILE and O_NOFOLLOW do not matter" 163840 15 t)
+      (b "a further seal is not what was asked for" 0 31 nil)
+      (b "O_WRONLY" 1 15 nil) (b "O_RDWR" 2 15 nil) (b "access mode 3" 3 15 nil) (b "O_RDWR and O_LARGEFILE" 131074 15 nil)
+      (b "no seals" 0 0 nil) (b "without F_SEAL_WRITE" 0 7 nil) (b "without F_SEAL_GROW" 0 11 nil)
+      (b "without F_SEAL_SHRINK" 0 13 nil) (b "without F_SEAL_SEAL" 0 14 nil)
+      (b "F_GETFL failed" -4 15 nil) (b "F_GET_SEALS failed with -1" 0 -1 nil) (b "F_GET_SEALS failed with EINVAL" 0 -22 nil)
+      (each 0 64 (lambda ((i i64)) -> Tally (check (cat "seals " (str i)) (equal (pm/pkg-backing-sealed-ro? 0 i) (fx= i 15)))) (make-tally 0 nil))))))
+
+;; The hash report for com.a on loop 3 with one part changed.
+(def- hash-ev ((w World) (tok i64) (ino i64) (n i64) (hashed-n i64) (dig str)) -> At
+  (make-at 1000 (pm/EVENT-IMAGE-HASHED "com.a" tok ino n hashed-n dig)))
+
+;; Seal first, then size and digest of the same file, then the attach. No other order gets there.
+(def- test-order-of-checks ((w World)) -> Tally
+  (let* ((d1 (image-dig "com.a" 1)) (s0 (append (OPEN) (list (mount w "com.a" 3 1000)))) (s1 (append s0 (list (sealed "com.a" 3 1 1000))))
+         (s2 (append s1 (list (hashed w "com.a" 3 2 1000)))) (good (lambda ((tok i64)) -> At (hash-ev w tok 103 4096 4096 d1)))
+         (seal (lambda ((tok i64) (ino i64) (fl i64) (seals i64)) -> At (make-at 1000 (pm/EVENT-SEAL-CHECK "com.a" tok ino fl seals))))
+         (att (lambda ((tok i64) (ino i64) (result i64)) -> At (make-at 1000 (pm/EVENT-ATTACH-RESULT "com.a" tok ino result)))))
+    (sum (list
+      (row w "a request asks for the sealed copy only" (OPEN) (mount w "com.a" 3 1000) "0 SEAL com.a 3 #1 [3 com.a 3p seal 0]")
+      (row w "the seals open the way to the hash" s0 (sealed "com.a" 3 1 1000) "0 HASH com.a 3 #2 [3 com.a 3p hash 0]")
+      (row w "the hash opens the way to the attach" s1 (hashed w "com.a" 3 2 1000) "0 MOUNT com.a 3 #3 [3 com.a 3p attach 0]")
+      (row w "the attach makes it active" s2 (attached "com.a" 3 3 1000) "0 - [3 com.a 3p active 0]")
+      (row w "a hash before the seals attaches nothing" s0 (good 1) "22 - [3 com.a 3p seal 0]")
+      (row w "not even with the number to come" s0 (good 2) "22 - [3 com.a 3p seal 0]")
+      (row w "and counts for nothing after the seals" (append s0 (list (good 1) (sealed "com.a" 3 1 1000))) (good 1) "23 - [3 com.a 3p hash 0]")
+      (row w "the hash has to come again" (append s0 (list (good 1) (sealed "com.a" 3 1 1000))) (good 2) "0 MOUNT com.a 3 #3 [3 com.a 3p attach 0]")
+      (row w "an attach before the seals" s0 (att 1 103 1) "23 - [3 com.a 3p seal 0]")
+      (row w "an attach before the hash" s1 (att 2 103 1) "23 - [3 com.a 3p hash 0]")
+      (row w "a second seal report" s1 (sealed "com.a" 3 1 1000) "23 - [3 com.a 3p hash 0]")
+      (row w "a seal report with another number" s0 (sealed "com.a" 3 2 1000) "23 - [3 com.a 3p seal 0]")
+      (row w "a second hash report" s2 (good 2) "23 - [3 com.a 3p attach 0]")
+      (row w "a second attach report" (SOLO w) (attached "com.a" 3 3 1000) "23 - [3 com.a 3p active 0]")
+      (row w "no worker before the attach" s2 (launch w "com.a" 1000) "26 - [3 com.a 3p attach 0]")
+      (row w "no worker before the hash" s1 (launch w "com.a" 1000) "26 - [3 com.a 3p hash 0]")
+      (row w "no worker before the seals" s0 (launch w "com.a" 1000) "26 - [3 com.a 3p seal 0]")
+      (row w "not sealed" s0 (seal 1 103 0 0) "5 - ")
+      (row w "without F_SEAL_WRITE" s0 (seal 1 103 0 7) "5 - ")
+      (row w "sealed but open for writing" s0 (seal 1 103 2 15) "5 - ")
+      (row w "no inode number" s0 (seal 1 0 0 15) "5 - ")
+      (row w "the hash of another file" s1 (hash-ev w 2 104 4096 4096 d1) "24 - ")
+      (row w "another digest" s1 (hash-ev w 2 103 4096 4096 (image-dig "com.a" 2)) "6 - ")
+      (row w "no digest" s1 (hash-ev w 2 103 4096 4096 "") "6 - ")
+      (row w "one digit of the digest is wrong" s1 (hash-ev w 2 103 4096 4096 (cat "A" (sub d1 1 64))) "6 - ")
+      (row w "only a part was hashed" s1 (hash-ev w 2 103 8192 4096 d1) "6 - ")
+      (row w "a failed check ends the request" (append s1 (list (hash-ev w 2 103 4096 4096 ""))) (good 2) "12 - ")
+      (row w "and its loop device is free" (append s1 (list (hash-ev w 2 103 4096 4096 ""))) (mount w "com.b" 3 1000)
+           "0 SEAL com.b 3 #3 [3 com.b 3p seal 0]")
+      (row w "a report from the request before" (append s0 (list (umount "com.a" 1000) (mount w "com.a" 3 1000))) (sealed "com.a" 3 1 1000)
+           "23 - [3 com.a 3p seal 0]")
+      (row-in w (world-v2 w) "updated between the seals and the hash" s1 (good 2) "20 - ")
+      (row-in w (world-removed w) "removed between the seals and the hash" s1 (good 2) "20 - ")
+      (row-in w (world-revoked w) "revoked between the seals and the hash" s1 (good 2) "20 - ")
+      (row w "nothing was attached" s2 (att 3 0 3) "27 - ")
+      (row w "only the loop device was attached" s2 (att 3 103 2) "27 DETACH com.a 3 [3 com.a 3p detach 0]")
+      (row w "and that is repeated without an unmount" (append s2 (list (att 3 103 2))) (revoke "com.a" 1000)
+           "0 DETACH com.a 3 [3 com.a 3p detach 0]")
+      (row w "nobody knows what was attached" s2 (att 3 103 0) "27 UMOUNT com.a 3 [3 com.a 3p detach 0]")
+      (row w "another file was attached" s2 (att 3 104 1) "24 UMOUNT com.a 3 [3 com.a 3p detach 0]")
+      (row w "a request is dropped before the seals" s0 (revoke "com.a" 1000) "0 - ")
+      (row w "a request is dropped before the hash" s1 (umount "com.a" 1000) "0 - ")
+      (row w "after that the mount may be there" s2 (umount "com.a" 1000) "0 UMOUNT com.a 3 [3 com.a 3p detach 0]")
+      (row w "lockdown stops a request on its way" s1 (lockdown 1000) "0 - ")
+      (row w "lockdown during the attach" s2 (lockdown 1000) "0 UMOUNT com.a 3 [3 com.a 3p detach 0]")
+      (row w "whose result then comes too late" (append s2 (list (lockdown 1000))) (attached "com.a" 3 3 1000) "23 - [3 com.a 3p detach 0]")))))
+
+;; Code of the hash report for package id when its image has n bytes, all of them hashed.
+(def- size-code ((w World) (id str) (n i64)) -> i64
+  (pm/pkgstep-code (pm/pkg-mount-step (booted w (append (OPEN) (list (mount w id 3 1000) (sealed id 3 1 1000)))) (world-v1 w)
+                                      (pm/EVENT-IMAGE-HASHED id 2 103 n n (pm/pkggen-sha256 (gen1 w id))) 1000)))
+
+;; Image sizes at each limit. The registry installs up to 16 MiB, and the inventory states one exact size.
+(def- test-size ((w World)) -> Tally
+  (let ((f (lambda ((id str) (n i64) (want i64)) -> Tally (num= (cat id " size " (str n)) (size-code w id n) want))))
+    (sum (list (f "com.a" 4096 0) (f "com.a" 8192 0) (f "com.a" 16773120 0) (f "com.a" 16777216 0) (f "com.a" 16781312 7) (f "com.a" 536870912 7)
+               (f "com.a" 4095 7) (f "com.a" 4097 7) (f "com.a" 0 7) (f "com.a" -4096 7) (f "com.a" 6144 7) (f "com.a" 1024 7)
+               (f "com.a" 1152921504606842880 7)
+               (f "app.s" 8192 0) (f "app.s" 4096 6) (f "app.s" 12288 6) (f "app.s" 8191 7)
+               (f "app.t" 536870912 0) (f "app.t" 536866816 6) (f "app.t" 536870911 7) (f "app.t" 536870913 7) (f "app.t" 536875008 7)))))
+
+;; Every byte that a package id may hold.
+(def- ALPHABET () -> str "abcdefghijklmnopqrstuvwxyz0123456789._-")
+
+;; Code of a request whose id has byte b at place p of 0 first, 1 middle and 2 last. The mountpoint fits the id, so only the
+;; id can be wrong.
+(def- byte-code ((w World) (b i64) (p i64)) -> i64
+  (let ((c1 (byte-str b))) (pm/pkg-mount-req-code (req w (cond ((fx= p 0) (cat c1 "ab")) ((fx= p 1) (cat "a" c1 "b")) (t (cat "ab" c1))) 0))))
+
+;; Number of bytes from b on that are accepted at place p.
+(def- accepted ((w World) (b i64) (p i64)) -> i64
+  (if (fx>= b 256) 0 (fx+ (if (fx= (byte-code w b p) 0) 1 0) (accepted w (fx+ b 1) p))))
+
+;; Each of the 256 bytes at each place, ids that are hostile as a whole, and ids of up to 128 bytes from the registry.
+(def- test-ids ((w World)) -> Tally
+  (let ((no (lambda ((id str)) -> Tally (code-row w (cat "hostile id <" id ">") (req w id 0) 3)))
+        (yes (lambda ((id str)) -> Tally (num= (cat "good id <" id ">") (pm/pkg-mount-req-code (req w id 0)) 0)))
+        (all (lambda ((id str)) -> Tally
+               (row w (cat "id of " (str (len id)) " bytes mounts") (append (OPEN) (list (mount w id 5 1000) (sealed id 5 1 1000) (hashed w id 5 2 1000)))
+                    (attached id 5 3 1000) (cat "0 - [5 " id " 3p active 0]")))))
+    (sum (list
+      (each 0 768 (lambda ((i i64)) -> Tally
+                    (let* ((b (mod i 256)) (p (/ i 256)))
+                      (num= (cat "byte " (str b) " at place " (str p)) (byte-code w b p)
+                            (if (and (s/contains (ALPHABET) (byte-str b)) (not (and (fx= b 46) (fx= p 0)))) 0 3))))
+            (make-tally 0 nil))
+      (same "accepted bytes per place" (cat (str (accepted w 0 0)) " " (str (accepted w 0 1)) " " (str (accepted w 0 2))) "38 39 39")
+      (sum (over yes (list "a" "0" "-" "_" "app.notes" "com.example.app-2_x" "a.b.c" "a.b." "a." "x._" (times "a" 64) (times "a" 65) (times "a" 127)
+                           (times "a" 128) (ID65) (ID128A) (ID128B))))
+      (sum (over all (list "com.a" (ID65) (ID128A) (ID128B))))
+      (row w "two long ids that differ in the last byte do not collide" (append (OPEN) (up w (ID128A) 5 1 1000)) (mount w (ID128B) 6 1000)
+           (cat "0 SEAL " (ID128B) " 6 #4 [5 " (ID128A) " 3p active 0][6 " (ID128B) " 3p seal 0]"))
+      (check "nor do their mountpoints" (not (equal (pm/pkg-mountpoint (ID128A)) (pm/pkg-mountpoint (ID128B)))))
+      (num= "a mountpoint holds the whole id" (len (pm/pkg-mountpoint (ID128A))) 138)
+      (code-row w "a good id that is not installed" (req w "com.nobody" 0) 20)
+      (sum (over no (list "" "." ".." "..." ".a" "..a" "a..b" "a.." "a...b" "a.b..c" "/" "/a" "a/" "a/b" "../a" "a/../b" "a/.." "./a" "A" "App.a"
+                         "app.A" "app a" " app" "app " "app\n" "\napp" "app\t" "app\\a" "app:a" "loop:3" "app;a" "app$a" "app*" "app?" "~app"
+                         "app%2e%2e" "app,loop" "app=1" "app@1" "app+1" "app#1" "app'" "app\"" (byte-str 0) (cat "app" (byte-str 0))
+                         (cat (byte-str 0) "app") (cat "app" (byte-str 0) "/../../data") (cat "app" (byte-str 195) (byte-str 169))
+                         (cat "app" (byte-str 127)) (times "a" 129) (cat (ID128A) "a") (times "a" 4096) (times "a." 65) (times "../" 20))))))))
+
+;; A mountpoint is the mount root and the id, byte for byte. Every other text is refused, whatever it resolves to.
+(def- test-mountpoints ((w World)) -> Tally
+  (let* ((r (req w "com.a" 0)) (good "/mnt/apps/com.a")
+         (no (lambda ((mp str)) -> Tally (code-row w (cat "hostile mountpoint <" mp ">") (pm/mountreq-with-mountpoint r mp) 4))))
+    (sum (list
+      (code-row w "the exact mountpoint" (pm/mountreq-with-mountpoint r good) 0)
+      (each 0 (fx* (len good) 256)
+            (lambda ((i i64)) -> Tally
+              (let* ((p (/ i 256)) (b (mod i 256)))
+                (code-row w (cat "mountpoint with byte " (str b) " at " (str p))
+                          (pm/mountreq-with-mountpoint r (cat (sub good 0 p) (byte-str b) (sub good (fx+ p 1) (len good))))
+                          (if (fx= b (byte good p)) 0 4))))
+            (make-tally 0 nil))
+      (sum (over no (list "" "/" "/system" "/data" "/proc" "/sys" "/dev" "/etc" "/mnt" "/mnt/" "/mnt/apps" "/mnt/apps/" "com.a" "/com.a" "mnt/apps/com.a"
+                         "/mnt/apps/com.b" "/mnt/apps/com.a/" "/mnt/apps/com.a/x" "/mnt/apps/com.a/.." "/mnt/apps/./com.a" "/mnt/apps//com.a"
+                         "//mnt/apps/com.a" "/mnt//apps/com.a" "/mnt/apps/../apps/com.a" "/mnt/apps/../../system" "/mnt/apps/com.b/../com.a"
+                         "/MNT/apps/com.a" "/mnt/Apps/com.a" "/mnt/apps/com.a " " /mnt/apps/com.a" "/mnt/apps/com.a\n" "/proc/self/root/mnt/apps/com.a"
+                         "/proc/1/cwd" "/system/apps/com.a" "/data/apps/com.a" "/mnt/apps/com." "/mnt/apps/com.aa" "/mnt/apps/com.a..")))
+      (sum (over no (list (cat good (byte-str 0)) (cat good (byte-str 0) "/x") (cat (byte-str 0) good) (cat "/system" (byte-str 0) good))))
+      (code-row w "a long id cut off at 64 bytes" (pm/mountreq-with-mountpoint (req w (ID65) 0) (sub (pm/pkg-mountpoint (ID65)) 0 74)) 4)
+      (code-row w "mountpoint of another good id" (pm/mountreq-with-pkg-id r "com.b") 4)))))
+
+;; The first fault in the order of the rules names the refusal.
+(def- test-order ((w World)) -> Tally
+  (let* ((r5 (pm/mountreq-with-gen (req w "com.a" 0) (pm/make-pkggen 9 9 ""))) (r4 (pm/mountreq-with-loop-dev r5 32)) (r3 (pm/mountreq-with-flags r4 0))
+         (r2 (pm/mountreq-with-mountpoint r3 "/data")) (r1 (pm/mountreq-with-pkg-id r2 ".."))
+         (codes (over (lambda ((r pm/MountReq)) -> str (str (req-code w r))) (list r1 r2 r3 r4 r5 (req w "com.a" 0)))))
+    (sum (list
+      (same "one more fault each time" (s/join-nonempty codes " ") "3 4 5 8 20 0")
+      (row w "a locked phone names no other fault" (list (scan 0)) (make-at 0 (pm/EVENT-MOUNT r1)) "2 - ")
+      (row w "and before the scan not even that" nil (make-at 0 (pm/EVENT-MOUNT r1)) "18 - ")))))
+
+;; Events that mount com.m0 to com.m<n-1>, each from the loop device of its number.
+(def- mounts ((w World) (n i64)) -> (list At)
+  (if (fx<= n 0) nil
+    (let ((i (fx- n 1))) (append (mounts w i) (up w (cat "com.m" (str i)) i (fx+ 1 (fx* 3 i)) 1000)))))
+
+;; A loop device holds one package, a package has one mount, and 32 of them fit.
+(def- test-loops ((w World)) -> Tally
+  (let* ((st (booted w (append (OPEN) (mounts w 32)))) (st31 (booted w (append (OPEN) (mounts w 31)))) (free7 (after st (world-v1 w) (list (umount "com.m7" 1000))))
+         (code (lambda ((q pm/PkgMounts) (id str) (dev i64)) -> i64
+                 (pm/pkgstep-code (pm/pkg-mount-step q (world-v1 w) (pm/EVENT-MOUNT (req w id dev)) 1000)))))
+    (sum (list
+      (row w "loop -1" (OPEN) (mount w "com.a" -1 1000) "8 - ")
+      (row w "loop 32" (OPEN) (mount w "com.a" 32 1000) "8 - ")
+      (row w "loop 0" (OPEN) (mount w "com.a" 0 1000) "0 SEAL com.a 0 #1 [0 com.a 3p seal 0]")
+      (row w "loop 31" (OPEN) (mount w "com.a" 31 1000) "0 SEAL com.a 31 #1 [31 com.a 3p seal 0]")
+      (row w "a loop device is never bound twice" (SOLO w) (mount w "com.b" 3 1000) "11 - [3 com.a 3p active 0]")
+      (row w "not even while the first one is on its way" (append (OPEN) (list (mount w "com.a" 3 1000))) (mount w "com.b" 3 1000)
+           "11 - [3 com.a 3p seal 0]")
+      (row w "a package is never mounted twice" (SOLO w) (mount w "com.a" 4 1000) "9 - [3 com.a 3p active 0]")
+      (row w "the next loop device is free" (SOLO w) (mount w "com.b" 4 1000) "0 SEAL com.b 4 #4 [3 com.a 3p active 0][4 com.b 3p seal 0]")
+      (row w "a system package counts too" (append (OPEN) (up w "app.s" 3 1 1000)) (mount w "com.b" 3 1000) "11 - [3 app.s sys active 0]")
+      (each 0 31 (lambda ((i i64)) -> Tally
+                   (sum (list (num= (cat "31 mounted, loop " (str i)) (code st31 "com.x" i) 11)
+                              (num= (cat "32 mounted, loop " (str i)) (code st "com.x" i) 10))))
+            (make-tally 0 nil))
+      (num= "31 mounted, loop 31" (code st31 "com.x" 31) 0)
+      (num= "32 are mounted" (pm/pkg-mount-count st) 32)
+      (num= "no loop device is free" (pm/pkg-mount-free-loop st) -1)
+      (num= "a mount that goes away still counts" (code free7 "com.x" 7) 10)
+      (num= "and still holds its loop device" (pm/pkg-mount-free-loop free7) -1)
+      (num= "free after the detach" (pm/pkg-mount-free-loop (after free7 (world-v1 w) (list (detached "com.m7" 1000)))) 7)
+      (num= "then the 32nd mount works again" (code (after free7 (world-v1 w) (list (detached "com.m7" 1000))) "com.x" 7) 0)
+      (num= "the first free loop device after a start" (pm/pkg-mount-free-loop (pm/pkg-mounts-init nil)) 0)))))
+
+;; A launch or a mount names one generation, and the registry decides at that moment. com.a runs in version 1.
+(def- test-generations ((w World)) -> Tally
+  (let* ((g1 (gen-in (world-v1 w) "com.a")) (g2 (gen-in (world-v2 w) "com.a")) (run "[3 com.a 3p active 2]")
+         (go (lambda ((g pm/PkgGen)) -> At (make-at 1000 (pm/EVENT-LAUNCH-WORKER "com.a" g))))
+         (want (lambda ((g pm/PkgGen)) -> At (make-at 1000 (pm/EVENT-MOUNT (pm/mountreq-with-gen (req w "com.a" 4) g)))))
+         (drained (append (BUSY w) (list (revoke "com.a" 1000) (gone "com.a" 4 1000) (gone "com.a" 5 1000) (detached "com.a" 1000)))))
+    (sum (list
+      (row w "the mounted and authorized generation" (BUSY w) (go g1) "0 START com.a 3 #6 [3 com.a 3p active 3]")
+      (row-in w (world-v2 w) "version 1 after the update to version 2" (BUSY w) (go g1) (cat "20 - " run))
+      (row-in w (world-v2 w) "version 2 while version 1 is mounted" (BUSY w) (go g2) (cat "21 - " run))
+      (row-in w (world-v2 w) "the mount of version 2 waits for version 1" (BUSY w) (want g2) (cat "9 - " run))
+      (row-in w (world-v2 w) "version 1 is not mounted again" drained (want g1) "20 - ")
+      (row-in w (world-v2 w) "version 2 is, once version 1 is gone" drained (want g2) "0 SEAL com.a 4 #6 [4 com.a 3p seal 0]")
+      (row w "a version that is not installed yet" drained (want g2) "20 - ")
+      (row-in w (world-removed w) "a removed package" (BUSY w) (go g1) (cat "20 - " run))
+      (row-in w (world-back w) "the same version, but installed again" (BUSY w) (go g1) (cat "20 - " run))
+      (row-in w (world-revoked w) "a revoked publisher" (BUSY w) (go g1) (cat "20 - " run))
+      (row-in w (world-revoked w) "no mount for a revoked publisher" (OPEN) (want g1) "20 - ")
+      (row-in w (world-v2 w) "a revocation still kills the old version" (BUSY w) (revoke "com.a" 1000) "0 KILL com.a 3 [3 com.a 3p drain 2]")
+      (row-in w (world-v2 w) "no generation starts while it drains" (append (BUSY w) (list (revoke "com.a" 1000))) (go g2) "13 - [3 com.a 3p drain 2]")
+      (row-in w (world-v2 w) "the old workers may still end" (BUSY w) (gone "com.a" 4 1000) "0 - [3 com.a 3p active 1]")
+      (row w "another install generation" (BUSY w) (go (pm/make-pkggen 2 1 (image-dig "com.a" 1))) (cat "21 - " run))
+      (row w "another version" (BUSY w) (go (pm/make-pkggen 1 2 (image-dig "com.a" 1))) (cat "21 - " run))
+      (row w "another digest" (BUSY w) (go (pm/make-pkggen 1 1 (image-dig "com.a" 2))) (cat "21 - " run))
+      (row w "a request for another install generation" (OPEN) (want (pm/make-pkggen 2 1 (image-dig "com.a" 1))) "20 - ")
+      (row w "a request for another version" (OPEN) (want (pm/make-pkggen 1 2 (image-dig "com.a" 1))) "20 - ")
+      (row w "a request for another digest" (OPEN) (want (pm/make-pkggen 1 1 (image-dig "com.a" 2))) "20 - ")
+      (row w "a launch with the generation of another package" (BUSY w) (go (gen-in (world-v1 w) "com.b")) (cat "21 - " run))
+      (check "the policy reads the same generation"
+             (let ((g (pm/pkg-mount-current-gen (booted w nil) (world-v2 w) "com.a"))) (and (not (null g)) (equal (gen-text g) (gen-text g2)))))
+      (check "and none for a revoked publisher" (null (pm/pkg-mount-current-gen (booted w nil) (world-revoked w) "com.a")))))))
+
+;; n launches of com.a.
+(def- launches ((w World) (n i64)) -> (list At) (if (fx<= n 0) nil (cons (launch w "com.a" 1000) (launches w (fx- n 1)))))
+
+;; Worker tok ended, and its cgroup says `populated`.
+(def- ended ((tok i64) (populated i64)) -> At (make-at 1000 (pm/EVENT-WORKER-EXIT "com.a" tok populated)))
+
+;; Workers keep their package mounted until their cgroups are empty, and an ordinary unmount never touches them.
+(def- test-workers ((w World)) -> Tally
+  (let* ((one (append (SOLO w) (list (launch w "com.a" 1000)))) (forked (append one (list (ended 4 1)))) (shut (append forked (list (lockdown 1000)))))
+    (sum (list
+      (row w "launch" (SOLO w) (launch w "com.a" 1000) "0 START com.a 3 #4 [3 com.a 3p active 1]")
+      (row w "launch without a mount" (OPEN) (launch w "com.a" 1000) "12 - ")
+      (row w "launch of another package" (SOLO w) (launch w "com.b" 1000) "12 - [3 com.a 3p active 0]")
+      (row w "unmount with two workers" (BUSY w) (umount "com.a" 1000) "16 - [3 com.a 3p active 2]")
+      (row w "unmount with one worker" (append (BUSY w) (list (gone "com.a" 4 1000))) (umount "com.a" 1000) "16 - [3 com.a 3p active 1]")
+      (row w "a refused unmount still lets workers start" (append (BUSY w) (list (umount "com.a" 1000))) (launch w "com.a" 1000)
+           "0 START com.a 3 #6 [3 com.a 3p active 3]")
+      (row w "the last exit alone unmounts nothing" (append (BUSY w) (list (gone "com.a" 4 1000))) (gone "com.a" 5 1000) "0 - [3 com.a 3p active 0]")
+      (row w "unmount without workers" (append (BUSY w) (list (gone "com.a" 5 1000) (gone "com.a" 4 1000))) (umount "com.a" 1000)
+           "0 UMOUNT com.a 3 [3 com.a 3p detach 0]")
+      (row w "a worker that forked and ended still counts" one (ended 4 1) "25 - [3 com.a 3p active 1]")
+      (row w "its child keeps the package mounted" forked (umount "com.a" 1000) "16 - [3 com.a 3p active 1]")
+      (row w "lockdown kills the child" forked (lockdown 1000) "0 KILL com.a 3 [3 com.a 3p drain 1]")
+      (row w "a revocation kills the child" forked (revoke "com.a" 1000) "0 KILL com.a 3 [3 com.a 3p drain 1]")
+      (row w "lockdown kills again while the child lives" (append shut (list (ended 4 1))) (lockdown 1000) "0 KILL com.a 3 [3 com.a 3p drain 1]")
+      (row w "no unmount while the child lives" shut (ended 4 1) "25 - [3 com.a 3p drain 1]")
+      (row w "no detach while the child lives" shut (detached "com.a" 1000) "17 - [3 com.a 3p drain 1]")
+      (row w "the empty cgroup lets the unmount go out" shut (ended 4 0) "0 UMOUNT com.a 3 [3 com.a 3p detach 0]")
+      (row w "an unreadable cgroup is not an empty one" one (ended 4 -2) "25 - [3 com.a 3p active 1]")
+      (row w "nor is any other value" one (ended 4 2) "25 - [3 com.a 3p active 1]")
+      (row w "a second exit of the same worker" (append (BUSY w) (list (gone "com.a" 4 1000))) (gone "com.a" 4 1000) "15 - [3 com.a 3p active 1]")
+      (row w "exit of a worker that never was" (BUSY w) (gone "com.a" 6 1000) "15 - [3 com.a 3p active 2]")
+      (row w "exit of a worker of another package" (append (BUSY w) (append (up w "com.b" 4 6 1000) (list (launch w "com.b" 1000)))) (gone "com.a" 9 1000)
+           "15 - [3 com.a 3p active 2][4 com.b 3p active 1]")
+      (row w "exit without a worker" (SOLO w) (gone "com.a" 4 1000) "15 - [3 com.a 3p active 0]")
+      (row w "exit without a mount" (OPEN) (gone "com.a" 1 1000) "12 - ")
+      (row w "unmount without a mount" (OPEN) (umount "com.a" 1000) "12 - ")
+      (row w "workers of one package do not hold another" (append (BUSY w) (up w "com.b" 4 6 1000)) (umount "com.b" 1000)
+           "0 UMOUNT com.b 4 [3 com.a 3p active 2][4 com.b 3p detach 0]")
+      (row w "the 64th worker" (append (SOLO w) (launches w 63)) (launch w "com.a" 1000) "0 START com.a 3 #67 [3 com.a 3p active 64]")
+      (row w "the 65th worker" (append (SOLO w) (launches w 64)) (launch w "com.a" 1000) "14 - [3 com.a 3p active 64]")
+      (row w "an exit makes room for it" (append (SOLO w) (append (launches w 64) (list (gone "com.a" 40 1000)))) (launch w "com.a" 1000)
+           "0 START com.a 3 #68 [3 com.a 3p active 64]")))))
+
+;; A forced revocation drains: kill first, no new worker, and the unmount only after the last cgroup is empty.
+(def- test-revoke ((w World)) -> Tally
+  (let* ((r1 (append (BUSY w) (list (revoke "com.a" 2000)))) (r2 (append r1 (list (gone "com.a" 4 2000)))) (r3 (append r2 (list (gone "com.a" 5 2000))))
+         (sys (append (OPEN) (append (up w "app.s" 3 1 1000) (list (launch w "app.s" 1000))))))
+    (sum (list
+      (row w "with two workers it kills" (BUSY w) (revoke "com.a" 2000) "0 KILL com.a 3 [3 com.a 3p drain 2]")
+      (row w "no launch while draining" r1 (launch w "com.a" 2000) "13 - [3 com.a 3p drain 2]")
+      (row w "no unmount while draining" r1 (umount "com.a" 2000) "16 - [3 com.a 3p drain 2]")
+      (row w "no detach while draining" r1 (detached "com.a" 2000) "17 - [3 com.a 3p drain 2]")
+      (row w "no second mount while draining" r1 (mount w "com.a" 5 2000) "9 - [3 com.a 3p drain 2]")
+      (row w "the loop device stays taken" r1 (mount w "com.b" 3 2000) "11 - [3 com.a 3p drain 2]")
+      (row w "again kills again" r1 (revoke "com.a" 2000) "0 KILL com.a 3 [3 com.a 3p drain 2]")
+      (row w "one exit does not unmount" r1 (gone "com.a" 4 2000) "0 - [3 com.a 3p drain 1]")
+      (row w "the last exit unmounts" r2 (gone "com.a" 5 2000) "0 UMOUNT com.a 3 [3 com.a 3p detach 0]")
+      (row w "no launch while detaching" r3 (launch w "com.a" 2000) "13 - [3 com.a 3p detach 0]")
+      (row w "no exit while detaching" r3 (gone "com.a" 5 2000) "15 - [3 com.a 3p detach 0]")
+      (row w "no second mount while detaching" r3 (mount w "com.a" 5 2000) "9 - [3 com.a 3p detach 0]")
+      (row w "the loop device stays taken until the detach" r3 (mount w "com.b" 3 2000) "11 - [3 com.a 3p detach 0]")
+      (row w "a failed unmount can be asked for again" r3 (umount "com.a" 2000) "0 UMOUNT com.a 3 [3 com.a 3p detach 0]")
+      (row w "also by a revocation" r3 (revoke "com.a" 2000) "0 UMOUNT com.a 3 [3 com.a 3p detach 0]")
+      (row w "the detach frees everything" r3 (detached "com.a" 2000) "0 - ")
+      (row w "a second detach" (append r3 (list (detached "com.a" 2000))) (detached "com.a" 2000) "12 - ")
+      (row w "then the package mounts again" (append r3 (list (detached "com.a" 2000))) (mount w "com.a" 3 2000) "0 SEAL com.a 3 #6 [3 com.a 3p seal 0]")
+      (row w "without workers it unmounts at once" (SOLO w) (revoke "com.a" 2000) "0 UMOUNT com.a 3 [3 com.a 3p detach 0]")
+      (row w "a system package can be revoked" sys (revoke "app.s" 2000) "0 KILL app.s 3 [3 app.s sys drain 1]")
+      (row w "only the named package" (append (BUSY w) (up w "com.b" 4 6 1000)) (revoke "com.a" 2000)
+           "0 KILL com.a 3 [3 com.a 3p drain 2][4 com.b 3p active 0]")
+      (row w "nothing to revoke" (OPEN) (revoke "com.a" 2000) "12 - ")
+      (row w "no detach of an active mount" (BUSY w) (detached "com.a" 2000) "17 - [3 com.a 3p active 2]")))))
+
+;; Before the first unlock and in lockdown no third-party package comes in, and lockdown takes the mounted ones out.
+(def- test-lock ((w World)) -> Tally
+  (let* ((mix (append (BUSY w)
+                      (append (up w "com.b" 1 6 1000)
+                              (append (up w "app.s" 2 9 1000)
+                                      (append (list (launch w "app.s" 1000))
+                                              (append (up w "com.c" 9 13 1000) (list (launch w "com.c" 1000) (revoke "com.c" 1000))))))))
+         (down (append mix (list (lockdown 2000)))) (left "[1 com.b 3p detach 0][2 app.s sys active 1][3 com.a 3p drain 2][9 com.c 3p drain 1]")
+         (sys0 (cons (scan 0) (up w "app.s" 3 1 0))))
+    (sum (list
+      (row w "third-party before the first unlock" (list (scan 0)) (mount w "com.a" 3 0) "2 - ")
+      (row w "system before the first unlock" (list (scan 0)) (mount w "app.s" 3 0) "0 SEAL app.s 3 #1 [3 app.s sys seal 0]")
+      (row w "a system worker before the first unlock" sys0 (launch w "app.s" 0) "0 START app.s 3 #4 [3 app.s sys active 1]")
+      (row w "third-party after the unlock" (OPEN) (mount w "com.a" 3 1000) "0 SEAL com.a 3 #1 [3 com.a 3p seal 0]")
+      (row w "lockdown drains every third-party mount" mix (lockdown 2000) (cat "0 UMOUNT com.b 1, KILL com.a 3, KILL com.c 9 " left))
+      (row w "lockdown again repeats the actions" down (lockdown 2000) (cat "0 UMOUNT com.b 1, KILL com.a 3, KILL com.c 9 " left))
+      (row w "third-party in lockdown" down (mount w "com.d" 0 2000) (cat "2 - " left))
+      (row w "a third-party worker in lockdown" down (launch w "com.a" 2000) (cat "13 - " left))
+      (row w "system in lockdown" (append (OPEN) (list (lockdown 2000))) (mount w "app.t" 0 2000) "0 SEAL app.t 0 #1 [0 app.t sys seal 0]")
+      (row w "a system worker in lockdown" (append sys0 (list (lockdown 0))) (launch w "app.s" 0) "0 START app.s 3 #4 [3 app.s sys active 1]")
+      (row w "an exit in lockdown unmounts" (append down (list (gone "com.a" 4 2000))) (gone "com.a" 5 2000)
+           "0 UMOUNT com.a 3 [1 com.b 3p detach 0][2 app.s sys active 1][3 com.a 3p detach 0][9 com.c 3p drain 1]")
+      (row w "an unlock stops no drain" down (unlock 3000) (cat "0 - " left))
+      (row w "and lets no old package start" (append down (list (unlock 3000))) (launch w "com.a" 3000) (cat "13 - " left))
+      (row w "but new ones" (append down (list (unlock 3000))) (mount w "com.d" 0 3000) (cat "0 SEAL com.d 0 #17 [0 com.d 3p seal 0]" left))
+      (row w "lockdown before the first unlock" (list (scan 0) (lockdown 0)) (mount w "com.a" 3 0) "2 - ")
+      (row w "unlock after lockdown" (list (scan 0) (lockdown 0) (unlock 0)) (mount w "com.a" 3 0) "0 SEAL com.a 3 #1 [3 com.a 3p seal 0]")))))
+
+;; Answer to a mount of package id as the built-in b before the first unlock, with the inventory inv.
+(def- builtin-text ((w World) (inv (list pm/BuiltinPkg)) (id str) (g pm/PkgGen)) -> str
+  (step-text (pm/pkg-mount-step (after (pm/pkg-mounts-init inv) (world-v1 w) (list (scan 0))) (world-v1 w)
+                                (pm/EVENT-MOUNT (pm/mountreq-with-gen (req w id 3) g)) 0)))
+
+;; Only the inventory makes a package a built-in. Whatever it does not list is third-party, and one bad entry voids it.
+(def- test-inventory ((w World)) -> Tally
+  (let* ((d (image-dig "app.s" 3)) (g (pm/make-pkggen 0 3 d)) (b (pm/make-builtinpkg "app.s" 3 8192 d)) (ok "0 SEAL app.s 3 #1 [3 app.s sys seal 0]")
+         (sys (append (list (scan 0)) (up w "app.s" 3 1 0)))
+         (st (booted w nil))
+         (third (lambda ((id str) (want bool)) -> Tally (check (cat id (if want " is third-party" " is built in")) (equal (pm/pkg-mount-third-party? st id) want))))
+         (bad (lambda ((name str) (x pm/BuiltinPkg)) -> Tally
+                (sum (list (same (cat "inventory: " name) (builtin-text w (list x) (pm/builtinpkg-pkg-id x)
+                                                                        (pm/make-pkggen 0 (pm/builtinpkg-version-code x) (pm/builtinpkg-sha256 x))) "2 - ")
+                           (same (cat "inventory: " name " after a good entry") (builtin-text w (list b x) "app.s" g) "2 - ")
+                           (same (cat "inventory: " name " before a good entry") (builtin-text w (list x b) "app.s" g) "2 - "))))))
+    (sum (list
+      (same "a listed package is built in" (builtin-text w (list b) "app.s" g) ok)
+      (same "without an inventory nothing is" (builtin-text w nil "app.s" g) "2 - ")
+      (funcall third "app.s" nil) (funcall third "app.t" nil) (funcall third "app.notes" t) (funcall third "app.sx" t) (funcall third "app." t)
+      (funcall third "com.a" t) (funcall third "sys.s" t) (funcall third "" t) (funcall third "APP.S" t)
+      (row w "an unlisted system name before the first unlock" (list (scan 0)) (mount w "app.notes" 3 0) "2 - ")
+      (row w "and after it" (OPEN) (mount w "app.notes" 3 1000) "20 - ")
+      (row w "a third-party package that claims generation 0" (OPEN)
+           (make-at 1000 (pm/EVENT-MOUNT (pm/mountreq-with-gen (req w "com.a" 3) (pm/make-pkggen 0 1 (image-dig "com.a" 1))))) "20 - ")
+      (row w "another version of a built-in" (OPEN) (make-at 1000 (pm/EVENT-MOUNT (pm/mountreq-with-gen (req w "app.s" 3) (pm/make-pkggen 0 4 d)))) "20 - ")
+      (row w "a launch of another version of it" sys (make-at 0 (pm/EVENT-LAUNCH-WORKER "app.s" (pm/make-pkggen 0 4 d))) "21 - [3 app.s sys active 0]")
+      (row-in w (world-revoked w) "a revoked publisher does not touch built-ins" sys (launch w "app.s" 0) "0 START app.s 3 #4 [3 app.s sys active 1]")
+      (same "the registry installs no system name" (gen-text (gen-in (install (world-v1 w) "app.s" 1 nil) "app.s")) "0/0/")
+      (bad "a third-party name" (pm/make-builtinpkg "com.a" 1 4096 (image-dig "com.a" 1)))
+      (bad "a name that only starts alike" (pm/make-builtinpkg "apps.x" 1 4096 d))
+      (bad "a bad name" (pm/make-builtinpkg "app..x" 1 4096 d))
+      (bad "no version" (pm/make-builtinpkg "app.x" 0 4096 d))
+      (bad "a size that is no whole number of blocks" (pm/make-builtinpkg "app.x" 1 4097 d))
+      (bad "a size of 0" (pm/make-builtinpkg "app.x" 1 0 d))
+      (bad "a short digest" (pm/make-builtinpkg "app.x" 1 4096 (sub d 0 63)))
+      (same "inventory: the same name twice" (builtin-text w (list b b) "app.s" g) "2 - ")))))
+
+;; A startup scan at 1000.
+(def- found ((xs (list pm/FoundLoop)) (stray i64) (populated i64)) -> At (make-at 1000 (pm/EVENT-RECONCILE xs stray populated)))
+
+;; Nothing is mounted before the scan, and nothing before every leftover of an earlier run is gone.
+(def- test-startup ((w World)) -> Tally
+  (let* ((full (pm/make-foundloop 5 t)) (half (pm/make-foundloop 7 nil)) (two (list (unlock 1000) (found (list half full) 0 0)))
+         (left "[5 loop:5 3p detach 0][7 loop:7 3p detach 0]") (r1 (append two (list (detached "loop:5" 1000)))) (r2 (append r1 (list (detached "loop:7" 1000))))
+         (boot (lambda ((evs (list At))) -> i64 (pm/pkgmounts-boot (booted w evs)))))
+    (sum (list
+      (row w "no mount before the scan" (list (unlock 1000)) (mount w "com.a" 3 1000) "18 - ")
+      (row w "not even of a system package" nil (mount w "app.s" 3 1000) "18 - ")
+      (row w "a clean scan" (list (unlock 1000)) (found nil 0 0) "0 - ")
+      (row w "opens the policy" (list (unlock 1000) (found nil 0 0)) (mount w "com.a" 3 1000) "0 SEAL com.a 3 #1 [3 com.a 3p seal 0]")
+      (row w "leftovers are torn down" (list (unlock 1000)) (found (list half full) 0 0) (cat "0 UMOUNT loop:5 5, DETACH loop:7 7 " left))
+      (row w "a configured device without a mount too" (list (unlock 1000)) (found (list half) 0 0) "0 DETACH loop:7 7 [7 loop:7 3p detach 0]")
+      (row w "no mount meanwhile" two (mount w "com.a" 3 1000) (cat "18 - " left))
+      (row w "no system package either" two (mount w "app.s" 3 1000) (cat "18 - " left))
+      (num= "their devices are not free" (pm/pkg-mount-free-loop (booted w (list (found (list (pm/make-foundloop 0 nil)) 0 0)))) 1)
+      (num= "they count as mounts" (pm/pkg-mount-count (booted w two)) 2)
+      (row w "one is gone" two (detached "loop:5" 1000) "0 - [7 loop:7 3p detach 0]")
+      (row w "the other one still blocks" r1 (mount w "com.a" 3 1000) "18 - [7 loop:7 3p detach 0]")
+      (row w "all are gone" r1 (detached "loop:7" 1000) "0 - ")
+      (row w "now packages mount, also there" r2 (mount w "com.a" 7 1000) "0 SEAL com.a 7 #1 [7 com.a 3p seal 0]")
+      (row w "a failed teardown can be repeated" two (revoke "loop:5" 1000) (cat "0 UMOUNT loop:5 5 " left))
+      (row w "without an unmount where there is none" two (revoke "loop:7" 1000) (cat "0 DETACH loop:7 7 " left))
+      (row w "lockdown repeats all of them" two (lockdown 1000) (cat "0 UMOUNT loop:5 5, DETACH loop:7 7 " left))
+      (row w "no worker on a leftover" two (make-at 1000 (pm/EVENT-LAUNCH-WORKER "loop:5" (pm/make-pkggen 0 0 ""))) (cat "13 - " left))
+      (same "startup phases" (cat (str (funcall boot nil)) (str (funcall boot two)) (str (funcall boot r1)) (str (funcall boot r2)) (str (funcall boot (OPEN)))) "12233")
+      (row w "processes of the earlier run come first" (list (unlock 1000)) (found (list full) 0 1) "25 - ")
+      (row w "nobody knows whether there are any" (list (unlock 1000)) (found (list full) 0 -5) "25 - ")
+      (row w "that opens nothing" (list (unlock 1000) (found nil 0 1)) (mount w "com.a" 3 1000) "18 - ")
+      (row w "a foreign mount below the root" (list (unlock 1000)) (found nil 1 0) "19 - ")
+      (row w "that opens nothing either" (list (unlock 1000) (found nil 1 0)) (mount w "com.a" 3 1000) "18 - ")
+      (row w "a device twice" (list (unlock 1000)) (found (list full half full) 0 0) "19 - ")
+      (row w "device 32" (list (unlock 1000)) (found (list full (pm/make-foundloop 32 t)) 0 0) "19 - ")
+      (row w "device -1" (list (unlock 1000)) (found (list (pm/make-foundloop -1 t)) 0 0) "19 - ")
+      (row w "a corrected scan is accepted" (list (unlock 1000) (found (list full full) 0 0)) (found (list full) 0 0) "0 UMOUNT loop:5 5 [5 loop:5 3p detach 0]")
+      (row w "a second scan would hit live packages" (BUSY w) (found (list (pm/make-foundloop 3 t)) 0 0) "19 - [3 com.a 3p active 2]")
+      (row w "nor is there one during the teardown" two (found nil 0 0) (cat "19 - " left))
+      (row w "a scan with a bad clock" (list (unlock 1000)) (make-at 999 (pm/EVENT-RECONCILE nil 0 0)) "1 - ")))))
+
+;; An event with a bad clock: its text, and the time and lock that are left.
+(def- bad-row ((w World) (name str) (setup (list At)) (last At) (want str) (now i64) (lock i64)) -> Tally
+  (let ((r (pm/pkgstep-state (pm/pkg-mount-step (booted w setup) (world-v1 w) (at-ev last) (at-now last)))))
+    (sum (list (row w name setup last want) (num= (cat name ": time") (pm/pkgmounts-now r) now) (num= (cat name ": lock") (pm/pkgmounts-lock r) lock)))))
+
+;; Every event with one clock value that is before 5000 or out of range.
+(def- bad-clock ((w World) (v i64)) -> Tally
+  (let* ((busy (append (BUSY w) (up w "app.s" 4 6 5000))) (kept "[3 com.a 3p active 2][4 app.s sys active 0]")
+         (gone1 (append busy (list (revoke "app.s" 5000)))) (n (lambda ((x str)) -> str (cat x " at " (str v))))
+         (half (append (OPEN) (list (mount w "com.b" 5 5000)))) (half2 (append half (list (sealed "com.b" 5 1 5000)))))
+    (sum (list
+      (bad-row w (n "mount") busy (mount w "com.b" 5 v) (cat "1 - " kept) 5000 2)
+      (bad-row w (n "seals") half (sealed "com.b" 5 1 v) "1 - [5 com.b 3p seal 0]" 5000 2)
+      (bad-row w (n "hash") half2 (hashed w "com.b" 5 2 v) "1 - [5 com.b 3p hash 0]" 5000 2)
+      (bad-row w (n "attach") (append half2 (list (hashed w "com.b" 5 2 5000))) (attached "com.b" 5 3 v) "1 - [5 com.b 3p attach 0]" 5000 2)
+      (bad-row w (n "launch") busy (launch w "com.a" v) (cat "1 - " kept) 5000 2)
+      (bad-row w (n "exit") busy (gone "com.a" 4 v) (cat "1 - " kept) 5000 2)
+      (bad-row w (n "unmount") busy (umount "app.s" v) (cat "1 - " kept) 5000 2)
+      (bad-row w (n "detach") gone1 (detached "app.s" v) "1 - [3 com.a 3p active 2][4 app.s sys detach 0]" 5000 2)
+      (bad-row w (n "unlock") (append busy (list (lockdown 5000))) (unlock v) "1 - [3 com.a 3p drain 2][4 app.s sys active 0]" 5000 3)
+      (bad-row w (n "revoke") busy (revoke "com.a" v) "0 KILL com.a 3 [3 com.a 3p drain 2][4 app.s sys active 0]" 5000 2)
+      (bad-row w (n "revoke of nothing") busy (revoke "com.x" v) (cat "12 - " kept) 5000 2)
+      (bad-row w (n "lockdown") busy (lockdown v) "0 KILL com.a 3 [3 com.a 3p drain 2][4 app.s sys active 0]" 5000 3)))))
+
+;; Only a revocation and lockdown work with a bad clock, and even they do not move the time.
+(def- test-clock ((w World)) -> Tally
+  (sum (list
+    (bad-clock w 4999) (bad-clock w 0) (bad-clock w -1) (bad-clock w 1000000000000001)
+    (bad-row w "the same time is good" (BUSY w) (gone "com.a" 4 1000) "0 - [3 com.a 3p active 1]" 1000 2)
+    (bad-row w "the largest time is good" (BUSY w) (gone "com.a" 4 1000000000000000) "0 - [3 com.a 3p active 1]" 1000000000000000 2)
+    (bad-row w "a refusal moves the time" (BUSY w) (umount "com.a" 7000) "16 - [3 com.a 3p active 2]" 7000 2)
+    (bad-row w "lockdown with a good clock moves the time" (OPEN) (lockdown 7000) "0 - " 7000 3)
+    (bad-row w "a revocation with a good clock moves the time" (OPEN) (revoke "com.a" 7000) "12 - " 7000 2)
+    (bad-row w "a negative time at a start" nil (unlock -1) "1 - " 0 1))))
+
+;; ---------------------------------------------------------------------------
+;; Reference model
+;; ---------------------------------------------------------------------------
+
+;; A package on a loop device: its generation, the number of checks it has passed, the number that its next report must
+;; carry, its inode number, whether a filesystem may be mounted, one entry per live worker, oldest first, and whether it
+;; has to go. The model stores no state: a doomed package drains while it has workers and detaches after that, and any
+;; other one is where its passed checks put it.
+(struct Live (id str) (dev i64) (third bool) (gen pm/PkgGen) (passed i64) (token i64) (ino i64) (mounted bool) (crew (list i64)) (doomed bool))
+
+;; What the model knows of a third-party package: its last version, whether it is installed, and its install generation.
+(struct Pack (id str) (ver i64) (here bool) (igen i64))
+
+;; The whole model. `open` is true from an unlock to the next lockdown, and `down` from then to the next unlock. `phase`
+;; is 1 before the scan, 2 while leftovers exist and 3 after that. `gmax` counts installs and removals. It shares no code
+;; and no constant with the policy, and it never reads the registry.
+(struct Ref (now i64) (open bool) (down bool) (phase i64) (next i64) (packs (list Pack)) (gmax i64) (b-dead bool) (live (list Live)))
+
+;; Live packages with the given id, so at most one.
+(def- named ((xs (list Live)) (id str)) -> (list Live)
+  (cond ((null xs) nil) ((equal (live-id (car xs)) id) (cons (car xs) (named (cdr xs) id))) (t (named (cdr xs) id))))
+
+;; Live packages on loop device dev, so at most one.
+(def- on-dev ((xs (list Live)) (dev i64)) -> (list Live)
+  (cond ((null xs) nil) ((fx= (live-dev (car xs)) dev) (cons (car xs) (on-dev (cdr xs) dev))) (t (on-dev (cdr xs) dev))))
+
+;; xs without package id.
+(def- drop ((xs (list Live)) (id str)) -> (list Live)
+  (cond ((null xs) nil) ((equal (live-id (car xs)) id) (drop (cdr xs) id)) (t (cons (car xs) (drop (cdr xs) id)))))
+
+;; Entry of package id among packs, so at most one.
+(def- pack-of ((ps (list Pack)) (id str)) -> (list Pack)
+  (cond ((null ps) nil) ((equal (pack-id (car ps)) id) (list (car ps))) (t (pack-of (cdr ps) id))))
+
+;; One refusal rule: when it holds, the event ends with this code.
+(struct Rule (holds bool) (code i64))
+
+;; Code of the first rule that holds, or 0.
+(def- first-code ((rs (list Rule))) -> i64
+  (cond ((null rs) 0) ((rule-holds (car rs)) (rule-code (car rs))) (t (first-code (cdr rs)))))
+
+;; True when every byte of x is in the alphabet.
+(def- spelled? ((x str)) -> bool
+  (or (equal x "") (and (s/contains (ALPHABET) (sub x 0 1)) (spelled? (sub x 1 (len x))))))
+
+;; True when fs is one of the two filesystem names as a whole. A search in a joined text would also accept both together.
+(def- model-fs? ((fs str)) -> bool (or (equal fs "squashfs") (equal fs "erofs")))
+
+;; Number of a package name made by pkg-name: "app.p7" gives 7. Any other name gives -1.
+(def- pkg-num ((id str) (i i64)) -> i64 (cond ((fx>= i 44) -1) ((equal (pkg-name i) id) i) (t (pkg-num id (fx+ i 1)))))
+
+;; Package number i of 44. The first eight are built in, and the last four are signed with key B.
+(def- pkg-name ((i i64)) -> str (cat (if (fx< i 8) "app.p" "com.p") (str i)))
+
+;; Image size of built-in number i.
+(def- sys-bytes ((i i64)) -> i64 (fx* 4096 (fx+ 1 i)))
+
+;; The generation that is authorized for package id, from the model alone. None is a list without items.
+(def- ref-gen ((r Ref) (id str)) -> (list pm/PkgGen)
+  (let ((i (pkg-num id 0)) (p (pack-of (ref-packs r) id)))
+    (cond ((fx< i 0) nil)
+          ((fx< i 8) (list (pm/make-pkggen 0 1 (image-dig id 1))))
+          ((or (null p) (not (pack-here (car p))) (and (fx>= i 40) (ref-b-dead r))) nil)
+          (t (list (pm/make-pkggen (pack-igen (car p)) (pack-ver (car p)) (image-dig id (pack-ver (car p)))))))))
+
+;; True when g is not the authorized generation of package id.
+(def- outdated? ((r Ref) (id str) (g pm/PkgGen)) -> bool
+  (let ((x (ref-gen r id))) (or (null x) (not (equal (gen-full (car x)) (gen-full g))))))
+
+;; A generation as text, with the whole digest.
+(def- gen-full ((g pm/PkgGen)) -> str (cat (str (pm/pkggen-install-gen g)) "/" (str (pm/pkggen-version-code g)) "/" (pm/pkggen-sha256 g)))
+
+;; Refusal rules of a mount request.
+(def- mount-rules ((r Ref) (q pm/MountReq)) -> (list Rule)
+  (let* ((id (pm/mountreq-pkg-id q)) (mp (pm/mountreq-mountpoint q)) (dev (pm/mountreq-loop-dev q)) (i (pkg-num id 0)))
+    (list (make-rule (fx< (ref-phase r) 3) 18)
+          (make-rule (and (or (fx< i 0) (fx>= i 8)) (not (ref-open r))) 2)
+          (make-rule (or (equal id "") (fx> (len id) 128) (s/starts-with id ".") (s/contains id "..") (not (spelled? id))) 3)
+          (make-rule (not (and (s/starts-with mp "/mnt/apps/") (equal (sub mp 10 (len mp)) id))) 4)
+          (make-rule (not (and (fx= (pm/mountreq-flags q) 15) (model-fs? (pm/mountreq-fs-type q)))) 5)
+          (make-rule (not (fx= (fxand dev 31) dev)) 8)
+          (make-rule (outdated? r id (pm/mountreq-gen q)) 20)
+          (make-rule (pairp (named (ref-live r) id)) 9)
+          (make-rule (fx= (length (ref-live r)) 32) 10)
+          (make-rule (pairp (on-dev (ref-live r) dev)) 11))))
+
+;; True when x does not wait with this many passed checks for a report with this number.
+(def- unexpected? ((x Live) (passed i64) (tok i64)) -> bool
+  (or (live-doomed x) (not (fx= (live-passed x) passed)) (not (fx= (live-token x) tok))))
+
+;; Refusal rules of a hash report.
+(def- hash-rules ((r Ref) (x Live) (tok i64) (ino i64) (n i64) (hashed-n i64) (dig str)) -> (list Rule)
+  (let ((i (pkg-num (live-id x) 0)))
+    (list (make-rule (and (fx= (live-passed x) 0) (not (live-doomed x))) 22)
+          (make-rule (unexpected? x 1 tok) 23)
+          (make-rule (not (fx= ino (live-ino x))) 24)
+          (make-rule (outdated? r (live-id x) (live-gen x)) 20)
+          (make-rule (or (fx<= n 0) (not (fx= (fx* (/ n 4096) 4096) n)) (fx> (/ n 4096) (if (live-third x) 4096 131072))) 7)
+          (make-rule (or (not (fx= n hashed-n)) (and (fx< i 8) (not (fx= n (sys-bytes i)))) (not (equal dig (pm/pkggen-sha256 (live-gen x))))) 6))))
+
+;; Refusal rules of a launch.
+(def- launch-rules ((r Ref) (x Live) (g pm/PkgGen)) -> (list Rule)
+  (list (make-rule (live-doomed x) 13) (make-rule (fx< (live-passed x) 3) 26)
+        (make-rule (not (equal (gen-full g) (gen-full (live-gen x)))) 21) (make-rule (outdated? r (live-id x) (live-gen x)) 20)
+        (make-rule (fx> (length (live-crew x)) 63) 14)))
+
+;; Number of times that x stands in xs.
+(def- times-in ((xs (list i64)) (x i64)) -> i64 (if (null xs) 0 (fx+ (if (fx= (car xs) x) 1 0) (times-in (cdr xs) x))))
+
+;; True when a scanned device does not exist or comes again later in the list.
+(def- bad-found? ((xs (list pm/FoundLoop))) -> bool
+  (and (pairp xs)
+       (or (not (fx= (fxand (pm/foundloop-loop-dev (car xs)) 31) (pm/foundloop-loop-dev (car xs))))
+           (fx> (times-in (over (lambda ((f pm/FoundLoop)) -> i64 (pm/foundloop-loop-dev f)) (cdr xs)) (pm/foundloop-loop-dev (car xs))) 0)
+           (bad-found? (cdr xs)))))
+
+;; Refusal rules of an event about a mounted package: rules for the package follow the one that it exists.
+(def- pkg-rules ((r Ref) (id str) (f (fn (Live) (list Rule)))) -> (list Rule)
+  (let ((x (named (ref-live r) id))) (if (null x) (list (make-rule t 12)) (funcall f (car x)))))
+
+;; Every refusal rule of one event in order.
+(def- ev-rules ((r Ref) (ev pm/PkgEvent)) -> (list Rule)
+  (match ev
+    ((pm/EVENT-RECONCILE xs stray pop)
+     (list (make-rule (or (not (fx= (ref-phase r) 1)) (not (fx= stray 0))) 19) (make-rule (not (fx= pop 0)) 25) (make-rule (bad-found? xs) 19)))
+    ((pm/EVENT-MOUNT q) (mount-rules r q))
+    ((pm/EVENT-SEAL-CHECK id tok ino fl seals)
+     (pkg-rules r id (lambda ((x Live)) -> (list Rule)
+                       (list (make-rule (unexpected? x 0 tok) 23)
+                             (make-rule (or (fx< fl 0) (not (fx= (mod fl 4) 0)) (not (fx= seals 15)) (fx<= ino 0)) 5)))))
+    ((pm/EVENT-IMAGE-HASHED id tok ino n hashed-n dig)
+     (pkg-rules r id (lambda ((x Live)) -> (list Rule) (hash-rules r x tok ino n hashed-n dig))))
+    ((pm/EVENT-ATTACH-RESULT id tok ino result)
+     (pkg-rules r id (lambda ((x Live)) -> (list Rule)
+                       (list (make-rule (unexpected? x 2 tok) 23) (make-rule (not (fx= result 1)) 27) (make-rule (not (fx= ino (live-ino x))) 24)))))
+    ((pm/EVENT-LAUNCH-WORKER id g) (pkg-rules r id (lambda ((x Live)) -> (list Rule) (launch-rules r x g))))
+    ((pm/EVENT-WORKER-EXIT id tok pop)
+     (pkg-rules r id (lambda ((x Live)) -> (list Rule)
+                       (list (make-rule (fx= (times-in (live-crew x) tok) 0) 15) (make-rule (not (fx= pop 0)) 25)))))
+    ((pm/EVENT-UMOUNT id) (pkg-rules r id (lambda ((x Live)) -> (list Rule) (list (make-rule (pairp (live-crew x)) 16)))))
+    ((pm/EVENT-FORCE-REVOKE-PKG id) (pkg-rules r id (lambda ((x Live)) -> (list Rule) nil)))
+    ((pm/EVENT-DETACHED id)
+     (pkg-rules r id (lambda ((x Live)) -> (list Rule) (list (make-rule (or (not (live-doomed x)) (pairp (live-crew x))) 17)))))
+    (_ nil)))
+
+;; Replace package id by the packages that f makes of it, which are one or none.
+(def- edit ((r Ref) (id str) (f (fn (Live) (list Live)))) -> Ref
+  (let ((x (named (ref-live r) id)))
+    (if (null x) r (ref-with-live r (append (funcall f (car x)) (drop (ref-live r) id))))))
+
+;; Let a package go. One that never reached the loop device just disappears.
+(def- doom ((x Live)) -> (list Live)
+  (if (and (fx< (live-passed x) 2) (not (live-doomed x))) nil (list (live-with-token (live-with-doomed x t) 0))))
+
+;; Each package of xs, with the third-party ones let go.
+(def- doom-third ((xs (list Live))) -> (list Live)
+  (if (null xs) nil (append (if (live-third (car xs)) (doom (car xs)) (list (car xs))) (doom-third (cdr xs)))))
+
+;; One more check of a package is passed, and its next report carries the next number.
+(def- pass ((r Ref) (id str) (ino i64)) -> Ref
+  (ref-with-next (edit r id (lambda ((x Live)) -> (list Live)
+                              (list (live-with-ino (live-with-token (live-with-passed x (fx+ (live-passed x) 1)) (ref-next r)) ino))))
+                 (fx+ (ref-next r) 1)))
+
+;; xs without x.
+(def- less ((xs (list i64)) (x i64)) -> (list i64)
+  (cond ((null xs) nil) ((fx= (car xs) x) (less (cdr xs) x)) (t (cons (car xs) (less (cdr xs) x)))))
+
+;; Leftovers from a scan as doomed packages.
+(def- leftovers ((xs (list pm/FoundLoop))) -> (list Live)
+  (over (lambda ((f pm/FoundLoop)) -> Live
+          (let ((d (pm/foundloop-loop-dev f))) (make-live (cat "loop:" (str d)) d t (pm/make-pkggen 0 0 "") 3 0 0 (pm/foundloop-mounted f) nil t)))
+        xs))
+
+;; What an accepted event changes.
+(def- ref-apply ((r Ref) (ev pm/PkgEvent)) -> Ref
+  (match ev
+    ((pm/EVENT-RECONCILE xs _ _) (ref-with-phase (ref-with-live r (leftovers xs)) (if (null xs) 3 2)))
+    ((pm/EVENT-MOUNT q)
+     (let ((id (pm/mountreq-pkg-id q)))
+       (ref-with-next (ref-with-live r (cons (make-live id (pm/mountreq-loop-dev q) (fx>= (pkg-num id 0) 8) (pm/mountreq-gen q) 0 (ref-next r) 0 t nil nil)
+                                             (ref-live r)))
+                      (fx+ (ref-next r) 1))))
+    ((pm/EVENT-SEAL-CHECK id _ ino _ _) (pass r id ino))
+    ((pm/EVENT-IMAGE-HASHED id _ ino _ _ _) (pass r id ino))
+    ((pm/EVENT-ATTACH-RESULT id _ _ _) (edit r id (lambda ((x Live)) -> (list Live) (list (live-with-token (live-with-passed x 3) 0)))))
+    ((pm/EVENT-LAUNCH-WORKER id _)
+     (ref-with-next (edit r id (lambda ((x Live)) -> (list Live) (list (live-with-crew x (append (live-crew x) (list (ref-next r)))))))
+                    (fx+ (ref-next r) 1)))
+    ((pm/EVENT-WORKER-EXIT id tok _) (edit r id (lambda ((x Live)) -> (list Live) (list (live-with-crew x (less (live-crew x) tok))))))
+    ((pm/EVENT-UMOUNT id) (edit r id doom))
+    ((pm/EVENT-FORCE-REVOKE-PKG id) (edit r id doom))
+    ((pm/EVENT-DETACHED id)
+     (let ((r1 (ref-with-live r (drop (ref-live r) id)))) (if (and (fx= (ref-phase r) 2) (null (ref-live r1))) (ref-with-phase r1 3) r1)))
+    ((pm/EVENT-LOCKDOWN) (ref-with-live (ref-with-down (ref-with-open r nil) t) (doom-third (ref-live r))))
+    ((pm/EVENT-UNLOCK) (ref-with-down (ref-with-open r t) nil))))
+
+;; What a refused event changes: a report about a bad image ends its request, and a failed attach is undone.
+(def- ref-fail ((r Ref) (ev pm/PkgEvent) (code i64)) -> Ref
+  (match ev
+    ((pm/EVENT-SEAL-CHECK id _ _ _ _) (if (fx= code 5) (ref-with-live r (drop (ref-live r) id)) r))
+    ((pm/EVENT-IMAGE-HASHED id _ _ _ _ _)
+     (if (or (fx= code 6) (fx= code 7) (fx= code 20) (fx= code 24)) (ref-with-live r (drop (ref-live r) id)) r))
+    ((pm/EVENT-ATTACH-RESULT id _ _ result)
+     (cond ((not (or (fx= code 24) (fx= code 27))) r)
+           ((fx= result 3) (ref-with-live r (drop (ref-live r) id)))
+           (t (edit r id (lambda ((x Live)) -> (list Live) (doom (live-with-mounted x (not (fx= result 2)))))))))
+    (_ r)))
+
+;; The action for a doomed package, from the model.
+(def- fate-text ((x Live)) -> str
+  (cat (cond ((pairp (live-crew x)) "KILL ") ((live-mounted x) "UMOUNT ") (t "DETACH ")) (live-id x) " " (str (live-dev x))))
+
+;; The actions for every doomed third-party package in order of the loop device, each behind ", ".
+(def- fates-text ((xs (list Live)) (dev i64)) -> str
+  (if (fx>= dev 32) ""
+    (let ((x (on-dev xs dev)))
+      (cat (if (and (pairp x) (live-third (car x))) (cat ", " (fate-text (car x))) "") (fates-text xs (fx+ dev 1))))))
+
+;; What the caller has to do after an event, from the model state r after it.
+(def- ref-actions ((r Ref) (ev pm/PkgEvent) (code i64)) -> str
+  (let* ((one (lambda ((id str) (word str)) -> str
+                (let ((x (named (ref-live r) id)))
+                  (if (null x) "-" (cat word " " id " " (str (live-dev (car x))) " #" (str (fx- (ref-next r) 1)))))))
+         (fate (lambda ((id str)) -> str (let ((x (named (ref-live r) id))) (if (or (null x) (not (live-doomed (car x)))) "-" (fate-text (car x))))))
+         (all (lambda () -> str (let ((x (fates-text (ref-live r) 0))) (if (equal x "") "-" (sub x 2 (len x)))))))
+    (if (not (fx= code 0)) (match ev ((pm/EVENT-ATTACH-RESULT id _ _ _) (if (or (fx= code 24) (fx= code 27)) (funcall fate id) "-")) (_ "-"))
+      (match ev
+        ((pm/EVENT-RECONCILE _ _ _) (funcall all))
+        ((pm/EVENT-MOUNT q) (funcall one (pm/mountreq-pkg-id q) "SEAL"))
+        ((pm/EVENT-SEAL-CHECK id _ _ _ _) (funcall one id "HASH"))
+        ((pm/EVENT-IMAGE-HASHED id _ _ _ _ _) (funcall one id "MOUNT"))
+        ((pm/EVENT-LAUNCH-WORKER id _) (funcall one id "START"))
+        ((pm/EVENT-UMOUNT id) (funcall fate id))
+        ((pm/EVENT-FORCE-REVOKE-PKG id) (funcall fate id))
+        ((pm/EVENT-WORKER-EXIT id _ _) (let ((x (named (ref-live r) id))) (if (and (pairp x) (null (live-crew (car x)))) (funcall fate id) "-")))
+        ((pm/EVENT-LOCKDOWN) (funcall all))
+        (_ "-")))))
+
+;; Result of one model step: the next model, the code and the actions as text.
+(struct RefOut (next Ref) (code i64) (acts str))
+
+;; Run one event through the model.
+(def- run-ref ((r0 Ref) (e At)) -> RefOut
+  (let* ((good (and (fx>= (at-now e) (ref-now r0)) (fx<= (at-now e) 1000000000000000)))
+         (hard (match (at-ev e) ((pm/EVENT-LOCKDOWN) t) ((pm/EVENT-FORCE-REVOKE-PKG _) t) (_ nil)))
+         (r (if good (ref-with-now r0 (at-now e)) r0)) (code (if (or good hard) (first-code (ev-rules r (at-ev e))) 1))
+         (r1 (if (fx= code 0) (ref-apply r (at-ev e)) (ref-fail r (at-ev e) code))))
+    (make-refout r1 code (ref-actions r1 (at-ev e) code))))
+
+;; ---------------------------------------------------------------------------
+;; Comparison of both, and what must never happen
+;; ---------------------------------------------------------------------------
+
+;; Numbers as "a.b.c".
+(def- dots ((xs (list i64))) -> str (s/join-nonempty (over (lambda ((x i64)) -> str (str x)) xs) "."))
+
+;; All that one mount holds, in one form for both sides.
+(def- slot-text ((dev i64) (id str) (third bool) (word str) (g pm/PkgGen) (tok i64) (ino i64) (mounted bool) (crew (list i64))) -> str
+  (cat "[" (str dev) " " id (if third " 3p " " sys ") word " " (gen-text g) " #" (str tok) " " (str ino) " " (bit mounted) " " (dots crew) "]"))
+
+;; Policy mounts from slot i on.
+(def- slots-text ((st pm/PkgMounts) (i i64)) -> str
+  (if (fx>= i (len (pm/pkgmounts-table st))) ""
+    (let ((m (at (pm/pkgmounts-table st) i)))
+      (cat (if (null m) ""
+             (slot-text (pm/pkgmount-loop-dev m) (pm/pkgmount-pkg-id m) (pm/pkgmount-third-party m) (state-name (pm/pkgmount-state m)) (pm/pkgmount-gen m)
+                        (pm/pkgmount-token m) (pm/pkgmount-ino m) (pm/pkgmount-mounted m) (reverse (pm/pkgmount-workers m))))
+           (slots-text st (fx+ i 1))))))
+
+;; Where the model has a package, in the words of state-name.
+(def- live-word ((x Live)) -> str
+  (cond ((live-doomed x) (if (null (live-crew x)) "detach" "drain")) ((fx= (live-passed x) 0) "seal") ((fx= (live-passed x) 1) "hash")
+        ((fx= (live-passed x) 2) "attach") (t "active")))
+
+;; Model mounts from loop device dev on.
+(def- live-text ((xs (list Live)) (dev i64)) -> str
+  (if (fx>= dev 32) ""
+    (let ((q (on-dev xs dev)))
+      (cat (if (null q) ""
+             (let ((x (car q)))
+               (slot-text dev (live-id x) (live-third x) (live-word x) (live-gen x) (live-token x) (live-ino x) (live-mounted x) (live-crew x))))
+           (live-text xs (fx+ dev 1))))))
+
+;; Lowest loop device from dev on that the model has free, or -1.
+(def- ref-free ((xs (list Live)) (dev i64)) -> i64
+  (cond ((fx>= dev 32) -1) ((null (on-dev xs dev)) dev) (t (ref-free xs (fx+ dev 1)))))
+
+;; Everything a step shows, from the policy.
+(def- policy-text ((r pm/PkgStep)) -> str
+  (let ((st (pm/pkgstep-state r)))
+    (cat (str (pm/pkgstep-code r)) " " (actions-text (pm/pkgstep-actions r)) " " (slots-text st 0) " "
+         (dots (list (pm/pkgmounts-now st) (pm/pkgmounts-lock st) (pm/pkgmounts-boot st) (pm/pkgmounts-next-token st) (pm/pkg-mount-count st)
+                     (pm/pkg-mount-free-loop st))))))
+
+;; The same from the model.
+(def- model-text ((o RefOut)) -> str
+  (let ((r (refout-next o)))
+    (cat (str (refout-code o)) " " (refout-acts o) " " (live-text (ref-live r) 0) " "
+         (dots (list (ref-now r) (cond ((ref-open r) 2) ((ref-down r) 3) (t 1)) (ref-phase r) (ref-next r) (length (ref-live r))
+                     (ref-free (ref-live r) 0))))))
+
+;; True when slot i and those after it hold nothing that must never be true: a record in a wrong slot, a package with two
+;; mounts, too many workers, a drain without workers, any other state than active and drain with workers, a third-party
+;; package on a locked phone that does not go away, or anything but a leftover before the startup is over. This reads the
+;; policy state alone.
+(def- lawful? ((st pm/PkgMounts) (i i64)) -> bool
+  (or (fx>= i 32)
+      (and (let ((m (at (pm/pkgmounts-table st) i)))
+             (or (null m)
+                 (let ((n (length (pm/pkgmount-workers m))) (x (pm/pkgmount-state m)) (twin (pm/pkg-mount-find st (pm/pkgmount-pkg-id m))))
+                   (and (fx= (pm/pkgmount-loop-dev m) i) (not (null twin)) (fx= (pm/pkgmount-loop-dev twin) i) (fx<= n 64)
+                        (or (fx= x 1) (and (fx= x 2) (fx> n 0)) (and (fx>= x 3) (fx<= x 6) (fx= n 0)))
+                        (or (fx= x 2) (fx= x 3) (not (pm/pkgmount-third-party m)) (fx= (pm/pkgmounts-lock st) 2))
+                        (or (fx= (pm/pkgmounts-boot st) 3) (and (fx= x 3) (s/starts-with (pm/pkgmount-pkg-id m) "loop:")))))))
+           (lawful? st (fx+ i 1)))))
+
+;; The digest that package id must have now, from the inventory rule or straight from the registry, or "" for none.
+(def- true-digest ((reg sb/PkgRegistry) (id str)) -> str
+  (if (s/starts-with id "app.p") (image-dig id 1) (pm/pkggen-sha256 (gen-in reg id))))
+
+;; True when an event may lead to each of its actions. An attach needs the digest report for a mount that was sealed
+;; before, for the same file and with the digest that is trusted now. A start needs the trusted digest in the launch. An
+;; unmount needs that no worker was left, except the one whose cgroup this event reports as empty. A kill needs a worker.
+(def- fair? ((before pm/PkgMounts) (reg sb/PkgRegistry) (ev pm/PkgEvent) (xs (list pm/PkgAction))) -> bool
+  (or (null xs)
+      (and (let* ((k (pm/pkgaction-kind (car xs))) (id (pm/pkgaction-pkg-id (car xs))) (m (pm/pkg-mount-find before id))
+                  (n (if (null m) 0 (length (pm/pkgmount-workers m)))))
+             (cond ((fx= k 1) (match ev ((pm/EVENT-IMAGE-HASHED _ _ ino _ _ d)
+                                         (and (not (null m)) (fx= (pm/pkgmount-state m) 5) (fx= (pm/pkgmount-ino m) ino) (equal d (true-digest reg id))))
+                                        (_ nil)))
+                   ((fx= k 6) (match ev ((pm/EVENT-LAUNCH-WORKER _ g) (equal (pm/pkggen-sha256 g) (true-digest reg id))) (_ nil)))
+                   ((fx= k 2) (fx> n 0))
+                   ((or (fx= k 3) (fx= k 7)) (fx= n (match ev ((pm/EVENT-WORKER-EXIT _ _ pop) (if (fx= pop 0) 1 -1)) (_ 0))))
+                   (t t)))
+           (fair? before reg ev (cdr xs)))))
+
+;; ---------------------------------------------------------------------------
+;; Randomized walk
+;; ---------------------------------------------------------------------------
+
+;; Next PRNG state, 48 bits.
+(def- lcg ((x i64)) -> i64 (mod (fx+ (fx* (mod x 16777216) 25214903) (fx+ (fxshr x 24) 11)) 281474976710656))
+
+;; Mix the high bits of x into the low ones. Without this, all values drawn from one state would differ by a constant only.
+(def- stir ((x i64)) -> i64 (lcg (fxxor x (fxshr x 21))))
+
+;; Value k drawn from state x, in 0..n-1. It uses the middle bits, because the low bits of an LCG have a short period.
+(def- draw ((x i64) (k i64) (n i64)) -> i64 (mod (fxshr (stir (stir (stir (fx+ x (fx* k 7919))))) 12) n))
+
+;; True in p of 100 draws of value k.
+(def- odds? ((x i64) (k i64) (p i64)) -> bool (fx< (draw x k 100) p))
+
+;; Item i of xs, or "".
+(def- pick ((xs (list str)) (i i64)) -> str
+  (cond ((null xs) "") ((fx= i 0) (car xs)) (t (pick (cdr xs) (fx- i 1)))))
+
+;; The next clock value: small steps, sometimes a jump back, and rarely a value out of range.
+(def- next-clock ((x i64) (now i64)) -> i64
+  (let ((v (draw x 1 200)))
+    (cond ((fx= v 0) (fx+ 1000000000000001 (draw x 2 9))) ((fx< v 18) (fx- now (fx+ 1 (draw x 2 3000)))) (t (fx+ now (draw x 2 250))))))
+
+;; The packages of xs for which f is true.
+(def- those ((f (fn (Live) bool)) (xs (list Live))) -> (list Live)
+  (cond ((null xs) nil) ((funcall f (car xs)) (cons (car xs) (those f (cdr xs)))) (t (those f (cdr xs)))))
+
+;; True for a package that waits for a report.
+(def- waiting? ((x Live)) -> bool (and (not (live-doomed x)) (fx< (live-passed x) 3)))
+;; True for a package with a worker.
+(def- crewed? ((x Live)) -> bool (pairp (live-crew x)))
+;; True for a package that has to go and has no worker.
+(def- idle? ((x Live)) -> bool (and (live-doomed x) (null (live-crew x))))
+
+;; One of the packages for which f is true, or one of all when there is none or in one of four draws. None is a list
+;; without items.
+(def- some-of ((x i64) (r Ref) (f (fn (Live) bool))) -> (list Live)
+  (let* ((xs (ref-live r)) (ys (those f xs)) (from (if (and (pairp ys) (not (odds? x 3 25))) ys xs)))
+    (if (or (null from) (odds? x 4 2)) nil (list (nth (draw x 5 (length from)) from)))))
+
+;; Id of a package, or "com.none".
+(def- id-of ((xs (list Live))) -> str (if (null xs) "com.none" (live-id (car xs))))
+
+;; Break one thing in a request.
+(def- fault ((x i64) (k i64) (q pm/MountReq)) -> pm/MountReq
+  (let ((y (draw x (fx+ k 1) 6)) (id (pm/mountreq-pkg-id q)) (kind (draw x k 8)) (g (pm/mountreq-gen q)))
+    (cond
+      ((fx= kind 0)
+       (let ((bad (pick (list "" ".p" "a..b" "App" "a/b" (cat "app.p9" (byte-str 0)) (times "a" 129) "app.p9") (draw x (fx+ k 2) 8))))
+         (pm/mountreq-with-mountpoint (pm/mountreq-with-pkg-id q bad) (cat "/mnt/apps/" bad))))
+      ((fx= kind 1)
+       (pm/mountreq-with-mountpoint q (pick (list (cat "/data/" id) (cat "/mnt/apps/" id "/") "/system" (cat "/mnt/apps/../" id) (cat "/mnt/apps/" id "x") "") y)))
+      ((fx= kind 2) (pm/mountreq-with-flags q (at (vec 14 13 11 7 47 4111 0 31) (draw x (fx+ k 2) 8))))
+      ((fx= kind 3) (pm/mountreq-with-fs-type q (pick (list "ext4" "overlay" "squashfs/erofs" "erofs/squashfs" "squashf" "btrfs") y)))
+      ((fx= kind 4)
+       (pm/mountreq-with-gen q (cond ((fx< y 2) (pm/make-pkggen (pm/pkggen-install-gen g) (fx+ (pm/pkggen-version-code g) 1) (pm/pkggen-sha256 g)))
+                                     ((fx< y 4) (pm/make-pkggen (fx+ (pm/pkggen-install-gen g) 1) (pm/pkggen-version-code g) (pm/pkggen-sha256 g)))
+                                     (t (pm/make-pkggen (pm/pkggen-install-gen g) (pm/pkggen-version-code g) (image-dig id 99))))))
+      ((fx= kind 5) (pm/mountreq-with-loop-dev q (at (vec -1 32 33 1000 -32 64) y)))
+      (t (pm/mountreq-with-loop-dev q (draw x (fx+ k 2) 32))))))
+
+;; The first number from i on, back to 0 after 43, whose package is not in xs. At most 32 of the 44 are.
+(def- unused ((xs (list Live)) (i i64)) -> i64 (if (null (named xs (pkg-name i))) i (unused xs (mod (fx+ i 1) 44))))
+
+;; A request: usually a new package on the lowest free loop device, sometimes with one fault and rarely with two. It names
+;; the authorized generation, or version 1 when there is none.
+(def- gen-req ((x i64) (r Ref)) -> pm/MountReq
+  (let* ((i0 (draw x 6 44)) (i (if (odds? x 14 85) (unused (ref-live r) i0) i0)) (dev (ref-free (ref-live r) 0)) (v (draw x 7 100)) (id (pkg-name i))
+         (g (ref-gen r id))
+         (q (pm/make-mountreq id (if (null g) (pm/make-pkggen 1 1 (image-dig id 1)) (car g)) (cat "/mnt/apps/" id) (if (odds? x 8 33) "erofs" "squashfs") 15
+                              (if (fx< dev 0) (draw x 9 32) dev)))
+         (q1 (if (fx< v 22) (fault x 20 q) q)))
+    (if (fx< v 5) (fault x 30 q1) q1)))
+
+;; A startup scan with up to three devices, sometimes with a fault.
+(def- gen-scan ((x i64)) -> pm/PkgEvent
+  (let* ((one (lambda ((k i64)) -> pm/FoundLoop (pm/make-foundloop (fx+ (fx* 8 (fx- k 40)) (draw x k 8)) (odds? x (fx+ k 5) 60)))) (n (draw x 46 4))
+         (xs (cond ((fx= n 0) (list (one 40))) ((fx= n 1) (list (one 41) (one 40))) (t (list (one 42) (one 40) (one 41))))) (v (draw x 47 100)))
+    (cond ((fx< v 20) (pm/EVENT-RECONCILE xs 1 0)) ((fx< v 40) (pm/EVENT-RECONCILE xs 0 (if (fx< v 30) 1 -2)))
+          ((fx< v 60) (pm/EVENT-RECONCILE (append xs (if (fx< v 50) (list (car xs)) (list (pm/make-foundloop 32 t)))) 0 0))
+          (t (pm/EVENT-RECONCILE xs 0 0)))))
+
+;; Event kind 0..11 for step n in the order of the events in PkgEvent. The first steps come before and during the startup
+;; teardown and before the first unlock. Then the walk goes through five moods of 100 steps: the second and the third fill
+;; the table, the fourth fills one package with workers, and in the others lockdown empties the table again. A phone that is not open is often unlocked, and a
+;; package that waits for a report often gets one.
+(def- gen-kind ((x i64) (r Ref) (n i64)) -> i64
+  (let* ((mood (mod (/ n 100) 5)) (v (draw x 11 100)) (wait (those waiting? (ref-live r))))
+    (cond
+      ((fx< (ref-phase r) 3) (cond ((fx< n 5) (if (fx< v 50) 1 5)) ((fx< v 50) (if (fx= (ref-phase r) 1) 0 9)) ((fx< v 70) 1) ((fx< v 80) 0) ((fx< v 90) 8) (t 5)))
+      ((fx< v 1) 0)
+      ((and (not (ref-open r)) (odds? x 12 (if (fx= mood 0) 15 40))) 11)
+      ((and (pairp wait) (odds? x 15 (cond ((fx= mood 3) 90) ((or (fx= mood 1) (fx= mood 2)) 80) (t 50))))
+       (if (odds? x 16 8) (fx+ 2 (draw x 17 3)) (fx+ 2 (live-passed (car wait)))))
+      ((or (fx= mood 1) (fx= mood 2)) (cond ((fx< v 80) 1) ((fx< v 90) 5) ((fx< v 97) 6) (t 9)))
+      ((fx= mood 3) (cond ((fx< v 4) 1) ((fx< v 93) 5) ((fx< v 96) 6) (t 7)))
+      ((fx< v 24) 1) ((fx< v 45) 5) ((fx< v 68) 6) ((fx< v 74) 7) ((fx< v 82) 8) ((fx< v 93) 9) ((fx< v 96) 10) (t 11))))
+
+;; The package in xs that has the most workers, may start more and is authorized, or best when none has at least n.
+(def- hottest ((r Ref) (xs (list Live)) (n i64) (best (list Live))) -> (list Live)
+  (cond ((null xs) best)
+        ((or (live-doomed (car xs)) (fx< (live-passed (car xs)) 3) (fx< (length (live-crew (car xs))) n) (outdated? r (live-id (car xs)) (live-gen (car xs))))
+         (hottest r (cdr xs) n best))
+        (t (hottest r (cdr xs) (fx+ (length (live-crew (car xs))) 1) (list (car xs))))))
+
+;; A launch: usually on the generation that is mounted, sometimes on the installed one, and rarely on one that never was.
+(def- gen-launch ((x i64) (r Ref) (n i64)) -> pm/PkgEvent
+  (let* ((hot (hottest r (ref-live r) 0 nil)) (y (if (and (fx= (mod (/ n 100) 5) 3) (pairp hot) (odds? x 13 95)) hot (some-of x r (lambda ((q Live)) -> bool (not (live-doomed q))))))
+         (id (id-of y)) (now-gen (ref-gen r id)) (v (draw x 18 100)))
+    (pm/EVENT-LAUNCH-WORKER id (cond ((and (pairp y) (fx< v 88)) (live-gen (car y))) ((and (pairp now-gen) (fx< v 95)) (car now-gen))
+                                     (t (pm/make-pkggen 1 7 (image-dig id 7)))))))
+
+;; A report on one of the waiting packages, right in most draws. k is its kind, 2 for the seals, 3 for the hash and 4 for
+;; the attach. Built-ins have their own size, and any other package one of up to 4,097 blocks.
+(def- gen-report ((x i64) (r Ref) (k i64)) -> pm/PkgEvent
+  (let* ((y (if (odds? x 19 90) (those waiting? (ref-live r)) (some-of x r waiting?))) (id (id-of y)) (i (pkg-num id 0))
+         (tok (fx+ (if (null y) 0 (live-token (car y))) (if (odds? x 21 5) 1 0)))
+         (ino (if (or (null y) (fx= k 2)) (if (odds? x 22 2) 0 (fx+ 500 (draw x 23 100000))) (fx+ (live-ino (car y)) (if (odds? x 22 4) 1 0))))
+         (size (cond ((odds? x 24 6) (at (vec 4095 0 -4096 536875008) (draw x 25 4))) ((and (fx>= i 0) (fx< i 8)) (if (odds? x 24 12) 4096 (sys-bytes i)))
+                     ((odds? x 24 9) 16781312) (t (fx* 4096 (fx+ 1 (draw x 25 4096)))))))
+    (cond ((fx= k 2) (pm/EVENT-SEAL-CHECK id tok ino (if (odds? x 26 3) (at (vec 1 2 3 -9) (draw x 27 4)) (at (vec 0 32768 163840 0) (draw x 27 4)))
+                                          (if (odds? x 28 5) (at (vec 0 7 11 13 14 31 -1 -22) (draw x 29 8)) 15)))
+          ((fx= k 3) (pm/EVENT-IMAGE-HASHED id tok ino size (if (odds? x 26 3) (fx- size 4096) size)
+                                            (if (or (null y) (odds? x 28 4)) (image-dig id 99) (pm/pkggen-sha256 (live-gen (car y))))))
+          (t (pm/EVENT-ATTACH-RESULT id tok ino (if (odds? x 28 12) (at (vec 0 2 3 4) (draw x 29 4)) 1))))))
+
+;; The exit of one worker. Its cgroup is mostly empty, and sometimes a child is left or nobody knows.
+(def- gen-exit ((x i64) (r Ref)) -> pm/PkgEvent
+  (let* ((y (some-of x r (lambda ((q Live)) -> bool (and (crewed? q) (or (live-doomed q) (odds? x 31 50)))))) (crew (if (null y) nil (live-crew (car y)))))
+    (pm/EVENT-WORKER-EXIT (id-of y) (if (or (null crew) (odds? x 32 4)) (draw x 33 400) (nth (draw x 33 (length crew)) crew))
+                          (if (odds? x 34 20) (if (odds? x 35 70) 1 -2) 0))))
+
+;; The event of kind k. The model only steers the generator towards useful arguments.
+(def- gen-event ((x i64) (r Ref) (n i64) (k i64)) -> pm/PkgEvent
+  (cond ((fx= k 0) (gen-scan x)) ((fx= k 1) (pm/EVENT-MOUNT (gen-req x r))) ((fx<= k 4) (gen-report x r k)) ((fx= k 5) (gen-launch x r n)) ((fx= k 6) (gen-exit x r))
+        ((fx= k 7) (pm/EVENT-UMOUNT (id-of (some-of x r (lambda ((q Live)) -> bool (null (live-crew q)))))))
+        ((fx= k 8) (pm/EVENT-FORCE-REVOKE-PKG (id-of (some-of x r crewed?)))) ((fx= k 9) (pm/EVENT-DETACHED (id-of (some-of x r idle?))))
+        ((fx= k 10) (pm/EVENT-LOCKDOWN)) (t (pm/EVENT-UNLOCK))))
+
+;; Devices of a scan as text.
+(def- found-text ((xs (list pm/FoundLoop))) -> str
+  (if (null xs) "" (cat " " (str (pm/foundloop-loop-dev (car xs))) (bit (pm/foundloop-mounted (car xs))) (found-text (cdr xs)))))
+
+;; Everything about one event as text, for the input digest.
+(def- ev-text ((e At)) -> str
+  (cat (str (at-now e)) " "
+    (match (at-ev e)
+      ((pm/EVENT-RECONCILE xs stray pop) (cat "scan" (found-text xs) " / " (str stray) " " (str pop)))
+      ((pm/EVENT-MOUNT q)
+       (cat "mount <" (pm/mountreq-pkg-id q) "> " (gen-full (pm/mountreq-gen q)) " <" (pm/mountreq-mountpoint q) "> " (pm/mountreq-fs-type q) " "
+            (str (pm/mountreq-flags q)) " " (str (pm/mountreq-loop-dev q))))
+      ((pm/EVENT-SEAL-CHECK id tok ino fl seals) (cat "seals " id " " (dots (list tok ino fl seals))))
+      ((pm/EVENT-IMAGE-HASHED id tok ino n hashed-n d) (cat "hash " id " " (dots (list tok ino n hashed-n)) " " d))
+      ((pm/EVENT-ATTACH-RESULT id tok ino result) (cat "attach " id " " (dots (list tok ino result))))
+      ((pm/EVENT-LAUNCH-WORKER id g) (cat "launch " id " " (gen-full g)))
+      ((pm/EVENT-WORKER-EXIT id tok pop) (cat "exit " id " " (dots (list tok pop))))
+      ((pm/EVENT-UMOUNT id) (cat "umount " id))
+      ((pm/EVENT-FORCE-REVOKE-PKG id) (cat "revoke " id))
+      ((pm/EVENT-DETACHED id) (cat "detached " id))
+      ((pm/EVENT-LOCKDOWN) "lockdown")
+      ((pm/EVENT-UNLOCK) "unlock"))))
+
+;; Progress of the walk: the number of steps that agreed, PRNG, policy state, registry, model, both digest chains,
+;; counters, and the first mismatch.
+(struct Walk (done i64) (rng i64) (st pm/PkgMounts) (reg sb/PkgRegistry) (ref Ref) (input str) (trace str) (hist (vec i64)) (bad str))
+
+;; Add one to counter i.
+(def- bump ((h (vec i64)) (i i64)) -> (vec i64) (put h i (fx+ (at h i) 1)))
+
+;; Count each action by its kind, behind the 28 codes.
+(def- bump-actions ((h (vec i64)) (xs (list pm/PkgAction))) -> (vec i64)
+  (if (null xs) h (bump-actions (bump h (fx+ 27 (pm/pkgaction-kind (car xs)))) (cdr xs))))
+
+;; Count event kind k as carried out with a bad clock, when it was: the time did not become that of the event.
+(def- bump-forced ((h (vec i64)) (k i64) (o RefOut) (now i64)) -> (vec i64)
+  (if (and (fx= (refout-code o) 0) (not (fx= (ref-now (refout-next o)) now))) (bump h (if (fx= k 8) 47 48)) h))
+
+;; Write entry p over the one with its id.
+(def- put-pack ((ps (list Pack)) (p Pack)) -> (list Pack)
+  (cond ((null ps) nil) ((equal (pack-id (car ps)) (pack-id p)) (cons p (cdr ps))) (t (cons (car ps) (put-pack (cdr ps) p)))))
+
+;; Sometimes change the registry and the model alike before an event: update a package, mostly one that is mounted, remove
+;; it, or install it again in the same version. In step 1,100 key B is revoked. The fourth mood leaves the registry alone.
+(def- change-regs ((w Walk) (n i64)) -> Walk
+  (let* ((x (fx+ (walk-rng w) 77)) (r (walk-ref w)) (mine (those (lambda ((q Live)) -> bool (and (live-third q) (fx= (ref-phase r) 3))) (ref-live r)))
+         (id (if (and (pairp mine) (odds? x 52 80)) (live-id (nth (draw x 53 (length mine)) mine)) (pkg-name (fx+ 8 (draw x 53 36)))))
+         (ps (pack-of (ref-packs r) id)) (by-b (fx>= (pkg-num id 0) 40)) (g (fx+ (ref-gmax r) 1)))
+    (cond
+      ((fx= n 1100)
+       (walk-with-input (walk-with-ref (walk-with-reg w (sb/pkgopresult-registry (sb/pkg-keyring-revoke (walk-reg w) "key-b"))) (ref-with-b-dead r t))
+                        (digest (cat (walk-input w) "key-b"))))
+      ((or (null ps) (not (odds? x 51 6)) (fx= (mod (/ n 100) 5) 3) (and by-b (ref-b-dead r))) w)
+      (t
+       (let* ((p (car ps)) (remove (and (pack-here p) (odds? x 54 35))) (up (and (pack-here p) (not remove))) (ver (if up (fx+ (pack-ver p) 1) (pack-ver p)))
+              (reg (if remove (sb/pkgopresult-registry (sb/pkg-uninstall (walk-reg w) id)) (install (walk-reg w) id ver by-b)))
+              (p1 (make-pack id ver (not remove) (if up (pack-igen p) g))))
+         (walk-with-hist (walk-with-input (walk-with-ref (walk-with-reg w reg) (ref-with-gmax (ref-with-packs r (put-pack (ref-packs r) p1)) (if up (ref-gmax r) g)))
+                                          (digest (cat (walk-input w) id " " (str ver) (bit remove))))
+                         (bump (walk-hist w) 49)))))))
+
+;; Walk from step n to step `planned`, stopping at the first mismatch between the policy and the model. A step counts as
+;; done only when everything agreed.
+(def- walk ((w0 Walk) (n i64) (planned i64)) -> Walk
+  (if (or (fx>= n planned) (not (equal (walk-bad w0) ""))) w0
+    (let* ((w (change-regs w0 n)) (x (walk-rng w)) (r (walk-ref w)) (reg (walk-reg w)) (k (gen-kind x r n)) (e (make-at (next-clock x (ref-now r)) (gen-event x r n k)))
+           (p (pm/pkg-mount-step (walk-st w) reg (at-ev e) (at-now e))) (o (run-ref r e)) (got (policy-text p)) (want (model-text o))
+           (ok (and (equal got want) (lawful? (pm/pkgstep-state p) 0) (fair? (walk-st w) reg (at-ev e) (pm/pkgstep-actions p)))))
+      (walk (make-walk (if ok (fx+ (walk-done w) 1) (walk-done w)) (lcg (lcg (lcg x))) (pm/pkgstep-state p) reg (refout-next o)
+                       (digest (cat (walk-input w) (ev-text e))) (digest (cat (walk-trace w) got))
+                       (bump-actions (bump-forced (bump (bump (walk-hist w) (refout-code o)) (fx+ 35 k)) k o (at-now e)) (pm/pkgstep-actions p))
+                       (if ok "" (cat "step " (str n) " event [" (ev-text e) "] policy [" got "] model [" want "]")))
+            (fx+ n 1) planned))))
+
+;; Counts from index i on, separated by spaces.
+(def- hist-text ((h (vec i64)) (i i64)) -> str
+  (if (fx>= i (len h)) "" (cat (if (fx= i 0) "" " ") (str (at h i)) (hist-text h (fx+ i 1)))))
+
+;; True when no counter from index i on is zero.
+(def- all-met? ((h (vec i64)) (i i64)) -> bool (or (fx>= i (len h)) (and (fx> (at h i) 0) (all-met? h (fx+ i 1)))))
+
+;; Numbers lo to hi - 1.
+(def- range ((lo i64) (hi i64)) -> (list i64) (if (fx>= lo hi) nil (cons lo (range (fx+ lo 1) hi))))
+
+;; The walk before its first step: built-ins 0 to 7 are in the inventory, and packages 8 to 43 are installed. The model
+;; starts at time 0, not unlocked and not scanned, with nothing mounted, unless `open` puts a wrong start into it.
+(def- walk-start ((open bool)) -> Walk
+  (let* ((inv (over (lambda ((i i64)) -> pm/BuiltinPkg (pm/make-builtinpkg (pkg-name i) 1 (sys-bytes i) (image-dig (pkg-name i) 1))) (range 0 8)))
+         (put1 (lambda ((reg sb/PkgRegistry) (i i64)) -> sb/PkgRegistry (install reg (pkg-name i) 1 (fx>= i 40))))
+         (packs (over (lambda ((i i64)) -> Pack (make-pack (pkg-name i) 1 t (fx- i 7))) (range 8 44))))
+    (make-walk 0 (SEED) (pm/pkg-mounts-init inv) (fold-regs put1 (range 8 44) (empty-reg)) (make-ref 0 open nil 1 1 packs 36 nil nil) "" ""
+               (vec 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) "")))
+
+;; Apply f to the registry for each number in xs in order.
+(def- fold-regs ((f (fn (sb/PkgRegistry i64) sb/PkgRegistry)) (xs (list i64)) (reg sb/PkgRegistry)) -> sb/PkgRegistry
+  (if (null xs) reg (fold-regs f (cdr xs) (funcall f reg (car xs)))))
+
+;; How far a walk came. Completed steps and planned steps stand apart, so a walk that ended early cannot look whole.
+(def- steps-text ((w Walk) (planned i64)) -> str (cat "completed=" (str (walk-done w)) " planned=" (str planned)))
+
+;; One case for each completed step, and one failed case for the step that did not agree.
+(def- steps-tally ((w Walk)) -> Tally
+  (if (equal (walk-bad w) "") (make-tally (walk-done w) nil) (make-tally (fx+ (walk-done w) 1) (list (walk-bad w)))))
+
+;; Policy and model agree on every planned step, every code, action and event occurs, and the digests are the recorded
+;; ones. A model with a wrong start must end the walk early, with only the completed steps counted.
+(def- test-walk ((w Walk)) -> Tally
+  (let ((early (walk (walk-start t) 0 60)))
+    (sum (list
+      (steps-tally w)
+      (same "all planned steps were completed" (steps-text w (WALK-STEPS)) "completed=1500 planned=1500")
+      (check "a wrong model ends the walk early" (and (not (equal (walk-bad early) "")) (fx< (walk-done early) 60)))
+      (num= "and counts the completed steps and the failed one only" (tally-cases (steps-tally early)) (fx+ (walk-done early) 1))
+      (same "which its report shows" (steps-text early 60) (cat "completed=" (str (walk-done early)) " planned=60"))
+      (check "every code, action, event and registry change occurs" (all-met? (walk-hist w) 0))
+      (same "histogram" (hist-text (walk-hist w) 0) (GOLD-HISTOGRAM))
+      (same "input digest" (walk-input w) (GOLD-INPUT))
+      (same "trace digest" (walk-trace w) (GOLD-TRACE))))))
+
+;; ---------------------------------------------------------------------------
+;; Main
+;; ---------------------------------------------------------------------------
+
+;; Run all groups, print seed, digests, completed steps and case total, and fail on any case.
+(def xa-cli-main () -> i64 !io
+  (print (cat "[SEED] test_linux_pkg_mount_policy seed=" (str (SEED))))
+  (let* ((w (make-regs)) (k (walk (walk-start nil) 0 (WALK-STEPS)))
+         (total (sum (list
+           (group "limits, kernel numbers and codes are fixed" (test-constants))
+           (group "the registries of the scenarios" (test-regs w))
+           (group "all four mount flags and no other" (test-flags w))
+           (group "squashfs and erofs only, as exact names" (test-fs w))
+           (group "exactly four seals, open for reading only" (test-seals))
+           (group "seal, then hash, then attach" (test-order-of-checks w))
+           (group "image sizes" (test-size w))
+           (group "package ids of 1 to 128 bytes" (test-ids w))
+           (group "mountpoints" (test-mountpoints w))
+           (group "order of the refusals" (test-order w))
+           (group "one package per loop device, 32 at most" (test-loops w))
+           (group "launches and mounts of the authorized generation only" (test-generations w))
+           (group "a worker counts until its cgroup is empty" (test-workers w))
+           (group "a revocation kills, waits, then unmounts" (test-revoke w))
+           (group "first unlock and lockdown" (test-lock w))
+           (group "built-in only by the inventory" (test-inventory w))
+           (group "startup scan and leftovers" (test-startup w))
+           (group "a bad clock allows only lockdown and revocation" (test-clock w))
+           (group "randomized walk agrees with the reference model" (test-walk k))))))
+    (print (cat "[STEPS] " (steps-text k (WALK-STEPS))))
+    (print (cat "[DIGEST] input " (walk-input k)))
+    (print (cat "[DIGEST] trace " (walk-trace k)))
+    (print (cat "[COUNTS] codes 0..27, actions 1..7, events 0..11, forced, registry: " (hist-text (walk-hist k) 0)))
+    (print (cat "[CASES] test_linux_pkg_mount_policy total=" (str (tally-cases total)) " failures=" (str (length (tally-failed total)))))
+    (if (null (tally-failed total)) (progn (print "[PASS] test_linux_pkg_mount_policy") 0)
+      (progn (print "[FAIL] test_linux_pkg_mount_policy") 1))))

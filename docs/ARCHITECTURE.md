@@ -86,6 +86,8 @@ Most general modules in `core/` are adapters. Each one imports an upstream libra
   file tree, capabilities, quotas and tighter path limits.
 - **`core/window_mgr.aln`** uses `os.widget_host`. Local: the authority adapter and the MobileOS state hash.
 - **`hal/linux/init_linux.aln`** uses `os.init` for the PID 1 supervisor.
+- **`hal/linux/pkg_mount_policy.aln`** uses `core/pkg_sandbox.aln` for the installed generation of a package and for the
+  rules for package ids. Local: which image may be mounted, which mount may start workers, and when it goes away.
 - **`apps/files.aln`** uses `os.notifications` to sanitize text in its standalone surface.
 - **`apps/media.aln`** uses `os.media`, `os.media_ops`, `os.media_session`, `os.media_sm` and `os.access` for the camera
   and its privacy indicator, plus `image` and `png_decode`.
@@ -555,6 +557,11 @@ state by name, and the phone stays locked until the owner can supply the real se
 - **App sandbox:** separate mount, PID, IPC and network namespaces set up by PID 1, an unprivileged user id,
   `no_new_privs`, a seccomp allow-list that also blocks new namespaces, and cgroup limits on memory and process count.
   System roles are protected from the out-of-memory killer.
+- **App package images:** `dm_verity_rootfs_policy` (planned) protects the read-only system rootfs block device,
+  `fs_verity_integrity_policy` (planned) protects individual immutable app and model files via kernel fs-verity digests,
+  `pkg_mount_policy` protects sealed read-only SquashFS/EROFS loop mounts for isolated app packages, and
+  `core/pkg_sandbox.aln` alone owns installed package versions and trust. `hal/linux/pkg_mount_policy.aln` is a pure
+  policy with host tests. Nothing calls it yet.
 - **Trust statement:** Linux, device firmware and DMA-capable peripherals are trusted. A kernel exploit defeats the
   capability model.
 

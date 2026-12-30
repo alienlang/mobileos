@@ -1,0 +1,650 @@
+;;; hal/linux/pkg_mount_policy.aln -- Backend B policy for read-only app packages: which package image may be mounted from
+;;; a /dev/loop device, where and how, which mounts may start workers, and when a mount may go away again. Pure and
+;;; capability-free (--caps none): the caller owns the descriptors, the loop devices, the mounts and the processes.
+;;;
+;;; Boundary: `dm_verity_rootfs_policy` (planned) protects the read-only system rootfs block device,
+;;; `fs_verity_integrity_policy` (planned) protects individual immutable app and model files via kernel fs-verity digests,
+;;; `pkg_mount_policy` protects sealed read-only SquashFS/EROFS loop mounts for isolated app packages, and
+;;; `core/pkg_sandbox.aln` alone owns installed package versions and trust.
+;;;
+;;; 1. Seal, then hash, then attach. A request walks SEALING, HASHING, ATTACHING, ACTIVE, and each step needs the report of
+;;;    the one before. The hash report must carry the number that only the accepted seal check hands out, so a digest that
+;;;    was computed before the seals were seen never counts. Size and digest are compared with the current trusted record.
+;;; 2. A generation is the install generation, the version and the image digest together, because core.pkg_sandbox keeps
+;;;    the install generation across an update. A launch names one. It must be the mounted one and the one that the
+;;;    registry authorizes at that moment. So nothing starts on a package that was updated, removed or revoked.
+;;; 3. A worker counts until its own cgroup is empty. While one counts, nothing asks for an unmount: EVENT-UMOUNT is
+;;;    refused, and EVENT-FORCE-REVOKE-PKG and EVENT-LOCKDOWN ask for a kill, every time they are sent.
+;;; 4. A package is third-party unless the built-in inventory lists it. Before the first unlock and in lockdown no
+;;;    third-party package is mounted. Lockdown drains all that are.
+;;; 5. After a start, nothing is mounted until EVENT-RECONCILE listed what an earlier run left and all of it is gone.
+;;; 6. A mount carries MS_RDONLY, MS_NOSUID, MS_NODEV and MS_NOEXEC and nothing else, is squashfs or erofs, and sits at
+;;;    exactly /mnt/apps/<pkg-id>. Each package is mounted once, and each loop device holds one package.
+;;;
+;;; Every step returns the next state, a result code and the actions for the caller. A refused event changes nothing except
+;;; the time and asks for no action, with two exceptions. A report that shows a bad image, or an image that is no longer
+;;; authorized, ends its request. A failed attach starts the detach of what is left. A mount that goes away is DRAINING
+;;; while workers are left, then DETACHING, and never comes back. It keeps its package id and its loop device until
+;;; EVENT-DETACHED reports that the kernel let go of both.
+;;;
+;;; A clock value that is older than the last one or out of range is refused with ERR-BAD-CLOCK and changes nothing.
+;;; EVENT-LOCKDOWN and EVENT-FORCE-REVOKE-PKG work with any clock, but such a value is then not kept as the time.
+;;;
+;;; What the caller must do:
+;;; - Give pkg-mounts-init the built-in inventory from the dm-verity protected system image, once per start, and give
+;;;   every step the current registry of core.pkg_sandbox, never a saved copy. Both are trusted here.
+;;; - Keep /dev/loop0 to /dev/loop31 for this policy alone. Carry out the actions of a step in order, before the next event.
+;;;   Send each report with the token of its action. A report that was lost is a failure.
+;;; - First kill the cgroup above all packages and wait until it is empty. Then read LOOP_GET_STATUS64 of all 32 devices
+;;;   and /proc/self/mountinfo, and send EVENT-RECONCILE. List a device that is configured but not mounted as well.
+;;;   Do not go by lo_file_name, which the kernel cuts off at 63 bytes. A mount below /mnt/apps from any other source is
+;;;   counted in `stray`, and has to be removed before the scan is accepted.
+;;; - On ACTION-SEAL-IMAGE: copy the image into a new memfd, because Linux seals only memfd and tmpfs files. Create it with
+;;;   MFD_ALLOW_SEALING, and from Linux 6.3 on with MFD_EXEC too, because MFD_NOEXEC_SEAL would add a fifth seal. Set the
+;;;   four seals with F_ADD_SEALS and open it again with O_RDONLY through /proc/self/fd. Report st_ino, F_GETFL and
+;;;   F_GET_SEALS of that descriptor. It is the one to hash and to attach. Close it when the request ends.
+;;; - On ACTION-HASH-IMAGE: only now read st_size and compute SHA-256 over the whole file from that descriptor.
+;;; - On ACTION-ATTACH-LOOP-AND-MOUNT: LOOP_CONFIGURE that descriptor with LO_FLAGS_READ_ONLY and no offset, then mount(2)
+;;;   with exactly the values of the request. Open the mountpoint with O_NOFOLLOW and O_DIRECTORY below a root-owned
+;;;   /mnt/apps and mount on that descriptor, because this policy cannot see symbolic links. Report lo_inode from
+;;;   LOOP_GET_STATUS64 and how far it came.
+;;; - Send EVENT-LAUNCH-WORKER before clone(2) with the generation that the launch was made for. On ACTION-START-WORKER make
+;;;   a new cgroup for this token below the one of the package, and clone into it with CLONE_INTO_CGROUP.
+;;; - Send EVENT-WORKER-EXIT with the `populated` value from cgroup.events of that cgroup, read after the worker was reaped
+;;;   or clone(2) failed, and before the cgroup is removed. The exit of the first process proves nothing, because a child
+;;;   of it may live on. After ERR-UNIT-POPULATED or ERR-BAD-CLOCK send it again.
+;;; - Give a worker a mount namespace that holds no package but its own. A copy of another mount would pin that package.
+;;; - On ACTION-KILL-PKG-WORKERS: write 1 to cgroup.kill of the package, which reaches the cgroup of every worker.
+;;; - On ACTION-UMOUNT-AND-DETACH-LOOP: umount2 with UMOUNT_NOFOLLOW, then LOOP_CLR_FD. EBUSY means a user that nobody
+;;;   counted. MNT_DETACH would only hide it, so kill the cgroup and send EVENT-FORCE-REVOKE-PKG again, which repeats the
+;;;   action. ACTION-DETACH-LOOP is the same without the unmount. LOOP_CLR_FD on a used device succeeds and clears it later,
+;;;   so send EVENT-DETACHED only once LOOP_GET_STATUS64 returns ENXIO and no mount of the device is left.
+;;; - To update a package, install it in core.pkg_sandbox. From then on the old mount starts nothing. Let its workers end
+;;;   and send EVENT-UMOUNT, or send EVENT-FORCE-REVOKE-PKG. Mount the new generation after EVENT-DETACHED.
+;;; What the image producer must do: pad a SquashFS image to a multiple of 4,096 bytes before it is hashed and signed.
+;;; mksquashfs does so unless it is called with -nopad. An image of any other size is refused.
+;;; This is policy only. The package registry, versions, signatures and grants stay in core.pkg_sandbox.
+
+(module hal.linux.pkg_mount_policy
+  (export
+    MAX-MOUNTS MAX-LOOP-DEVS MAX-WORKERS MAX-PKG-ID-LEN IMAGE-ALIGN MIN-IMAGE-BYTES MAX-IMAGE-BYTES
+    MOUNT-ROOT REQUIRED-MOUNT-FLAGS
+    STATE-NONE STATE-ACTIVE STATE-DRAINING STATE-DETACHING STATE-SEALING STATE-HASHING STATE-ATTACHING
+    LOCK-BFU LOCK-AFU LOCK-LOCKDOWN
+    BOOT-UNSCANNED BOOT-CLEARING BOOT-READY
+    ATTACH-MOUNTED ATTACH-LOOP-ONLY ATTACH-NOTHING
+    ACTION-ATTACH-LOOP-AND-MOUNT ACTION-KILL-PKG-WORKERS ACTION-UMOUNT-AND-DETACH-LOOP ACTION-SEAL-IMAGE ACTION-HASH-IMAGE
+    ACTION-START-WORKER ACTION-DETACH-LOOP
+    PKG-MOUNT-OK ERR-BAD-CLOCK ERR-LOCKED ERR-BAD-PKG-ID ERR-BAD-MOUNTPOINT ERR-MOUNT-UNSAFE ERR-UNVERIFIED-PKG
+    ERR-BAD-IMAGE-SIZE ERR-BAD-LOOP ERR-ALREADY-MOUNTED ERR-TOO-MANY-MOUNTS ERR-LOOP-BUSY ERR-NOT-MOUNTED ERR-DRAINING
+    ERR-TOO-MANY-WORKERS ERR-NO-WORKER ERR-MOUNT-BUSY ERR-NOT-DETACHING ERR-NOT-RECONCILED ERR-BAD-SCAN ERR-NOT-CURRENT
+    ERR-STALE-GEN ERR-NOT-SEALED ERR-STALE-TOKEN ERR-IMAGE-SWAPPED ERR-UNIT-POPULATED ERR-NOT-ACTIVE ERR-ATTACH-FAILED
+    PkgGen make-pkggen pkggen-install-gen pkggen-version-code pkggen-sha256
+    BuiltinPkg make-builtinpkg builtinpkg-pkg-id builtinpkg-version-code builtinpkg-image-bytes builtinpkg-sha256
+    MountReq make-mountreq mountreq-pkg-id mountreq-gen mountreq-mountpoint mountreq-fs-type mountreq-flags mountreq-loop-dev
+    mountreq-with-pkg-id mountreq-with-gen mountreq-with-mountpoint mountreq-with-fs-type mountreq-with-flags
+    mountreq-with-loop-dev
+    FoundLoop make-foundloop foundloop-loop-dev foundloop-mounted
+    PkgEvent EVENT-RECONCILE EVENT-MOUNT EVENT-SEAL-CHECK EVENT-IMAGE-HASHED EVENT-ATTACH-RESULT EVENT-LAUNCH-WORKER
+    EVENT-WORKER-EXIT EVENT-UMOUNT EVENT-FORCE-REVOKE-PKG EVENT-DETACHED EVENT-LOCKDOWN EVENT-UNLOCK
+    PkgMount pkgmount-pkg-id pkgmount-loop-dev pkgmount-third-party pkgmount-gen pkgmount-state pkgmount-token pkgmount-ino
+    pkgmount-mounted pkgmount-workers
+    PkgMounts pkgmounts-now pkgmounts-lock pkgmounts-boot pkgmounts-next-token pkgmounts-builtins pkgmounts-table
+    PkgAction pkgaction-kind pkgaction-pkg-id pkgaction-loop-dev pkgaction-token
+    PkgStep pkgstep-state pkgstep-code pkgstep-actions
+    pkg-backing-sealed-ro? pkg-mount-id-ok? pkg-mountpoint pkg-mount-req-code pkg-mount-leftover-id
+    pkg-mounts-init pkg-mount-third-party? pkg-mount-current-gen pkg-mount-find pkg-mount-state pkg-mount-count
+    pkg-mount-free-loop pkg-mount-step)
+
+  (import core.pkg_sandbox :as sb)
+  (import hal.linux.init_linux :as li)
+  (import hal.linux.shm_surface :as shm)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Limits and closed encodings
+  ;; ---------------------------------------------------------------------------
+
+  ;; Most packages mounted at one time.
+  (def MAX-MOUNTS () -> i64 32)
+  ;; Number of loop devices for packages, /dev/loop0 to /dev/loop31.
+  (def MAX-LOOP-DEVS () -> i64 32)
+  ;; Most live workers of one package, which bounds the list.
+  (def MAX-WORKERS () -> i64 64)
+  ;; Longest package id in bytes, which is the limit of the registry. One file name on Linux may have 255.
+  (def MAX-PKG-ID-LEN () -> i64 (sb/PKG-MAX-APP-ID-LEN))
+  ;; An image is a whole number of blocks of this size.
+  (def IMAGE-ALIGN () -> i64 4096)
+  ;; Smallest package image in bytes.
+  (def MIN-IMAGE-BYTES () -> i64 4096)
+  ;; Largest built-in image in bytes, 512 MiB. The registry sets a lower limit for the packages it installs.
+  (def MAX-IMAGE-BYTES () -> i64 536870912)
+  ;; Largest accepted clock value in milliseconds.
+  (def- NOW-MAX () -> i64 1000000000000000)
+
+  ;; Directory that holds every package mountpoint.
+  (def MOUNT-ROOT () -> str "/mnt/apps/")
+  ;; The mount(2) flags of every package mount: MS_RDONLY, MS_NOSUID, MS_NODEV and MS_NOEXEC, together 15.
+  (def REQUIRED-MOUNT-FLAGS () -> i64
+    (fxor (fxor (li/MS-RDONLY) (li/MS-NOSUID)) (fxor (li/MS-NODEV) (li/MS-NOEXEC))))
+
+  ;; State of a package that is not mounted.
+  (def STATE-NONE () -> i64 0)
+  ;; Mounted, and workers may start.
+  (def STATE-ACTIVE () -> i64 1)
+  ;; Workers are being killed, and none may start.
+  (def STATE-DRAINING () -> i64 2)
+  ;; No worker is left, and the caller unmounts and detaches the loop device.
+  (def STATE-DETACHING () -> i64 3)
+  ;; Requested. The image is not known to be sealed.
+  (def STATE-SEALING () -> i64 4)
+  ;; Sealed. The size and the digest are not known.
+  (def STATE-HASHING () -> i64 5)
+  ;; Sealed and verified. The caller attaches the image and mounts it.
+  (def STATE-ATTACHING () -> i64 6)
+
+  ;; Not unlocked since boot.
+  (def LOCK-BFU () -> i64 1)
+  ;; Unlocked at least once since boot. An ordinary screen lock stays here, so background work goes on.
+  (def LOCK-AFU () -> i64 2)
+  ;; Lockdown, until the next full unlock.
+  (def LOCK-LOCKDOWN () -> i64 3)
+
+  ;; Nobody has looked yet what an earlier run left behind.
+  (def BOOT-UNSCANNED () -> i64 1)
+  ;; Leftovers are being removed.
+  (def BOOT-CLEARING () -> i64 2)
+  ;; Nothing is left from an earlier run, so packages may be mounted.
+  (def BOOT-READY () -> i64 3)
+
+  ;; Attach result: LOOP_CONFIGURE and mount(2) both succeeded.
+  (def ATTACH-MOUNTED () -> i64 1)
+  ;; Attach result: the loop device is configured, but mount(2) failed.
+  (def ATTACH-LOOP-ONLY () -> i64 2)
+  ;; Attach result: LOOP_CONFIGURE failed, so nothing is attached. Any other value counts as unknown.
+  (def ATTACH-NOTHING () -> i64 3)
+
+  ;; Attach the sealed and verified image to the loop device and mount it.
+  (def ACTION-ATTACH-LOOP-AND-MOUNT () -> i64 1)
+  ;; Kill every process of the package.
+  (def ACTION-KILL-PKG-WORKERS () -> i64 2)
+  ;; Unmount the package and detach its loop device.
+  (def ACTION-UMOUNT-AND-DETACH-LOOP () -> i64 3)
+  ;; Make the sealed copy of the image and report its seals.
+  (def ACTION-SEAL-IMAGE () -> i64 4)
+  ;; Measure the size and the digest of the sealed copy.
+  (def ACTION-HASH-IMAGE () -> i64 5)
+  ;; Start one worker in a new cgroup of its own.
+  (def ACTION-START-WORKER () -> i64 6)
+  ;; Detach a loop device that has no mount.
+  (def ACTION-DETACH-LOOP () -> i64 7)
+
+  ;; The step did what was asked.
+  (def PKG-MOUNT-OK () -> i64 0)
+  ;; The clock went back or is out of range.
+  (def ERR-BAD-CLOCK () -> i64 1)
+  ;; No third-party package is mounted before the first unlock and in lockdown.
+  (def ERR-LOCKED () -> i64 2)
+  ;; The package id is not strict.
+  (def ERR-BAD-PKG-ID () -> i64 3)
+  ;; The mountpoint is not MOUNT-ROOT followed by the package id.
+  (def ERR-BAD-MOUNTPOINT () -> i64 4)
+  ;; Wrong mount flags, unsupported filesystem, or a backing image that somebody could write.
+  (def ERR-MOUNT-UNSAFE () -> i64 5)
+  ;; The size or the digest of the image is not the one in the trusted record.
+  (def ERR-UNVERIFIED-PKG () -> i64 6)
+  ;; The image is too small, too large, or not a whole number of blocks.
+  (def ERR-BAD-IMAGE-SIZE () -> i64 7)
+  ;; There is no loop device with this number.
+  (def ERR-BAD-LOOP () -> i64 8)
+  ;; The package has a mount already, maybe one that is still going away.
+  (def ERR-ALREADY-MOUNTED () -> i64 9)
+  ;; MAX-MOUNTS packages are mounted.
+  (def ERR-TOO-MANY-MOUNTS () -> i64 10)
+  ;; Another package holds the loop device.
+  (def ERR-LOOP-BUSY () -> i64 11)
+  ;; The package is not mounted.
+  (def ERR-NOT-MOUNTED () -> i64 12)
+  ;; The mount is going away and starts no more workers.
+  (def ERR-DRAINING () -> i64 13)
+  ;; The package has MAX-WORKERS live workers.
+  (def ERR-TOO-MANY-WORKERS () -> i64 14)
+  ;; An exit was reported for a worker that the package does not have.
+  (def ERR-NO-WORKER () -> i64 15)
+  ;; The package has live workers, so it stays mounted.
+  (def ERR-MOUNT-BUSY () -> i64 16)
+  ;; A detach was reported that nobody asked for.
+  (def ERR-NOT-DETACHING () -> i64 17)
+  ;; What an earlier run left behind is not known, or not all gone.
+  (def ERR-NOT-RECONCILED () -> i64 18)
+  ;; The startup scan names a device twice or one that does not exist, found a foreign mount, or came twice.
+  (def ERR-BAD-SCAN () -> i64 19)
+  ;; The registry or the inventory does not authorize this generation now.
+  (def ERR-NOT-CURRENT () -> i64 20)
+  ;; The launch names another generation than the mounted one.
+  (def ERR-STALE-GEN () -> i64 21)
+  ;; A digest was reported before the seals were checked.
+  (def ERR-NOT-SEALED () -> i64 22)
+  ;; The report does not belong to the pending action.
+  (def ERR-STALE-TOKEN () -> i64 23)
+  ;; The report is about another file than the sealed one.
+  (def ERR-IMAGE-SWAPPED () -> i64 24)
+  ;; The cgroup still holds a process, or nobody knows.
+  (def ERR-UNIT-POPULATED () -> i64 25)
+  ;; The package is not mounted yet.
+  (def ERR-NOT-ACTIVE () -> i64 26)
+  ;; The attach failed or only half succeeded.
+  (def ERR-ATTACH-FAILED () -> i64 27)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Records
+  ;; ---------------------------------------------------------------------------
+
+  ;; One generation of a package: install generation, version and lowercase hex SHA-256 of the image. An update changes the
+  ;; last two and keeps the first, so only all three together name one image. A built-in has install generation 0, which
+  ;; the registry never uses.
+  (struct PkgGen (install-gen i64) (version-code i64) (sha256 str))
+
+  ;; One package of the system image, as listed in the built-in inventory.
+  (struct BuiltinPkg (pkg-id str) (version-code i64) (image-bytes i64) (sha256 str))
+
+  ;; What to mount: the package and its generation, the arguments of mount(2) and the loop device number. Whether the
+  ;; package is third-party and what its image must be is looked up and never taken from here.
+  (struct MountReq (pkg-id str) (gen PkgGen) (mountpoint str) (fs-type str) (flags i64) (loop-dev i64))
+
+  ;; A loop device that an earlier run left configured, and whether a filesystem is mounted from it.
+  (struct FoundLoop (loop-dev i64) (mounted bool))
+
+  ;; Everything that can happen.
+  (data PkgEvent
+    ;; The startup scan: every configured loop device of this policy, the number of other mounts below MOUNT-ROOT, and
+    ;; `populated` of the cgroup above all packages.
+    (EVENT-RECONCILE (found (list FoundLoop)) (stray i64) (populated i64))
+    ;; Mount a package.
+    (EVENT-MOUNT (req MountReq))
+    ;; Answer to ACTION-SEAL-IMAGE: st_ino, F_GETFL and F_GET_SEALS of the descriptor.
+    (EVENT-SEAL-CHECK (pkg-id str) (token i64) (ino i64) (fl i64) (seals i64))
+    ;; Answer to ACTION-HASH-IMAGE: st_ino, st_size, the number of bytes that were hashed, and their digest.
+    (EVENT-IMAGE-HASHED (pkg-id str) (token i64) (ino i64) (image-bytes i64) (hashed-bytes i64) (sha256 str))
+    ;; Answer to ACTION-ATTACH-LOOP-AND-MOUNT: lo_inode and an ATTACH value.
+    (EVENT-ATTACH-RESULT (pkg-id str) (token i64) (ino i64) (result i64))
+    ;; A worker is about to start on this generation.
+    (EVENT-LAUNCH-WORKER (pkg-id str) (gen PkgGen))
+    ;; The worker of this token ended, and `populated` is what its cgroup says now.
+    (EVENT-WORKER-EXIT (pkg-id str) (token i64) (populated i64))
+    ;; Unmount a package that nobody uses.
+    (EVENT-UMOUNT (pkg-id str))
+    ;; Take a package away from its workers, whatever they do.
+    (EVENT-FORCE-REVOKE-PKG (pkg-id str))
+    ;; The kernel has unmounted the package and freed its loop device.
+    (EVENT-DETACHED (pkg-id str))
+    ;; The user's lockdown command.
+    (EVENT-LOCKDOWN)
+    ;; The user unlocked the phone with the PIN.
+    (EVENT-UNLOCK))
+
+  ;; One mount. `state` is a STATE value other than STATE-NONE, `token` the number that the next report must carry, `ino`
+  ;; the sealed file, `mounted` false when only the loop device is attached, and `workers` the tokens of the live workers.
+  (struct PkgMount (pkg-id str) (loop-dev i64) (third-party bool) (gen PkgGen) (state i64) (token i64) (ino i64)
+    (mounted bool) (workers (list i64)))
+
+  ;; Whole policy state: the time, a LOCK value, a BOOT value, the next unused token, the built-in inventory, and one table
+  ;; slot for each loop device. A device has one slot, so no state can bind it twice.
+  (struct PkgMounts (now i64) (lock i64) (boot i64) (next-token i64) (builtins (list BuiltinPkg)) (table (vec (? PkgMount))))
+
+  ;; One thing the caller has to do: an ACTION value, the package, its loop device, and the token for the report or the
+  ;; worker, or 0 when there is none.
+  (struct PkgAction (kind i64) (pkg-id str) (loop-dev i64) (token i64))
+
+  ;; Result of one step: the next state, a result code, and the actions in the order in which to carry them out.
+  (struct PkgStep (state PkgMounts) (code i64) (actions (list PkgAction)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Checks of one request
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when a descriptor is open for reading only (fl is the F_GETFL result; O_ACCMODE is 3 and O_RDONLY 0) and its file
+  ;; has exactly the seals against writing, growing, shrinking and further seals (seals is the F_GET_SEALS result, 15). A
+  ;; negative errno is no answer, so it is false.
+  (def pkg-backing-sealed-ro? ((fl i64) (seals i64)) -> bool
+    (and (fx>= fl 0) (fx= (fxand fl 3) 0) (fx= seals (shm/SHM-REQUIRED-SEALS))))
+
+  ;; True when every byte of id from i on is a lowercase letter, digit, '-', '_' or '.', and no '.' follows another.
+  (def- id-bytes-ok? ((id str) (i i64)) -> bool
+    (or (fx>= i (len id))
+        (let ((c (byte id i)))
+          (and (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57)) (fx= c 45) (fx= c 95)
+                   (and (fx= c 46) (not (and (fx> i 0) (fx= (byte id (fx- i 1)) 46)))))
+               (id-bytes-ok? id (fx+ i 1))))))
+
+  ;; True when id is one safe path component: 1 to MAX-PKG-ID-LEN bytes of [a-z0-9._-], no leading '.' and no "..". Every
+  ;; id that the registry can hold passes.
+  (def pkg-mount-id-ok? ((id str)) -> bool
+    (and (fx>= (len id) 1) (fx<= (len id) (MAX-PKG-ID-LEN)) (not (fx= (byte id 0) 46)) (id-bytes-ok? id 0)))
+
+  ;; The only mountpoint of a package. It holds the whole id, so two packages never share one.
+  (def pkg-mountpoint ((id str)) -> str (cat (MOUNT-ROOT) id))
+
+  ;; True when the flags are exactly the required ones and the filesystem has exactly one of the two names. Further flags
+  ;; are refused too, because MS_REMOUNT, MS_BIND or MS_MOVE make mount(2) do something else.
+  (def- mount-safe? ((r MountReq)) -> bool
+    (and (fx= (mountreq-flags r) (REQUIRED-MOUNT-FLAGS))
+         (or (equal (mountreq-fs-type r) "squashfs") (equal (mountreq-fs-type r) "erofs"))))
+
+  ;; True when a built-in image may have this size.
+  (def- image-size-ok? ((n i64)) -> bool
+    (and (fx>= n (MIN-IMAGE-BYTES)) (fx<= n (MAX-IMAGE-BYTES)) (fx= (mod n (IMAGE-ALIGN)) 0)))
+
+  ;; First reason to refuse a request whatever is installed or mounted, or PKG-MOUNT-OK.
+  (def pkg-mount-req-code ((r MountReq)) -> i64
+    (cond
+      ((not (pkg-mount-id-ok? (mountreq-pkg-id r))) (ERR-BAD-PKG-ID))
+      ((not (equal (mountreq-mountpoint r) (pkg-mountpoint (mountreq-pkg-id r)))) (ERR-BAD-MOUNTPOINT))
+      ((not (mount-safe? r)) (ERR-MOUNT-UNSAFE))
+      ((or (fx< (mountreq-loop-dev r) 0) (fx>= (mountreq-loop-dev r) (MAX-LOOP-DEVS))) (ERR-BAD-LOOP))
+      (t (PKG-MOUNT-OK))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Trusted records: the built-in inventory and the registry
+  ;; ---------------------------------------------------------------------------
+
+  ;; Entry of package id in an inventory, or nil.
+  (def- builtin-in ((xs (list BuiltinPkg)) (id str)) -> (? BuiltinPkg)
+    (cond ((null xs) nil) ((equal (builtinpkg-pkg-id (car xs)) id) (car xs)) (t (builtin-in (cdr xs) id))))
+
+  ;; True when every entry is complete, listed once, and has an id that the registry reserves for the system. The registry
+  ;; installs no such id, so a downloaded package can never use the name of a built-in.
+  (def- inventory-ok? ((xs (list BuiltinPkg))) -> bool
+    (or (null xs)
+        (let* ((b (car xs)) (id (builtinpkg-pkg-id b)))
+          (and (sb/pkg-valid-app-id? id) (sb/pkg-reserved-app-id? id) (null (builtin-in (cdr xs) id))
+               (fx>= (builtinpkg-version-code b) 1) (image-size-ok? (builtinpkg-image-bytes b))
+               (sb/pkg-digest-hex-valid? (builtinpkg-sha256 b)) (inventory-ok? (cdr xs))))))
+
+  ;; True unless the built-in inventory lists package id. An unknown package is therefore third-party.
+  (def pkg-mount-third-party? ((st PkgMounts) (id str)) -> bool (null (builtin-in (pkgmounts-builtins st) id)))
+
+  ;; The generation of package id that is authorized now, or nil: for a built-in the one in the inventory, and for any other
+  ;; package the installed one while none of its signing keys is revoked. Upstream makes both checks when it charges the
+  ;; storage quota, so this charges 0 bytes and drops the result.
+  (def pkg-mount-current-gen ((st PkgMounts) (reg sb/PkgRegistry) (id str)) -> (? PkgGen)
+    (let ((b (builtin-in (pkgmounts-builtins st) id)))
+      (if (not (null b)) (make-pkggen 0 (builtinpkg-version-code b) (builtinpkg-sha256 b))
+        (let ((a (sb/pkg-lookup-installed reg id)))
+          (if (null a) nil
+            (let ((g (sb/installedapp-install-gen a)))
+              (if (not (fx= (sb/pkgopresult-code (sb/pkg-charge-quota reg id g 0)) (sb/PKG-OK))) nil
+                (make-pkggen g (sb/installedapp-version-code a) (sb/installedapp-payload-sha256 a)))))))))
+
+  ;; True when two generations are the same in all three parts.
+  (def- same-gen? ((a PkgGen) (b PkgGen)) -> bool
+    (and (fx= (pkggen-install-gen a) (pkggen-install-gen b)) (fx= (pkggen-version-code a) (pkggen-version-code b))
+         (equal (pkggen-sha256 a) (pkggen-sha256 b))))
+
+  ;; True when generation g of package id is the authorized one now.
+  (def- current? ((s PkgMounts) (reg sb/PkgRegistry) (id str) (g PkgGen)) -> bool
+    (let ((c (pkg-mount-current-gen s reg id))) (and (not (null c)) (same-gen? c g))))
+
+  ;; True when an image of package id may have n bytes. No manifest states a size, so for an installed package the limit is
+  ;; the largest payload that the registry installs, and the digest over the whole file fixes the exact size.
+  (def- size-allowed? ((s PkgMounts) (id str) (n i64)) -> bool
+    (and (image-size-ok? n) (or (not (pkg-mount-third-party? s id)) (fx<= n (sb/PKG-MAX-PAYLOAD-BYTES)))))
+
+  ;; True when n is not the size that the inventory states. For an installed package there is none to compare with.
+  (def- size-differs? ((s PkgMounts) (id str) (n i64)) -> bool
+    (let ((b (builtin-in (pkgmounts-builtins s) id))) (and (not (null b)) (not (fx= n (builtinpkg-image-bytes b))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. The mount table
+  ;; ---------------------------------------------------------------------------
+
+  ;; n empty slots after acc.
+  (def- empty-slots ((n i64) (acc (vec (? PkgMount)))) -> (vec (? PkgMount))
+    (if (fx<= n 0) acc (empty-slots (fx- n 1) (vec-push acc nil))))
+
+  ;; State at a start: not unlocked, not scanned, nothing mounted. An inventory with any bad entry counts as empty, so that
+  ;; every package is third-party then.
+  (def pkg-mounts-init ((builtins (list BuiltinPkg))) -> PkgMounts
+    (make-pkgmounts 0 (LOCK-BFU) (BOOT-UNSCANNED) 1 (if (inventory-ok? builtins) builtins nil)
+                    (empty-slots (MAX-LOOP-DEVS) (vec))))
+
+  ;; Mount of package id at or after slot i, or nil.
+  (def- find-from ((tb (vec (? PkgMount))) (id str) (i i64)) -> (? PkgMount)
+    (if (fx>= i (len tb)) nil
+      (let ((m (at tb i)))
+        (if (and (not (null m)) (equal (pkgmount-pkg-id m) id)) m (find-from tb id (fx+ i 1))))))
+
+  ;; Mount of package id, or nil.
+  (def pkg-mount-find ((st PkgMounts) (id str)) -> (? PkgMount) (find-from (pkgmounts-table st) id 0))
+
+  ;; STATE value of package id.
+  (def pkg-mount-state ((st PkgMounts) (id str)) -> i64
+    (let ((m (pkg-mount-find st id))) (if (null m) (STATE-NONE) (pkgmount-state m))))
+
+  ;; Number of used slots at or after slot i.
+  (def- used-from ((tb (vec (? PkgMount))) (i i64)) -> i64
+    (if (fx>= i (len tb)) 0 (fx+ (if (null (at tb i)) 0 1) (used-from tb (fx+ i 1)))))
+
+  ;; Number of mounts, those that are coming or going included.
+  (def pkg-mount-count ((st PkgMounts)) -> i64 (used-from (pkgmounts-table st) 0))
+
+  ;; First free slot at or after slot i, or -1.
+  (def- free-from ((tb (vec (? PkgMount))) (i i64)) -> i64
+    (cond ((fx>= i (len tb)) -1) ((null (at tb i)) i) (t (free-from tb (fx+ i 1)))))
+
+  ;; Lowest free loop device for the next request, or -1.
+  (def pkg-mount-free-loop ((st PkgMounts)) -> i64 (free-from (pkgmounts-table st) 0))
+
+  ;; Write a mount to the slot of its loop device.
+  (def- put-mount ((s PkgMounts) (m PkgMount)) -> PkgMounts
+    (pkgmounts-with-table s (vec-set (pkgmounts-table s) (pkgmount-loop-dev m) m)))
+
+  ;; Empty the slot of a mount, which frees its package id and its loop device.
+  (def- free-slot ((s PkgMounts) (m PkgMount)) -> PkgMounts
+    (pkgmounts-with-table s (vec-set (pkgmounts-table s) (pkgmount-loop-dev m) nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Steps that take a mount away
+  ;; ---------------------------------------------------------------------------
+
+  ;; Refuse an event.
+  (def- refuse ((s PkgMounts) (code i64)) -> PkgStep (make-pkgstep s code nil))
+
+  ;; Accept an event that asks for no action.
+  (def- done ((s PkgMounts)) -> PkgStep (make-pkgstep s (PKG-MOUNT-OK) nil))
+
+  ;; State in which a mount goes away: DRAINING while it has workers, else DETACHING. Token 0 fits no report.
+  (def- leaving ((m PkgMount)) -> PkgMount
+    (pkgmount-with-token (pkgmount-with-state m (if (null (pkgmount-workers m)) (STATE-DETACHING) (STATE-DRAINING))) 0))
+
+  ;; What the caller has to do for a mount that goes away. This is the only place that asks for an unmount, and it asks for
+  ;; a kill as long as any worker counts.
+  (def- leaving-action ((m PkgMount)) -> PkgAction
+    (make-pkgaction (cond ((not (null (pkgmount-workers m))) (ACTION-KILL-PKG-WORKERS))
+                          ((pkgmount-mounted m) (ACTION-UMOUNT-AND-DETACH-LOOP))
+                          (t (ACTION-DETACH-LOOP)))
+                    (pkgmount-pkg-id m) (pkgmount-loop-dev m) 0))
+
+  ;; Let one mount go away. On one that is going away already this repeats its action. A request that has not reached the
+  ;; loop device is dropped, and its token is dead then.
+  (def- drain ((s PkgMounts) (m PkgMount)) -> PkgStep
+    (if (or (fx= (pkgmount-state m) (STATE-SEALING)) (fx= (pkgmount-state m) (STATE-HASHING))) (done (free-slot s m))
+      (make-pkgstep (put-mount s (leaving m)) (PKG-MOUNT-OK) (list (leaving-action m)))))
+
+  ;; Let every third-party mount from slot i down to 0 go away. acc holds the actions for the slots above i.
+  (def- drain-all ((s PkgMounts) (i i64) (acc (list PkgAction))) -> PkgStep
+    (if (fx< i 0) (make-pkgstep s (PKG-MOUNT-OK) acc)
+      (let ((m (at (pkgmounts-table s) i)))
+        (if (or (null m) (not (pkgmount-third-party m))) (drain-all s (fx- i 1) acc)
+          (let ((r (drain s m))) (drain-all (pkgstep-state r) (fx- i 1) (append (pkgstep-actions r) acc)))))))
+
+  ;; Forget a mount that the kernel let go of. The last leftover of an earlier run opens the policy for work.
+  (def- detached ((s PkgMounts) (m PkgMount)) -> PkgStep
+    (if (not (fx= (pkgmount-state m) (STATE-DETACHING))) (refuse s (ERR-NOT-DETACHING))
+      (let ((s1 (free-slot s m)))
+        (done (if (and (fx= (pkgmounts-boot s) (BOOT-CLEARING)) (fx= (pkg-mount-count s1) 0)) (pkgmounts-with-boot s1 (BOOT-READY))
+                s1)))))
+
+  ;; Unmount a package that has no worker.
+  (def- umount ((s PkgMounts) (m PkgMount)) -> PkgStep
+    (if (null (pkgmount-workers m)) (drain s m) (refuse s (ERR-MOUNT-BUSY))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Startup
+  ;; ---------------------------------------------------------------------------
+
+  ;; Name of the leftover on loop device dev, for its actions and for EVENT-DETACHED and EVENT-FORCE-REVOKE-PKG. No package
+  ;; id has a ':'.
+  (def pkg-mount-leftover-id ((dev i64)) -> str (cat "loop:" (str dev)))
+
+  ;; Enter every found loop device as a mount that goes away, whatever package it held, or nil when the list is wrong.
+  (def- adopt ((s PkgMounts) (xs (list FoundLoop))) -> (? PkgMounts)
+    (if (null xs) s
+      (let ((dev (foundloop-loop-dev (car xs))))
+        (if (or (fx< dev 0) (fx>= dev (MAX-LOOP-DEVS)) (not (null (at (pkgmounts-table s) dev)))) nil
+          (adopt (put-mount s (make-pkgmount (pkg-mount-leftover-id dev) dev t (make-pkggen 0 0 "") (STATE-DETACHING) 0 0
+                                             (foundloop-mounted (car xs)) nil))
+                 (cdr xs))))))
+
+  ;; Take the startup scan. It is good for one time only, because later the same devices hold live packages. A process of
+  ;; an earlier run could still use a mount, so all of them must be gone first.
+  (def- reconcile ((s PkgMounts) (xs (list FoundLoop)) (stray i64) (populated i64)) -> PkgStep
+    (cond
+      ((or (not (fx= (pkgmounts-boot s) (BOOT-UNSCANNED))) (not (fx= stray 0))) (refuse s (ERR-BAD-SCAN)))
+      ((not (fx= populated 0)) (refuse s (ERR-UNIT-POPULATED)))
+      (t (let ((s1 (adopt s xs)))
+           (if (null s1) (refuse s (ERR-BAD-SCAN))
+             (drain-all (pkgmounts-with-boot s1 (if (null xs) (BOOT-READY) (BOOT-CLEARING))) (fx- (MAX-LOOP-DEVS) 1) nil))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. Steps that bring a mount up: seal, hash, attach
+  ;; ---------------------------------------------------------------------------
+
+  ;; Move a mount to state x and ask for action k under a new token.
+  (def- ask ((s PkgMounts) (m PkgMount) (x i64) (k i64)) -> PkgStep
+    (let ((n (pkgmounts-next-token s)))
+      (make-pkgstep (pkgmounts-with-next-token (put-mount s (pkgmount-with-token (pkgmount-with-state m x) n)) (fx+ n 1))
+                    (PKG-MOUNT-OK) (list (make-pkgaction k (pkgmount-pkg-id m) (pkgmount-loop-dev m) n)))))
+
+  ;; True before the first unlock and in lockdown, when no third-party package may be mounted.
+  (def- fenced? ((s PkgMounts)) -> bool (not (fx= (pkgmounts-lock s) (LOCK-AFU))))
+
+  ;; Accept a request and ask for the sealed copy, or say why not. Nothing is attached yet.
+  (def- mount-pkg ((s PkgMounts) (reg sb/PkgRegistry) (r MountReq)) -> PkgStep
+    (let* ((code (pkg-mount-req-code r)) (id (mountreq-pkg-id r)) (dev (mountreq-loop-dev r)) (third (pkg-mount-third-party? s id)))
+      (cond
+        ((not (fx= (pkgmounts-boot s) (BOOT-READY))) (refuse s (ERR-NOT-RECONCILED)))
+        ((and third (fenced? s)) (refuse s (ERR-LOCKED)))
+        ((not (fx= code (PKG-MOUNT-OK))) (refuse s code))
+        ((not (current? s reg id (mountreq-gen r))) (refuse s (ERR-NOT-CURRENT)))
+        ((not (null (pkg-mount-find s id))) (refuse s (ERR-ALREADY-MOUNTED)))
+        ((fx>= (pkg-mount-count s) (MAX-MOUNTS)) (refuse s (ERR-TOO-MANY-MOUNTS)))
+        ((not (null (at (pkgmounts-table s) dev))) (refuse s (ERR-LOOP-BUSY)))
+        (t (ask s (make-pkgmount id dev third (mountreq-gen r) (STATE-SEALING) 0 0 t nil) (STATE-SEALING) (ACTION-SEAL-IMAGE))))))
+
+  ;; True when a mount waits in state x for a report with this token.
+  (def- awaits? ((m PkgMount) (x i64) (token i64)) -> bool (and (fx= (pkgmount-state m) x) (fx= (pkgmount-token m) token)))
+
+  ;; End a request that has not reached the loop device.
+  (def- reject ((s PkgMounts) (m PkgMount) (code i64)) -> PkgStep (refuse (free-slot s m) code))
+
+  ;; First check: the seals. Only a sealed file gets the token for the hash.
+  (def- seal-check ((s PkgMounts) (m PkgMount) (token i64) (ino i64) (sealed bool)) -> PkgStep
+    (cond
+      ((not (awaits? m (STATE-SEALING) token)) (refuse s (ERR-STALE-TOKEN)))
+      ((or (not sealed) (fx< ino 1)) (reject s m (ERR-MOUNT-UNSAFE)))
+      (t (ask s (pkgmount-with-ino m ino) (STATE-HASHING) (ACTION-HASH-IMAGE)))))
+
+  ;; Second check: the size and the digest of the same sealed file against the record that is trusted now. This is the only
+  ;; place that asks for an attach.
+  (def- hash-check ((s PkgMounts) (reg sb/PkgRegistry) (m PkgMount) (token i64) (ino i64) (n i64) (hashed i64) (dig str)) -> PkgStep
+    (let ((id (pkgmount-pkg-id m)))
+      (cond
+        ((fx= (pkgmount-state m) (STATE-SEALING)) (refuse s (ERR-NOT-SEALED)))
+        ((not (awaits? m (STATE-HASHING) token)) (refuse s (ERR-STALE-TOKEN)))
+        ((not (fx= ino (pkgmount-ino m))) (reject s m (ERR-IMAGE-SWAPPED)))
+        ((not (current? s reg id (pkgmount-gen m))) (reject s m (ERR-NOT-CURRENT)))
+        ((not (size-allowed? s id n)) (reject s m (ERR-BAD-IMAGE-SIZE)))
+        ((or (not (fx= hashed n)) (size-differs? s id n) (not (equal dig (pkggen-sha256 (pkgmount-gen m)))))
+         (reject s m (ERR-UNVERIFIED-PKG)))
+        (t (ask s m (STATE-ATTACHING) (ACTION-ATTACH-LOOP-AND-MOUNT))))))
+
+  ;; Start to undo a failed attach.
+  (def- undo ((s PkgMounts) (m PkgMount) (code i64)) -> PkgStep (pkgstep-with-code (drain s m) code))
+
+  ;; Last check: the kernel attached the sealed file and mounted it. Whatever is not known to be undone is detached.
+  (def- attach-result ((s PkgMounts) (m PkgMount) (token i64) (ino i64) (result i64)) -> PkgStep
+    (cond
+      ((not (awaits? m (STATE-ATTACHING) token)) (refuse s (ERR-STALE-TOKEN)))
+      ((fx= result (ATTACH-NOTHING)) (reject s m (ERR-ATTACH-FAILED)))
+      ((fx= result (ATTACH-LOOP-ONLY)) (undo s (pkgmount-with-mounted m nil) (ERR-ATTACH-FAILED)))
+      ((not (fx= result (ATTACH-MOUNTED))) (undo s m (ERR-ATTACH-FAILED)))
+      ((not (fx= ino (pkgmount-ino m))) (undo s m (ERR-IMAGE-SWAPPED)))
+      (t (done (put-mount s (pkgmount-with-token (pkgmount-with-state m (STATE-ACTIVE)) 0))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 9. Workers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Admit one more worker, or say why it must not start. The lock needs no check here, because no third-party mount is
+  ;; ACTIVE while the phone is fenced: none gets in, and lockdown drains those that are in.
+  (def- launch ((s PkgMounts) (reg sb/PkgRegistry) (m PkgMount) (g PkgGen)) -> PkgStep
+    (let ((x (pkgmount-state m)) (n (pkgmounts-next-token s)))
+      (cond
+        ((or (fx= x (STATE-DRAINING)) (fx= x (STATE-DETACHING))) (refuse s (ERR-DRAINING)))
+        ((not (fx= x (STATE-ACTIVE))) (refuse s (ERR-NOT-ACTIVE)))
+        ((not (same-gen? g (pkgmount-gen m))) (refuse s (ERR-STALE-GEN)))
+        ((not (current? s reg (pkgmount-pkg-id m) (pkgmount-gen m))) (refuse s (ERR-NOT-CURRENT)))
+        ((fx>= (length (pkgmount-workers m)) (MAX-WORKERS)) (refuse s (ERR-TOO-MANY-WORKERS)))
+        (t (make-pkgstep (pkgmounts-with-next-token (put-mount s (pkgmount-with-workers m (cons n (pkgmount-workers m)))) (fx+ n 1))
+                         (PKG-MOUNT-OK) (list (make-pkgaction (ACTION-START-WORKER) (pkgmount-pkg-id m) (pkgmount-loop-dev m) n)))))))
+
+  ;; True when xs holds x.
+  (def- has? ((xs (list i64)) (x i64)) -> bool (and (not (null xs)) (or (fx= (car xs) x) (has? (cdr xs) x))))
+
+  ;; xs without x.
+  (def- without ((xs (list i64)) (x i64)) -> (list i64)
+    (cond ((null xs) nil) ((fx= (car xs) x) (cdr xs)) (t (cons (car xs) (without (cdr xs) x)))))
+
+  ;; Count a worker as gone once its cgroup is empty. `populated` is 0 only then: 1 means that a child of it lives, and a
+  ;; negative errno that nobody knows. The last worker of a draining mount lets the unmount go out.
+  (def- worker-exit ((s PkgMounts) (m PkgMount) (token i64) (populated i64)) -> PkgStep
+    (let ((m1 (pkgmount-with-workers m (without (pkgmount-workers m) token))))
+      (cond
+        ((not (has? (pkgmount-workers m) token)) (refuse s (ERR-NO-WORKER)))
+        ((not (fx= populated 0)) (refuse s (ERR-UNIT-POPULATED)))
+        ((and (null (pkgmount-workers m1)) (fx= (pkgmount-state m) (STATE-DRAINING))) (drain s m1))
+        (t (done (put-mount s m1))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 10. One step
+  ;; ---------------------------------------------------------------------------
+
+  ;; Run f on the mount of package id, or refuse when there is none.
+  (def- on-mount ((s PkgMounts) (id str) (f (fn (PkgMounts PkgMount) PkgStep))) -> PkgStep
+    (let ((m (pkg-mount-find s id))) (if (null m) (refuse s (ERR-NOT-MOUNTED)) (funcall f s m))))
+
+  ;; True for the two events that only take packages away. They work with any clock.
+  (def- any-clock? ((ev PkgEvent)) -> bool
+    (match ev ((EVENT-LOCKDOWN) t) ((EVENT-FORCE-REVOKE-PKG _) t) (_ nil)))
+
+  ;; Handle one event at time `now` in milliseconds. reg is the registry as it is now.
+  (def pkg-mount-step ((st PkgMounts) (reg sb/PkgRegistry) (ev PkgEvent) (now i64)) -> PkgStep
+    (let* ((bad (or (fx< now (pkgmounts-now st)) (fx> now (NOW-MAX)))) (s (if bad st (pkgmounts-with-now st now))))
+      (if (and bad (not (any-clock? ev))) (refuse s (ERR-BAD-CLOCK))
+        (match ev
+          ((EVENT-RECONCILE xs stray populated) (reconcile s xs stray populated))
+          ((EVENT-MOUNT r) (mount-pkg s reg r))
+          ((EVENT-SEAL-CHECK id tok ino fl seals)
+           (on-mount s id (lambda ((s0 PkgMounts) (m PkgMount)) -> PkgStep (seal-check s0 m tok ino (pkg-backing-sealed-ro? fl seals)))))
+          ((EVENT-IMAGE-HASHED id tok ino n hashed dig)
+           (on-mount s id (lambda ((s0 PkgMounts) (m PkgMount)) -> PkgStep (hash-check s0 reg m tok ino n hashed dig))))
+          ((EVENT-ATTACH-RESULT id tok ino result)
+           (on-mount s id (lambda ((s0 PkgMounts) (m PkgMount)) -> PkgStep (attach-result s0 m tok ino result))))
+          ((EVENT-LAUNCH-WORKER id g) (on-mount s id (lambda ((s0 PkgMounts) (m PkgMount)) -> PkgStep (launch s0 reg m g))))
+          ((EVENT-WORKER-EXIT id tok populated)
+           (on-mount s id (lambda ((s0 PkgMounts) (m PkgMount)) -> PkgStep (worker-exit s0 m tok populated))))
+          ((EVENT-UMOUNT id) (on-mount s id umount))
+          ((EVENT-FORCE-REVOKE-PKG id) (on-mount s id drain))
+          ((EVENT-DETACHED id) (on-mount s id detached))
+          ((EVENT-LOCKDOWN) (drain-all (pkgmounts-with-lock s (LOCK-LOCKDOWN)) (fx- (MAX-LOOP-DEVS) 1) nil))
+          ((EVENT-UNLOCK) (done (pkgmounts-with-lock s (LOCK-AFU)))))))))
