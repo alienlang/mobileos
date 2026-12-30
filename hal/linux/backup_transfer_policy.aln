@@ -1,0 +1,978 @@
+;;; hal/linux/backup_transfer_policy.aln -- Backend B encrypted backup and verified restore policy.
+;;;
+;;; This is an unwired, pure Backend B policy. It owns only admission and the atomic staging state machine
+;;; for an encrypted local or USB transfer: who may start one, what a manifest may contain, which chunk and
+;;; finalize replies belong to the live session, and when staged restore data may be committed. The
+;;; usb_gadget_policy name is reserved for the physical USB data role, and core/keychain.aln owns key crypto.
+;;; This file performs no I/O and no cryptography, copies no upstream code, and does not reimplement the
+;;; vault backup in upstream alienlang/alien lib/os/vault_mods: a trusted broker makes the filesystem and
+;;; crypto calls, then gives this policy typed witnesses about what it already did.
+;;;
+;;; Trust boundary. Only the trusted backup broker may own a BackupState or call this module, so the state
+;;; has no exported constructor. Witnesses are evidence from that broker, not proof that an app could make:
+;;;   - The broker sets a PIN witness only from its own strong-auth PIN prompt and a confirmation only from
+;;;     its own prompt naming the direction, local or USB, the exact destination target, and the chosen
+;;;     archive. Before it prompts, it builds the backup manifest or reads the chosen restore archive's
+;;;     manifest, and it takes the fields and SHA-256 manifest digest from that same manifest and puts the
+;;;     digest in the confirmation. The manifest digest MUST cryptographically commit to the exact
+;;;     per-app encrypted payload digests or tags for every entry, not only to package ids, entry kinds
+;;;     or plaintext sizes: two archives that differ only in same-length app data have different payload
+;;;     digests and therefore different manifest digests, so they never share a confirmation. Every
+;;;     BackupEntry carries its 64 hex payload digest, and the broker computes the manifest digest over
+;;;     those digests together with the other manifest fields. Before prompting, the broker MUST open
+;;;     and pin the exact archive object (file descriptor, inode or object handle) whose manifest it just
+;;;     read, and it MUST stream every chunk for the whole transfer only from that pinned descriptor,
+;;;     never reopening by path on the USB volume, so a replacement file at the same path cannot share
+;;;     the confirmation. It allocates rising witness ids and a nonzero target id for the local volume
+;;;     and for each USB attachment, and it never reuses a target id for a later attachment.
+;;;   - The keychain owner derives the passphrase key and seals or opens the archive. The broker reads the
+;;;     algorithm, sizes and KDF parameters of the derivation witness from that owner, never from a manifest.
+;;;   - The broker passes the live core/authority.aln AuthorityState and the exact ClockStep that
+;;;     hal/linux/clock_base.aln returned for this CLOCK_BOOTTIME reading to every call. A snapshot kept
+;;;     across a lock is not the live authority, and a ClockBase alone has lost the read outcome, so this
+;;;     policy accepts neither as a substitute. It schedules a tick at the session deadline, because a
+;;;     pure policy cannot wake itself when no reply arrives.
+;;;   - At finalize the broker enumerates what is really in staging and reads the backup opt-out of every
+;;;     admitted package again from the live registry. Echoing the admitted manifest would defeat both
+;;;     checks, so neither field may come from that manifest. The broker MUST prove the staged bytes are the
+;;;     verified encrypted payload, not staged plaintext: it streams the encrypted payload directly from the
+;;;     pinned descriptor, or, for a backup, seals each entry and writes its encrypted payload, into a fresh
+;;;     immutable local staging area, hashing the encrypted payload bytes as they are written and AEAD
+;;;     verifying each entry while matching its payload digest. A pinned descriptor alone does not stop an
+;;;     in place change on a mutable USB medium, and staged plaintext cannot yield the encrypted payload
+;;;     digest, so a rewrite of the USB file after verification or a digest recomputed over plaintext verifies
+;;;     nothing. The finalize reply therefore carries pinned-stream and immutable-stage flags plus a staged
+;;;     digest of that immutable staged encrypted payload, and this policy requires the staged digest to be
+;;;     64 hex. The staged ciphertext digest is a different input from the manifest metadata digest, which
+;;;     commits to every payload digest, so the two are never compared: the finalize check requires the
+;;;     manifest digest to equal the admitted manifest digest and the staged digest only to be well formed,
+;;;     then stores the staged digest for the commit to bind to. The
+;;;     broker commits ONLY from that verified immutable local staging copy, never by re-reading the USB
+;;;     descriptor after verification: the commit reply must carry the same staged digest, and this policy
+;;;     requires it to equal the staged digest it stored at finalize.
+;;;   - The broker writes restore data only to fresh immutable staging, makes the full chunk stream durable, and
+;;;     commits with one atomic rename only for ACTION-COMMIT-STAGED. It journals the commit durably before
+;;;     the rename, in a form that lets it tell a finished rename from one that never happened. It must
+;;;     not start the rename once it has seen a lock or the deadline, but either one can still arrive
+;;;     while the rename runs. A commit reply that arrives after a relock or at or past the deadline
+;;;     therefore settles nothing here, whatever it claims:
+;;;     the gate runs first, so this policy returns ERR-LOCKED or ERR-TIMEOUT with ACTION-WIPE-STAGING. The
+;;;     same is true when the reply is lost and a tick or abort ends a committing session. Before the broker
+;;;     wipes or reports anything, it must reconcile its commit journal. A rename that became durable makes
+;;;     the restore final, even if the policy learned of the lock or deadline first; the wipe may then remove
+;;;     only leftover temporary staging, never committed data, and the broker reports the finished restore
+;;;     once the phone is unlocked. A rename that never became durable leaves an aborted restore, whose
+;;;     staging the broker wipes. An unreadable commit journal admits no new transfer and authorizes no
+;;;     deletion until the broker can tell which case it is in.
+;;;   - After every backup-start, the broker durably persists the returned next session id, three
+;;;     spent-witness floors, the persisted clock origin (clock-base-ms) and the persisted monotonic
+;;;     floor (last-ms, also the min-witness-ms floor) as one record, atomically and without lowering
+;;;     any of the six values, before it acts on the result or reports it. A same-boot service restart
+;;;     loads that record through backup-init-after-restart and resumes witness allocation above the
+;;;     restored floors. The restarted policy keeps the persisted clock origin and floor: a CLOCK_BOOTTIME
+;;;     reading with any other origin is refused as ERR-BAD-CLOCK, a reading that goes below the
+;;;     persisted floor is refused as regression, and any PIN or confirmation witness issued before the
+;;;     persisted floor is refused even when its id was never spent, so a never-spent witness issued
+;;;     300 s before the restart cannot be admitted after an origin change. It also reconciles any
+;;;     commit journal as above, then wipes every leftover staging directory and partial archive before
+;;;     it admits a new transfer. backup-init is for a phone that has never run a transfer; a lost record
+;;;     is not a fresh phone, so the broker keeps transfers disabled rather than guessing floors of zero.
+;;;
+;;; Rules, in check order:
+;;;   - The lock comes first. auth/lock-fenced? covers before-first-unlock, locked, lockdown, an unfinished
+;;;     revocation and a display that is not running unlocked, so anything that needs an unlocked phone is
+;;;     refused and an in-flight session is abandoned with a wipe action. A session also keeps the session
+;;;     epoch and barrier generation it was admitted under, and every chunk, finalize, commit reply, tick,
+;;;     start and authority observation checks them again: an unlocked phone whose generation moved
+;;;     reflects either a lock or a revocation barrier since admission, so the session is wiped rather
+;;;     than resumed. No clock value is stored here.
+;;;   - The clock read outcome must be CLOCK-OK, on the pinned CLOCK_BOOTTIME lineage, in the full
+;;;     clock_base range, and not regressive. A clamped regression, an invalid or wrong-clock reading, or a
+;;;     step whose time disagrees with its state refuses a non-abort call without changing anything, so a
+;;;     clock that went back can never authorize a chunk, a finalize or a commit. The authority check above
+;;;     still wipes first, and the explicit abort events never read the clock; nothing stores a bad time.
+;;;   - One session exists at a time. A start needs a verified single-use PIN witness, a confirmed
+;;;     single-use confirm-token and a single-use passphrase key derivation witness, each bound to the
+;;;     direction and, for the first two, to the live session epoch and barrier generation. The confirmation
+;;;     also names local or USB, the exact destination target, and the exact manifest digest, so a request
+;;;     the user confirmed for one destination or one archive cannot be retargeted at another. Two archives
+;;;     on the same USB volume don't share a confirmation. Both user witnesses are at most 60 s old.
+;;;     Cleartext, an unknown algorithm and weak KDF parameters fail closed, and scrypt memory is
+;;;     recomputed from N and r instead of trusted.
+;;;   - A manifest holds app data only. Device keychain roots, biometric templates, attestation keys, system
+;;;     security stores, backup opt-outs and sys or sys.* ids refuse the whole manifest, wherever they stand.
+;;;   - Replies carry (session-id, step-id). A reply that does not name the live step changes no transfer
+;;;     field, whatever kind it claims to be. A wrong-kind, failed, timed-out, malformed or unverified reply
+;;;     for the live step aborts and wipes staging, because the broker and the policy no longer agree about
+;;;     what is happening. Finalize must also show that staging holds exactly the admitted entries and that
+;;;     no admitted package has opted out since admission. It must further show the broker streamed the
+;;;     encrypted payload from the pinned descriptor, or sealed it for a backup, into immutable local staging
+;;;     with each payload digest verified as written, and that the immutable staged encrypted payload digest
+;;;     is 64 hex, distinct from the metadata manifest digest it checks separately. A commit reply must
+;;;     then name that same staged digest, so the
+;;;     commit binds to the verified staged copy and never to a later re-read of the USB descriptor.
+;;;   - A session ends at its two hour deadline whether or not a reply arrives. The tick transition enforces
+;;;     the deadline on its own, and a reply or a start at or past it wipes the session too.
+;;;   - A restart does not make anything fresh again. backup-init-after-restart keeps the persisted next
+;;;     session id, all three spent-witness floors, the persisted clock origin and the persisted monotonic
+;;;     floor (min-witness-ms), so a request redelivered after a same-boot restart is refused for the
+;;;     first spent witness it presents, a witness issued before the persisted floor is refused even when
+;;;     its id was never spent, and a reading with a different origin or below the floor is refused as
+;;;     ERR-BAD-CLOCK. A floor outside 0 to MAX-ID becomes MAX-ID, which no witness id can pass. The clock
+;;;     origin and floor are validated together: only a fresh unpinned record, clock-base-ms -1 with last-ms -1,
+;;;     or a pinned record with clock-base-ms 0..MAX-UPTIME-MS and last-ms in 0..MAX-UPTIME-MS, is kept, and any
+;;;     other pair, including -1 with a positive floor, or either value out of range, fails closed as an
+;;;     unusable pair that no valid reading can
+;;;     agree with, just as an unusable session counter becomes exhausted instead of restarting.
+;;;
+;;; The package syntax comes from core/pkg_sandbox.aln. Its reverse-DNS rule accepts 3 to 128 bytes with a
+;;; dot, so the 1 to 128 byte bound here does not make a one or two byte package id valid. Bundled app.*
+;;; data may be backed up because the broker names it from the installed system image; a signed third-party
+;;; package cannot claim that namespace in the first place.
+;;;
+;;; 100% pure (--caps none): the caller reads the clock, moves the bytes and owns every effect.
+
+(module hal.linux.backup_transfer_policy
+  (export
+    DIR-NONE DIR-BACKUP DIR-RESTORE MEDIUM-LOCAL MEDIUM-USB
+    AEAD-XCHACHA20-POLY1305 AEAD-AES-256-GCM KDF-ARGON2ID KDF-SCRYPT
+    ENTRY-APP-DATA ENTRY-DEVICE-KEYCHAIN-ROOT ENTRY-BIOMETRIC-TEMPLATE
+    ENTRY-ATTESTATION-KEY ENTRY-SYSTEM-SECURITY-STORE
+    PHASE-IDLE PHASE-TRANSFERRING PHASE-AWAITING-FINALIZE PHASE-COMMITTING
+    ABORT-LOCK-NOW ABORT-LOCKDOWN ABORT-USB-DETACH ABORT-LOW-BATTERY ABORT-USER-CANCEL
+    ACTION-NONE ACTION-TRANSFER-CHUNK ACTION-FINALIZE ACTION-COMMIT-STAGED
+    ACTION-WIPE-STAGING ACTION-COMPLETE
+    MIN-SUPPORTED-VERSION CURRENT-SCHEMA-VERSION
+    MAX-CONFIRM-AGE-MS MAX-SESSION-MS MAX-ARCHIVE-BYTES MAX-ENTRIES MAX-CHUNK-BYTES
+    MAX-ID MAX-UPTIME-MS
+    BACKUP-OK ERR-LOCKED ERR-BAD-CLOCK ERR-BUSY ERR-BAD-REQUEST ERR-AUTH ERR-CONFIRM
+    ERR-CRYPTO ERR-SCHEMA ERR-MANIFEST ERR-EXCLUDED ERR-NO-SESSION ERR-PHASE
+    ERR-STALE-REPLY ERR-CHUNK ERR-VERIFY ERR-FAILED ERR-TIMEOUT ERR-EXHAUSTED
+    PinWitness make-pinwitness pinwitness-p
+    pinwitness-auth-id pinwitness-direction pinwitness-session-epoch
+    pinwitness-barrier-gen pinwitness-verified-ms pinwitness-verified
+    ConfirmToken make-confirmtoken confirmtoken-p
+    confirmtoken-token-id confirmtoken-direction confirmtoken-medium
+    confirmtoken-destination-id confirmtoken-manifest-digest confirmtoken-session-epoch
+    confirmtoken-barrier-gen confirmtoken-issued-ms confirmtoken-confirmed
+    CryptoWitness make-cryptowitness cryptowitness-p
+    cryptowitness-key-id cryptowitness-direction cryptowitness-passphrase-derived
+    cryptowitness-aead-kind cryptowitness-kdf-kind cryptowitness-key-bytes
+    cryptowitness-salt-bytes cryptowitness-nonce-bytes cryptowitness-tag-bytes
+    cryptowitness-kdf-cost cryptowitness-kdf-block-size
+    cryptowitness-kdf-memory-kib cryptowitness-kdf-lanes
+    BackupEntry make-backupentry backupentry-p
+    backupentry-package-id backupentry-kind backupentry-backup-opt-out backupentry-size-bytes
+    backupentry-payload-digest
+    BackupManifest make-backupmanifest backupmanifest-p
+    backupmanifest-schema-version backupmanifest-archive-bytes
+    backupmanifest-manifest-digest backupmanifest-entries
+    BackupRequest make-backuprequest backuprequest-p
+    backuprequest-direction backuprequest-medium backuprequest-destination-id
+    backuprequest-pin-witness
+    backuprequest-confirm-token backuprequest-crypto-witness backuprequest-manifest
+    ChunkReply make-chunkreply chunkreply-p
+    chunkreply-session-id chunkreply-step-id chunkreply-chunk-index
+    chunkreply-byte-count chunkreply-ok chunkreply-timed-out
+    OptOutStatus make-optoutstatus optoutstatus-p
+    optoutstatus-package-id optoutstatus-backup-opt-out
+    FinalizeReply make-finalizereply finalizereply-p
+    finalizereply-session-id finalizereply-step-id finalizereply-manifest-digest
+    finalizereply-staged-entries finalizereply-current-opt-outs
+    finalizereply-aead-verified finalizereply-durable finalizereply-ok finalizereply-timed-out
+    finalizereply-pinned-stream finalizereply-immutable-stage finalizereply-staged-digest
+    CommitReply make-commitreply commitreply-p
+    commitreply-session-id commitreply-step-id commitreply-ok
+    commitreply-durable commitreply-timed-out commitreply-staged-digest
+    ;; Read-only state type; the constructor stays private so other code cannot forge a session.
+    BackupState backupstate-p
+    backupstate-clock-base-ms backupstate-last-ms backupstate-min-witness-ms
+    backupstate-last-auth-id backupstate-last-confirm-id backupstate-last-key-id
+    backupstate-next-session-id backupstate-phase backupstate-direction backupstate-medium
+    backupstate-destination-id backupstate-session-epoch backupstate-barrier-gen
+    backupstate-session-id backupstate-next-step-id backupstate-started-ms
+    backupstate-archive-bytes backupstate-bytes-done backupstate-chunks-done
+    backupstate-entry-count backupstate-schema-version backupstate-manifest-digest
+    backupstate-admitted-entries backupstate-staged-digest
+    BackupResult backupresult-p backupresult-code backupresult-state backupresult-action
+    backup-init backup-init-after-restart backup-active? backup-start
+    backup-chunk backup-finalize backup-commit-reply backup-tick
+    backup-abort backup-observe-authority)
+
+  (import core.authority :as auth)
+  (import core.pkg_sandbox :as pkg)
+  (import hal.linux.clock_base :as cb)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants
+  ;; ---------------------------------------------------------------------------
+
+  ;; Direction of an idle state. No request may use it.
+  (def DIR-NONE () -> i64 0)
+  ;; Direction: phone to an encrypted local or USB archive.
+  (def DIR-BACKUP () -> i64 1)
+  ;; Direction: encrypted local or USB archive to staging, then one atomic commit.
+  (def DIR-RESTORE () -> i64 2)
+
+  ;; Medium: storage on the phone itself.
+  (def MEDIUM-LOCAL () -> i64 1)
+  ;; Medium: USB storage. The physical USB data role belongs to usb_gadget_policy.
+  (def MEDIUM-USB () -> i64 2)
+
+  ;; AEAD: XChaCha20-Poly1305, with a 24 byte nonce and a 16 byte tag.
+  (def AEAD-XCHACHA20-POLY1305 () -> i64 1)
+  ;; AEAD: AES-256-GCM, with a 12 byte nonce and a 16 byte tag.
+  (def AEAD-AES-256-GCM () -> i64 2)
+  ;; KDF: Argon2id. The cost field is its iteration count and lanes are its parallelism.
+  (def KDF-ARGON2ID () -> i64 1)
+  ;; KDF: scrypt. The cost field is log2(N), the block size is r, lanes are p, and memory is 128*N*r.
+  (def KDF-SCRYPT () -> i64 2)
+
+  ;; The only entry kind a manifest may contain.
+  (def ENTRY-APP-DATA () -> i64 1)
+  ;; Hardware-bound device keychain root keys. These never leave the phone.
+  (def ENTRY-DEVICE-KEYCHAIN-ROOT () -> i64 2)
+  ;; Biometric templates. These never leave the phone.
+  (def ENTRY-BIOMETRIC-TEMPLATE () -> i64 3)
+  ;; Hardware attestation keys. These never leave the phone.
+  (def ENTRY-ATTESTATION-KEY () -> i64 4)
+  ;; A system security store, whatever package id it claims.
+  (def ENTRY-SYSTEM-SECURITY-STORE () -> i64 5)
+
+  ;; No session exists, which is also the state after every abort and completion.
+  (def PHASE-IDLE () -> i64 0)
+  ;; Chunks are moving into the archive or into fresh restore staging.
+  (def PHASE-TRANSFERRING () -> i64 1)
+  ;; Every chunk arrived. Restore data is still only staging and live data is untouched.
+  (def PHASE-AWAITING-FINALIZE () -> i64 2)
+  ;; A verified, durable restore is waiting for the broker's atomic rename reply.
+  (def PHASE-COMMITTING () -> i64 3)
+
+  ;; Abort reason: the user or system locked the phone now.
+  (def ABORT-LOCK-NOW () -> i64 1)
+  ;; Abort reason: lockdown.
+  (def ABORT-LOCKDOWN () -> i64 2)
+  ;; Abort reason: USB detached. This aborts a local transfer too, because abort never asks why it is safe.
+  (def ABORT-USB-DETACH () -> i64 3)
+  ;; Abort reason: the battery is too low to finish safely.
+  (def ABORT-LOW-BATTERY () -> i64 4)
+  ;; Abort reason: the user cancelled.
+  (def ABORT-USER-CANCEL () -> i64 5)
+
+  ;; The broker has nothing to do for this result.
+  (def ACTION-NONE () -> i64 0)
+  ;; The broker should move the chunk named by the state, under its next step id.
+  (def ACTION-TRANSFER-CHUNK () -> i64 1)
+  ;; The broker should verify the AEAD tag and manifest digest, make staging durable, enumerate staging
+  ;; and read every admitted opt-out again.
+  (def ACTION-FINALIZE () -> i64 2)
+  ;; The broker may now commit staging with one atomic rename. Nothing else grants this.
+  (def ACTION-COMMIT-STAGED () -> i64 3)
+  ;; The broker must wipe temporary staging and any partial archive for the ended session, after it has
+  ;; reconciled any commit journal. A durable rename is committed data, not staging, and it stays.
+  (def ACTION-WIPE-STAGING () -> i64 4)
+  ;; The session finished and there is no staging left to keep.
+  (def ACTION-COMPLETE () -> i64 5)
+
+  ;; Oldest restore schema this phone accepts. Version 1 archives are refused, not downgraded into.
+  (def MIN-SUPPORTED-VERSION () -> i64 2)
+  ;; Schema a new backup must write, and the newest restore this policy understands.
+  (def CURRENT-SCHEMA-VERSION () -> i64 3)
+
+  ;; How old a PIN witness or a confirm-token may be at a start, on CLOCK_BOOTTIME.
+  (def MAX-CONFIRM-AGE-MS () -> i64 60000)
+  ;; Session deadline, two hours after admission. A tick or reply at or past it wipes the session.
+  (def MAX-SESSION-MS () -> i64 7200000)
+  ;; Largest archive and largest total app data, 2 GiB. Both bounds apply on their own.
+  (def MAX-ARCHIVE-BYTES () -> i64 2147483648)
+  ;; Most app entries in one manifest.
+  (def MAX-ENTRIES () -> i64 256)
+  ;; Chunk size, 1 MiB. Only the last chunk may be shorter, so each step has one exact byte count.
+  (def MAX-CHUNK-BYTES () -> i64 1048576)
+  ;; Largest witness, session or step id, the 56-bit AMHAL limit.
+  (def MAX-ID () -> i64 72057594037927935)
+  ;; Last millisecond clock_base can name: CLOCK-MAX-SEC seconds plus 999 ms.
+  (def MAX-UPTIME-MS () -> i64 (fx+ (fx* (cb/CLOCK-MAX-SEC) 1000) 999))
+
+  ;; The call succeeded.
+  (def BACKUP-OK () -> i64 0)
+  ;; auth/lock-fenced? was true, or the authority generation moved. Any session was abandoned.
+  (def ERR-LOCKED () -> i64 1)
+  ;; The read was not CLOCK-OK, or it was not the pinned lineage, in range and non-regressive.
+  (def ERR-BAD-CLOCK () -> i64 2)
+  ;; A backup or restore already owns the one transfer slot.
+  (def ERR-BUSY () -> i64 3)
+  ;; The direction, medium, destination target or abort reason is not one this policy knows.
+  (def ERR-BAD-REQUEST () -> i64 4)
+  ;; The PIN witness was unverified, reused, stale, or bound to another direction or authority generation.
+  (def ERR-AUTH () -> i64 5)
+  ;; The confirm-token was unconfirmed, reused, too old, or bound to another destination or archive.
+  (def ERR-CONFIRM () -> i64 6)
+  ;; No passphrase key, or an algorithm, size or KDF parameter outside the closed strong set.
+  (def ERR-CRYPTO () -> i64 7)
+  ;; A backup did not write the current schema, or a restore was too old or too new.
+  (def ERR-SCHEMA () -> i64 8)
+  ;; The archive size, digest text, entry count, package id, duplicate or entry size was wrong.
+  (def ERR-MANIFEST () -> i64 9)
+  ;; A manifest or staging named secrets, an app opted out now, or a reserved system store.
+  (def ERR-EXCLUDED () -> i64 10)
+  ;; A reply arrived while no session exists.
+  (def ERR-NO-SESSION () -> i64 11)
+  ;; The live reply kind does not belong to the current phase, so the session was abandoned.
+  (def ERR-PHASE () -> i64 12)
+  ;; The reply did not carry the live (session-id, step-id), so it was ignored.
+  (def ERR-STALE-REPLY () -> i64 13)
+  ;; The live chunk had the wrong index or byte count, so the session was abandoned.
+  (def ERR-CHUNK () -> i64 14)
+  ;; Finalize or commit did not confirm the digest, staging, AEAD tag or durability.
+  (def ERR-VERIFY () -> i64 15)
+  ;; The broker reported that the live step failed.
+  (def ERR-FAILED () -> i64 16)
+  ;; The broker reported a timeout, or the session reached its two hour deadline.
+  (def ERR-TIMEOUT () -> i64 17)
+  ;; No session id is left. The policy refuses rather than reusing an id a stale reply could match.
+  (def ERR-EXHAUSTED () -> i64 18)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Types
+  ;; ---------------------------------------------------------------------------
+
+  ;; Strong-auth PIN evidence for one direction, bound to the authority generation that saw it.
+  (struct PinWitness
+    (auth-id i64) (direction i64) (session-epoch i64)
+    (barrier-gen i64) (verified-ms i64) (verified bool))
+
+  ;; Explicit user confirmation for one direction, one destination and one archive, bound like the PIN
+  ;; witness. The medium says local or USB, the destination id says which local volume or USB attachment,
+  ;; and the digest says which archive on it, so volumes alone never identify the choice.
+  (struct ConfirmToken
+    (token-id i64) (direction i64) (medium i64) (destination-id i64)
+    (manifest-digest str) (session-epoch i64) (barrier-gen i64)
+    (issued-ms i64) (confirmed bool))
+
+  ;; Passphrase key derivation and AEAD choice, as reported by the keychain owner. This policy checks the
+  ;; closed algorithm set and parameter floors; it never sees the passphrase or the key.
+  (struct CryptoWitness
+    (key-id i64) (direction i64) (passphrase-derived bool)
+    (aead-kind i64) (kdf-kind i64) (key-bytes i64) (salt-bytes i64)
+    (nonce-bytes i64) (tag-bytes i64) (kdf-cost i64) (kdf-block-size i64)
+    (kdf-memory-kib i64) (kdf-lanes i64))
+
+  ;; One manifest entry. Sizes are plaintext app-data bytes, while archive-bytes counts the sealed stream.
+  ;; The payload digest is the 64 hex SHA-256 of the encrypted per-app payload, and the manifest digest
+  ;; commits to every payload digest together with the manifest fields, so lengths and names alone do
+  ;; not identify an archive.
+  (struct BackupEntry
+    (package-id str) (kind i64) (backup-opt-out bool) (size-bytes i64)
+    (payload-digest str))
+
+  ;; What will move: schema, exact sealed size, 64-hex SHA-256 manifest digest and bounded app entries.
+  ;; The manifest digest is computed over the schema, archive size, every entry's package id, kind,
+  ;; size and payload digest in order, so an archive whose payload bytes differ but whose lengths match
+  ;; still has a different manifest digest and a different confirmation.
+  (struct BackupManifest
+    (schema-version i64) (archive-bytes i64) (manifest-digest str)
+    (entries (list BackupEntry)))
+
+  ;; One start request, with all three witnesses and the whole manifest checked before any byte moves.
+  ;; The destination id is part of the request, not an effect the broker may choose after confirmation.
+  ;; It names the archive target either way: written for a backup, read for a restore.
+  (struct BackupRequest
+    (direction i64) (medium i64) (destination-id i64) (pin-witness PinWitness)
+    (confirm-token ConfirmToken) (crypto-witness CryptoWitness)
+    (manifest BackupManifest))
+
+  ;; Broker reply for one chunk write or read. Ok and timed-out are separate so a timeout is never a success.
+  (struct ChunkReply
+    (session-id i64) (step-id i64) (chunk-index i64)
+    (byte-count i64) (ok bool) (timed-out bool))
+
+  ;; What the live package registry says about one package's backup opt-out right now.
+  (struct OptOutStatus (package-id str) (backup-opt-out bool))
+
+  ;; Broker reply for finalize: the digest it computed, the entries it enumerated in staging, the current
+  ;; opt-out of every admitted package in admitted order, the AEAD tag, and durability. Pinned-stream is true
+  ;; only when the broker streamed the encrypted payload from the pinned descriptor, or sealed it for a backup,
+  ;; into staging with each payload digest verified as written. Immutable-stage is true only when that staged
+  ;; encrypted payload sits in a fresh immutable local staging area. Staged-digest is the digest of that
+  ;; verified immutable staged encrypted payload; it must be 64 hex and is never compared to the manifest
+  ;; digest, which hashes different inputs.
+  (struct FinalizeReply
+    (session-id i64) (step-id i64) (manifest-digest str)
+    (staged-entries (list BackupEntry)) (current-opt-outs (list OptOutStatus))
+    (aead-verified bool) (durable bool) (ok bool) (timed-out bool)
+    (pinned-stream bool) (immutable-stage bool) (staged-digest str))
+
+  ;; Broker reply for the one atomic restore commit. Staged-digest must name the verified immutable staged
+  ;; copy the policy stored at finalize, so the commit binds to that copy and never to a USB re-read.
+  (struct CommitReply
+    (session-id i64) (step-id i64) (ok bool) (durable bool) (timed-out bool)
+    (staged-digest str))
+
+  ;; Whole policy state. clock-base-ms and last-ms start at -1, so boottime 0 is a real first reading.
+  ;; min-witness-ms is the persisted monotonic floor at restart, -1 when fresh: any witness issued before
+  ;; it is refused even when its id was never spent. A session keeps its admitted destination, authority
+  ;; generation and manifest entries, because each later step has to check against what was admitted
+  ;; rather than against what a reply claims. Staged-digest is empty until a restore finalize verifies the
+  ;; immutable staged copy, then holds that verified digest the commit must name. Idle states clear every
+  ;; session field but keep the clock, the witness floor, spent witness ids and next session id.
+  (struct BackupState
+    (clock-base-ms i64) (last-ms i64) (min-witness-ms i64)
+    (last-auth-id i64) (last-confirm-id i64) (last-key-id i64)
+    (next-session-id i64) (phase i64) (direction i64) (medium i64)
+    (destination-id i64) (session-epoch i64) (barrier-gen i64)
+    (session-id i64) (next-step-id i64) (started-ms i64)
+    (archive-bytes i64) (bytes-done i64) (chunks-done i64)
+    (entry-count i64) (schema-version i64) (manifest-digest str)
+    (admitted-entries (list BackupEntry)) (staged-digest str))
+
+  ;; One result: code, the state the broker must keep, and the one effect it may perform next.
+  (struct BackupResult (code i64) (state BackupState) (action i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. State helpers and the clock
+  ;; ---------------------------------------------------------------------------
+
+  ;; New idle policy for a phone that has never run a transfer. It is default-off until a start passes
+  ;; every check on an unlocked phone. A restart uses backup-init-after-restart instead, never this.
+  (def backup-init () -> BackupState
+    (make-BackupState -1 -1 -1 0 0 0 1 (PHASE-IDLE) (DIR-NONE) 0 0 0 0 0 0 0 0 0 0 0 0 "" nil ""))
+
+  ;; A persisted spent-witness floor, or MAX-ID when nobody could have persisted it. No witness id passes
+  ;; MAX-ID, so a corrupt floor disables that witness instead of letting every spent id run again.
+  (def- restored-floor ((floor i64)) -> i64
+    (if (and (fx>= floor 0) (fx<= floor (MAX-ID))) floor (MAX-ID)))
+
+  ;; True when base and floor are a pair the broker could have persisted together. Only a fresh unpinned
+  ;; record, base -1 with floor -1, or a pinned record with base 0..MAX-UPTIME-MS and floor
+  ;; 0..MAX-UPTIME-MS, qualifies; base 0 is a valid pinned origin including the pair (0, 0).
+  ;; -1 with any other floor, or either value out of range never occurs as one broker record, so the pair fails
+  ;; closed as unusable.
+  (def- restored-clock-pair? ((base i64) (floor i64)) -> bool
+    (or (and (fx= base -1) (fx= floor -1))
+        (and (fx>= base 0) (fx<= base (MAX-UPTIME-MS))
+             (fx>= floor 0) (fx<= floor (MAX-UPTIME-MS)))))
+
+  ;; Idle policy continuing the broker's persisted next session id, spent PIN, confirmation and key
+  ;; floors, persisted clock origin and persisted monotonic floor after a same-boot restart, so neither
+  ;; a reply nor a request from before it can run again. One past MAX-ID is the exhausted value a
+  ;; finished counter persists. The persisted origin and floor are validated together: a fresh pair becomes
+  ;; -1, a pinned pair is kept, and any other pair becomes an unusable sentinel that no valid reading can
+  ;; agree with. A reading with any other origin or below the floor is then refused, and a witness issued
+  ;; before the floor is refused even when its id was never spent. The clock pair fails closed as a pair,
+  ;; while witness floors still fail closed one by one. The host reconciles any commit journal and wipes
+  ;; leftover staging before it admits a new transfer, as the header says.
+  (def backup-init-after-restart ((next i64) (last-auth i64) (last-confirm i64)
+                                  (last-key i64) (clock-base-ms i64) (last-ms i64)) -> BackupState
+    (let* ((clock-ok (restored-clock-pair? clock-base-ms last-ms))
+           (fresh-clock (and (fx= clock-base-ms -1) (fx= last-ms -1)))
+           (base
+             (cond
+               ((not clock-ok) (fx+ (MAX-UPTIME-MS) 1))
+               (fresh-clock -1)
+               (t clock-base-ms)))
+           (floor
+             (cond
+               ((not clock-ok) (fx+ (MAX-UPTIME-MS) 1))
+               (fresh-clock -1)
+               (t last-ms))))
+      (make-BackupState base floor floor (restored-floor last-auth) (restored-floor last-confirm)
+                        (restored-floor last-key)
+                        (if (and (fx>= next 1) (fx<= next (fx+ (MAX-ID) 1))) next (fx+ (MAX-ID) 1))
+                        (PHASE-IDLE) (DIR-NONE) 0 0 0 0 0 0 0 0 0 0 0 0 "" nil "")))
+
+  ;; True while a backup or restore owns the transfer slot.
+  (def backup-active? ((st BackupState)) -> bool
+    (not (fx= (backupstate-phase st) (PHASE-IDLE))))
+
+  ;; St with no session. The clock, witness floor, spent witness ids and next session id survive every
+  ;; ending.
+  (def- cleared ((st BackupState)) -> BackupState
+    (make-BackupState (backupstate-clock-base-ms st) (backupstate-last-ms st)
+                      (backupstate-min-witness-ms st)
+                      (backupstate-last-auth-id st) (backupstate-last-confirm-id st)
+                      (backupstate-last-key-id st) (backupstate-next-session-id st)
+                      (PHASE-IDLE) (DIR-NONE) 0 0 0 0 0 0 0 0 0 0 0 0 "" nil ""))
+
+  ;; A result with no broker effect.
+  (def- refuse ((st BackupState) (code i64)) -> BackupResult
+    (make-BackupResult code st (ACTION-NONE)))
+
+  ;; End any session with code. The broker wipes staging only when there was a session to wipe.
+  (def- ended ((st BackupState) (code i64)) -> BackupResult
+    (make-BackupResult code (cleared st)
+                       (if (backup-active? st) (ACTION-WIPE-STAGING) (ACTION-NONE))))
+
+  ;; Boottime of a CLOCK-OK reading for st, or -1. The outcome matters as much as the state: clock_base
+  ;; leaves uptime unchanged when a reading went back, so a clamped, invalid or wrong-clock step can carry
+  ;; a plausible state that no accepted reading produced. The step time must agree with that state, the
+  ;; first valid boot origin is pinned, and uptime may use the whole range, past 49.71 and 366 days.
+  (def- clock-now ((st BackupState) (reading cb/ClockStep)) -> i64
+    (let* ((clock (cb/clockstep-state reading))
+           (base (cb/clockbase-base-ms clock)) (now (cb/clockbase-uptime-ms clock)))
+      (if (and (fx= (cb/clockstep-status reading) (cb/CLOCK-OK))
+               (fx= (cb/clockstep-ms reading) now)
+               (fx= (cb/clockbase-clock-id clock) (cb/CLOCK-BOOTTIME))
+               (fx>= base 0) (fx<= base (MAX-UPTIME-MS))
+               (fx>= now 0) (fx<= now (fx- (MAX-UPTIME-MS) base))
+               (or (fx< (backupstate-clock-base-ms st) 0)
+                   (fx= base (backupstate-clock-base-ms st)))
+               (fx>= now (backupstate-last-ms st)))
+        now
+        -1)))
+
+  ;; St after accepting clock at now. Every unlocked call with a good clock advances time, even a refusal,
+  ;; so a later call cannot hide a regression behind an ignored stale reply.
+  (def- advanced ((st BackupState) (reading cb/ClockStep) (now i64)) -> BackupState
+    (backupstate-with-last-ms
+      (backupstate-with-clock-base-ms st (cb/clockbase-base-ms (cb/clockstep-state reading))) now))
+
+  ;; The locked result for st: abandon any session, store no clock and spend no witness.
+  (def- locked-result ((st BackupState)) -> BackupResult
+    (ended st (ERR-LOCKED)))
+
+  ;; True when the phone is not in the state st may work in. A lock fence always counts, and a live
+  ;; session also needs the exact session epoch and barrier generation it was admitted under: an unlocked
+  ;; authority whose generation moved reflects either a lock or a revocation barrier since admission,
+  ;; even if no call saw it locked.
+  (def- authority-fenced? ((st BackupState) (authority auth/AuthorityState)) -> bool
+    (or (auth/lock-fenced? authority)
+        (and (backup-active? st)
+             (or (not (fx= (backupstate-session-epoch st)
+                           (auth/authoritystate-session-epoch authority)))
+                 (not (fx= (backupstate-barrier-gen st)
+                           (auth/authoritystate-barrier-gen authority)))))))
+
+  ;; True when a live session has reached its deadline at now, two hours after admission.
+  (def- expired? ((st BackupState) (now i64)) -> bool
+    (and (backup-active? st) (fx>= (fx- now (backupstate-started-ms st)) (MAX-SESSION-MS))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Start: witnesses, crypto floors and the manifest
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when id is in range and has not been spent.
+  (def- fresh-id? ((id i64) (last i64)) -> bool
+    (and (fx>= id 1) (fx<= id (MAX-ID)) (fx> id last)))
+
+  ;; Last after presenting id. An out-of-range or spent id never moves the floor.
+  (def- spent ((last i64) (id i64)) -> i64
+    (if (fresh-id? id last) id last))
+
+  ;; St with every fresh witness id of req spent. This runs before the other start checks, so a refused
+  ;; or busy attempt cannot be retried with the same PIN, confirmation or derivation.
+  (def- spend-witnesses ((st BackupState) (req BackupRequest)) -> BackupState
+    (backupstate-with-last-key-id
+      (backupstate-with-last-confirm-id
+        (backupstate-with-last-auth-id st (spent (backupstate-last-auth-id st)
+                                                 (pinwitness-auth-id (backuprequest-pin-witness req))))
+        (spent (backupstate-last-confirm-id st)
+               (confirmtoken-token-id (backuprequest-confirm-token req))))
+      (spent (backupstate-last-key-id st)
+             (cryptowitness-key-id (backuprequest-crypto-witness req)))))
+
+  ;; True when a witness time lies in [0, now] and is at most 60 s old. The bounds run before subtraction.
+  (def- recent? ((at i64) (now i64)) -> bool
+    (and (fx>= at 0) (fx<= at now) (fx<= (fx- now at) (MAX-CONFIRM-AGE-MS))))
+
+  ;; True when at is not before the persisted restart floor. A fresh phone has floor -1 and admits any
+  ;; recent witness, so this only binds after backup-init-after-restart.
+  (def- after-floor? ((at i64) (floor i64)) -> bool
+    (or (fx< floor 0) (fx>= at floor)))
+
+  ;; True when the PIN witness was verified for this direction and authority generation, is recent and
+  ;; was issued at or after the persisted floor.
+  (def- pin-ok? ((st BackupState) (authority auth/AuthorityState) (req BackupRequest) (now i64)) -> bool
+    (let ((w (backuprequest-pin-witness req)))
+      (and (pinwitness-verified w)
+           (fresh-id? (pinwitness-auth-id w) (backupstate-last-auth-id st))
+           (fx= (pinwitness-direction w) (backuprequest-direction req))
+           (fx= (pinwitness-session-epoch w) (auth/authoritystate-session-epoch authority))
+           (fx= (pinwitness-barrier-gen w) (auth/authoritystate-barrier-gen authority))
+           (after-floor? (pinwitness-verified-ms w) (backupstate-min-witness-ms st))
+           (recent? (pinwitness-verified-ms w) now))))
+
+  ;; True when the confirm-token was confirmed for this direction, medium, destination target and exact
+  ;; manifest digest under this authority generation, is recent and was issued at or after the persisted
+  ;; floor. Changing local to USB, one USB attachment to another, or one archive on the same volume to
+  ;; another with a different digest is a different request from the one the user answered. The digest
+  ;; is not a secret, so exact equality fits, including the payload digests it commits to.
+  (def- confirm-ok? ((st BackupState) (authority auth/AuthorityState) (req BackupRequest) (now i64)) -> bool
+    (let ((w (backuprequest-confirm-token req)))
+      (and (confirmtoken-confirmed w)
+           (fresh-id? (confirmtoken-token-id w) (backupstate-last-confirm-id st))
+           (fx= (confirmtoken-direction w) (backuprequest-direction req))
+           (fx= (confirmtoken-medium w) (backuprequest-medium req))
+           (fx= (confirmtoken-destination-id w) (backuprequest-destination-id req))
+           (equal (confirmtoken-manifest-digest w)
+                  (backupmanifest-manifest-digest (backuprequest-manifest req)))
+           (fx= (confirmtoken-session-epoch w) (auth/authoritystate-session-epoch authority))
+           (fx= (confirmtoken-barrier-gen w) (auth/authoritystate-barrier-gen authority))
+           (after-floor? (confirmtoken-issued-ms w) (backupstate-min-witness-ms st))
+           (recent? (confirmtoken-issued-ms w) now))))
+
+  ;; Nonce size of a known AEAD, or -1. Cleartext and unknown schemes have no nonce here.
+  (def- nonce-of ((aead i64)) -> i64
+    (cond
+      ((fx= aead (AEAD-XCHACHA20-POLY1305)) 24)
+      ((fx= aead (AEAD-AES-256-GCM)) 12)
+      (t -1)))
+
+  ;; Scrypt main array in KiB, 128*N*r bytes, or -1 outside log2(N) 17 to 22 and r 8 to 32. The bounds
+  ;; run before any multiplication, so the largest product is 128 * 2^22 * 32 and cannot overflow.
+  (def- scrypt-memory-kib ((cost i64) (block i64)) -> i64
+    (if (and (fx>= cost 17) (fx<= cost 22) (fx>= block 8) (fx<= block 32))
+      (/ (fx* 128 (fx* (fxshl 1 cost) block)) 1024)
+      -1))
+
+  ;; True when the KDF parameters agree with each other. Argon2id takes 3 to 10 iterations, no block size,
+  ;; 64 MiB to 1 GiB and 1 to 8 lanes. Scrypt memory is recomputed from N and r and must equal the declared
+  ;; value inside the same floor and ceiling, so a large N with a tiny r, a huge r, or a memory claim the
+  ;; parameters do not produce all fail. Lanes are p, held to 1 to 8: p adds work, and it cannot buy back
+  ;; memory that N and r did not provide.
+  (def- kdf-ok? ((w CryptoWitness)) -> bool
+    (cond
+      ((fx= (cryptowitness-kdf-kind w) (KDF-ARGON2ID))
+       (and (fx>= (cryptowitness-kdf-cost w) 3) (fx<= (cryptowitness-kdf-cost w) 10)
+            (fx= (cryptowitness-kdf-block-size w) 0)
+            (fx>= (cryptowitness-kdf-memory-kib w) 65536)
+            (fx<= (cryptowitness-kdf-memory-kib w) 1048576)
+            (fx>= (cryptowitness-kdf-lanes w) 1) (fx<= (cryptowitness-kdf-lanes w) 8)))
+      ((fx= (cryptowitness-kdf-kind w) (KDF-SCRYPT))
+       (let ((mem (scrypt-memory-kib (cryptowitness-kdf-cost w) (cryptowitness-kdf-block-size w))))
+         (and (fx>= mem 65536) (fx<= mem 1048576)
+              (fx= (cryptowitness-kdf-memory-kib w) mem)
+              (fx>= (cryptowitness-kdf-lanes w) 1) (fx<= (cryptowitness-kdf-lanes w) 8))))
+      (t nil)))
+
+  ;; True for a fresh passphrase derivation in the closed strong set. A 32 byte key, a 16 to 64 byte salt,
+  ;; the exact AEAD nonce and tag, and KDF parameters that agree with each other are all required.
+  (def- crypto-ok? ((st BackupState) (req BackupRequest)) -> bool
+    (let ((w (backuprequest-crypto-witness req)))
+      (and (cryptowitness-passphrase-derived w)
+           (fresh-id? (cryptowitness-key-id w) (backupstate-last-key-id st))
+           (fx= (cryptowitness-direction w) (backuprequest-direction req))
+           (fx>= (nonce-of (cryptowitness-aead-kind w)) 0)
+           (fx= (cryptowitness-nonce-bytes w) (nonce-of (cryptowitness-aead-kind w)))
+           (kdf-ok? w)
+           (fx= (cryptowitness-key-bytes w) 32)
+           (fx>= (cryptowitness-salt-bytes w) 16) (fx<= (cryptowitness-salt-bytes w) 64)
+           (fx= (cryptowitness-tag-bytes w) 16))))
+
+  ;; True when version fits direction: backups write the current schema, restores never go below the floor.
+  (def- schema-ok? ((direction i64) (version i64)) -> bool
+    (if (fx= direction (DIR-BACKUP))
+      (fx= version (CURRENT-SCHEMA-VERSION))
+      (and (fx>= version (MIN-SUPPORTED-VERSION)) (fx<= version (CURRENT-SCHEMA-VERSION)))))
+
+  ;; True when id claims the reserved sys namespace, using pkg_sandbox for the reservation itself. Bundled
+  ;; app.* data is not a system security store, so it does not count here.
+  (def- sys-id? ((id str)) -> bool
+    (and (pkg/pkg-reserved-app-id? id)
+         (not (and (fx>= (len id) 4) (equal (sub id 0 4) "app.")))))
+
+  ;; True when id stands in seen.
+  (def- seen? ((id str) (seen (list str))) -> bool
+    (and (pairp seen) (or (equal id (car seen)) (seen? id (cdr seen)))))
+
+  ;; First entry failure in entries, or BACKUP-OK. Exclusion is checked before package syntax, so bare
+  ;; sys and a keychain root with a pretty name both get the exclusion code. Totals cannot overflow.
+  ;; Every entry carries its encrypted payload digest, and the manifest digest commits to that digest,
+  ;; so a missing or malformed digest refuses the whole manifest.
+  (def- entries-code ((entries (list BackupEntry)) (seen (list str)) (total i64)) -> i64
+    (if (null entries)
+      (BACKUP-OK)
+      (let* ((e (car entries)) (id (backupentry-package-id e)) (kind (backupentry-kind e))
+             (size (backupentry-size-bytes e)))
+        (cond
+          ((or (and (fx>= kind (ENTRY-DEVICE-KEYCHAIN-ROOT))
+                    (fx<= kind (ENTRY-SYSTEM-SECURITY-STORE)))
+               (backupentry-backup-opt-out e)
+               (sys-id? id))
+           (ERR-EXCLUDED))
+          ((or (not (fx= kind (ENTRY-APP-DATA)))
+               (fx< (len id) 1) (fx> (len id) 128)
+               (not (pkg/pkg-valid-app-id? id))
+               (seen? id seen)
+               (fx< size 0) (fx> size (MAX-ARCHIVE-BYTES))
+               (fx> total (fx- (MAX-ARCHIVE-BYTES) size))
+               (not (pkg/pkg-digest-hex-valid? (backupentry-payload-digest e))))
+           (ERR-MANIFEST))
+          (t (entries-code (cdr entries) (cons id seen) (fx+ total size)))))))
+
+  ;; Manifest failure after the schema: bounds and digest text first, then entries in order.
+  (def- manifest-code ((m BackupManifest)) -> i64
+    (if (or (fx< (backupmanifest-archive-bytes m) 1)
+            (fx> (backupmanifest-archive-bytes m) (MAX-ARCHIVE-BYTES))
+            (fx< (len (backupmanifest-entries m)) 1)
+            (fx> (len (backupmanifest-entries m)) (MAX-ENTRIES))
+            (not (pkg/pkg-digest-hex-valid? (backupmanifest-manifest-digest m))))
+      (ERR-MANIFEST)
+      (entries-code (backupmanifest-entries m) nil 0)))
+
+  ;; Start code for an unlocked, clock-advanced request. Old is the state before witnesses were spent,
+  ;; because freshness must be judged against the floor the request arrived with.
+  (def- start-code ((old BackupState) (st BackupState) (authority auth/AuthorityState)
+                    (req BackupRequest) (now i64)) -> i64
+    (cond
+      ((backup-active? st) (ERR-BUSY))
+      ((fx> (backupstate-next-session-id st) (MAX-ID)) (ERR-EXHAUSTED))
+      ((or (not (or (fx= (backuprequest-direction req) (DIR-BACKUP))
+                    (fx= (backuprequest-direction req) (DIR-RESTORE))))
+           (not (or (fx= (backuprequest-medium req) (MEDIUM-LOCAL))
+                    (fx= (backuprequest-medium req) (MEDIUM-USB))))
+           (fx< (backuprequest-destination-id req) 1)
+           (fx> (backuprequest-destination-id req) (MAX-ID)))
+       (ERR-BAD-REQUEST))
+      ((not (pin-ok? old authority req now)) (ERR-AUTH))
+      ((not (confirm-ok? old authority req now)) (ERR-CONFIRM))
+      ((not (crypto-ok? old req)) (ERR-CRYPTO))
+      ((not (schema-ok? (backuprequest-direction req)
+                        (backupmanifest-schema-version (backuprequest-manifest req))))
+       (ERR-SCHEMA))
+      (t (manifest-code (backuprequest-manifest req)))))
+
+  ;; State for a session that passed every start check. Step ids start at 1 and rise by one per live reply,
+  ;; and the destination, authority generation and admitted entries stay with the session.
+  (def- started ((st BackupState) (authority auth/AuthorityState) (req BackupRequest)
+                 (now i64)) -> BackupState
+    (let ((m (backuprequest-manifest req)))
+      (make-BackupState (backupstate-clock-base-ms st) (backupstate-last-ms st)
+                        (backupstate-min-witness-ms st)
+                        (backupstate-last-auth-id st) (backupstate-last-confirm-id st)
+                        (backupstate-last-key-id st)
+                        (fx+ (backupstate-next-session-id st) 1)
+                        (PHASE-TRANSFERRING) (backuprequest-direction req)
+                        (backuprequest-medium req) (backuprequest-destination-id req)
+                        (auth/authoritystate-session-epoch authority)
+                        (auth/authoritystate-barrier-gen authority)
+                        (backupstate-next-session-id st)
+                        1 now (backupmanifest-archive-bytes m) 0 0
+                        (len (backupmanifest-entries m))
+                        (backupmanifest-schema-version m)
+                        (backupmanifest-manifest-digest m)
+                        (backupmanifest-entries m) "")))
+
+  ;; Start the one backup or restore session. The authority and clock run before witnesses are spent, and
+  ;; a session that reached its deadline is wiped here rather than reported busy. Only one action fits in
+  ;; a result, so that call wipes and the broker starts again with fresh witnesses. After that, the spent
+  ;; state is what every refusal and the new session both build on.
+  (def backup-start ((st BackupState) (authority auth/AuthorityState)
+                     (clock cb/ClockStep) (req BackupRequest)) -> BackupResult
+    (if (authority-fenced? st authority)
+      (locked-result st)
+      (let ((now (clock-now st clock)))
+        (if (fx< now 0)
+          (refuse st (ERR-BAD-CLOCK))
+          (let ((st0 (advanced st clock now)))
+            (if (expired? st0 now)
+              (ended st0 (ERR-TIMEOUT))
+              (let* ((st1 (spend-witnesses st0 req))
+                     (code (start-code st st1 authority req now)))
+                (if (fx= code (BACKUP-OK))
+                  (make-BackupResult code (started st1 authority req now)
+                                     (ACTION-TRANSFER-CHUNK))
+                  (refuse st1 code)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Replies: chunks, finalize and the atomic commit
+  ;; ---------------------------------------------------------------------------
+
+  ;; Gate for a reply of phase want. Code -1 means the reply is live and state has the advanced clock;
+  ;; any other code is the finished result. The authority generation runs first, so a lock nobody observed
+  ;; still ends the session, and expiry runs before correlation, so no reply revives one. Correlation
+  ;; runs before the phase, which draws the line that matters: a reply naming some other step is ignored
+  ;; whatever kind it claims, while the live step answered with the wrong kind means the broker and this
+  ;; policy disagree about the transfer, so the session is abandoned and staging is wiped.
+  (def- reply-gate ((st BackupState) (authority auth/AuthorityState) (clock cb/ClockStep)
+                    (want i64) (session-id i64) (step-id i64)) -> BackupResult
+    (if (authority-fenced? st authority)
+      (locked-result st)
+      (let ((now (clock-now st clock)))
+        (if (fx< now 0)
+          (refuse st (ERR-BAD-CLOCK))
+          (let ((st1 (advanced st clock now)))
+            (cond
+              ((not (backup-active? st1)) (refuse st1 (ERR-NO-SESSION)))
+              ((expired? st1 now) (ended st1 (ERR-TIMEOUT)))
+              ((or (not (fx= session-id (backupstate-session-id st1)))
+                   (not (fx= step-id (backupstate-next-step-id st1))))
+               (refuse st1 (ERR-STALE-REPLY)))
+              ((not (fx= (backupstate-phase st1) want)) (ended st1 (ERR-PHASE)))
+              (t (make-BackupResult -1 st1 (ACTION-NONE)))))))))
+
+  ;; Exact byte count of the next chunk: 1 MiB, or the sealed remainder for the last chunk.
+  (def- chunk-want ((st BackupState)) -> i64
+    (let ((left (fx- (backupstate-archive-bytes st) (backupstate-bytes-done st))))
+      (if (fx< left (MAX-CHUNK-BYTES)) left (MAX-CHUNK-BYTES))))
+
+  ;; Apply a live chunk reply. A timeout or failure needs no byte count, while a successful reply must
+  ;; name the exact next index and size. Live data is not touched in any branch here.
+  (def- chunk-live ((st BackupState) (r ChunkReply)) -> BackupResult
+    (cond
+      ((chunkreply-timed-out r) (ended st (ERR-TIMEOUT)))
+      ((not (chunkreply-ok r)) (ended st (ERR-FAILED)))
+      ((or (not (fx= (chunkreply-chunk-index r) (backupstate-chunks-done st)))
+           (not (fx= (chunkreply-byte-count r) (chunk-want st))))
+       (ended st (ERR-CHUNK)))
+      (t
+       (let* ((done (fx+ (backupstate-bytes-done st) (chunkreply-byte-count r)))
+              (full (fx= done (backupstate-archive-bytes st)))
+              (st1 (backupstate-with-next-step-id
+                     (backupstate-with-chunks-done
+                       (backupstate-with-bytes-done
+                         (backupstate-with-phase st (if full (PHASE-AWAITING-FINALIZE)
+                                                       (PHASE-TRANSFERRING)))
+                         done)
+                       (fx+ (backupstate-chunks-done st) 1))
+                     (fx+ (backupstate-next-step-id st) 1))))
+         (make-BackupResult (BACKUP-OK) st1
+                            (if full (ACTION-FINALIZE) (ACTION-TRANSFER-CHUNK)))))))
+
+  ;; Accept one chunk reply for the live session, or ignore it when it names some other step.
+  (def backup-chunk ((st BackupState) (authority auth/AuthorityState)
+                     (clock cb/ClockStep) (r ChunkReply)) -> BackupResult
+    (let ((g (reply-gate st authority clock (PHASE-TRANSFERRING)
+                         (chunkreply-session-id r) (chunkreply-step-id r))))
+      (if (fx< (backupresult-code g) 0) (chunk-live (backupresult-state g) r) g)))
+
+  ;; True when two entry lists agree field for field, in order, including the payload digest. Order
+  ;; counts, because the broker enumerates staging in manifest order and a reordered list is not the
+  ;; inventory it was asked for. A same-length payload swap with the same package id but a different
+  ;; payload digest therefore still fails verification.
+  (def- entries-match? ((a (list BackupEntry)) (b (list BackupEntry))) -> bool
+    (cond
+      ((null a) (null b))
+      ((null b) nil)
+      (t (let ((x (car a)) (y (car b)))
+           (and (equal (backupentry-package-id x) (backupentry-package-id y))
+                (fx= (backupentry-kind x) (backupentry-kind y))
+                (equal (backupentry-backup-opt-out x) (backupentry-backup-opt-out y))
+                (fx= (backupentry-size-bytes x) (backupentry-size-bytes y))
+                (equal (backupentry-payload-digest x) (backupentry-payload-digest y))
+                (entries-match? (cdr a) (cdr b)))))))
+
+  ;; Code for the current opt-outs of admitted, in admitted order. The reply has to name every admitted
+  ;; package exactly once, so a missing, extra, reordered or unknown status verifies nothing, while a
+  ;; package that opted out after admission is excluded even though its data is already staged.
+  (def- opt-outs-code ((admitted (list BackupEntry)) (xs (list OptOutStatus))) -> i64
+    (cond
+      ((null admitted) (if (null xs) (BACKUP-OK) (ERR-VERIFY)))
+      ((null xs) (ERR-VERIFY))
+      ((not (equal (backupentry-package-id (car admitted)) (optoutstatus-package-id (car xs))))
+       (ERR-VERIFY))
+      ((optoutstatus-backup-opt-out (car xs)) (ERR-EXCLUDED))
+      (t (opt-outs-code (cdr admitted) (cdr xs)))))
+
+  ;; Code for what staging really holds. The entry bounds and exclusions run again on the staged list, so
+  ;; a keychain root, a sys store or an opted-out entry that arrived in staging is caught by the same rule
+  ;; that admitted the manifest. The staged list must then equal the admitted one, and the current
+  ;; opt-outs close the window between admission and finalize.
+  (def- staged-code ((st BackupState) (r FinalizeReply)) -> i64
+    (let ((xs (finalizereply-staged-entries r)))
+      (if (or (fx< (len xs) 1) (fx> (len xs) (MAX-ENTRIES)))
+        (ERR-MANIFEST)
+        (let ((code (entries-code xs nil 0)))
+          (cond
+            ((not (fx= code (BACKUP-OK))) code)
+            ((not (entries-match? xs (backupstate-admitted-entries st))) (ERR-VERIFY))
+            (t (opt-outs-code (backupstate-admitted-entries st)
+                              (finalizereply-current-opt-outs r))))))))
+
+  ;; Apply a live finalize reply. The full stream is already in, so the digest, AEAD tag, durability, the
+  ;; staged entries and the current opt-outs are the last gates. A sealed stream can verify perfectly and
+  ;; still hold the wrong data, which is why the digest does not stand in for the staged inventory. The reply
+  ;; must also prove the staged bytes are the verified encrypted payload: the broker streamed or sealed the
+  ;; encrypted payload into immutable local staging with each payload digest verified as written, and the
+  ;; staged digest of that immutable copy is well formed. Only then is the digest stored
+  ;; for the commit to bind to. The stored digest is the policy record of the verified staged copy; a staged
+  ;; plaintext digest could equal the manifest digest by accident while the encrypted bytes differ, so both
+  ;; the stream and immutability flags are required alongside the staged inventory. The staged ciphertext
+  ;; digest hashes different inputs from the manifest metadata digest, so the two are never compared.
+  (def- finalize-live ((st BackupState) (r FinalizeReply)) -> BackupResult
+    (cond
+      ((finalizereply-timed-out r) (ended st (ERR-TIMEOUT)))
+      ((not (finalizereply-ok r)) (ended st (ERR-FAILED)))
+      ((or (not (equal (finalizereply-manifest-digest r) (backupstate-manifest-digest st)))
+           (not (finalizereply-aead-verified r))
+           (not (finalizereply-durable r)))
+       (ended st (ERR-VERIFY)))
+      ((or (not (finalizereply-pinned-stream r))
+           (not (finalizereply-immutable-stage r))
+           (not (pkg/pkg-digest-hex-valid? (finalizereply-staged-digest r))))
+       (ended st (ERR-VERIFY)))
+      (t (let ((code (staged-code st r)))
+           (cond
+             ((not (fx= code (BACKUP-OK))) (ended st code))
+             ((fx= (backupstate-direction st) (DIR-BACKUP))
+              (make-BackupResult (BACKUP-OK) (cleared st) (ACTION-COMPLETE)))
+             (t (make-BackupResult (BACKUP-OK)
+                                   (backupstate-with-next-step-id
+                                     (backupstate-with-staged-digest
+                                       (backupstate-with-phase st (PHASE-COMMITTING))
+                                       (finalizereply-staged-digest r))
+                                     (fx+ (backupstate-next-step-id st) 1))
+                                   (ACTION-COMMIT-STAGED))))))))
+
+  ;; Accept finalize for a full chunk stream. It cannot run early, late or for another session.
+  (def backup-finalize ((st BackupState) (authority auth/AuthorityState)
+                        (clock cb/ClockStep) (r FinalizeReply)) -> BackupResult
+    (let ((g (reply-gate st authority clock (PHASE-AWAITING-FINALIZE)
+                         (finalizereply-session-id r) (finalizereply-step-id r))))
+      (if (fx< (backupresult-code g) 0) (finalize-live (backupresult-state g) r) g)))
+
+  ;; Apply the atomic commit reply. Success needs durability as well as ok, and anything else wipes staging.
+  ;; The reply must also name the verified immutable staged digest the policy stored at finalize, so the
+  ;; rename binds to that staged copy and never to a re-read of the USB descriptor.
+  (def- commit-live ((st BackupState) (r CommitReply)) -> BackupResult
+    (cond
+      ((commitreply-timed-out r) (ended st (ERR-TIMEOUT)))
+      ((not (commitreply-ok r)) (ended st (ERR-FAILED)))
+      ((not (commitreply-durable r)) (ended st (ERR-VERIFY)))
+      ((not (equal (commitreply-staged-digest r) (backupstate-staged-digest st)))
+       (ended st (ERR-VERIFY)))
+      (t (make-BackupResult (BACKUP-OK) (cleared st) (ACTION-COMPLETE)))))
+
+  ;; Accept the commit reply for a verified restore. Backups never reach this phase.
+  (def backup-commit-reply ((st BackupState) (authority auth/AuthorityState)
+                            (clock cb/ClockStep) (r CommitReply)) -> BackupResult
+    (let ((g (reply-gate st authority clock (PHASE-COMMITTING)
+                         (commitreply-session-id r) (commitreply-step-id r))))
+      (if (fx< (backupresult-code g) 0) (commit-live (backupresult-state g) r) g)))
+
+  ;; The deadline transition. The broker schedules this at admission plus MAX-SESSION-MS, and it needs no
+  ;; reply: at or past the deadline the session ends and staging is wiped, instead of a forgotten restore
+  ;; sitting staged until somebody happens to answer. A lock fence or a moved authority generation ends
+  ;; the session here too, while a reading that is not CLOCK-OK proves nothing about the time, so it
+  ;; changes nothing and the broker must tick again with a good reading. An idle tick just advances time.
+  (def backup-tick ((st BackupState) (authority auth/AuthorityState)
+                    (clock cb/ClockStep)) -> BackupResult
+    (if (authority-fenced? st authority)
+      (locked-result st)
+      (let ((now (clock-now st clock)))
+        (if (fx< now 0)
+          (refuse st (ERR-BAD-CLOCK))
+          (let ((st1 (advanced st clock now)))
+            (if (expired? st1 now)
+              (ended st1 (ERR-TIMEOUT))
+              (refuse st1 (BACKUP-OK))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Unconditional endings
+  ;; ---------------------------------------------------------------------------
+
+  ;; Abort for LockNow, Lockdown, UsbDetach, LowBattery or UserCancel. The clock is accepted so callers
+  ;; can always pass it, and then ignored: a bad or regressive timestamp can neither stop the wipe nor be
+  ;; stored. An unknown reason still wipes first and only then reports the bad request.
+  (def backup-abort ((st BackupState) (reason i64) (clock cb/ClockStep)) -> BackupResult
+    (ended st (if (and (fx>= reason (ABORT-LOCK-NOW)) (fx<= reason (ABORT-USER-CANCEL)))
+                (BACKUP-OK)
+                (ERR-BAD-REQUEST))))
+
+  ;; Reconcile with the live authority when lock state changes. A lock fence, or an unlocked authority
+  ;; whose generation moved since admission, abandons any session at once. The authority the session was
+  ;; admitted under changes nothing and grants nothing on its own.
+  (def backup-observe-authority ((st BackupState) (authority auth/AuthorityState)) -> BackupResult
+    (if (authority-fenced? st authority)
+      (locked-result st)
+      (refuse st (BACKUP-OK)))))

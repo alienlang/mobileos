@@ -542,6 +542,23 @@ use it:
   without a press never moves the clock.
 
 It is host-tested only: no compositor program feeds it events and ticks yet.
+
+`hal/linux/backup_transfer_policy.aln` is an unwired, pure Backend B policy for encrypted local and USB backup
+and verified restore. The policy owns backup and restore admission plus the atomic staging state machine, and
+performs no I/O or cryptography. The `usb_gadget_policy` name is reserved for the physical USB data role, while
+`core/keychain.aln` owns key crypto. It doesn't reimplement the upstream vault backup: a future trusted broker
+will move the bytes and pass live authority, the exact `CLOCK_BOOTTIME` read outcome, and PIN, confirmation and
+key-derivation witnesses. A session keeps the destination and authority generation it was admitted under, so a
+lock and unlock cycle ends it rather than resuming it, and a tick enforces its two hour deadline even when no
+reply arrives. Confirmations name the exact manifest digest as well as the volume, so two archives on one USB
+stick can't share one. Restore data stays in staging until the full stream, AEAD tag, manifest digest,
+durability, the staged entries and the current backup opt-outs are confirmed, and only then does the policy
+allow one atomic commit. The broker persists the session counter and spent-witness floors together after every
+start, so a same-boot restart can't authorize a redelivered request again; it also reconciles any commit journal
+and wipes leftover staging before admitting new work, because a commit reply arriving after a relock or the
+deadline can't say whether the rename landed. A durable rename stays final, while one that never became durable
+leaves an aborted restore whose staging gets wiped.
+
 The design below describes the target.
 
 `hal/linux/nfc_tap_privacy_policy.aln` is an unwired pure Backend B policy, and no NFC service calls it yet. It owns NFC
