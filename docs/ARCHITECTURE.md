@@ -353,6 +353,16 @@ step must revoke in `core/authority.aln` and call `broker-sync`.
 
 Starting, stopping and confining the workers is left to the host adapters, and none does it yet.
 
+`core/worker_input_router.aln` is the pure, standalone input plus IME routing and replay-redaction policy
+connecting `core/authority.aln` and `core/app_broker.aln`, ready for shell wiring. Its
+system-first precedence is, highest first: hard fences (revocation wait, display quarantine,
+incomplete lock or neutral latch frames, PIN retry lockout); the active PIN keypad, which sits
+above the plain lock screen because it is the unlock surface and below every hard fence; the
+active trusted consent prompt; system chrome and the system IME surface; and only then the
+focused live worker app, with coordinates translated to app-local viewport space. Lock and
+revocation state is enforced before any clock check, a rolled-back authority
+state is refused without mutating router state, and PIN keypad events never enter replay logs.
+
 ### 3.6 Text input
 
 - The keyboard is a system surface. Milestone 1 has no third-party keyboards.
@@ -367,6 +377,11 @@ Starting, stopping and confining the workers is left to the host adapters, and n
 The on-screen keyboard in `core/ime.aln` takes its layout, key handling and text sessions from upstream `os.ime`. The
 preview shell uses it for Notes, alongside the separate PIN keypad and browser key events. Connecting it to text input
 in other apps is pending.
+
+`core/worker_input_router.aln` routes that input: a fresh consent prompt ignores taps until its settle delay
+passes on trusted time, only the focused unfenced live app may open a text session, IME events go to that
+session and no other, and losing focus, locking, PIN or prompt activation, launch end or quarantine ends
+the session at once. Password and OTP fields suppress replay-log writes and IME learning.
 
 ### 3.7 Accessibility
 

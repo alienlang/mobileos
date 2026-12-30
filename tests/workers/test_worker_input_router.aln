@@ -1,0 +1,1818 @@
+#!/usr/bin/env alien-run
+;;; tests/workers/test_worker_input_router.aln -- Directed and fuzz suite for core/worker_input_router.
+;;;
+;;; The directed tables vary one field at a time from a focused, unlocked control
+;;; world and pin the exact route and code as numbers. They drive real authority
+;;; states and real broker launches; prompts are armed directly on the router
+;;; with the shell's rebinding rules. The last table walks FUZZ-STEPS random
+;;; steps and compares the router against a model written here from the routing
+;;; rules alone, with no code shared with the router. The trace digest is pinned,
+;;; so native and aarch64 runs print the same digest. Random step fields come
+;;; from high LCG bits, so op, clock kind, clock status and coordinates are
+;;; decorrelated and every op is exercised.
+;;;
+;;; Security mutants killed by this suite:
+;;;   - PIN keypad leaking to an app or to the replay log fails PIN cases.
+;;;   - Prompt settle bypass (shown-ms) fails the settle cases.
+;;;   - PIN keypad serving under revocation, incomplete lock or neutral latch,
+;;;     or retry lockout fails the keypad-fence cases on touch and key, both for
+;;;     activation refusal and for an armed keypad that must yield.
+;;;   - A prompt whose epoch, app, launch or request binding moved being honored
+;;;     fails the stale-prompt, prompt-bind, prompt-change and launch-end cases.
+;;;   - A stale IME commit after a focus switch, refocus or reopen fails the
+;;;     session-kill, refocus, ime-epoch and binding cases.
+;;;   - Secret keystrokes or touches marked safe to log fail the secret cases,
+;;;     including after a PIN or prompt kill (sticky secret until reopen).
+;;;   - A second app's secret field forgetting the first app's dead secret,
+;;;     as a single-slot secret-app would, fails the two-secret case.
+;;;   - A watermark poisoned by a rejected clock fails the clock-poison cases.
+;;;   - A pre lockout AuthorityState replay accepted fails the lockout-replay case
+;;;     (same trusted time and epochs, lockout below watermark). A lockout then
+;;;     unlock then next lock cycle refused fails the lockout-cycle case.
+;;;   - A live authority prompt not bound on the router delivering to the app
+;;;     underneath fails the live-prompt case on touch, key, open and IME.
+;;;   - A refusal after a validated good clock that forgets trusted time fails
+;;;     the refusal-time case (a later backwards key must be refused).
+;;;   - Lock allowing app input fails the lock, key and open cases, and a lock
+;;;     that keeps the session fails the kill-paths case.
+;;;   - Stale authority accepted fails the stale cases.
+;;;   - A backwards trusted clock accepted fails the backwards-clock cases.
+
+(import result :as res)
+(import crypto :as c)
+(import os.consent_state :as cs)
+(import core.amhal :as amhal)
+(import core.app_broker :as brk)
+(import core.authority :as auth)
+(import core.worker_input_router :as wir)
+(import core.pkg_sandbox :as pkg)
+
+;; Printed seed of the fuzz walk.
+(def- SEED () -> i64 627001)
+
+;; Steps of the fuzz walk.
+(def- FUZZ-STEPS () -> i64 2000)
+
+;; Digest of the whole fuzz walk, equal on every target.
+(def- GOLDEN () -> str "bfce71ab0201dca15a6149a865b15031dda11395a2ece48471d080ec6d29ee70")
+
+;; One numeric case: label, value seen, value wanted.
+(struct Row
+  (label str)
+  (got i64)
+  (want i64))
+
+;; Shorthand for one numeric case.
+(def- row ((label str) (got i64) (want i64)) -> Row
+  (make-Row label got want))
+
+;; Bool to 1 or 0 for table values.
+(def- b01 ((b bool)) -> i64
+  (if b 1 0))
+
+;; Count mismatched rows, printing each one.
+(def- bad-rows ((rows (list Row)) (bad i64)) -> i64 !io
+  (if (null rows)
+    bad
+    (let ((x (car rows)))
+      (if (fx= (row-got x) (row-want x))
+        (bad-rows (cdr rows) bad)
+        (progn
+          (print (cat "  mismatch: " (row-label x) ": got " (str (row-got x)) ", want " (str (row-want x))))
+          (bad-rows (cdr rows) (fx+ bad 1)))))))
+
+;; Run one named table, print result with case count, return vec [bad, count].
+(def- check-table ((name str) (rows (list Row))) -> (vec i64) !io
+  (let ((bad (bad-rows rows 0)))
+    (progn
+      (print (cat (if (fx= bad 0) "[PASS] " "[FAIL] ") name " (" (str (len rows)) " cases)"))
+      (vec bad (len rows)))))
+
+;; Add two vec [bad, count] pairs.
+(def- vec-add ((a (vec i64)) (b (vec i64))) -> (vec i64)
+  (vec (fx+ (at a 0) (at b 0)) (fx+ (at a 1) (at b 1))))
+
+;; One LCG step: fast, deterministic, 31-bit.
+(def- rand-next ((s i64)) -> i64
+  (mod (fx+ (fx* s 1103515245) 12345) 2147483648))
+
+;; ---------------------------------------------------------------------------
+;; Empty registry (built-in apps need no package)
+;; ---------------------------------------------------------------------------
+
+;; Test-only 32-byte Ed25519 seed of trusted key root-a.
+(def- seed-a () -> str "alienos-test-root-key-a-00000001")
+
+;; Public key of a seed.
+(def- pub-of ((seed str)) -> str
+  (let ((r (c/ed25519-public-key seed)))
+    (if (res/ok-p r) (res/ok-val r) "")))
+
+;; Registry that trusts root-a, without packages.
+(def- empty-reg () -> pkg/PkgRegistry
+  (pkg/pkgopresult-registry (pkg/pkg-keyring-add (pkg/pkg-registry-init) "root-a" (pub-of (seed-a)) "Root A")))
+
+;; ---------------------------------------------------------------------------
+;; World: router, authority, broker, endpoint, clock
+;; ---------------------------------------------------------------------------
+
+;; Everything a test passes along. t is trusted time, q the next event sequence.
+(struct W
+  (rs wir/RouterState)
+  (ast auth/AuthorityState)
+  (bs brk/BrokerState)
+  (reg pkg/PkgRegistry)
+  (ep brk/Endpoint)
+  (t i64)
+  (q i64))
+
+;; Acknowledge the revocation of every service.
+(def- ack-all ((ast auth/AuthorityState)) -> auth/AuthorityState
+  (let ((bg (auth/authoritystate-barrier-gen ast)))
+    (auth/auth-ack-revoke (auth/auth-ack-revoke (auth/auth-ack-revoke ast 1 bg) 2 bg) 3 bg)))
+
+;; Show the lock screen and enter the PIN.
+(def- enter-pin ((ast auth/AuthorityState) (t i64) (q i64)) -> auth/AuthorityState
+  (let* ((a0 (auth/auth-advance-trusted-ms (ack-all ast) t))
+         (sa (auth/authoritystate-scanout a0))
+         (a1 (auth/auth-on-lock-frame-presented a0 (cs/scanoutauthority-fence-gen sa) (cs/scanoutauthority-scanout-gen sa) t q)))
+    (auth/authresult-state (auth/auth-verify-pin a1 "1234" t))))
+
+;; Show the neutral frame after the PIN.
+(def- show-neutral ((ast auth/AuthorityState) (t i64) (q i64)) -> auth/AuthorityState
+  (let ((sa (auth/authoritystate-scanout ast)))
+    (auth/auth-on-neutral-frame-presented ast (cs/scanoutauthority-handoff-token sa) (cs/scanoutauthority-scanout-gen sa) t q)))
+
+;; Present the lock frame on a freshly locked state.
+(def- lock-frame ((ast auth/AuthorityState) (t i64) (q i64)) -> auth/AuthorityState
+  (let ((sa (auth/authoritystate-scanout ast)))
+    (auth/auth-on-lock-frame-presented ast (cs/scanoutauthority-fence-gen sa) (cs/scanoutauthority-scanout-gen sa) t q)))
+
+;; Unlock the world and focus app.browser through the broker.
+(def- focused-world () -> W
+  (let* ((reg (empty-reg))
+         (ast0 (auth/auth-init "1234"))
+         (ast1 (show-neutral (enter-pin ast0 1000 10) 1001 11))
+         (ast2 (auth/auth-advance-trusted-ms ast1 1050))
+         (bs0 (brk/broker-init ast2))
+         (lr (brk/broker-launch bs0 ast2 reg "app.browser"))
+         (bs1 (brk/brokerresult-broker lr))
+         (ast3 (brk/brokerresult-auth lr))
+         (ast3a (if (null ast3) ast2 ast3))
+         (ep (brk/brokerresult-endpoint lr))
+         (gen (brk/brokerresult-value lr))
+         (fr (brk/broker-on-focus-change bs1 ast3a reg "app.browser" 1050 12 1050))
+         (bs2 (brk/brokerresult-broker fr))
+         (astfr (brk/brokerresult-auth fr))
+         (ast4 (if (null astfr) ast3a astfr))
+         (ep2 (if (null ep) (car (brk/broker-endpoints-to-close bs1)) ep))
+         (rs0 (wir/router-init ast4))
+         (rs1 (wir/routerresult-router (wir/router-on-focus-change rs0 ast4 "app.browser" gen 1050 1 t))))
+    (make-W rs1 ast4 bs2 reg ep2 1050 12)))
+
+;; World d milliseconds later, with fresh trusted time.
+(def- later ((w W) (d i64)) -> W
+  (make-W (w-rs w) (auth/auth-advance-trusted-ms (w-ast w) (fx+ (w-t w) d)) (w-bs w) (w-reg w) (w-ep w) (fx+ (w-t w) d) (fx+ (w-q w) 1)))
+
+;; Route a touch at (x, y) with trusted clock at w time.
+(def- rtouch ((w W) (x i64) (y i64)) -> wir/RouterResult
+  (wir/router-route-touch (w-rs w) (w-ast w) (w-bs w) (w-ep w) x y (w-t w) 1 t))
+
+;; Code and route of a router result.
+(def- rcode ((r wir/RouterResult)) -> i64
+  (wir/routerresult-code r))
+
+;; Route of a router result.
+(def- rroute ((r wir/RouterResult)) -> i64
+  (wir/routerresult-route r))
+
+;; True when the router has an open text session.
+(def- sess? ((w W)) -> bool
+  (wir/routerstate-session-active (w-rs w)))
+
+;; Open a text session with field kind and id.
+(def- open-sess ((w W) (kind i64) (id i64)) -> wir/SessionResult
+  (wir/router-open-text-session (w-rs w) (w-ast w) (w-bs w) (w-ep w) kind id (w-t w) 1 t))
+
+;; World with the router state from r.
+(def- took ((w W) (r wir/RouterResult)) -> W
+  (make-W (wir/routerresult-router r) (w-ast w) (w-bs w) (w-reg w) (w-ep w) (w-t w) (w-q w)))
+
+;; World with the router state from s.
+(def- took-s ((w W) (s wir/SessionResult)) -> W
+  (make-W (wir/sessionresult-router s) (w-ast w) (w-bs w) (w-reg w) (w-ep w) (w-t w) (w-q w)))
+
+;; Focus epoch of the world authority.
+(def- fe ((w W)) -> i64
+  (auth/authoritystate-focus-epoch (w-ast w)))
+
+;; Session epoch of the world authority.
+(def- se ((w W)) -> i64
+  (auth/authoritystate-session-epoch (w-ast w)))
+
+;; IME commit for session id in the world.
+(def- ime-commit ((w W) (id i64)) -> wir/RouterResult
+  (wir/router-ime-event (w-rs w) (w-ast w) (w-bs w) (w-ep w) id "app.browser" 1 (fe w) (se w)
+                        (wir/routerstate-text-session-gen (w-rs w)) 1 (w-t w) 1 t))
+
+;; IME commit with an explicit (possibly stale) session generation.
+(def- ime-commit-g ((w W) (id i64) (sg i64)) -> wir/RouterResult
+  (wir/router-ime-event (w-rs w) (w-ast w) (w-bs w) (w-ep w) id "app.browser" 1 (fe w) (se w) sg 1 (w-t w) 1 t))
+
+;; ---------------------------------------------------------------------------
+;; Directed tables
+;; ---------------------------------------------------------------------------
+
+;; Positive control: focused app delivery with app-local coordinates.
+(def- suite-control () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (r (rtouch w 100 100)))
+    (check-table "control focused touch reaches app"
+                 (list (row "route is app" (rroute r) 6)
+                       (row "code ok" (rcode r) 0)
+                       (row "local x" (wir/routerresult-lx r) 100)
+                       (row "local y" (wir/routerresult-ly r) 64)
+                       (row "replay allowed" (b01 (wir/routerresult-allow-replay-log r)) 1)
+                       (row "delivered" (b01 (wir/routerresult-delivered r)) 1)
+                       (row "edge x is inside" (rroute (rtouch w 359 40)) 6)
+                       (row "right edge outside" (rcode (rtouch w 360 40)) 9)
+                       (row "top edge is inside" (rroute (rtouch w 10 36)) 6)))))
+
+;; PIN keypad owns everything and never logs, even outside the keypad rect.
+(def- suite-pin () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (r0 (wir/router-set-pin (w-rs w1) (w-ast w1) t (w-t w1) 1 t))
+         (w2 (took w1 r0))
+         (w3 (later w2 10))
+         (r1 (rtouch w3 100 100))
+         (r2 (rtouch w3 999 999))
+         (r3 (wir/router-route-key (w-rs w3) (w-ast w3) (w-bs w3) (w-ep w3) 53 (w-t w3) 1 t)))
+    (check-table "pin keypad blocks app and replay"
+                 (list (row "pin inside route" (rroute r1) 2)
+                       (row "pin inside ok" (rcode r1) 0)
+                       (row "pin inside no replay" (b01 (wir/routerresult-allow-replay-log r1)) 0)
+                       (row "pin outside route" (rroute r2) 2)
+                       (row "pin outside no replay" (b01 (wir/routerresult-allow-replay-log r2)) 0)
+                       (row "pin outside never app" (b01 (fx= (rroute r2) 6)) 0)
+                       (row "pin key route" (rroute r3) 2)
+                       (row "pin key no replay" (b01 (wir/routerresult-allow-replay-log r3)) 0)))))
+
+;; Prompt owns everything after settle and ignores taps during settle.
+(def- suite-prompt () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (r0 (wir/router-set-prompt (w-rs w1) (w-ast w1) 7 "app.browser" 1 42 (w-t w1) (w-t w1) 1 t))
+         (w2 (took w1 r0))
+         (r1 (rtouch w2 100 100))
+         (w3 (later w2 (fx+ (wir/PROMPT-SETTLE-MS) 1)))
+         (r2 (rtouch w3 100 100))
+         (r3 (wir/router-route-key (w-rs w3) (w-ast w3) (w-bs w3) (w-ep w3) 65 (w-t w3) 1 t))
+         (r4 (wir/router-route-touch (w-rs w3) (w-ast w3) (w-bs w3) (w-ep w3) 100 100 (w-t w3) 2 t)))
+    (check-table "prompt settle then exclusive"
+                 (list (row "settle drops" (rroute r1) 0)
+                       (row "settle code" (rcode r1) 5)
+                       (row "settle never app" (b01 (fx= (rroute r1) 6)) 0)
+                       (row "after settle route" (rroute r2) 3)
+                       (row "after settle ok" (rcode r2) 0)
+                       (row "prompt nonce bound" (wir/routerresult-prompt-nonce r2) 42)
+                       (row "prompt req bound" (wir/routerresult-prompt-req-id r2) 7)
+                       (row "key after settle route" (rroute r3) 3)
+                       (row "wall clock fails closed" (rroute r4) 0)
+                       (row "wall clock code" (rcode r4) 6)))))
+
+;; Focus change kills the text session and refuses stale commits.
+(def- suite-focus-kill () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (s (open-sess w1 0 11))
+         (w2 (took-s w1 s))
+         (w3 (later w2 10))
+         (g0 (wir/routerstate-text-session-gen (w-rs w3)))
+         (f (wir/router-on-focus-change (w-rs w3) (w-ast w3) "app.files" 1 (w-t w3) 1 t))
+         (w4 (took w3 f))
+         (w5 (later w4 10))
+         (ime (ime-commit w5 11)))
+    (check-table "focus change kills session"
+                 (list (row "open ok" (wir/sessionresult-code s) 0)
+                       (row "session open" (b01 (sess? w3)) 1)
+                       (row "gen bumped by focus" (b01 (fx> (wir/routerstate-text-session-gen (wir/routerresult-router f)) g0)) 1)
+                       (row "session closed" (b01 (sess? w4)) 0)
+                       (row "stale commit refused" (rcode ime) 10)
+                       (row "stale commit undelivered" (b01 (wir/routerresult-delivered ime)) 0)))))
+
+;; Lock kills the session, beats a bad clock, and fences app input.
+(def- suite-lock () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (s (open-sess w1 0 11))
+         (w2 (took-s w1 s))
+         (w3 (later w2 10))
+         (ast1 (auth/auth-lock-immediate (w-ast w3) nil (w-t w3)))
+         (w4 (make-W (w-rs w3) ast1 (w-bs w3) (w-reg w3) (w-ep w3) (w-t w3) (w-q w3)))
+         (r1 (wir/router-route-touch (w-rs w4) (w-ast w4) (w-bs w4) (w-ep w4) 100 100 (w-t w4) 2 nil))
+         (w5 (took w4 r1))
+         (ime (ime-commit w5 11)))
+    (check-table "lock fences and beats bad clock"
+                 (list (row "open ok" (wir/sessionresult-code s) 0)
+                       (row "fenced touch goes lock screen" (rroute r1) 1)
+                       (row "fenced code ok" (rcode r1) 0)
+                       (row "bad clock did not drop lock" (b01 (fx= (rcode r1) 6)) 0)
+                       (row "session closed by lock" (b01 (sess? w5)) 0)
+                       (row "commit after lock refused" (rcode ime) 2)
+                       (row "never app while locked" (b01 (fx= (rroute r1) 6)) 0)))))
+
+;; Password and OTP fields suppress replay log and IME learning.
+(def- suite-fields () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (s1 (open-sess w1 1 21))
+         (w2 (took-s w1 s1))
+         (w3 (later w2 10))
+         (ime1 (ime-commit w3 21))
+         (w4 (later w 20))
+         (s2 (open-sess w4 2 22))
+         (w5 (took-s w4 s2))
+         (w6 (later w5 10))
+         (ime2 (ime-commit w6 22))
+         (w7 (later w 30))
+         (s3 (open-sess w7 0 23))
+         (w8 (took-s w7 s3))
+         (w9 (later w8 10))
+         (ime3 (ime-commit w9 23)))
+    (check-table "secret fields suppress replay"
+                 (list (row "password open ok" (wir/sessionresult-code s1) 0)
+                       (row "password no replay" (b01 (wir/sessionresult-allow-replay-log s1)) 0)
+                       (row "password no learning" (b01 (wir/sessionresult-allow-ime-learning s1)) 0)
+                       (row "password commit ok" (rcode ime1) 0)
+                       (row "password commit no replay" (b01 (wir/routerresult-allow-replay-log ime1)) 0)
+                       (row "otp open ok" (wir/sessionresult-code s2) 0)
+                       (row "otp no replay" (b01 (wir/sessionresult-allow-replay-log s2)) 0)
+                       (row "otp commit no learning" (b01 (wir/routerresult-allow-ime-learning ime2)) 0)
+                       (row "normal open ok" (wir/sessionresult-code s3) 0)
+                       (row "normal replay allowed" (b01 (wir/sessionresult-allow-replay-log s3)) 1)
+                       (row "normal commit learning" (b01 (wir/routerresult-allow-ime-learning ime3)) 1)))))
+
+;; Stale authority is refused without mutating router state.
+(def- suite-stale () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (old (auth/auth-init "1234"))
+         (h0 (wir/router-state-hash (w-rs w)))
+         (r1 (wir/router-route-touch (w-rs w) old (w-bs w) (w-ep w) 100 100 1000 1 t))
+         (h1 (wir/router-state-hash (wir/routerresult-router r1)))
+         (r2 (wir/router-route-key (w-rs w) old (w-bs w) (w-ep w) 65 1000 1 t))
+         (h2 (wir/router-state-hash (wir/routerresult-router r2))))
+    (check-table "stale authority refused"
+                 (list (row "touch stale code" (rcode r1) 1)
+                       (row "touch stale dropped" (rroute r1) 0)
+                       (row "touch state unchanged" (b01 (fx= h0 h1)) 1)
+                       (row "key stale code" (rcode r2) 1)
+                       (row "key state unchanged" (b01 (fx= h0 h2)) 1)
+                       (row "stale predicate" (b01 (wir/router-stale? (w-rs w) old)) 1)))))
+
+;; Chrome, IME surface, outside and unfocused routing.
+(def- suite-geometry () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (r0 (rtouch w1 10 10))
+         (r1 (rtouch w1 500 100))
+         (s (open-sess w1 0 31))
+         (w2 (took-s w1 s))
+         (w3 (later w2 10))
+         (r2 (rtouch w3 10 600))
+         (r3 (wir/router-route-key (w-rs w3) (w-ast w3) (w-bs w3) (w-ep w3) 65 (w-t w3) 1 t))
+         (r4 (wir/router-route-touch (w-rs w3) (w-ast w3) (w-bs w3) (w-ep w3) 100 100 (w-t w3) 2 t)))
+    (check-table "chrome ime outside bad clock"
+                 (list (row "chrome route" (rroute r0) 4)
+                       (row "outside dropped" (rroute r1) 0)
+                       (row "outside code" (rcode r1) 9)
+                       (row "ime surface route" (rroute r2) 5)
+                       (row "key reaches app" (rroute r3) 6)
+                       (row "bad clock dropped" (rroute r4) 0)
+                       (row "bad clock code" (rcode r4) 6)
+                       (row "open ok" (wir/sessionresult-code s) 0)))))
+
+;; Launch end and crash end the session and the input rights.
+(def- suite-launch-end () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (s (open-sess w1 0 41))
+         (w2 (took-s w1 s))
+         (w3 (later w2 10))
+         (ex (brk/broker-on-exit (w-bs w3) (w-ast w3) (w-ep w3)))
+         (bs1 (brk/brokerresult-broker ex))
+         (ast1 (brk/brokerresult-auth ex))
+         (ast2 (if (null ast1) (w-ast w3) ast1))
+         (w4 (make-W (w-rs w3) ast2 bs1 (w-reg w3) (w-ep w3) (w-t w3) (w-q w3)))
+         (e (wir/router-on-launch-end (w-rs w4) (w-ast w4) "app.browser" 1))
+         (w5 (took w4 e))
+         (w6 (later w5 10))
+         (r1 (rtouch w6 100 100))
+         (wc (focused-world))
+         (w7 (later wc 10))
+         (sc (open-sess w7 0 42))
+         (w8 (took-s w7 sc))
+         (w9 (later w8 10))
+         (cr (brk/broker-on-crash (w-bs w9) (w-ast w9) (w-ep w9)))
+         (bs2 (brk/brokerresult-broker cr))
+         (ast3 (brk/brokerresult-auth cr))
+         (ast4 (if (null ast3) (w-ast w9) ast3))
+         (w10 (make-W (w-rs w9) ast4 bs2 (w-reg w9) (w-ep w9) (w-t w9) (w-q w9)))
+         (r2 (rtouch w10 100 100)))
+    (check-table "launch end kills input"
+                 (list (row "open ok" (wir/sessionresult-code s) 0)
+                       (row "end ok" (rcode e) 0)
+                       (row "session closed" (b01 (sess? w5)) 0)
+                       (row "no delivery after exit" (rroute r1) 0)
+                       (row "not focused code" (rcode r1) 7)
+                       (row "crash session open" (wir/sessionresult-code sc) 0)
+                       (row "crash touch dropped" (rroute r2) 0)
+                       (row "crash kills session" (b01 (sess? (took w10 r2))) 0)
+                       (row "quarantine not running" (b01 (not (wir/router-broker-can-input? (w-rs w10) (w-ast w10) (w-bs w10) (w-ep w10) (fe w10) (w-t w10)))) 1)))))
+
+;; Secret keystrokes and touches carry no replay or learning offer.
+(def- suite-secret-keys () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (s (open-sess w1 1 51))
+         (w2 (took-s w1 s))
+         (w3 (later w2 10))
+         (k (wir/router-route-key (w-rs w3) (w-ast w3) (w-bs w3) (w-ep w3) 65 (w-t w3) 1 t))
+         (t1 (rtouch w3 100 100))
+         (it (rtouch w3 10 600))
+         (w4 (later w 20))
+         (s2 (open-sess w4 2 52))
+         (w5 (took-s w4 s2))
+         (w6 (later w5 10))
+         (k2 (wir/router-route-key (w-rs w6) (w-ast w6) (w-bs w6) (w-ep w6) 53 (w-t w6) 1 t))
+         (t2 (rtouch w6 100 100)))
+    (check-table "secret keys never log"
+                 (list (row "password key reaches app" (rroute k) 6)
+                       (row "password key no replay" (b01 (wir/routerresult-allow-replay-log k)) 0)
+                       (row "password key no learning" (b01 (wir/routerresult-allow-ime-learning k)) 0)
+                       (row "password touch no replay" (b01 (wir/routerresult-allow-replay-log t1)) 0)
+                       (row "password ime touch no replay" (b01 (wir/routerresult-allow-replay-log it)) 0)
+                       (row "otp key no replay" (b01 (wir/routerresult-allow-replay-log k2)) 0)
+                       (row "otp touch no learning" (b01 (wir/routerresult-allow-ime-learning t2)) 0)))))
+
+;; PIN activation with an open session retires the secret session at once.
+(def- suite-pin-on-session () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (s (open-sess w1 1 61))
+         (w2 (took-s w1 s))
+         (w3 (later w2 10))
+         (g0 (wir/routerstate-text-session-gen (w-rs w3)))
+         (p (wir/router-set-pin (w-rs w3) (w-ast w3) t (w-t w3) 1 t))
+         (w4 (took w3 p))
+         (w5 (later w4 10))
+         (ime (ime-commit w5 61)))
+    (check-table "pin on kills secret session"
+                 (list (row "open ok" (wir/sessionresult-code s) 0)
+                       (row "set pin ok" (rcode p) 0)
+                       (row "gen bumped by pin" (b01 (fx> (wir/routerstate-text-session-gen (wir/routerresult-router p)) g0)) 1)
+                       (row "session closed by pin" (b01 (sess? w4)) 0)
+                       (row "old commit refused" (rcode ime) 3)
+                       (row "old commit undelivered" (b01 (wir/routerresult-delivered ime)) 0)))))
+
+;; A prompt whose focus moved or that saw a lock is cleared, never honored.
+(def- suite-stale-prompt () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (r0 (wir/router-set-prompt (w-rs w1) (w-ast w1) 7 "app.browser" 1 42 (w-t w1) (w-t w1) 1 t))
+         (w2 (took w1 r0))
+         (w3 (later w2 500))
+         (f (wir/router-on-focus-change (w-rs w3) (w-ast w3) "app.files" 1 (w-t w3) 1 t))
+         (w4 (took w3 f))
+         (w5 (later w4 10))
+         (r1 (rtouch w5 100 100))
+         (w6 (later w 20))
+         (r2 (wir/router-set-prompt (w-rs w6) (w-ast w6) 8 "app.browser" 1 99 (w-t w6) (w-t w6) 1 t))
+         (w7 (took w6 r2))
+         (lk (wir/router-on-lock (w-rs w7) (w-ast w7) (w-t w7) 1 t))
+         (w8 (took w7 lk)))
+    (check-table "stale prompt cleared"
+                 (list (row "arm ok" (rcode r0) 0)
+                       (row "focus ok" (rcode f) 0)
+                       (row "prompt cleared by focus" (b01 (wir/router-prompt-active? (w-rs w4))) 0)
+                       (row "stale prompt never routes" (b01 (fx= (rroute r1) 3)) 0)
+                       (row "lock ok" (rcode lk) 0)
+                       (row "prompt cleared by lock" (b01 (wir/router-prompt-active? (w-rs w8))) 0)))))
+
+;; A prompt made stale by an authority focus move the router was not told
+;; about is cleared on the next routing call itself, never honored.
+(def- suite-stale-prompt-on-call () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (r0 (wir/router-set-prompt (w-rs w1) (w-ast w1) 7 "app.browser" 1 42 (w-t w1) (w-t w1) 1 t))
+         (w2 (took w1 r0))
+         (w3 (later w2 (fx+ (wir/PROMPT-SETTLE-MS) 1)))
+         (fa (auth/auth-advance-trusted-ms (w-ast w3) (fx+ (w-t w3) 10)))
+         (fr (brk/broker-on-focus-change (w-bs w3) fa (w-reg w3) "app.browser" (w-t w3) (fx+ (w-q w3) 1) (w-t w3)))
+         (bs1 (brk/brokerresult-broker fr))
+         (astf (brk/brokerresult-auth fr))
+         (ast2 (if (null astf) fa astf))
+         (w4 (make-W (w-rs w3) ast2 bs1 (w-reg w3) (w-ep w3) (w-t w3) (fx+ (w-q w3) 1)))
+         (w5 (later w4 10))
+         (r1 (rtouch w5 100 100))
+         (w6 (took w5 r1)))
+    (check-table "stale prompt cleared on the call"
+                 (list (row "arm ok" (rcode r0) 0)
+                       (row "touch dropped pre-refocus" (rroute r1) 0)
+                       (row "prompt cleared on call" (b01 (wir/router-prompt-active? (w-rs w6))) 0)))))
+
+;; Prompts are refused on a lock fence and while the PIN keypad is active.
+(def- suite-prompt-fence () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (ast1 (auth/auth-lock-immediate (w-ast w) nil (w-t w)))
+         (wl (make-W (w-rs w) ast1 (w-bs w) (w-reg w) (w-ep w) (w-t w) (w-q w)))
+         (p1 (wir/router-set-prompt (w-rs wl) (w-ast wl) 9 "app.browser" 1 55 (w-t wl) (w-t wl) 1 t))
+         (w2 (later w 10))
+         (pp (wir/router-set-pin (w-rs w2) (w-ast w2) t (w-t w2) 1 t))
+         (w3 (took w2 pp))
+         (w4 (later w3 10))
+         (p2 (wir/router-set-prompt (w-rs w4) (w-ast w4) 9 "app.browser" 1 55 (w-t w4) (w-t w4) 1 t)))
+    (check-table "prompt refused on lock and pin"
+                 (list (row "set pin ok" (rcode pp) 0)
+                       (row "prompt on lock refused" (rcode p1) 2)
+                       (row "prompt on lock unarmed" (b01 (wir/router-prompt-active? (wir/routerresult-router p1))) 0)
+                       (row "prompt on pin refused" (rcode p2) 3)
+                       (row "prompt on pin unarmed" (b01 (wir/router-prompt-active? (wir/routerresult-router p2))) 0)))))
+
+;; Trusted time remembered: an earlier now-ms is refused after a later one.
+(def- suite-backwards-clock () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (r1 (wir/router-route-touch (w-rs w) (w-ast w) (w-bs w) (w-ep w) 100 100 5000 1 t))
+         (rs1 (wir/routerresult-router r1))
+         (r2 (wir/router-route-touch rs1 (w-ast w) (w-bs w) (w-ep w) 100 100 2000 1 t))
+         (r3 (wir/router-route-key rs1 (w-ast w) (w-bs w) (w-ep w) 65 2000 1 t)))
+    (check-table "backwards time refused"
+                 (list (row "late touch ok" (rcode r1) 0)
+                       (row "watermark moved" (b01 (fx> (wir/routerstate-last-trusted-ms rs1) 2000)) 1)
+                       (row "back touch code" (rcode r2) 6)
+                       (row "back touch undelivered" (b01 (wir/routerresult-delivered r2)) 0)
+                       (row "back key code" (rcode r3) 6)))))
+
+;; A same-app refocus at a newer focus epoch still retires the session.
+(def- suite-refocus () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (s (open-sess w1 0 71))
+         (w2 (took-s w1 s))
+         (w3 (later w2 10))
+         (fa (auth/auth-advance-trusted-ms (w-ast w3) (fx+ (w-t w3) 10)))
+         (fr (brk/broker-on-focus-change (w-bs w3) fa (w-reg w3) "app.browser" (w-t w3) (fx+ (w-q w3) 1) (w-t w3)))
+         (bs1 (brk/brokerresult-broker fr))
+         (astf (brk/brokerresult-auth fr))
+         (ast2 (if (null astf) fa astf))
+         (w4 (make-W (w-rs w3) ast2 bs1 (w-reg w3) (w-ep w3) (w-t w3) (fx+ (w-q w3) 1)))
+         (w5 (later w4 10))
+         (f (wir/router-on-focus-change (w-rs w5) (w-ast w5) "app.browser" 1 (w-t w5) 1 t))
+         (w6 (took w5 f)))
+    (check-table "same app refocus kills session"
+                 (list (row "open ok" (wir/sessionresult-code s) 0)
+                       (row "session open" (b01 (sess? w3)) 1)
+                       (row "refocus ok" (rcode f) 0)
+                       (row "session closed by refocus" (b01 (sess? w6)) 0)))))
+
+;; The keypad serves a plain latched lock but never a revocation fence.
+(def- suite-pin-fence () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (p (wir/router-set-pin (w-rs w1) (w-ast w1) t (w-t w1) 1 t))
+         (w2 (took w1 p))
+         (ast1 (auth/auth-lock-immediate (w-ast w2) (list 1) (w-t w2)))
+         (astL (lock-frame ast1 (w-t w2) (w-q w2)))
+         (wl (make-W (w-rs w2) astL (w-bs w2) (w-reg w2) (w-ep w2) (w-t w2) (w-q w2)))
+         (wl2 (later wl 1000))
+         (r1 (rtouch wl2 100 100))
+         (ast2 (auth/auth-lock-immediate (w-ast w2) nil (w-t w2)))
+         (astL2 (lock-frame ast2 (w-t w2) (w-q w2)))
+         (wp (make-W (w-rs w2) astL2 (w-bs w2) (w-reg w2) (w-ep w2) (w-t w2) (w-q w2)))
+         (wp2 (later wp 1000))
+         (r2 (rtouch wp2 100 100)))
+    (check-table "keypad yields to hard fence"
+                 (list (row "revocation lock screen" (rroute r1) 1)
+                       (row "plain lock keypad" (rroute r2) 2)
+                       (row "revocation never keypad" (b01 (fx= (rroute r1) 2)) 0)))))
+
+;; A lock clears the PIN keypad offer.
+(def- suite-lock-clears-pin () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (p (wir/router-set-pin (w-rs w1) (w-ast w1) t (w-t w1) 1 t))
+         (w2 (took w1 p))
+         (ast1 (auth/auth-lock-immediate (w-ast w2) nil (w-t w2)))
+         (w3 (make-W (w-rs w2) ast1 (w-bs w2) (w-reg w2) (w-ep w2) (w-t w2) (w-q w2)))
+         (l (wir/router-on-lock (w-rs w3) (w-ast w3) (w-t w3) 1 t))
+         (w4 (took w3 l))
+         (r1 (rtouch w4 100 100)))
+    (check-table "lock clears pin offer"
+                 (list (row "lock ok" (rcode l) 0)
+                       (row "pin cleared" (b01 (wir/routerstate-pin-active (w-rs w4))) 0)
+                       (row "touch lock screen" (rroute r1) 1)))))
+
+;; Submit a wrong PIN n times, for lockout tests.
+(def- wrong-pin ((ast auth/AuthorityState) (n i64)) -> auth/AuthorityState
+  (if (fx<= n 0)
+    ast
+    (wrong-pin (auth/authresult-state (auth/auth-verify-pin ast "0000" (auth/authoritystate-latest-trusted-ms ast))) (fx- n 1))))
+
+;; Five wrong PINs engage the retry lockout, which beats the keypad.
+(def- suite-lockout () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (ast1 (auth/auth-lock-immediate (w-ast w1) nil (w-t w1)))
+         (ast2 (lock-frame ast1 (w-t w1) (w-q w1)))
+         (ast3 (wrong-pin (auth/auth-advance-trusted-ms ast2 (fx+ (w-t w1) 100)) 5))
+         (until (auth/authoritystate-lockout-until-ms ast3))
+         (w2 (make-W (w-rs w1) ast3 (w-bs w1) (w-reg w1) (w-ep w1) (auth/authoritystate-latest-trusted-ms ast3) (w-q w1)))
+         (p (wir/router-set-pin (w-rs w2) (w-ast w2) t (w-t w2) 1 t))
+         (w3 (took w2 p))
+         (r1 (rtouch w3 100 100)))
+    (check-table "lockout beats keypad"
+                 (list (row "lockout armed" (b01 (fx> until (w-t w2))) 1)
+                       (row "set pin refused in lockout" (rcode p) 2)
+                       (row "touch still lock screen" (rroute r1) 1)))))
+
+;; Every IME binding field is checked exactly.
+(def- suite-ime-binding () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (s (open-sess w1 0 81))
+         (w2 (took-s w1 s))
+         (w3 (later w2 10))
+         (g (wir/routerstate-text-session-gen (w-rs w3)))
+         (ok (ime-commit w3 81))
+         (bad-id (ime-commit w3 82))
+         (bad-gen (ime-commit-g w3 81 (fx+ g 1)))
+         (bad-app (wir/router-ime-event (w-rs w3) (w-ast w3) (w-bs w3) (w-ep w3) 81 "app.files" 1 (fe w3) (se w3) g 1 (w-t w3) 1 t))
+         (bad-focus (wir/router-ime-event (w-rs w3) (w-ast w3) (w-bs w3) (w-ep w3) 81 "app.browser" 1 (fx+ (fe w3) 1) (se w3) g 1 (w-t w3) 1 t))
+         (bad-sess (wir/router-ime-event (w-rs w3) (w-ast w3) (w-bs w3) (w-ep w3) 81 "app.browser" 1 (fe w3) (fx+ (se w3) 1) g 1 (w-t w3) 1 t))
+         (bad-launch (wir/router-ime-event (w-rs w3) (w-ast w3) (w-bs w3) (w-ep w3) 81 "app.browser" 9 (fe w3) (se w3) g 1 (w-t w3) 1 t)))
+    (check-table "ime binding exact"
+                 (list (row "commit ok" (rcode ok) 0)
+                       (row "wrong id" (rcode bad-id) 11)
+                       (row "wrong session gen" (rcode bad-gen) 11)
+                       (row "wrong app" (rcode bad-app) 11)
+                       (row "wrong focus epoch" (rcode bad-focus) 11)
+                       (row "wrong session epoch" (rcode bad-sess) 11)
+                       (row "wrong launch gen" (rcode bad-launch) 11)))))
+
+;; Reopening a session id retires the previous incarnation.
+(def- suite-reopen-gen () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (s1 (open-sess w1 1 91))
+         (w2 (took-s w1 s1))
+         (w3 (later w2 10))
+         (g0 (wir/routerstate-text-session-gen (w-rs w3)))
+         (s2 (open-sess w3 0 91))
+         (w4 (took-s w3 s2))
+         (stale-ime (ime-commit-g w4 91 g0))
+         (fresh-ime (ime-commit w4 91)))
+    (check-table "reopen retires old session"
+                 (list (row "password open ok" (wir/sessionresult-code s1) 0)
+                       (row "reopen ok" (wir/sessionresult-code s2) 0)
+                       (row "gen bumped by reopen" (b01 (fx> (wir/routerstate-text-session-gen (w-rs w4)) g0)) 1)
+                       (row "stale commit refused" (rcode stale-ime) 11)
+                       (row "stale commit not log safe" (b01 (wir/routerresult-allow-replay-log stale-ime)) 0)
+                       (row "fresh commit ok" (rcode fresh-ime) 0)
+                       (row "fresh commit log safe" (b01 (wir/routerresult-allow-replay-log fresh-ime)) 1)))))
+
+;; A dead app refuses IME commits: owed lock and overdue watchdog both count.
+(def- suite-ime-not-running () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (s (open-sess w1 0 95))
+         (w2 (took-s w1 s))
+         (w3 (later w2 10))
+         (old (auth/auth-init "1234"))
+         (lox (brk/broker-on-lock (w-bs w3) old nil (w-t w3)))
+         (bsx (brk/brokerresult-broker lox))
+         (w4 (make-W (w-rs w3) (w-ast w3) bsx (w-reg w3) (w-ep w3) (w-t w3) (w-q w3)))
+         (ime1 (ime-commit w4 95))
+         (aw (brk/broker-arm-watchdog (w-bs w3) (w-ast w3) (w-ep w3) (w-t w3)))
+         (bsw (brk/brokerresult-broker aw))
+         (w5 (make-W (w-rs w3) (w-ast w3) bsw (w-reg w3) (w-ep w3) (fx+ (w-t w3) 10000) (w-q w3)))
+         (ime2 (ime-commit w5 95)))
+    (check-table "dead app refuses commit"
+                 (list (row "open ok" (wir/sessionresult-code s) 0)
+                       (row "lock owed commit refused" (rcode ime1) 8)
+                       (row "overdue watchdog commit refused" (rcode ime2) 8)))))
+
+;; Every entry point refuses a stale authority.
+(def- suite-stale-entries () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (old (auth/auth-init "1234"))
+         (s (wir/router-open-text-session (w-rs w) old (w-bs w) (w-ep w) 0 99 (w-t w) 1 t))
+         (i (wir/router-ime-event (w-rs w) old (w-bs w) (w-ep w) 99 "app.browser" 1 (fe w) (se w) 0 1 (w-t w) 1 t))
+         (p (wir/router-set-pin (w-rs w) old t (w-t w) 1 t))
+         (q (wir/router-set-prompt (w-rs w) old 9 "app.browser" 1 55 (w-t w) (w-t w) 1 t))
+         (c (wir/router-clear-prompt (w-rs w) old 9 55))
+         (f (wir/router-on-focus-change (w-rs w) old "app.browser" 1 (w-t w) 1 t))
+         (l (wir/router-on-lock (w-rs w) old (w-t w) 1 t))
+         (e (wir/router-on-launch-end (w-rs w) old "app.browser" 1)))
+    (check-table "stale refused on every entry"
+                 (list (row "open stale" (wir/sessionresult-code s) 1)
+                       (row "ime stale" (rcode i) 1)
+                       (row "pin stale" (rcode p) 1)
+                       (row "prompt stale" (rcode q) 1)
+                       (row "clear stale" (rcode c) 1)
+                       (row "focus stale" (rcode f) 1)
+                       (row "lock stale" (rcode l) 1)
+                       (row "end stale" (rcode e) 1)))))
+
+;; Broker gates: owed lock and overdue watchdog block input.
+(def- suite-broker-gates () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (now (w-t w))
+         (ok (wir/router-broker-can-input? (w-rs w) (w-ast w) (w-bs w) (w-ep w) (fe w) now))
+         (old (auth/auth-init "1234"))
+         (lox (brk/broker-on-lock (w-bs w) old nil now))
+         (bsx (brk/brokerresult-broker lox))
+         (owed-gate (wir/router-broker-can-input? (w-rs w) (w-ast w) bsx (w-ep w) (fe w) now))
+         (aw (brk/broker-arm-watchdog (w-bs w) (w-ast w) (w-ep w) now))
+         (bsw (brk/brokerresult-broker aw))
+         (due-gate (wir/router-broker-can-input? (w-rs w) (w-ast w) bsw (w-ep w) (fe w) (fx+ now 10000)))
+         (fresh-gate (wir/router-broker-can-input? (w-rs w) (w-ast w) bsw (w-ep w) (fe w) now))
+         (cr (brk/broker-on-crash (w-bs w) (w-ast w) (w-ep w)))
+         (bsc (brk/brokerresult-broker cr))
+         (crash-gate (wir/router-broker-can-input? (w-rs w) (w-ast w) bsc (w-ep w) (fe w) now))
+         (ex (brk/broker-on-exit (w-bs w) (w-ast w) (w-ep w)))
+         (bse (brk/brokerresult-broker ex))
+         (exit-gate (wir/router-broker-can-input? (w-rs w) (w-ast w) bse (w-ep w) (fe w) now))
+         (tk (brk/broker-on-tick bsw (w-ast w) (fx+ now 10000)))
+         (bst (brk/brokerresult-broker tk))
+         (tick-gate (wir/router-broker-can-input? (w-rs w) (w-ast w) bst (w-ep w) (fe w) now)))
+    (check-table "broker gates input"
+                 (list (row "focused can input" (b01 ok) 1)
+                       (row "lock owed blocks" (b01 owed-gate) 0)
+                       (row "fresh watchdog allows" (b01 fresh-gate) 1)
+                       (row "overdue watchdog blocks" (b01 due-gate) 0)
+                       (row "crashed app blocks" (b01 crash-gate) 0)
+                       (row "exited app blocks" (b01 exit-gate) 0)
+                       (row "missed watchdog blocks" (b01 tick-gate) 0)))))
+
+;; After unlock the broker learns the new epochs but the router must refocus
+;; before input flows again.
+(def- suite-session-epoch-gate () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (ast1 (auth/auth-lock-immediate (w-ast w) nil (w-t w)))
+         (lo (brk/broker-on-lock (w-bs w) ast1 nil (w-t w)))
+         (bs0 (brk/brokerresult-broker lo))
+         (astL (lock-frame ast1 (w-t w) (w-q w)))
+         (after (auth/authresult-state (auth/auth-verify-pin astL "1234" (w-t w))))
+         (astU (show-neutral after (w-t w) (fx+ (w-q w) 1)))
+         (fc (brk/broker-on-focus-change bs0 astU (w-reg w) "app.browser" (w-t w) (fx+ (w-q w) 1) (w-t w)))
+         (bs1 (brk/brokerresult-broker fc))
+         (astf (brk/brokerresult-auth fc))
+         (ast2 (if (null astf) astU astf))
+         (w2 (later (make-W (w-rs w) ast2 bs1 (w-reg w) (w-ep w) (w-t w) (w-q w)) 10))
+         (r1 (rtouch w2 100 100))
+         (f (wir/router-on-focus-change (w-rs w2) (w-ast w2) "app.browser" 1 (w-t w2) 1 t))
+         (w3 (took w2 f))
+         (w4 (later w3 10))
+         (r2 (rtouch w4 100 100)))
+    (check-table "unlock needs refocus"
+                 (list (row "touch before refocus dropped" (rroute r1) 0)
+                       (row "touch before refocus code" (rcode r1) 7)
+                       (row "refocus ok" (rcode f) 0)
+                       (row "touch after refocus app" (rroute r2) 6)))))
+
+;; A trusted-time rollback alone is refused as stale.
+(def- suite-stale-latest () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 100))
+         (r1 (rtouch w1 100 100))
+         (r2 (wir/router-route-touch (wir/routerresult-router r1) (w-ast w) (w-bs w) (w-ep w) 100 100 (w-t w1) 1 t))
+         (r3 (wir/router-route-key (wir/routerresult-router r1) (w-ast w) (w-bs w) (w-ep w) 65 (w-t w1) 1 t)))
+    (check-table "trusted time rollback refused"
+                 (list (row "later touch ok" (rcode r1) 0)
+                       (row "old clock touch stale" (rcode r2) 1)
+                       (row "old clock key stale" (rcode r3) 1)))))
+
+;; The PIN keypad cannot be armed while a revocation waits.
+(def- suite-setpin-revocation () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (ast1 (auth/auth-lock-immediate (w-ast w) (list 1) (w-t w)))
+         (astL (lock-frame ast1 (w-t w) (w-q w)))
+         (wl (make-W (w-rs w) astL (w-bs w) (w-reg w) (w-ep w) (w-t w) (w-q w)))
+         (wl2 (later wl 10))
+         (p (wir/router-set-pin (w-rs wl2) (w-ast wl2) t (w-t wl2) 1 t)))
+    (check-table "revocation refuses set-pin"
+                 (list (row "set pin refused" (rcode p) 2)
+                       (row "pin not armed" (b01 (wir/routerstate-pin-active (wir/routerresult-router p))) 0)))))
+
+;; The lock fence applies to keys, not just touches.
+(def- suite-lock-key () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (ast1 (auth/auth-lock-immediate (w-ast w) nil (w-t w)))
+         (wl (make-W (w-rs w) ast1 (w-bs w) (w-reg w) (w-ep w) (w-t w) (w-q w)))
+         (k (wir/router-route-key (w-rs wl) (w-ast wl) (w-bs wl) (w-ep wl) 65 (w-t wl) 1 t)))
+    (check-table "lock fences keys"
+                 (list (row "locked key goes lock screen" (rroute k) 1)
+                       (row "locked key never app" (b01 (fx= (rroute k) 6)) 0)
+                       (row "locked key no replay" (b01 (wir/routerresult-allow-replay-log k)) 0)))))
+
+;; The lock fence applies to opening a text session too.
+(def- suite-open-fence () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (ast1 (auth/auth-lock-immediate (w-ast w) nil (w-t w)))
+         (wl (make-W (w-rs w) ast1 (w-bs w) (w-reg w) (w-ep w) (w-t w) (w-q w)))
+         (s (open-sess wl 0 97)))
+    (check-table "lock fences open"
+                 (list (row "open while locked" (wir/sessionresult-code s) 2)
+                       (row "no session created" (b01 (sess? (took-s wl s))) 0)))))
+
+;; The settle window drops keys as well as taps.
+(def- suite-settle-key () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (r0 (wir/router-set-prompt (w-rs w1) (w-ast w1) 7 "app.browser" 1 42 (w-t w1) (w-t w1) 1 t))
+         (w2 (took w1 r0))
+         (k (wir/router-route-key (w-rs w2) (w-ast w2) (w-bs w2) (w-ep w2) 65 (w-t w2) 1 t)))
+    (check-table "settle drops keys"
+                 (list (row "settle key dropped" (rroute k) 0)
+                       (row "settle key code" (rcode k) 5)))))
+
+;; A caller-supplied shown time cannot move the settle anchor.
+(def- suite-settle-anchored () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (r0 (wir/router-set-prompt (w-rs w1) (w-ast w1) 7 "app.browser" 1 42 0 (w-t w1) 1 t))
+         (w2 (took w1 r0))
+         (r1 (rtouch w2 100 100)))
+    (check-table "settle anchored to trusted time"
+                 (list (row "bogus shown still settles" (rroute r1) 0)
+                       (row "settle code" (rcode r1) 5)))))
+
+;; Only the exact request id and nonce close a prompt.
+(def- suite-clear-prompt () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (r0 (wir/router-set-prompt (w-rs w1) (w-ast w1) 7 "app.browser" 1 42 (w-t w1) (w-t w1) 1 t))
+         (w2 (took w1 r0))
+         (wrong (wir/router-clear-prompt (w-rs w2) (w-ast w2) 7 43))
+         (w3 (took w2 wrong))
+         (right (wir/router-clear-prompt (w-rs w3) (w-ast w3) 7 42))
+         (w4 (took w3 right)))
+    (check-table "clear needs exact prompt"
+                 (list (row "wrong nonce keeps prompt" (b01 (wir/router-prompt-active? (w-rs w3))) 1)
+                       (row "right nonce clears" (b01 (wir/router-prompt-active? (w-rs w4))) 0)
+                       (row "nonce zeroed" (wir/routerstate-prompt-nonce (w-rs w4)) 0)
+                       (row "req zeroed" (wir/routerstate-prompt-req-id (w-rs w4)) 0)))))
+
+;; The focus epoch is tracked and the canonical form covers it.
+(def- suite-focus-epoch-field () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (fe0 (auth/authoritystate-focus-epoch (w-ast w)))
+         (h0 (wir/router-state-hash (w-rs w)))
+         (h1 (wir/router-state-hash (wir/router-set-viewport (w-rs w) 0 0 100 100))))
+    (check-table "focus epoch tracked in hash"
+                 (list (row "focus epoch bound" (wir/routerstate-focus-epoch (w-rs w)) fe0)
+                       (row "hash sees viewport" (b01 (fx= h0 h1)) 0)))))
+
+;; A rejected or bad clock never advances the trusted watermark.
+(def- suite-clock-poison () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (lt0 (wir/routerstate-last-trusted-ms (w-rs w)))
+         (bad (wir/router-route-touch (w-rs w) (w-ast w) (w-bs w) (w-ep w) 100 100 1798637651000 2 t))
+         (w1 (took w bad))
+         (good (rtouch w1 100 100))
+         (pin-bad (wir/router-set-pin (w-rs w1) (w-ast w1) t 1798637651000 2 t))
+         (w2 (took w1 pin-bad))
+         (pin-good (wir/router-set-pin (w-rs w2) (w-ast w2) t (w-t w2) 1 t))
+         (w3 (took w2 pin-good))
+         (pin-off (wir/router-set-pin (w-rs w3) (w-ast w3) nil (w-t w3) 1 t))
+         (w4 (took w3 pin-off))
+         (pr-bad (wir/router-set-prompt (w-rs w4) (w-ast w4) 7 "app.browser" 1 42 (w-t w4) 1798637651000 2 t))
+         (w5 (took w4 pr-bad))
+         (good2 (rtouch w5 100 100))
+         (f-bad (wir/router-on-focus-change (w-rs w5) (w-ast w5) "app.browser" 1 1798637651000 2 t))
+         (w6 (took w5 f-bad))
+         (good3 (rtouch w6 100 100))
+         (l-bad (wir/router-on-lock (w-rs w6) (w-ast w6) 1798637651000 2 t))
+         (w7 (took w6 l-bad)))
+    (check-table "bad clock never poisons watermark"
+                 (list (row "wall touch code" (rcode bad) 6)
+                       (row "watermark held" (wir/routerstate-last-trusted-ms (wir/routerresult-router bad)) lt0)
+                       (row "good touch after wall" (rroute good) 6)
+                       (row "wall pin code" (rcode pin-bad) 6)
+                       (row "good pin after wall" (rcode pin-good) 0)
+                       (row "pin off ok" (rcode pin-off) 0)
+                       (row "wall prompt code" (rcode pr-bad) 6)
+                       (row "good touch after prompt wall" (rroute good2) 6)
+                       (row "wall focus code" (rcode f-bad) 6)
+                       (row "good touch after focus wall" (rroute good3) 6)
+                       (row "wall lock code ok" (rcode l-bad) 0)
+                       (row "watermark still held" (wir/routerstate-last-trusted-ms (w-rs w7)) lt0)))))
+
+;; Prompt binding is exact: wrong app, invalidated and changed prompts fail closed.
+(def- suite-prompt-bind () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (wrong (wir/router-set-prompt (w-rs w1) (w-ast w1) 7 "app.files" 1 42 (w-t w1) (w-t w1) 1 t))
+         (w2 (took w1 wrong))
+         (cons (auth/auth-request-consent (w-ast w1) "app.browser" 2 1 "camera access test" (fx+ (w-t w1) 10) (fx+ (w-q w1) 1) 0 36 100 100))
+         (ast1 (auth/authresult-state cons))
+         (pr (auth/authoritystate-active-prompt ast1))
+         (rid (if (null pr) 0 (auth/promptrequest-req-id pr)))
+         (pg (if (null pr) 0 (auth/promptrequest-present-gen pr)))
+         (w3 (make-W (w-rs w2) ast1 (w-bs w2) (w-reg w2) (w-ep w2) (fx+ (w-t w1) 10) (fx+ (w-q w1) 1)))
+         (w4 (later w3 10))
+         (arm (wir/router-set-prompt (w-rs w4) (w-ast w4) rid "app.browser" pg 42 (w-t w4) (w-t w4) 1 t))
+         (w5 (took w4 arm))
+         (w6 (later w5 (fx+ (wir/PROMPT-SETTLE-MS) 1)))
+         (t1 (rtouch w6 100 100))
+         (astX (auth/auth-fail-open-prompt (w-ast w6) (w-t w6)))
+         (w7 (make-W (w-rs w6) astX (w-bs w6) (w-reg w6) (w-ep w6) (w-t w6) (w-q w6)))
+         (w8 (later w7 10))
+         (t2 (rtouch w8 100 100))
+         (w9 (took w8 t2))
+         (w9b (later w9 10))
+         (t3 (rtouch w9b 100 100)))
+    (check-table "prompt binding exact"
+                 (list (row "wrong app refused" (rcode wrong) 7)
+                       (row "wrong app unarmed" (b01 (wir/router-prompt-active? (wir/routerresult-router wrong))) 0)
+                       (row "real consent armed" (rcode arm) 0)
+                       (row "live prompt routes" (rroute t1) 3)
+                       (row "invalidated drops transitional" (rroute t2) 0)
+                       (row "invalidated code prompt" (rcode t2) 4)
+                       (row "invalidated never app" (b01 (fx= (rroute t2) 6)) 0)
+                       (row "invalidated undelivered" (b01 (wir/routerresult-delivered t2)) 0)
+                       (row "invalidated cleared" (b01 (wir/router-prompt-active? (w-rs w9))) 0)
+                       (row "next touch reaches app" (rroute t3) 6)))))
+
+;; A prompt changed after arming is cleared until the shell re-arms it.
+(def- suite-prompt-change () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (cons (auth/auth-request-consent (w-ast w1) "app.browser" 2 1 "camera access test" (fx+ (w-t w1) 10) (fx+ (w-q w1) 1) 0 36 100 100))
+         (ast1 (auth/authresult-state cons))
+         (pr (auth/authoritystate-active-prompt ast1))
+         (rid (if (null pr) 0 (auth/promptrequest-req-id pr)))
+         (pg (if (null pr) 0 (auth/promptrequest-present-gen pr)))
+         (w2 (make-W (w-rs w1) ast1 (w-bs w1) (w-reg w1) (w-ep w1) (fx+ (w-t w1) 10) (fx+ (w-q w1) 1)))
+         (w3 (later w2 10))
+         (arm (wir/router-set-prompt (w-rs w3) (w-ast w3) rid "app.browser" pg 42 (w-t w3) (w-t w3) 1 t))
+         (w4 (took w3 arm))
+         (ast2 (auth/auth-on-prompt-change (w-ast w4) "new content digest for changed prompt"))
+         (w5 (make-W (w-rs w4) ast2 (w-bs w4) (w-reg w4) (w-ep w4) (w-t w4) (w-q w4)))
+         (w6 (later w5 (fx+ (wir/PROMPT-SETTLE-MS) 1)))
+         (t1 (rtouch w6 100 100))
+         (w7 (took w6 t1))
+         (k1 (wir/router-route-key (w-rs w7) (w-ast w7) (w-bs w7) (w-ep w7) 65 (w-t w7) 1 t))
+         (o1 (open-sess w7 0 11))
+         (ime1 (ime-commit w7 11)))
+    (check-table "changed prompt cleared"
+                 (list (row "arm ok" (rcode arm) 0)
+                       (row "changed never prompt" (b01 (fx= (rroute t1) 3)) 0)
+                       (row "changed drops transitional" (rroute t1) 0)
+                       (row "changed code prompt" (rcode t1) 4)
+                       (row "changed never app" (b01 (fx= (rroute t1) 6)) 0)
+                       (row "changed undelivered" (b01 (wir/routerresult-delivered t1)) 0)
+                       (row "changed key drops" (rroute k1) 0)
+                       (row "changed key never app" (b01 (fx= (rroute k1) 6)) 0)
+                       (row "changed open refused" (wir/sessionresult-code o1) 4)
+                       (row "changed ime refused" (rcode ime1) 4)
+                       (row "changed cleared" (b01 (wir/router-prompt-active? (w-rs w7))) 0)))))
+
+;; A late launch end for an old launch never clears a newer launch prompt.
+(def- suite-launch-end-gen () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (f2 (wir/router-on-focus-change (w-rs w1) (w-ast w1) "app.browser" 2 (w-t w1) 1 t))
+         (w2 (took w1 f2))
+         (w3 (later w2 10))
+         (arm (wir/router-set-prompt (w-rs w3) (w-ast w3) 7 "app.browser" 1 42 (w-t w3) (w-t w3) 1 t))
+         (w4 (took w3 arm))
+         (w5 (later w4 (fx+ (wir/PROMPT-SETTLE-MS) 1)))
+         (t0 (rtouch w5 100 100))
+         (old (wir/router-on-launch-end (w-rs w5) (w-ast w5) "app.browser" 1))
+         (w6 (took w5 old))
+         (w7 (later w6 10))
+         (t1 (rtouch w7 100 100))
+         (nu (wir/router-on-launch-end (w-rs w7) (w-ast w7) "app.browser" 2))
+         (w8 (took w7 nu)))
+    (check-table "launch end bound to gen"
+                 (list (row "gen2 focus ok" (rcode f2) 0)
+                       (row "gen2 arm ok" (rcode arm) 0)
+                       (row "gen2 prompt routes" (rroute t0) 3)
+                       (row "old end keeps prompt" (b01 (wir/router-prompt-active? (w-rs w6))) 1)
+                       (row "old end still prompt" (rroute t1) 3)
+                       (row "new end ok" (rcode nu) 0)
+                       (row "new end clears" (b01 (wir/router-prompt-active? (w-rs w8))) 0)))))
+
+;; Pre-refocus IME touches and keys are dropped, never delivered stale.
+(def- suite-ime-epoch () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (s (open-sess w1 0 77))
+         (w2 (took-s w1 s))
+         (w3 (later w2 10))
+         (fa (auth/auth-advance-trusted-ms (w-ast w3) (fx+ (w-t w3) 10)))
+         (fr (brk/broker-on-focus-change (w-bs w3) fa (w-reg w3) "app.browser" (w-t w3) (fx+ (w-q w3) 1) (w-t w3)))
+         (bs1 (brk/brokerresult-broker fr))
+         (astf (brk/brokerresult-auth fr))
+         (ast2 (if (null astf) fa astf))
+         (w4 (make-W (w-rs w3) ast2 bs1 (w-reg w3) (w-ep w3) (w-t w3) (fx+ (w-q w3) 1)))
+         (w5 (later w4 10))
+         (ime-t (rtouch w5 10 600))
+         (w6 (took w5 ime-t))
+         (w7 (later w4 10))
+         (k (wir/router-route-key (w-rs w7) (w-ast w7) (w-bs w7) (w-ep w7) 65 (w-t w7) 1 t))
+         (w8 (took w7 k)))
+    (check-table "pre refocus input dropped"
+                 (list (row "open ok" (wir/sessionresult-code s) 0)
+                       (row "stale ime touch dropped" (rroute ime-t) 0)
+                       (row "stale ime never ime" (b01 (fx= (rroute ime-t) 5)) 0)
+                       (row "stale ime kills session" (b01 (sess? w6)) 0)
+                       (row "stale key dropped" (rroute k) 0)
+                       (row "stale key never app" (b01 (fx= (rroute k) 6)) 0)))))
+
+;; A replayed pre lockout snapshot with identical trusted time is refused.
+;; Replay astB (same latest-trusted-ms and epochs, lockout zero) so the
+;; lockout watermark alone must refuse it; replaying an older time would
+;; be refused by the trusted-time check even with the lockout guard removed.
+(def- suite-lockout-replay () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (astL (auth/auth-lock-immediate (w-ast w1) nil (w-t w1)))
+         (astF (lock-frame astL (w-t w1) (w-q w1)))
+         (astB (auth/auth-advance-trusted-ms astF (fx+ (w-t w1) 100)))
+         (astLock (wrong-pin astB 5))
+         (w2 (make-W (w-rs w1) astLock (w-bs w1) (w-reg w1) (w-ep w1) (auth/authoritystate-latest-trusted-ms astLock) (w-q w1)))
+         (p1 (wir/router-set-pin (w-rs w2) (w-ast w2) t (w-t w2) 1 t))
+         (w3 (took w2 p1))
+         (stale (wir/router-stale? (w-rs w3) astB))
+         (p2 (wir/router-set-pin (w-rs w3) astB t (w-t w3) 1 t))
+         (t1 (wir/router-route-touch (w-rs w3) astB (w-bs w3) (w-ep w3) 100 100 (w-t w3) 1 t))
+         (k1 (wir/router-route-key (w-rs w3) astB (w-bs w3) (w-ep w3) 53 (w-t w3) 1 t)))
+    (check-table "pre lockout replay refused"
+                 (list (row "set pin refused in lockout" (rcode p1) 2)
+                       (row "replay is stale" (b01 stale) 1)
+                       (row "replay pin refused" (rcode p2) 1)
+                       (row "replay touch dropped" (rroute t1) 0)
+                       (row "replay never keypad" (b01 (fx= (rroute t1) 2)) 0)
+                       (row "replay key stale" (rcode k1) 1)
+                       (row "replay key never keypad" (b01 (fx= (rroute k1) 2)) 0)))))
+
+;; Secret keys stay log suppressed across PIN and prompt kills.
+(def- suite-redact-sticky () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (s (open-sess w1 1 61))
+         (w2 (took-s w1 s))
+         (w3 (later w2 10))
+         (pr (wir/router-set-prompt (w-rs w3) (w-ast w3) 7 "app.browser" 1 42 (w-t w3) (w-t w3) 1 t))
+         (w4 (took w3 pr))
+         (w5 (later w4 10))
+         (cl (wir/router-clear-prompt (w-rs w5) (w-ast w5) 7 42))
+         (w6 (took w5 cl))
+         (w7 (later w6 10))
+         (k1 (wir/router-route-key (w-rs w7) (w-ast w7) (w-bs w7) (w-ep w7) 115 (w-t w7) 1 t))
+         (w8 (later w 20))
+         (s2 (open-sess w8 1 62))
+         (w9 (took-s w8 s2))
+         (w10 (later w9 10))
+         (p (wir/router-set-pin (w-rs w10) (w-ast w10) t (w-t w10) 1 t))
+         (w11 (took w10 p))
+         (w12 (later w11 10))
+         (po (wir/router-set-pin (w-rs w12) (w-ast w12) nil (w-t w12) 1 t))
+         (w13 (took w12 po))
+         (w14 (later w13 10))
+         (k2 (wir/router-route-key (w-rs w14) (w-ast w14) (w-bs w14) (w-ep w14) 115 (w-t w14) 1 t)))
+    (check-table "secret stays suppressed"
+                 (list (row "prompt arm ok" (rcode pr) 0)
+                       (row "clear ok" (rcode cl) 0)
+                       (row "key after prompt suppressed" (b01 (wir/routerresult-allow-replay-log k1)) 0)
+                       (row "pin on ok" (rcode p) 0)
+                       (row "pin off ok" (rcode po) 0)
+                       (row "key after pin suppressed" (b01 (wir/routerresult-allow-replay-log k2)) 0)))))
+
+;; PIN activation clears the prompt underneath it.
+(def- suite-pin-covers-prompt () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (arm (wir/router-set-prompt (w-rs w1) (w-ast w1) 7 "app.browser" 1 42 (w-t w1) (w-t w1) 1 t))
+         (w2 (took w1 arm))
+         (w3 (later w2 10))
+         (pin (wir/router-set-pin (w-rs w3) (w-ast w3) t (w-t w3) 1 t))
+         (w4 (took w3 pin))
+         (w5 (later w4 1000))
+         (off (wir/router-set-pin (w-rs w5) (w-ast w5) nil (w-t w5) 1 t))
+         (w6 (took w5 off))
+         (t1 (rtouch w6 100 100)))
+    (check-table "pin clears prompt"
+                 (list (row "arm ok" (rcode arm) 0)
+                       (row "pin on ok" (rcode pin) 0)
+                       (row "prompt cleared by pin" (b01 (wir/router-prompt-active? (w-rs w4))) 0)
+                       (row "pin off ok" (rcode off) 0)
+                       (row "touch after never prompt" (b01 (fx= (rroute t1) 3)) 0)))))
+
+;; An armed keypad yields to latch and lockout fences on touch and key.
+(def- suite-keypad-fence () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (p (wir/router-set-pin (w-rs w1) (w-ast w1) t (w-t w1) 1 t))
+         (w2 (took w1 p))
+         (ast1 (auth/auth-lock-immediate (w-ast w2) nil (w-t w2)))
+         (wl (make-W (w-rs w2) ast1 (w-bs w2) (w-reg w2) (w-ep w2) (w-t w2) (w-q w2)))
+         (wl2 (later wl 1000))
+         (t1 (rtouch wl2 100 100))
+         (k1 (wir/router-route-key (w-rs wl2) (w-ast wl2) (w-bs wl2) (w-ep wl2) 53 (w-t wl2) 1 t))
+         (w3 (later w 20))
+         (p2 (wir/router-set-pin (w-rs w3) (w-ast w3) t (w-t w3) 1 t))
+         (w4 (took w3 p2))
+         (ast2 (auth/auth-lock-immediate (w-ast w4) nil (w-t w4)))
+         (astF (lock-frame ast2 (w-t w4) (w-q w4)))
+         (astB (auth/auth-advance-trusted-ms astF (fx+ (w-t w4) 100)))
+         (astL (wrong-pin astB 5))
+         (w5 (make-W (w-rs w4) astL (w-bs w4) (w-reg w4) (w-ep w4) (auth/authoritystate-latest-trusted-ms astL) (w-q w4)))
+         (w6 (later w5 100))
+         (t2 (rtouch w6 100 100))
+         (k2 (wir/router-route-key (w-rs w6) (w-ast w6) (w-bs w6) (w-ep w6) 53 (w-t w6) 1 t))
+         (w7 (later w 30))
+         (p3 (wir/router-set-pin (w-rs w7) (w-ast w7) t (w-t w7) 1 t))
+         (w8 (took w7 p3))
+         (ast3 (auth/auth-lock-immediate (w-ast w8) nil (w-t w8)))
+         (ast4 (lock-frame ast3 (w-t w8) (w-q w8)))
+         (astU (auth/authresult-state (auth/auth-verify-pin ast4 "1234" (w-t w8))))
+         (w9 (make-W (w-rs w8) astU (w-bs w8) (w-reg w8) (w-ep w8) (w-t w8) (w-q w8)))
+         (w10 (later w9 100))
+         (t3 (rtouch w10 100 100))
+         (k3 (wir/router-route-key (w-rs w10) (w-ast w10) (w-bs w10) (w-ep w10) 53 (w-t w10) 1 t)))
+    (check-table "armed keypad yields to fences"
+                 (list (row "latch touch lock screen" (rroute t1) 1)
+                       (row "latch key lock screen" (rroute k1) 1)
+                       (row "latch never keypad" (b01 (fx= (rroute t1) 2)) 0)
+                       (row "lockout touch lock screen" (rroute t2) 1)
+                       (row "lockout key lock screen" (rroute k2) 1)
+                       (row "lockout never keypad" (b01 (fx= (rroute t2) 2)) 0)
+                       (row "neutral touch lock screen" (rroute t3) 1)
+                       (row "neutral key lock screen" (rroute k3) 1)
+                       (row "neutral never keypad" (b01 (fx= (rroute t3) 2)) 0)))))
+
+;; Lock ends the session at once and a dead broker ends IME touches.
+(def- suite-kill-paths () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (s (open-sess w1 0 11))
+         (w2 (took-s w1 s))
+         (w3 (later w2 10))
+         (l (wir/router-on-lock (w-rs w3) (w-ast w3) (w-t w3) 1 t))
+         (w4 (took w3 l))
+         (w5 (later w 20))
+         (s2 (open-sess w5 0 12))
+         (w6 (took-s w5 s2))
+         (w7 (later w6 10))
+         (cr (brk/broker-on-crash (w-bs w7) (w-ast w7) (w-ep w7)))
+         (bs1 (brk/brokerresult-broker cr))
+         (w8 (make-W (w-rs w7) (w-ast w7) bs1 (w-reg w7) (w-ep w7) (w-t w7) (w-q w7)))
+         (w9 (later w8 10))
+         (ime-t (rtouch w9 10 600))
+         (w10 (took w9 ime-t)))
+    (check-table "lock and dead broker kill"
+                 (list (row "open ok" (wir/sessionresult-code s) 0)
+                       (row "lock ok" (rcode l) 0)
+                       (row "session closed by lock" (b01 (sess? w4)) 0)
+                       (row "reopen ok" (wir/sessionresult-code s2) 0)
+                       (row "dead ime touch dropped" (rroute ime-t) 0)
+                       (row "dead ime never ime" (b01 (fx= (rroute ime-t) 5)) 0)
+                       (row "dead ime kills session" (b01 (sess? w10)) 0)))))
+
+;; Losing focus on a bad clock still ends the session.
+(def- suite-focus-bad-clock () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (s (open-sess w1 0 11))
+         (w2 (took-s w1 s))
+         (w3 (later w2 10))
+         (f (wir/router-on-focus-change (w-rs w3) (w-ast w3) "app.files" 1 1798637651000 2 t))
+         (w4 (took w3 f))
+         (w5 (later w4 10))
+         (t1 (rtouch w5 100 100)))
+    (check-table "focus loss ends session on bad clock"
+                 (list (row "open ok" (wir/sessionresult-code s) 0)
+                       (row "bad focus code" (rcode f) 6)
+                       (row "session closed on bad clock" (b01 (sess? w4)) 0)
+                       (row "focus binding kept" (rroute t1) 6)))))
+
+;; Arming against a live authority prompt must match it exactly.
+(def- suite-prompt-req () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (cons (auth/auth-request-consent (w-ast w1) "app.browser" 2 1 "camera access test" (fx+ (w-t w1) 10) (fx+ (w-q w1) 1) 0 36 100 100))
+         (ast1 (auth/authresult-state cons))
+         (pr (auth/authoritystate-active-prompt ast1))
+         (rid (if (null pr) 0 (auth/promptrequest-req-id pr)))
+         (pg (if (null pr) 0 (auth/promptrequest-present-gen pr)))
+         (w2 (make-W (w-rs w1) ast1 (w-bs w1) (w-reg w1) (w-ep w1) (fx+ (w-t w1) 10) (fx+ (w-q w1) 1)))
+         (w3 (later w2 10))
+         (bad (wir/router-set-prompt (w-rs w3) (w-ast w3) (fx+ rid 99) "app.browser" pg 42 (w-t w3) (w-t w3) 1 t))
+         (w4 (took w3 bad))
+         (badpg (wir/router-set-prompt (w-rs w3) (w-ast w3) rid "app.browser" (fx+ pg 99) 42 (w-t w3) (w-t w3) 1 t))
+         (w5 (took w3 badpg)))
+    (check-table "wrong request refused at arm"
+                 (list (row "wrong req refused" (rcode bad) 4)
+                       (row "wrong req unarmed" (b01 (wir/router-prompt-active? (w-rs w4))) 0)
+                       (row "wrong present-gen refused" (rcode badpg) 4)
+                       (row "wrong present-gen unarmed" (b01 (wir/router-prompt-active? (w-rs w5))) 0)))))
+
+;; Broker liveness binds generation and focus.
+(def- suite-broker-bind () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (now (w-t w))
+         (ok (wir/router-broker-can-input? (w-rs w) (w-ast w) (w-bs w) (w-ep w) (fe w) now))
+         (f9 (wir/router-on-focus-change (w-rs w) (w-ast w) "app.browser" 9 now 1 t))
+         (w2 (took w f9))
+         (bad-gen (wir/router-broker-can-input? (w-rs w2) (w-ast w) (w-bs w) (w-ep w) (fe w) now))
+         (fF (wir/router-on-focus-change (w-rs w) (w-ast w) "app.files" 1 now 1 t))
+         (w3 (took w fF))
+         (bad-app (wir/router-broker-can-input? (w-rs w3) (w-ast w) (w-bs w) (w-ep w) (fe w) now)))
+    (check-table "broker binding exact"
+                 (list (row "focused can input" (b01 ok) 1)
+                       (row "wrong gen blocks" (b01 bad-gen) 0)
+                       (row "wrong app blocks" (b01 bad-app) 0)))))
+
+;; Deactivation always clears the keypad offer, even fenced.
+(def- suite-pin-off-fenced () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (p (wir/router-set-pin (w-rs w1) (w-ast w1) t (w-t w1) 1 t))
+         (w2 (took w1 p))
+         (ast1 (auth/auth-lock-immediate (w-ast w2) (list 1) (w-t w2)))
+         (astF (lock-frame ast1 (w-t w2) (w-q w2)))
+         (w3 (make-W (w-rs w2) astF (w-bs w2) (w-reg w2) (w-ep w2) (w-t w2) (w-q w2)))
+         (off (wir/router-set-pin (w-rs w3) (w-ast w3) nil (w-t w3) 1 t))
+         (w4 (took w3 off)))
+    (check-table "fenced deactivation clears"
+                 (list (row "pin on ok" (rcode p) 0)
+                       (row "off ok while fenced" (rcode off) 0)
+                       (row "pin cleared" (b01 (wir/routerstate-pin-active (w-rs w4))) 0)))))
+
+;; One full lockout then correct unlock then a second lock cycle stays usable.
+;; The second cycle must accept set-pin and route to the keypad; the old
+;; lockout watermark must not brick it after the first router call.
+(def- suite-lockout-cycle () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (astL1 (auth/auth-lock-immediate (w-ast w1) nil (w-t w1)))
+         (astF1 (lock-frame astL1 (w-t w1) (w-q w1)))
+         (astB1 (auth/auth-advance-trusted-ms astF1 (fx+ (w-t w1) 100)))
+         (astLock (wrong-pin astB1 5))
+         (until (auth/authoritystate-lockout-until-ms astLock))
+         (wL1 (make-W (w-rs w1) astLock (w-bs w1) (w-reg w1) (w-ep w1) (auth/authoritystate-latest-trusted-ms astLock) (w-q w1)))
+         (pLock (wir/router-set-pin (w-rs wL1) (w-ast wL1) t (w-t wL1) 1 t))
+         (wExp (later wL1 (fx+ 30000 10000)))
+         (astU1 (auth/authresult-state (auth/auth-verify-pin (w-ast wExp) "1234" (w-t wExp))))
+         (astN (show-neutral astU1 (w-t wExp) (fx+ (w-q wExp) 1)))
+         (wU1 (make-W (wir/routerresult-router pLock) astN (w-bs wL1) (w-reg wL1) (w-ep wL1) (w-t wExp) (w-q wL1)))
+         (pOn (wir/router-set-pin (w-rs wU1) (w-ast wU1) t (w-t wU1) 1 t))
+         (wU2 (took wU1 pOn))
+         (pOff (wir/router-set-pin (w-rs wU2) (w-ast wU2) nil (w-t wU2) 1 t))
+         (wU4 (took wU2 pOff))
+         (astL2a (auth/auth-lock-immediate (w-ast wU4) nil (w-t wU4)))
+         (astL2 (lock-frame astL2a (w-t wU4) (fx+ (w-q wU4) 100)))
+         (wL2 (make-W (w-rs wU4) astL2 (w-bs wU4) (w-reg wU4) (w-ep wU4) (w-t wU4) (w-q wU4)))
+         (onL2 (wir/router-on-lock (w-rs wL2) (w-ast wL2) (w-t wL2) 1 t))
+         (wL3 (took wL2 onL2))
+         (wL3b (later wL3 10))
+         (p2 (wir/router-set-pin (w-rs wL3b) (w-ast wL3b) t (w-t wL3b) 1 t))
+         (wL4 (took wL3b p2))
+         (wL5 (later wL4 10))
+         (t2 (rtouch wL5 100 100))
+         (k2 (wir/router-route-key (w-rs wL5) (w-ast wL5) (w-bs wL5) (w-ep wL5) 53 (w-t wL5) 1 t))
+         (stale2 (wir/router-stale? (w-rs wL5) (w-ast wL5))))
+    (check-table "lockout unlock next lock usable"
+                 (list (row "lockout armed" (b01 (fx> until (w-t wL1))) 1)
+                       (row "first cycle fenced" (rcode pLock) 2)
+                       (row "keypad after expire" (rcode pOn) 0)
+                       (row "pin off ok" (rcode pOff) 0)
+                       (row "second on lock ok" (rcode onL2) 0)
+                       (row "second set pin ok" (rcode p2) 0)
+                       (row "second not stale" (b01 stale2) 0)
+                       (row "second touch keypad" (rroute t2) 2)
+                       (row "second touch ok" (rcode t2) 0)
+                       (row "second key keypad" (rroute k2) 2)
+                       (row "second never stale" (b01 (fx= (rcode t2) 1)) 0)
+                       (row "second never app" (b01 (fx= (rroute t2) 6)) 0))))
+)
+
+;; A live authority prompt the router never armed fences touch and key.
+(def- suite-live-unarmed () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (cons (auth/auth-request-consent (w-ast w1) "app.browser" 2 1 "camera access test" (fx+ (w-t w1) 10) (fx+ (w-q w1) 1) 0 36 100 100))
+         (ast1 (auth/authresult-state cons))
+         (w2 (make-W (w-rs w1) ast1 (w-bs w1) (w-reg w1) (w-ep w1) (fx+ (w-t w1) 10) (fx+ (w-q w1) 1)))
+         (w3 (later w2 10))
+         (t1 (rtouch w3 100 100))
+         (k1 (wir/router-route-key (w-rs w3) (w-ast w3) (w-bs w3) (w-ep w3) 65 (w-t w3) 1 t))
+         (o1 (open-sess w3 0 11))
+         (c1 (rtouch w3 10 10))
+         (s1 (open-sess w 0 12))
+         (wS (took-s w s1))
+         (wS2 (later wS 10))
+         (ime1 (ime-commit wS2 12)))
+    (check-table "unarmed live prompt fences"
+                 (list (row "touch dropped" (rroute t1) 0)
+                       (row "touch code prompt" (rcode t1) 4)
+                       (row "touch never app" (b01 (fx= (rroute t1) 6)) 0)
+                       (row "touch undelivered" (b01 (wir/routerresult-delivered t1)) 0)
+                       (row "key dropped" (rroute k1) 0)
+                       (row "key never app" (b01 (fx= (rroute k1) 6)) 0)
+                       (row "open refused" (wir/sessionresult-code o1) 4)
+                       (row "chrome also fenced" (rroute c1) 0)
+                       (row "control open ok" (wir/sessionresult-code s1) 0)
+                       (row "control ime ok" (rcode ime1) 0))))
+)
+
+;; Refusals after a validated good clock still record trusted time.
+(def- suite-refusal-trusted-time () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (s0 (open-sess w1 0 11))
+         (w2 (took-s w1 s0))
+         (w3 (later w2 10))
+         (bad-open (wir/router-open-text-session (w-rs w3) (w-ast w3) (w-bs w3) (w-ep w3) 0 0 5000 1 t))
+         (rs1 (wir/sessionresult-router bad-open))
+         (back1 (wir/router-route-key rs1 (w-ast w3) (w-bs w3) (w-ep w3) 65 2000 1 t))
+         (mismatch (wir/router-ime-event (w-rs w3) (w-ast w3) (w-bs w3) (w-ep w3) 99 "app.browser" 1 (fe w3) (se w3) (wir/routerstate-text-session-gen (w-rs w3)) 1 5000 1 t))
+         (rs2 (wir/routerresult-router mismatch))
+         (back2 (wir/router-route-key rs2 (w-ast w3) (w-bs w3) (w-ep w3) 65 2000 1 t))
+         (bad-kind (wir/router-ime-event (w-rs w3) (w-ast w3) (w-bs w3) (w-ep w3) 11 "app.browser" 1 (fe w3) (se w3) (wir/routerstate-text-session-gen (w-rs w3)) 99 6000 1 t))
+         (rs3 (wir/routerresult-router bad-kind))
+         (back3 (wir/router-route-key rs3 (w-ast w3) (w-bs w3) (w-ep w3) 65 3000 1 t)))
+    (check-table "refusal records trusted time"
+                 (list (row "bad caller refused" (wir/sessionresult-code bad-open) 12)
+                       (row "watermark at refusal" (wir/routerstate-last-trusted-ms rs1) 5000)
+                       (row "backwards after bad caller" (rcode back1) 6)
+                       (row "backwards never app" (b01 (fx= (rroute back1) 6)) 0)
+                       (row "mismatch refused" (rcode mismatch) 11)
+                       (row "watermark at mismatch" (wir/routerstate-last-trusted-ms rs2) 5000)
+                       (row "backwards after mismatch" (rcode back2) 6)
+                       (row "bad kind refused" (rcode bad-kind) 12)
+                       (row "watermark at bad kind" (wir/routerstate-last-trusted-ms rs3) 6000)
+                       (row "backwards after bad kind" (rcode back3) 6))))
+)
+
+;; A secret field stays suppressed on its app across another app's normal field.
+(def- suite-redact-per-app () -> (vec i64) !io
+  (let* ((w0 (focused-world))
+         (w1 (later w0 10))
+         (s1 (open-sess w1 1 61))
+         (w2 (took-s w1 s1))
+         (lr (brk/broker-launch (w-bs w2) (w-ast w2) (w-reg w2) "app.files"))
+         (bs1 (brk/brokerresult-broker lr))
+         (ast1 (brk/brokerresult-auth lr))
+         (ast1a (if (null ast1) (w-ast w2) ast1))
+         (epF0 (brk/brokerresult-endpoint lr))
+         (epF (if (null epF0) (car (brk/broker-endpoints-to-close bs1)) epF0))
+         (fc (brk/broker-on-focus-change bs1 ast1a (w-reg w2) "app.files" (w-t w2) (fx+ (w-q w2) 1) (w-t w2)))
+         (bs2 (brk/brokerresult-broker fc))
+         (astf (brk/brokerresult-auth fc))
+         (ast2 (if (null astf) ast1a astf))
+         (w3 (make-W (w-rs w2) ast2 bs2 (w-reg w2) epF (w-t w2) (fx+ (w-q w2) 1)))
+         (w3b (later w3 10))
+         (fF (wir/router-on-focus-change (w-rs w3b) (w-ast w3b) "app.files" 1 (w-t w3b) 1 t))
+         (w4 (took w3b fF))
+         (w4b (later w4 10))
+         (sF (wir/router-open-text-session (w-rs w4b) (w-ast w4b) (w-bs w4b) (w-ep w4b) 0 71 (w-t w4b) 1 t))
+         (w5 (took-s w4b sF))
+         (w5b (later w5 10))
+         (kF (wir/router-route-key (w-rs w5b) (w-ast w5b) (w-bs w5b) (w-ep w5b) 65 (w-t w5b) 1 t))
+         (fc2 (brk/broker-on-focus-change (w-bs w5b) (w-ast w5b) (w-reg w5b) "app.browser" (w-t w5b) (fx+ (w-q w5b) 1) (w-t w5b)))
+         (bs3 (brk/brokerresult-broker fc2))
+         (astf2 (brk/brokerresult-auth fc2))
+         (ast3 (if (null astf2) (w-ast w5b) astf2))
+         (w6 (make-W (w-rs w5b) ast3 bs3 (w-reg w5b) (w-ep w0) (w-t w5b) (fx+ (w-q w5b) 1)))
+         (w6b (later w6 10))
+         (fB (wir/router-on-focus-change (w-rs w6b) (w-ast w6b) "app.browser" 1 (w-t w6b) 1 t))
+         (w7 (took w6b fB))
+         (w7b (later w7 10))
+         (kB (wir/router-route-key (w-rs w7b) (w-ast w7b) (w-bs w7b) (w-ep w7b) 115 (w-t w7b) 1 t))
+         (tB (rtouch w7b 100 100)))
+    (check-table "secret stays on its own app"
+                 (list (row "browser password ok" (wir/sessionresult-code s1) 0)
+                       (row "files normal ok" (wir/sessionresult-code sF) 0)
+                       (row "files key reaches app" (rroute kF) 6)
+                       (row "files key may log" (b01 (wir/routerresult-allow-replay-log kF)) 1)
+                       (row "browser key reaches app" (rroute kB) 6)
+                       (row "browser key still suppressed" (b01 (wir/routerresult-allow-replay-log kB)) 0)
+                       (row "browser key no learning" (b01 (wir/routerresult-allow-ime-learning kB)) 0)
+                       (row "browser touch still suppressed" (b01 (wir/routerresult-allow-replay-log tB)) 0))))
+)
+
+;; A second app's secret field never forgets the first app's dead secret.
+;; Browser password, files OTP, focus back to browser keeps browser keys and
+;; touches suppressed on replay log and IME learning both.
+(def- suite-redact-two-secret () -> (vec i64) !io
+  (let* ((w0 (focused-world))
+         (w1 (later w0 10))
+         (s1 (open-sess w1 1 61))
+         (w2 (took-s w1 s1))
+         (lr (brk/broker-launch (w-bs w2) (w-ast w2) (w-reg w2) "app.files"))
+         (bs1 (brk/brokerresult-broker lr))
+         (ast1 (brk/brokerresult-auth lr))
+         (ast1a (if (null ast1) (w-ast w2) ast1))
+         (epF0 (brk/brokerresult-endpoint lr))
+         (epF (if (null epF0) (car (brk/broker-endpoints-to-close bs1)) epF0))
+         (fc (brk/broker-on-focus-change bs1 ast1a (w-reg w2) "app.files" (w-t w2) (fx+ (w-q w2) 1) (w-t w2)))
+         (bs2 (brk/brokerresult-broker fc))
+         (astf (brk/brokerresult-auth fc))
+         (ast2 (if (null astf) ast1a astf))
+         (w3 (make-W (w-rs w2) ast2 bs2 (w-reg w2) epF (w-t w2) (fx+ (w-q w2) 1)))
+         (w3b (later w3 10))
+         (fF (wir/router-on-focus-change (w-rs w3b) (w-ast w3b) "app.files" 1 (w-t w3b) 1 t))
+         (w4 (took w3b fF))
+         (w4b (later w4 10))
+         (sF (wir/router-open-text-session (w-rs w4b) (w-ast w4b) (w-bs w4b) (w-ep w4b) 2 71 (w-t w4b) 1 t))
+         (w5 (took-s w4b sF))
+         (w5b (later w5 10))
+         (kF (wir/router-route-key (w-rs w5b) (w-ast w5b) (w-bs w5b) (w-ep w5b) 53 (w-t w5b) 1 t))
+         (fc2 (brk/broker-on-focus-change (w-bs w5b) (w-ast w5b) (w-reg w5b) "app.browser" (w-t w5b) (fx+ (w-q w5b) 1) (w-t w5b)))
+         (bs3 (brk/brokerresult-broker fc2))
+         (astf2 (brk/brokerresult-auth fc2))
+         (ast3 (if (null astf2) (w-ast w5b) astf2))
+         (w6 (make-W (w-rs w5b) ast3 bs3 (w-reg w5b) (w-ep w0) (w-t w5b) (fx+ (w-q w5b) 1)))
+         (w6b (later w6 10))
+         (fB (wir/router-on-focus-change (w-rs w6b) (w-ast w6b) "app.browser" 1 (w-t w6b) 1 t))
+         (w7 (took w6b fB))
+         (w7b (later w7 10))
+         (kB (wir/router-route-key (w-rs w7b) (w-ast w7b) (w-bs w7b) (w-ep w7b) 115 (w-t w7b) 1 t))
+         (tB (rtouch w7b 100 100))
+         (fc3 (brk/broker-on-focus-change (w-bs w7b) (w-ast w7b) (w-reg w7b) "app.files" (w-t w7b) (fx+ (w-q w7b) 1) (w-t w7b)))
+         (bs4 (brk/brokerresult-broker fc3))
+         (astf3 (brk/brokerresult-auth fc3))
+         (ast4 (if (null astf3) (w-ast w7b) astf3))
+         (w8 (make-W (w-rs w7b) ast4 bs4 (w-reg w7b) epF (w-t w7b) (fx+ (w-q w7b) 1)))
+         (w8b (later w8 10))
+         (fF2 (wir/router-on-focus-change (w-rs w8b) (w-ast w8b) "app.files" 1 (w-t w8b) 1 t))
+         (w9 (took w8b fF2))
+         (w9b (later w9 10))
+         (sP (wir/router-open-text-session (w-rs w9b) (w-ast w9b) (w-bs w9b) (w-ep w9b) 1 72 (w-t w9b) 1 t))
+         (w10 (took-s w9b sP))
+         (w10b (later w10 10))
+         (sN (wir/router-open-text-session (w-rs w10b) (w-ast w10b) (w-bs w10b) (w-ep w10b) 0 73 (w-t w10b) 1 t))
+         (w11 (took-s w10b sN))
+         (fc4 (brk/broker-on-focus-change (w-bs w11) (w-ast w11) (w-reg w11) "app.browser" (w-t w11) (fx+ (w-q w11) 1) (w-t w11)))
+         (bs5 (brk/brokerresult-broker fc4))
+         (astf4 (brk/brokerresult-auth fc4))
+         (ast5 (if (null astf4) (w-ast w11) astf4))
+         (w12 (make-W (w-rs w11) ast5 bs5 (w-reg w11) (w-ep w0) (w-t w11) (fx+ (w-q w11) 1)))
+         (w12b (later w12 10))
+         (fB2 (wir/router-on-focus-change (w-rs w12b) (w-ast w12b) "app.browser" 1 (w-t w12b) 1 t))
+         (w13 (took w12b fB2))
+         (w13b (later w13 10))
+         (kB2 (wir/router-route-key (w-rs w13b) (w-ast w13b) (w-bs w13b) (w-ep w13b) 115 (w-t w13b) 1 t))
+         (tB2 (rtouch w13b 100 100))
+         (w14 (later w13b 10))
+         (sN2 (open-sess w14 0 62))
+         (w15 (took-s w14 sN2))
+         (w15b (later w15 10))
+         (kN (wir/router-route-key (w-rs w15b) (w-ast w15b) (w-bs w15b) (w-ep w15b) 115 (w-t w15b) 1 t)))
+    (check-table "second secret never forgets first"
+                 (list (row "browser password ok" (wir/sessionresult-code s1) 0)
+                       (row "files otp ok" (wir/sessionresult-code sF) 0)
+                       (row "files key reaches app" (rroute kF) 6)
+                       (row "files key suppressed" (b01 (wir/routerresult-allow-replay-log kF)) 0)
+                       (row "browser key reaches app" (rroute kB) 6)
+                       (row "browser key code ok" (rcode kB) 0)
+                       (row "browser key no replay" (b01 (wir/routerresult-allow-replay-log kB)) 0)
+                       (row "browser key no learning" (b01 (wir/routerresult-allow-ime-learning kB)) 0)
+                       (row "browser touch no replay" (b01 (wir/routerresult-allow-replay-log tB)) 0)
+                       (row "browser touch no learning" (b01 (wir/routerresult-allow-ime-learning tB)) 0)
+                       (row "files password ok" (wir/sessionresult-code sP) 0)
+                       (row "files normal ok" (wir/sessionresult-code sN) 0)
+                       (row "browser key still no replay" (b01 (wir/routerresult-allow-replay-log kB2)) 0)
+                       (row "browser key still no learning" (b01 (wir/routerresult-allow-ime-learning kB2)) 0)
+                       (row "browser touch still no replay" (b01 (wir/routerresult-allow-replay-log tB2)) 0)
+                       (row "browser normal ok" (wir/sessionresult-code sN2) 0)
+                       (row "browser key may log again" (b01 (wir/routerresult-allow-replay-log kN)) 1)
+                       (row "browser key may learn again" (b01 (wir/routerresult-allow-ime-learning kN)) 1))))
+)
+
+;; A re-requested prompt with a new request id is not honored under the old arm.
+(def- suite-prompt-req-stale () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (w1 (later w 10))
+         (cons1 (auth/auth-request-consent (w-ast w1) "app.browser" 2 1 "camera access test" (fx+ (w-t w1) 10) (fx+ (w-q w1) 1) 0 36 100 100))
+         (ast1 (auth/authresult-state cons1))
+         (pr1 (auth/authoritystate-active-prompt ast1))
+         (rid1 (if (null pr1) 0 (auth/promptrequest-req-id pr1)))
+         (pg1 (if (null pr1) 0 (auth/promptrequest-present-gen pr1)))
+         (w2 (make-W (w-rs w1) ast1 (w-bs w1) (w-reg w1) (w-ep w1) (fx+ (w-t w1) 10) (fx+ (w-q w1) 1)))
+         (w3 (later w2 10))
+         (arm (wir/router-set-prompt (w-rs w3) (w-ast w3) rid1 "app.browser" pg1 42 (w-t w3) (w-t w3) 1 t))
+         (w4 (took w3 arm))
+         (astX (auth/auth-fail-open-prompt (w-ast w4) (w-t w4)))
+         (wX (make-W (w-rs w4) astX (w-bs w4) (w-reg w4) (w-ep w4) (w-t w4) (w-q w4)))
+         (w5 (later wX 5000))
+         (cons2 (auth/auth-request-consent (w-ast w5) "app.browser" 2 1 "camera access test" (fx+ (w-t w5) 10) (fx+ (w-q w5) 1) 0 36 100 100))
+         (ast2 (auth/authresult-state cons2))
+         (pr2 (auth/authoritystate-active-prompt ast2))
+         (rid2 (if (null pr2) 0 (auth/promptrequest-req-id pr2)))
+         (w6 (make-W (w-rs w5) ast2 (w-bs w5) (w-reg w5) (w-ep w5) (fx+ (w-t w5) 10) (fx+ (w-q w5) 1)))
+         (w7 (later w6 10))
+         (t2 (rtouch w7 100 100)))
+    (check-table "new request id not honored"
+                 (list (row "arm ok" (rcode arm) 0)
+                       (row "new id differs" (b01 (fx= rid1 rid2)) 0)
+                       (row "stale touch dropped" (rroute t2) 0)
+                       (row "stale code prompt" (rcode t2) 4)
+                       (row "stale never prompt" (b01 (fx= (rroute t2) 3)) 0)
+                       (row "stale never app" (b01 (fx= (rroute t2) 6)) 0))))
+)
+
+;; Empty prompt app and unfenced keypad on a bad clock stay as documented.
+(def- suite-prompt-empty-and-pin-clock () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (init-rs (wir/router-init (w-ast w)))
+         (empty (wir/router-set-prompt init-rs (w-ast w) 7 "" 1 42 (w-t w) (w-t w) 1 t))
+         (w1 (later w 10))
+         (p (wir/router-set-pin (w-rs w1) (w-ast w1) t (w-t w1) 1 t))
+         (w2 (took w1 p))
+         (wall-t (wir/router-route-touch (w-rs w2) (w-ast w2) (w-bs w2) (w-ep w2) 100 100 (w-t w2) 2 t))
+         (wall-k (wir/router-route-key (w-rs w2) (w-ast w2) (w-bs w2) (w-ep w2) 53 (w-t w2) 2 t)))
+    (check-table "empty prompt and pin on bad clock"
+                 (list (row "empty app refused" (rcode empty) 7)
+                       (row "empty app unarmed" (b01 (wir/router-prompt-active? (wir/routerresult-router empty))) 0)
+                       (row "pin on ok" (rcode p) 0)
+                       (row "keypad on wall clock" (rroute wall-t) 2)
+                       (row "keypad on wall ok" (rcode wall-t) 0)
+                       (row "keypad key on wall" (rroute wall-k) 2)
+                       (row "keypad never logs" (b01 (wir/routerresult-allow-replay-log wall-t)) 0)
+                       (row "keypad never app" (b01 (fx= (rroute wall-t) 6)) 0))))
+)
+
+;; ---------------------------------------------------------------------------
+;; Fuzz: independent model and seeded walk
+;; ---------------------------------------------------------------------------
+
+;; Model of the routing rules, written from the spec alone.
+(struct M
+  (pin bool)
+  (prompt bool)
+  (shown i64)
+  (sess bool)
+  (sess-id i64)
+  (field i64)
+  (gen i64)
+  (focus-app str)
+  (focus-gen i64))
+
+;; Model after a kill.
+(def- m-kill ((m M)) -> M
+  (make-M (m-pin m) (m-prompt m) (m-shown m) nil 0 (m-field m) (fx+ (m-gen m) 1) (m-focus-app m) (m-focus-gen m)))
+
+;; Model replay/learning offer for the app path. The field kind is sticky
+;; across session kills, so a dead secret field stays log-suppressed.
+(def- m-allow ((m M)) -> i64
+  (if (not (fx= (m-field m) 0)) 0 1))
+
+;; Model helper: true when (x, y) is inside (rx, ry, rw, rh).
+(def- m-hit? ((x i64) (y i64) (rx i64) (ry i64) (rw i64) (rh i64)) -> bool
+  (and (fx> rw 0) (fx> rh 0) (fx>= x rx) (fx>= y ry) (fx< x (fx+ rx rw)) (fx< y (fx+ ry rh))))
+
+;; Model route for a touch: vec [route, code, allow-replay, lx, ly].
+(def- m-touch ((m M) (x i64) (y i64) (now i64) (kind i64) (ok bool)) -> (vec i64)
+  (cond
+    ((m-pin m) (vec 2 0 0 0 0))
+    ((m-prompt m)
+     (cond
+       ((not (and (fx= kind 1) ok)) (vec 0 6 0 0 0))
+       ((fx< (fx- now (m-shown m)) 400) (vec 0 5 0 0 0))
+       (t (vec 3 0 0 0 0))))
+    ((not (and (fx= kind 1) ok)) (vec 0 6 0 0 0))
+    ((m-hit? x y 0 0 360 36) (vec 4 0 0 0 0))
+    ((and (m-sess m) (m-hit? x y 0 576 360 224)) (vec 5 0 (m-allow m) 0 0))
+    ((not (m-hit? x y 0 36 360 692)) (vec 0 9 0 0 0))
+    ((not (equal (m-focus-app m) "app.browser")) (vec 0 7 0 0 0))
+    (t (vec 6 0 (m-allow m) (fx- x 0) (fx- y 36)))))
+
+;; Model route for a key: vec [route, code, allow-replay, lx, ly].
+(def- m-key ((m M) (kc i64) (now i64) (kind i64) (ok bool)) -> (vec i64)
+  (cond
+    ((m-pin m) (vec 2 0 0 0 0))
+    ((m-prompt m)
+     (cond
+       ((not (and (fx= kind 1) ok)) (vec 0 6 0 0 0))
+       ((fx< (fx- now (m-shown m)) 400) (vec 0 5 0 0 0))
+       (t (vec 3 0 0 0 0))))
+    ((not (and (fx= kind 1) ok)) (vec 0 6 0 0 0))
+    ((not (equal (m-focus-app m) "app.browser")) (vec 0 7 0 0 0))
+    (t (vec 6 0 (m-allow m) kc 0))))
+
+;; Model code for opening a text session.
+(def- m-open ((m M) (kind i64) (ok bool)) -> i64
+  (cond
+    ((m-pin m) 3)
+    ((m-prompt m) 4)
+    ((not (and (fx= kind 1) ok)) 6)
+    ((not (equal (m-focus-app m) "app.browser")) 7)
+    (t 0)))
+
+;; Model code for an IME event with fixed session id 11.
+(def- m-ime ((m M) (kind i64) (ok bool)) -> i64
+  (cond
+    ((m-pin m) 3)
+    ((m-prompt m) 4)
+    ((not (and ok (fx= kind 1))) 6)
+    ((not (m-sess m)) 10)
+    ((not (fx= 11 (m-sess-id m))) 11)
+    (t 0)))
+
+;; Model session kill after a touch under PIN or prompt, or when the app
+;; input check fails (router kills the session then too).
+(def- m-touch-k ((m M) (code i64)) -> M
+  (if (or (m-pin m) (m-prompt m) (fx= code 7)) (m-kill m) m))
+
+;; True when router result r matches model vec v on route, code, allow, lx, ly.
+(def- touch-eq? ((r wir/RouterResult) (v (vec i64))) -> bool
+  (and (fx= (wir/routerresult-route r) (at v 0))
+       (fx= (wir/routerresult-code r) (at v 1))
+       (fx= (b01 (wir/routerresult-allow-replay-log r)) (at v 2))
+       (fx= (wir/routerresult-lx r) (at v 3))
+       (fx= (wir/routerresult-ly r) (at v 4))))
+
+;; Fold one router result into the trace string.
+(def- fold-r ((tr str) (r wir/RouterResult)) -> str
+  (cat tr "|" (str (wir/routerresult-route r)) "," (str (wir/routerresult-code r)) "," (str (b01 (wir/routerresult-allow-replay-log r))) "," (str (wir/routerresult-lx r)) "," (str (wir/routerresult-ly r)) "," (str (wir/routerresult-text-session-gen r))))
+
+;; One fuzz step: drive the router and the model with the same random op.
+;; Returns the mismatch count; prints the trace digest at the end.
+(def- fuzz-dig ((w W) (m M) (tr str) (bad i64) (fe i64) (se i64) (step i64)) -> i64 !io
+  (if (fx>= step (FUZZ-STEPS))
+    (let ((dig (amhal/sha256-hex tr)))
+      (progn (print (cat "digest: " dig)) (if (equal dig (GOLDEN)) bad (fx+ bad 1))))
+    (let* ((s1 (rand-next (fx+ step (SEED))))
+           (s2 (rand-next s1))
+           (s3 (rand-next s2))
+           (s4 (rand-next s3))
+           (op (mod (fx/ s1 65536) 8))
+           (now (fx+ (w-t w) (mod (fx/ s2 1024) 50)))
+           (kind (if (fx= (mod (fx/ s3 128) 3) 0) 2 1))
+           (ok (not (fx= (mod (fx/ s4 256) 4) 0)))
+           (good (and (fx= kind 1) ok))
+           (w1 (make-W (w-rs w) (auth/auth-advance-trusted-ms (w-ast w) now) (w-bs w) (w-reg w) (w-ep w) now (w-q w))))
+      (cond
+        ((fx= op 0)
+         (let* ((x (mod s2 380))
+                (y (mod s3 820))
+                (r (wir/router-route-touch (w-rs w1) (w-ast w1) (w-bs w1) (w-ep w1) x y now kind ok))
+                (w2 (took w1 r))
+                (exp (m-touch m x y now kind ok))
+                (m1 (m-touch-k m (at exp 1))))
+           (fuzz-dig w2 m1 (fold-r tr r) (if (touch-eq? r exp) bad (fx+ bad 1)) fe se (fx+ step 1))))
+        ((fx= op 1)
+         (let* ((r (wir/router-route-key (w-rs w1) (w-ast w1) (w-bs w1) (w-ep w1) (mod s2 128) now kind ok))
+                (w2 (took w1 r))
+                (exp (m-key m (mod s2 128) now kind ok))
+                (m1 (m-touch-k m (at exp 1))))
+           (fuzz-dig w2 m1 (fold-r tr r) (if (touch-eq? r exp) bad (fx+ bad 1)) fe se (fx+ step 1))))
+        ((fx= op 2)
+         (let* ((on (fx= (mod s2 2) 0))
+                (r (wir/router-set-pin (w-rs w1) (w-ast w1) on now kind ok))
+                (w2 (took w1 r))
+                (m1 (cond
+                      ((not good) (if on m (make-M nil (m-prompt m) (m-shown m) (m-sess m) (m-sess-id m) (m-field m) (m-gen m) (m-focus-app m) (m-focus-gen m))))
+                      (on (make-M t nil 0 nil 0 (m-field m) (fx+ (m-gen m) 1) (m-focus-app m) (m-focus-gen m)))
+                      (t (make-M nil (m-prompt m) (m-shown m) (m-sess m) (m-sess-id m) (m-field m) (m-gen m) (m-focus-app m) (m-focus-gen m))))))
+           (fuzz-dig w2 m1 (fold-r tr r) (if (fx= (wir/routerresult-code r) (if (or (not on) good) 0 6)) bad (fx+ bad 1)) fe se (fx+ step 1))))
+        ((fx= op 3)
+         (let* ((r (wir/router-set-prompt (w-rs w1) (w-ast w1) 9 (m-focus-app m) 1 77 now now kind ok))
+                (w2 (took w1 r))
+                (m1 (cond
+                      ((m-pin m) (make-M (m-pin m) (m-prompt m) (m-shown m) nil 0 (m-field m) (fx+ (m-gen m) 1) (m-focus-app m) (m-focus-gen m)))
+                      (good (make-M nil t now nil 0 (m-field m) (fx+ (m-gen m) 1) (m-focus-app m) (m-focus-gen m)))
+                      (t m)))
+                (exp
+                  (cond
+                    ((m-pin m) 3)
+                    (good 0)
+                    (t 6))))
+           (fuzz-dig w2 m1 (fold-r tr r) (if (fx= (wir/routerresult-code r) exp) bad (fx+ bad 1)) fe se (fx+ step 1))))
+        ((fx= op 4)
+         (let* ((r (wir/router-clear-prompt (w-rs w1) (w-ast w1) 9 77))
+                (w2 (took w1 r))
+                (m1 (make-M (m-pin m) nil (m-shown m) (m-sess m) (m-sess-id m) (m-field m) (m-gen m) (m-focus-app m) (m-focus-gen m))))
+           (fuzz-dig w2 m1 (fold-r tr r) (if (fx= (wir/routerresult-code r) 0) bad (fx+ bad 1)) fe se (fx+ step 1))))
+        ((fx= op 5)
+         (let* ((kind2 (mod s2 3))
+                (id (fx+ (mod s3 40) 1))
+                (s (wir/router-open-text-session (w-rs w1) (w-ast w1) (w-bs w1) (w-ep w1) kind2 id now kind ok))
+                (w2 (took-s w1 s))
+                (exp (m-open m kind ok))
+                (m1
+                  (cond
+                    ((fx= exp 0)
+                     (make-M (m-pin m) (m-prompt m) (m-shown m) t id kind2
+                             (if (m-sess m) (fx+ (m-gen m) 1) (m-gen m)) (m-focus-app m) (m-focus-gen m)))
+                    ((or (fx= exp 3) (fx= exp 4)) (m-kill m))
+                    (t m))))
+           (fuzz-dig w2 m1 (cat tr "|" (str (wir/sessionresult-code s)) "," (str (b01 (wir/sessionresult-allow-replay-log s)))) (if (fx= (wir/sessionresult-code s) exp) bad (fx+ bad 1)) fe se (fx+ step 1))))
+        ((fx= op 6)
+         (let* ((r (wir/router-ime-event (w-rs w1) (w-ast w1) (w-bs w1) (w-ep w1) 11 "app.browser" 1 fe se (m-gen m) 1 now kind ok))
+                (w2 (took w1 r))
+                (exp (m-ime m kind ok)))
+           (fuzz-dig w2 (if (or (fx= exp 3) (fx= exp 4) (fx= exp 8)) (m-kill m) m) (cat tr "|" (str (wir/routerresult-code r)) "," (str (b01 (wir/routerresult-delivered r)))) (if (fx= (wir/routerresult-code r) exp) bad (fx+ bad 1)) fe se (fx+ step 1))))
+        (t
+         (let* ((to-browser (fx= (mod s2 2) 0))
+                (app (if to-browser "app.browser" "app.files"))
+                (r (wir/router-on-focus-change (w-rs w1) (w-ast w1) app 1 now kind ok))
+                (w2 (took w1 r))
+                (m1 (cond
+                      ((equal app (m-focus-app m)) m)
+                      ((not good) (make-M (m-pin m) nil (m-shown m) nil 0 (m-field m) (fx+ (m-gen m) 1) (m-focus-app m) (m-focus-gen m)))
+                      (t (make-M (m-pin m) nil (m-shown m) nil 0 (m-field m) (fx+ (m-gen m) 1) app 1)))))
+           (fuzz-dig w2 m1 (fold-r tr r) (if (fx= (wir/routerresult-code r) (if good 0 6)) bad (fx+ bad 1)) fe se (fx+ step 1))))))))
+
+;; Run the fuzz walk from the control world.
+(def- suite-fuzz () -> (vec i64) !io
+  (let* ((w (focused-world))
+         (m0 (make-M nil nil 0 nil 0 0 (wir/routerstate-text-session-gen (w-rs w)) "app.browser" 1))
+         (bad (fuzz-dig w m0 "" 0 (auth/authoritystate-focus-epoch (w-ast w)) (auth/authoritystate-session-epoch (w-ast w)) 0)))
+    (check-table "fuzz walk matches model"
+                 (list (row "mismatches" bad 0)))))
+
+;; Run every directed suite plus the fuzz walk.
+(def xa-cli-main () -> i64 !io
+  (let* ((r1 (suite-control))
+         (r2 (suite-pin))
+         (r3 (suite-prompt))
+         (r4 (suite-focus-kill))
+         (r5 (suite-lock))
+         (r6 (suite-fields))
+         (r7 (suite-stale))
+         (r8 (suite-geometry))
+         (r9 (suite-launch-end))
+         (r10 (suite-secret-keys))
+         (r11 (suite-pin-on-session))
+         (r12 (vec-add (suite-stale-prompt) (suite-stale-prompt-on-call)))
+         (r13 (suite-prompt-fence))
+         (r14 (suite-backwards-clock))
+         (r15 (suite-refocus))
+         (r16 (suite-pin-fence))
+         (r17 (suite-lock-clears-pin))
+         (r18 (suite-lockout))
+         (r19 (suite-ime-binding))
+         (r20 (suite-reopen-gen))
+         (r21 (suite-ime-not-running))
+         (r22 (suite-stale-entries))
+         (r23 (vec-add (suite-broker-gates) (suite-session-epoch-gate)))
+         (r24 (suite-lock-key))
+         (r25 (suite-open-fence))
+         (r26 (suite-settle-key))
+         (r27 (suite-settle-anchored))
+         (r28 (suite-clear-prompt))
+         (r29 (vec-add (suite-focus-epoch-field) (vec-add (suite-stale-latest) (suite-setpin-revocation))))
+         (r30 (vec-add (suite-clock-poison) (vec-add (suite-prompt-bind) (vec-add (suite-prompt-change) (suite-launch-end-gen)))))
+         (r31 (vec-add (suite-ime-epoch) (vec-add (suite-lockout-replay) (vec-add (suite-redact-sticky) (suite-pin-covers-prompt)))))
+         (r32 (vec-add (suite-keypad-fence) (vec-add (suite-kill-paths) (vec-add (suite-focus-bad-clock) (suite-pin-off-fenced)))))
+         (r33 (vec-add (suite-prompt-req) (suite-broker-bind)))
+         (r34 (vec-add (suite-lockout-cycle) (vec-add (suite-live-unarmed) (vec-add (suite-refusal-trusted-time) (vec-add (suite-redact-per-app) (suite-redact-two-secret))))))
+         (r35 (vec-add (suite-prompt-req-stale) (vec-add (suite-prompt-empty-and-pin-clock) (suite-fuzz))))
+         (t1 (vec-add r1 r2))
+         (t2 (vec-add t1 r3))
+         (t3 (vec-add t2 r4))
+         (t4 (vec-add t3 r5))
+         (t5 (vec-add t4 r6))
+         (t6 (vec-add t5 r7))
+         (t7 (vec-add t6 r8))
+         (t8 (vec-add t7 r9))
+         (t9 (vec-add t8 r10))
+         (t10 (vec-add t9 r11))
+         (t11 (vec-add t10 r12))
+         (t12 (vec-add t11 r13))
+         (t13 (vec-add t12 r14))
+         (t14 (vec-add t13 r15))
+         (t15 (vec-add t14 r16))
+         (t16 (vec-add t15 r17))
+         (t17 (vec-add t16 r18))
+         (t18 (vec-add t17 r19))
+         (t19 (vec-add t18 r20))
+         (t20 (vec-add t19 r21))
+         (t21 (vec-add t20 r22))
+         (t22 (vec-add t21 r23))
+         (t23 (vec-add t22 r24))
+         (t24 (vec-add t23 r25))
+         (t25 (vec-add t24 r26))
+         (t26 (vec-add t25 r27))
+         (t27 (vec-add t26 r28))
+         (t28 (vec-add t27 r29))
+         (t29 (vec-add t28 r30))
+         (t30 (vec-add t29 r31))
+         (t31 (vec-add t30 r32))
+         (t32 (vec-add t31 r33))
+         (t33 (vec-add t32 r34))
+         (tot (vec-add t33 r35))
+         (bad (at tot 0))
+         (n (at tot 1)))
+    (progn
+      (print (cat "PRNG SEED: " (str (SEED)) " FUZZ STEPS: " (str (FUZZ-STEPS))))
+      (print (cat "TOTAL CASES: " (str n)))
+      (if (fx= bad 0)
+        (progn (print "[PASS] worker input router") 0)
+        (progn (print (cat "[FAIL] worker input router, failures: " (str bad))) 1)))))
