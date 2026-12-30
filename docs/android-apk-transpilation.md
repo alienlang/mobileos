@@ -91,6 +91,37 @@ without ART, Zygote, Binder, SurfaceFlinger, Skia, or a Linux compatibility cont
    standalone `--caps none` Pure Alien modules (native and Wasm32 `--lib`, zero imports) with bit-exact RGBA parity
    against `apps/apk_runner.aln`.
 
+7. **Package Sandbox & App Store Integration (`core/pkg_sandbox.aln`, `apps/app_store.aln`):**
+   - `core/pkg_sandbox.aln` detects PKZIP/APK payloads (`pkg-payload-is-apk?`, matching leading PKZIP headers and
+     tail ZIP EOCD records so prefixed/polyglot/empty archives fail closed), automatically enforces pure-DEX
+     verification, v2/v3 signature verification (when present, required, or pinned), strict third-party package ID
+     validation (`vfs-valid-third-party-pkg?`, refusing `app.*`, `sys`, `sys.*`, `launcher`, `launcher.*`), and exact
+     manifest-to-APK binding (`AndroidManifest.xml` package name and bijectively mapped permissions must match the
+     signed MobileOS `PkgManifest.app-id` and `requested-caps` exactly) inside `pkg-install`, `pkg-install-hybrid`,
+     `pkg-install-apk`, and `pkg-install-apk-hybrid`. MobileOS pins the publisher Ed25519/Hybrid key across upgrades
+     in `PkgRegistry.gen-history`; callers enforcing Android X.509 certificate continuity across upgrades pass
+     `pinned-cert-sha256s` to `pkg-install-apk` / `store-install-apk-*`.
+   - `apps/app_store.aln` surfaces honest APK candidate verification labels (`SIG: APK V2/V3 VERIFIED`,
+     `SIG: APK DEX VERIFIED`, `SIG: INVALID APK`, `SIG: APK MANIFEST MISMATCH`), installs verified pure-DEX APKs
+     alongside native MobileOS apps with zero ambient capabilities (`granted-caps = 0`), and provides unified
+     authority-gated launch (`store-launch-entry`, `store-launch-selected`, `store-launch-selected-apk` with strict
+     APK-only enforcement, and `store-launch-app`) verifying exact catalog manifest fields (including signed
+     `payload-sha256`) and publisher Ed25519 signature parity against the installed package before returning
+     `LAUNCH-KIND-NATIVE` or `LAUNCH-KIND-APK` (using the signed `app-id` as the launched display title so an
+     unsigned catalog title cannot spoof the launched identity; hybrid-installed APKs also require the publisher
+     Ed25519 signature in `CatalogEntry.signature` to launch through `AppStoreState`).
+   - Live sandbox dispatchers (`store-apk-on-touch`, `store-apk-on-text`, `store-apk-on-scroll`,
+     `store-apk-sync-net-policy`, `store-apk-drain-net-log`, `store-apk-encode-surface-v1`) re-verify installation,
+     exact `version-code`, exact `install-gen`, exact `payload-sha256`, active unrevoked signers, live `AuthorityState`
+     lock/foreground state, exact package-sandbox network `(grant-id, cap-epoch)` binding (forwarding exact grant-id to
+     `net-commit-with-exact-grant` so coexisting grants never override a registry-bound `LIFE-ONCE` grant), and signed
+     package storage quota on `SharedPreferences` writes. Staged outbound requests are purged immediately on touch,
+     text, scroll, sync, or drain whenever `CAP-NETWORK` is revoked or re-granted under a different grant/epoch, on
+     full host `NetPolicyState` denials (airplane, metering, firewall, app removal, allowlist, shutdown), or on
+     upgrade/uninstall/signer revocation. Hosts must thread the returned `LaunchedApp` and `AuthorityState` linearly
+     (single-instance state threading) so consumed `LIFE-ONCE` grants and drained queues are never replayed from stale
+     snapshots.
+
 ## Security Boundaries and Scope
 
 - **Signed vs unsigned entry points:** `apk-parse-signed-bundle` verifies APK Signature Scheme v2/v3 cryptographic
@@ -106,8 +137,10 @@ without ART, Zygote, Binder, SurfaceFlinger, Skia, or a Linux compatibility cont
   ambiguous/missing `MAIN`+`LAUNCHER` Activity, unmapped Android permissions, non-ASCII/control strings, plaintext
   `http://` or raw-IP URLs, unresolved or private-IP HTTPS targets, v3 proof-of-rotation lineage (`0x3ba06f8c`), and
   runtime reflection / dynamic class loading.
-- **App Store / Package Sandbox wiring:** Step 3 integrates verified pure-DEX APK installation and launch into
-  `core/pkg_sandbox.aln` and `apps/app_store.aln`.
+- **App Store / Package Sandbox wiring:** Verified pure-DEX APKs install alongside native MobileOS apps through
+  `core/pkg_sandbox.aln` and `apps/app_store.aln` with mandatory manifest-to-APK binding, optional mandatory APK v2/v3
+  signature and certificate SHA-256 pinning, zero ambient capabilities at install/launch, live P4 capability
+  enforcement, and fail-closed invalidation on upgrade, uninstall, or publisher key revocation.
 
 ## Usage
 
@@ -119,4 +152,6 @@ without ART, Zygote, Binder, SurfaceFlinger, Skia, or a Linux compatibility cont
   tests/apk/test_apk_transpiler.aln
 "$ALIEN_HOME/build/alien-run" --lib-dir "$ALIEN_HOME/lib" --lib-dir . \
   tests/apk/test_apk_step2.aln
+"$ALIEN_HOME/build/alien-run" --lib-dir "$ALIEN_HOME/lib" --lib-dir . \
+  tests/apk/test_apk_store_install.aln
 ```

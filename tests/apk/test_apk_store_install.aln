@@ -1,0 +1,1111 @@
+#!/usr/bin/env alien-run
+;;; tests/apk/test_apk_store_install.aln -- End-to-end & adversarial Step 3 tests for
+;;; verified pure-DEX APK installation, signing/pinning, manifest binding, and unified launch
+;;; alongside native MobileOS apps in core/pkg_sandbox.aln and apps/app_store.aln.
+
+(import sh :as sh)
+(import str :as s)
+(import result :as res)
+(import crypto :as c)
+(import crypto_mldsa :as md)
+(import os.boot_codec :as bc)
+(import os.consent_state :as cs)
+(import core.amhal :as amhal)
+(import core.authority :as auth)
+(import core.vfs :as vfs)
+(import core.net_policy :as netp)
+(import core.apk_dex :as apk)
+(import core.apk_signature :as asig)
+(import core.apk_bridge :as br)
+(import core.pkg_sandbox :as pkg)
+(import apps.apk_runner :as apkrun)
+(import apps.app_store :as store)
+(import core.raster :as r)
+
+(def- check ((label str) (ok bool)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label)) 1)))
+
+;; ---- Binary / AXML / ZIP / DEX / v3 Signing Fixture Builders ----
+
+(def- le16 ((v i64)) -> str (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+(def- le32 ((v i64)) -> str (cat (le16 v) (le16 (fxshr v 16))))
+(def- le64 ((v i64)) -> str (cat (le32 v) (le32 (fxshr v 32))))
+(def- lp32 ((b str)) -> str (cat (le32 (len b)) b))
+(def- uleb ((v i64)) -> str
+  (if (fx< v 128) (bytes-byte v) (cat (bytes-byte (fxor (fxand v 127) 128)) (uleb (fxshr v 7)))))
+
+(def- pad4 ((s str)) -> str
+  (let ((rem (fxand (len s) 3)))
+    (cond
+      ((fx= rem 0) s)
+      ((fx= rem 1) (cat s (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
+      ((fx= rem 2) (cat s (bytes-byte 0) (bytes-byte 0)))
+      (t (cat s (bytes-byte 0))))))
+
+(def- axml-str-entry ((s str)) -> str
+  (let ((n (len s))) (cat (bytes-byte n) (bytes-byte n) s (bytes-byte 0))))
+
+(def- axml-pool-loop ((ss (vec str)) (i i64) (offs str) (data str)) -> (pair str str)
+  (if (fx>= i (len ss))
+    (cons offs data)
+    (let ((e (axml-str-entry (at ss i))))
+      (axml-pool-loop ss (fx+ i 1) (cat offs (le32 (len data))) (cat data e)))))
+
+(def- axml-string-pool ((ss (vec str))) -> str
+  (let* ((n (len ss))
+         (p (axml-pool-loop ss 0 "" ""))
+         (hdr-sz 28)
+         (str-start (fx+ hdr-sz (fx* n 4)))
+         (raw-body (cat (car p) (cdr p)))
+         (body (pad4 raw-body))
+         (chunk-sz (fx+ hdr-sz (len body))))
+    (cat (le16 1) (le16 hdr-sz) (le32 chunk-sz)
+         (le32 n) (le32 0) (le32 256) (le32 str-start) (le32 0) body)))
+
+(def- axml-attr ((name-idx i64) (vtype i64) (vdata i64) (raw-str-idx i64)) -> str
+  (cat (le32 -1) (le32 name-idx) (le32 raw-str-idx)
+       (le16 8) (bytes-byte 0) (bytes-byte vtype) (le32 vdata)))
+
+(def- axml-start ((tag-idx i64) (attrs str) (acnt i64)) -> str
+  (let ((sz (fx+ 36 (len attrs))))
+    (cat (le16 258) (le16 16) (le32 sz) (le32 1) (le32 -1)
+         (le32 -1) (le32 tag-idx) (le16 20) (le16 20) (le16 acnt) (le16 0) (le16 0) (le16 0) attrs)))
+
+(def- axml-end ((tag-idx i64)) -> str
+  (cat (le16 259) (le16 16) (le32 24) (le32 1) (le32 -1) (le32 -1) (le32 tag-idx)))
+
+(def- axml-doc ((ss (vec str)) (chunks str)) -> str
+  (let* ((pool (axml-string-pool ss))
+         (total (fx+ 8 (fx+ (len pool) (len chunks)))))
+    (cat (le16 3) (le16 8) (le32 total) pool chunks)))
+
+(def- zip-build-loop ((es (list (pair str str))) (lh str) (cd str) (cnt i64)) -> str
+  (if (null es)
+    (cat lh cd (le32 101010256) (le16 0) (le16 0) (le16 cnt) (le16 cnt)
+         (le32 (len cd)) (le32 (len lh)) (le16 0))
+    (let* ((e (car es))
+           (nm (car e))
+           (dat (cdr e))
+           (crc (apk/apk-crc32 dat))
+           (off (len lh))
+           (lrec (cat (le32 67324752) (le16 20) (le16 0) (le16 0) (le16 0) (le16 0)
+                      (le32 crc) (le32 (len dat)) (le32 (len dat))
+                      (le16 (len nm)) (le16 0) nm dat))
+           (crec (cat (le32 33639248) (le16 20) (le16 20) (le16 0) (le16 0) (le16 0) (le16 0)
+                      (le32 crc) (le32 (len dat)) (le32 (len dat))
+                      (le16 (len nm)) (le16 0) (le16 0) (le16 0) (le16 0) (le32 0) (le32 off) nm)))
+      (zip-build-loop (cdr es) (cat lh lrec) (cat cd crec) (fx+ cnt 1)))))
+
+(def- make-zip ((es (list (pair str str)))) -> str (zip-build-loop es "" "" 0))
+
+;; ---- Minimal Verified Pure-DEX App (TextView + Button + SharedPrefs + HttpURLConnection) ----
+
+(def- ins-ret-void () -> str (le16 14))
+(def- ins-move-res-obj ((ra i64)) -> str (le16 (fxor 12 (fxshl ra 8))))
+(def- ins-const4 ((ra i64) (imm i64)) -> str
+  (le16 (fxor 18 (fxshl (fxor (fxand ra 15) (fxshl (fxand imm 15) 4)) 8))))
+(def- ins-const-str ((ra i64) (sidx i64)) -> str
+  (cat (le16 (fxor 26 (fxshl ra 8))) (le16 sidx)))
+(def- ins-invoke ((op i64) (argc i64) (midx i64) (r0 i64) (r1 i64) (r2 i64)) -> str
+  (cat (le16 (fxor op (fxshl (fxshl argc 4) 8)))
+       (le16 midx)
+       (le16 (fxor r0 (fxor (fxshl r1 4) (fxshl r2 8))))))
+
+(struct ProtoSpec (shorty-idx i64) (ret-type-idx i64) (param-type-idxs (list i64)))
+(struct MIdSpec (cls-idx i64) (proto-idx i64) (name-idx i64))
+(struct MethodSpec (midx i64) (flags i64) (regs i64) (ins i64) (code str))
+
+(def- dex-put-strs ((ss (vec str)) (i i64) (data-base i64) (offs str) (data str)) -> (pair str str)
+  (if (fx>= i (len ss))
+    (cons offs data)
+    (let* ((s0 (at ss i))
+           (off (fx+ data-base (len data)))
+           (enc (cat (uleb (len s0)) s0 (bytes-byte 0))))
+      (dex-put-strs ss (fx+ i 1) data-base (cat offs (le32 off)) (cat data enc)))))
+
+(def- encode-u16-list ((xs (list i64))) -> str
+  (if (null xs) "" (cat (le16 (car xs)) (encode-u16-list (cdr xs)))))
+
+(def- dex-put-protos ((ps (vec ProtoSpec)) (i i64) (data-base i64) (tbl str) (data str)) -> (pair str str)
+  (if (fx>= i (len ps))
+    (cons tbl data)
+    (let* ((p (at ps i))
+           (plist (protospec-param-type-idxs p)))
+      (if (null plist)
+        (dex-put-protos ps (fx+ i 1) data-base
+                        (cat tbl (le32 (protospec-shorty-idx p)) (le32 (protospec-ret-type-idx p)) (le32 0))
+                        data)
+        (let* ((d0 (pad4 data))
+               (off (fx+ data-base (len d0)))
+               (tl (pad4 (cat (le32 (length plist)) (encode-u16-list plist)))))
+          (dex-put-protos ps (fx+ i 1) data-base
+                          (cat tbl (le32 (protospec-shorty-idx p)) (le32 (protospec-ret-type-idx p)) (le32 off))
+                          (cat d0 tl)))))))
+
+(def- dex-put-types ((ts (vec i64)) (i i64) (acc str)) -> str
+  (if (fx>= i (len ts)) acc (dex-put-types ts (fx+ i 1) (cat acc (le32 (at ts i))))))
+
+(def- dex-put-mids ((ms (vec MIdSpec)) (i i64) (acc str)) -> str
+  (if (fx>= i (len ms))
+    acc
+    (let ((m (at ms i)))
+      (dex-put-mids ms (fx+ i 1)
+                    (cat acc (le16 (midspec-cls-idx m)) (le16 (midspec-proto-idx m)) (le32 (midspec-name-idx m)))))))
+
+(def- dex-put-codes ((ms (list MethodSpec)) (data-base i64) (data str) (prev-mid i64) (enc str)) -> (pair str str)
+  (if (null ms)
+    (cons data enc)
+    (let* ((m (car ms))
+           (d0 (pad4 data))
+           (coff (fx+ data-base (len d0)))
+           (code (methodspec-code m))
+           (ci (cat (le16 (methodspec-regs m)) (le16 (methodspec-ins m)) (le16 0) (le16 0)
+                    (le32 0) (le32 (/ (len code) 2)) code))
+           (diff (fx- (methodspec-midx m) prev-mid))
+           (e1 (cat enc (uleb diff) (uleb (methodspec-flags m)) (uleb coff))))
+      (dex-put-codes (cdr ms) data-base (cat d0 ci) (methodspec-midx m) e1))))
+
+;; Build a valid pure-DEX app for package pkg-name:
+;; - onCreate(): Shim.prefPutString("boot", boot-val), Shim.setText(0, Shim.prefGetString("boot", "none"))
+;; - onFetch():  Shim.setText(0, Shim.httpGet("https://api.example.com/ping"))
+(def- build-store-dex ((cls-desc str) (boot-val str)) -> str
+  (let* ((strs (vec cls-desc "Ljava/lang/Object;" "Lorg/alien/Shim;" "V" "I" "Ljava/lang/String;"
+                    "VLL" "LLL" "LL" "VIL"
+                    "onCreate" "onFetch" "setText" "prefPutString" "prefGetString" "httpGet"
+                    "boot" boot-val "none" "https://api.example.com/ping"))
+         ;; types: 0=Main 1=Object 2=Shim 3=V 4=I 5=String
+         (types (vec 0 1 2 3 4 5))
+         (protos (vec (make-ProtoSpec 3 3 nil)              ;; 0: ()V
+                      (make-ProtoSpec 9 3 (list 4 5))       ;; 1: (IL)V   setText
+                      (make-ProtoSpec 6 3 (list 5 5))       ;; 2: (LL)V   prefPutString
+                      (make-ProtoSpec 7 5 (list 5 5))       ;; 3: (LL)L   prefGetString
+                      (make-ProtoSpec 8 5 (list 5))))       ;; 4: (L)L    httpGet
+         (mids (vec (make-MIdSpec 0 0 10)                   ;; 0: Main.onCreate()V
+                    (make-MIdSpec 0 0 11)                   ;; 1: Main.onFetch()V
+                    (make-MIdSpec 2 1 12)                   ;; 2: Shim.setText(IL)V
+                    (make-MIdSpec 2 2 13)                   ;; 3: Shim.prefPutString(LL)V
+                    (make-MIdSpec 2 3 14)                   ;; 4: Shim.prefGetString(LL)L
+                    (make-MIdSpec 2 4 15)))                 ;; 5: Shim.httpGet(L)L
+         ;; onCreate: regs=3, ins=1 (v2=this)
+         (code-create (cat (ins-const-str 0 16)             ;; v0="boot"
+                           (ins-const-str 1 17)             ;; v1=boot-val
+                           (ins-invoke (apk/OP-INVOKE-STATIC) 2 3 0 1 0) ;; Shim.prefPutString("boot", boot-val)
+                           (ins-const-str 1 18)             ;; v1="none"
+                           (ins-invoke (apk/OP-INVOKE-STATIC) 2 4 0 1 0) ;; Shim.prefGetString("boot", "none")
+                           (ins-move-res-obj 1)             ;; v1=pref result
+                           (ins-const4 0 0)                 ;; v0=0 (TextView 0)
+                           (ins-invoke (apk/OP-INVOKE-STATIC) 2 2 0 1 0) ;; Shim.setText(0, v1)
+                           (ins-ret-void)))
+         ;; onFetch: regs=3, ins=1 (v2=this)
+         (code-fetch (cat (ins-const-str 0 19)              ;; v0="https://api.example.com/ping"
+                          (ins-invoke (apk/OP-INVOKE-STATIC) 1 5 0 0 0) ;; Shim.httpGet(url)
+                          (ins-move-res-obj 1)              ;; v1=response
+                          (ins-const4 0 0)                  ;; v0=0 (TextView 0)
+                          (ins-invoke (apk/OP-INVOKE-STATIC) 2 2 0 1 0) ;; Shim.setText(0, v1)
+                          (ins-ret-void)))
+         (vmethods (list (make-MethodSpec 0 1 3 1 code-create)
+                         (make-MethodSpec 1 1 3 1 code-fetch)))
+         (str-off 112)
+         (type-off (fx+ str-off (fx* (len strs) 4)))
+         (proto-off (fx+ type-off (fx* (len types) 4)))
+         (mid-off (fx+ proto-off (fx* (len protos) 12)))
+         (cdef-off (fx+ mid-off (fx* (len mids) 8)))
+         (data-base (fx+ cdef-off 32))
+         (sp (dex-put-strs strs 0 data-base "" ""))
+         (pp (dex-put-protos protos 0 data-base "" (cdr sp)))
+         (vp (dex-put-codes vmethods data-base (cdr pp) 0 ""))
+         (d1 (car vp))
+         (cd-off (fx+ data-base (len d1)))
+         (cdata (cat (uleb 0) (uleb 0) (uleb 0) (uleb 2) (cdr vp)))
+         (data-all (pad4 (cat d1 cdata)))
+         (cdef (cat (le32 0) (le32 1) (le32 1) (le32 0) (le32 -1) (le32 0) (le32 cd-off) (le32 0)))
+         (body (cat (car sp) (dex-put-types types 0 "") (car pp) (dex-put-mids mids 0 "") cdef data-all))
+         (fsz (fx+ 112 (len body)))
+         (hdr-rest (cat (le32 fsz) (le32 112) (le32 305419896) (le32 0) (le32 0) (le32 0)
+                        (le32 (len strs)) (le32 str-off)
+                        (le32 (len types)) (le32 type-off)
+                        (le32 (len protos)) (le32 proto-off)
+                        (le32 0) (le32 0)
+                        (le32 (len mids)) (le32 mid-off)
+                        (le32 1) (le32 cdef-off)
+                        (le32 (len data-all)) (le32 data-base)))
+         (tail (cat hdr-rest body))
+         (sha-stub (cat (le32 0) (le32 0) (le32 0) (le32 0) (le32 0)))
+         (to-chk (cat sha-stub tail))
+         (chk (apk/dex-adler32 to-chk 0 (len to-chk))))
+    (cat "dex\n035" (bytes-byte 0) (le32 chk) sha-stub tail)))
+
+(def- build-manifest-axml ((pkg-name str) (with-net bool)) -> str
+  (let* ((ss (vec "manifest" "package" pkg-name "uses-sdk" "minSdkVersion"
+                  "uses-permission" "name" "android.permission.INTERNET"
+                  "application" "activity" ".MainActivity"
+                  "intent-filter" "action" "android.intent.action.MAIN"
+                  "category" "android.intent.category.LAUNCHER"))
+         (perm-chunk (if with-net
+                       (cat (axml-start 5 (axml-attr 6 3 7 7) 1) (axml-end 5))
+                       ""))
+         (chunks (cat (axml-start 0 (axml-attr 1 3 2 2) 1)
+                      (axml-start 3 (axml-attr 4 16 21 -1) 1) (axml-end 3)
+                      perm-chunk
+                      (axml-start 8 "" 0)
+                      (axml-start 9 (axml-attr 6 3 10 10) 1)
+                      (axml-start 11 "" 0)
+                      (axml-start 12 (axml-attr 6 3 13 13) 1) (axml-end 12)
+                      (axml-start 14 (axml-attr 6 3 15 15) 1) (axml-end 14)
+                      (axml-end 11) (axml-end 9) (axml-end 8) (axml-end 0))))
+    (axml-doc ss chunks)))
+
+(def- build-layout-axml () -> str
+  (let* ((ss (vec "LinearLayout" "TextView" "Button" "id" "text" "onClick"
+                  "tv_status" "INIT" "btn_fetch" "FETCH" "onFetch"))
+         (chunks (cat (axml-start 0 "" 0)
+                      (axml-start 1 (cat (axml-attr 3 3 6 6) (axml-attr 4 3 7 7)) 2) (axml-end 1)
+                      (axml-start 2 (cat (axml-attr 3 3 8 8) (axml-attr 4 3 9 9) (axml-attr 5 3 10 10)) 3) (axml-end 2)
+                      (axml-end 0))))
+    (axml-doc ss chunks)))
+
+(def- build-unsigned-apk ((pkg-name str) (cls-desc str) (with-net bool) (boot-val str)
+                          (extra-entries (list (pair str str)))) -> str
+  (make-zip (append (list (cons "AndroidManifest.xml" (build-manifest-axml pkg-name with-net))
+                          (cons "res/layout/activity_main.xml" (build-layout-axml))
+                          (cons "classes.dex" (build-store-dex cls-desc boot-val)))
+                    extra-entries)))
+
+;; ---- OpenSSL ECDSA P-256 APK Signature Scheme v3 Builder ----
+
+(def- find-eocd-off ((z str)) -> i64
+  (let ((n (len z)))
+    (if (fx< n 22) -1 (fx- n 22))))
+
+(def- rd-u32 ((s str) (off i64)) -> i64
+  (fxor (byte s off)
+        (fxor (fxshl (byte s (fx+ off 1)) 8)
+              (fxor (fxshl (byte s (fx+ off 2)) 16)
+                    (fxshl (byte s (fx+ off 3)) 24)))))
+
+(def- make-openssl-ec-cert ((dir str) (tag str)) -> (pair str str) (!io !fs !exec !try)
+  (let* ((kp (cat dir "/" tag ".key"))
+         (cp (cat dir "/" tag ".der"))
+         (_ (sh/exec-cmd (list "openssl" "ecparam" "-name" "prime256v1" "-genkey" "-noout" "-out" kp) nil))
+         (_ (sh/exec-cmd (list "openssl" "req" "-new" "-x509" "-key" kp "-out" cp "-outform" "DER"
+                               "-days" "365" "-subj" (cat "/CN=" tag)) nil)))
+    (cons kp cp)))
+
+(def- openssl-sign-sha256 ((key-path str) (data str) (dir str) (tag str)) -> str (!io !fs !exec !try)
+  (let* ((dp (cat dir "/" tag ".dat"))
+         (sp (cat dir "/" tag ".sig"))
+         (_ (sh/write-atomic dp data 420))
+         (_ (sh/exec-cmd (list "openssl" "dgst" "-sha256" "-sign" key-path "-out" sp dp) nil)))
+    (sh/read-file-or sp "")))
+
+;; Sign plain ZIP with Android APK Signature Scheme v3 (ECDSA P-256 SHA-256, alg 0x0201 = 513).
+(def- sign-apk-v3 ((zip-bytes str) (key-path str) (cert-der str) (spki-der str)
+                   (dir str) (tag str)) -> str (!io !fs !exec !try)
+  (let* ((eocd-off (find-eocd-off zip-bytes))
+         (cd-off (rd-u32 zip-bytes (fx+ eocd-off 16)))
+         (sec1 (sub zip-bytes 0 cd-off))
+         (sec3 (sub zip-bytes cd-off eocd-off))
+         (eocd-orig (sub zip-bytes eocd-off (len zip-bytes)))
+         ;; Compute 1 MiB chunked SHA-256 digest over (sec1, sec3, eocd with cd-off=cd-off)
+         (eocd-for-digest (cat (sub eocd-orig 0 16) (le32 cd-off) (sub eocd-orig 20 (len eocd-orig))))
+         (digest (asig/apk-chunked-digest 'sha256 sec1 sec3 eocd-for-digest))
+         (alg-id 513)
+         ;; v3 signed-data: digests, certs, minSdk=21, maxSdk=2147483647, additional-attrs=""
+         (digests-block (lp32 (lp32 (cat (le32 alg-id) (lp32 digest)))))
+         (certs-block (lp32 (lp32 cert-der)))
+         (signed-data (cat digests-block certs-block (le32 21) (le32 2147483647) (lp32 "")))
+         (sig-bytes (openssl-sign-sha256 key-path signed-data dir tag))
+         (sigs-block (lp32 (lp32 (cat (le32 alg-id) (lp32 sig-bytes)))))
+         (signer (cat (lp32 signed-data) (le32 21) (le32 2147483647) sigs-block (lp32 spki-der)))
+         (v3-val (lp32 (lp32 signer)))
+         ;; Pair: u64(4 + len(v3-val)) || u32(0xf05368c0) || v3-val
+         (v3-id 4031998144)
+         (pair-rec (cat (le64 (fx+ 4 (len v3-val))) (le32 v3-id) v3-val))
+         ;; Block size = len(pair-rec) + 8 (size2) + 16 (magic)
+         (blk-sz (fx+ (len pair-rec) 24))
+         (sig-block (cat (le64 blk-sz) pair-rec (le64 blk-sz) "APK Sig Block 42"))
+         (new-cd-off (fx+ cd-off (len sig-block)))
+         (new-eocd (cat (sub eocd-orig 0 16) (le32 new-cd-off) (sub eocd-orig 20 (len eocd-orig)))))
+    (cat sec1 sig-block sec3 new-eocd)))
+
+(def- extract-spki-der ((cert-path str) (dir str) (tag str)) -> str (!io !fs !exec !try)
+  (let* ((pp (cat dir "/" tag ".spki.der"))
+         (pub-pem (cat dir "/" tag ".pub.pem"))
+         (_ (sh/exec-cmd (list "openssl" "x509" "-in" cert-path "-inform" "DER" "-pubkey" "-noout"
+                               "-out" pub-pem) nil))
+         (_ (sh/exec-cmd (list "openssl" "pkey" "-pubin" "-in" pub-pem "-outform" "DER" "-out" pp) nil)))
+    (sh/read-file-or pp "")))
+
+;; ---- MobileOS Signed Package & Authority Helpers ----
+
+(def- make-ed-seed ((b i64)) -> str
+  (c/sha256 (cat "step3-test-ed25519-seed-" (str b))))
+
+(def- ed-pub ((seed str)) -> str
+  (let ((r (c/ed25519-public-key seed))) (if (res/ok-p r) (res/ok-val r) "")))
+
+(def- ed-sig ((seed str) (msg str)) -> str
+  (let ((r (c/ed25519-sign seed msg))) (if (res/ok-p r) (res/ok-val r) "")))
+
+(def- build-signed-manifest ((aid str) (ver i64) (caps i64) (quota i64)
+                             (payload str) (kid str) (seed str)) -> (pair str str)
+  (let* ((m (pkg/make-PkgManifest aid ver (pkg/PKG-ABI-REV) caps quota
+                                  (pkg/pkg-payload-sha256-hex payload) kid))
+         (mt (pkg/pkg-manifest-encode m))
+         (sr (pkg/pkg-sign-manifest-ed25519 seed m))
+         (sig (if (res/ok-p sr) (res/ok-val sr) "")))
+    (cons mt sig)))
+
+(def- make-catalog-pkg ((aid str) (title str) (ver i64) (caps i64) (quota i64)
+                        (payload str) (kid str) (seed str)) -> store/CatalogEntry
+  (let ((ms (build-signed-manifest aid ver caps quota payload kid seed)))
+    (store/make-CatalogEntry aid title "Step3 test pkg" ver caps quota
+                             (car ms) payload (cdr ms) (r/rgba 56 189 248 255))))
+
+(def- attest-lock ((a auth/AuthorityState) (tms i64) (sq i64)) -> auth/AuthorityState
+  (let ((sa (auth/authoritystate-scanout a)))
+    (auth/auth-on-lock-frame-presented (auth/auth-advance-trusted-ms a tms)
+                                       (cs/scanoutauthority-fence-gen sa)
+                                       (cs/scanoutauthority-scanout-gen sa) tms sq)))
+
+(def- attest-neutral ((a auth/AuthorityState) (tms i64) (sq i64)) -> auth/AuthorityState
+  (let ((sa (auth/authoritystate-scanout a)))
+    (auth/auth-on-neutral-frame-presented (auth/auth-advance-trusted-ms a tms)
+                                          (cs/scanoutauthority-handoff-token sa)
+                                          (cs/scanoutauthority-scanout-gen sa) tms sq)))
+
+(def- pin-accepted () -> auth/AuthorityState
+  (auth/authresult-state
+    (auth/auth-verify-pin (attest-lock (auth/auth-init "1234") 80 1) "1234" 100)))
+
+(def- unlocked-auth ((aid str)) -> auth/AuthorityState
+  (let* ((a1 (attest-neutral (pin-accepted) 110 2))
+         (a2 (auth/auth-focus-change a1 aid 120 3)))
+    (auth/auth-record-user-gesture (auth/auth-advance-trusted-ms a2 150) 150)))
+
+(def- hb-one ((a auth/AuthorityState) (src i64) (tms i64) (seq i64)) -> auth/AuthorityState
+  (let ((pd (auth/authoritystate-pending-decision a)))
+    (if (null pd)
+      a
+      (auth/authresult-state
+        (auth/auth-on-source-heartbeat a src (auth/pendingdecision-query-id pd) tms seq tms)))))
+
+(def- hb-all ((a auth/AuthorityState) (tms i64) (seq i64)) -> auth/AuthorityState
+  (hb-one (hb-one (hb-one (hb-one (hb-one a 0 tms seq) 1 tms seq) 2 tms seq) 3 tms seq) 4 tms seq))
+
+(def- grant-p4-cap ((a auth/AuthorityState) (aid str) (cap-kind i64) (life i64)
+                    (t0 i64) (seq0 i64)) -> auth/AuthorityState
+  (let* ((a0 (auth/auth-record-user-gesture (auth/auth-advance-trusted-ms a t0) t0))
+         (a1 (auth/authresult-state
+               (auth/auth-request-consent a0 aid cap-kind life
+                                          "Step3 APK cap consent" (fx+ t0 50) seq0 24 210 312 340)))
+         (pr (auth/authoritystate-active-prompt a1))
+         (a2 (if (null pr)
+               a1
+               (auth/auth-on-presented (auth/auth-advance-trusted-ms a1 (fx+ t0 100))
+                                       (auth/promptrequest-present-gen pr)
+                                       (auth/promptrequest-content-digest pr)
+                                       (fx+ t0 100) (fx+ seq0 1) 360 800)))
+         (a3 (auth/authresult-state
+               (auth/auth-touch-down (auth/auth-advance-trusted-ms a2 (fx+ t0 700))
+                                     1 (auth/BTN-ALLOW) (fx+ t0 700) (fx+ seq0 2))))
+         (a4 (auth/authresult-state
+               (auth/auth-touch-up (auth/auth-advance-trusted-ms a3 (fx+ t0 750))
+                                   1 (auth/BTN-ALLOW) (fx+ t0 750) (fx+ seq0 3)))))
+    (hb-all a4 (fx+ t0 750) (fx+ seq0 3))))
+
+(def- max-grant-id-loop ((gs (list auth/CapGrant)) (best i64)) -> i64
+  (if (null gs)
+    best
+    (let ((id (auth/capgrant-grant-id (car gs))))
+      (max-grant-id-loop (cdr gs) (if (fx> id best) id best)))))
+
+(def- latest-grant-id ((a auth/AuthorityState)) -> i64
+  (max-grant-id-loop (auth/authoritystate-grants a) 0))
+
+(def- ack-barrier ((a auth/AuthorityState)) -> auth/AuthorityState
+  (let* ((bg (auth/authoritystate-barrier-gen a))
+         (a1 (auth/auth-ack-revoke a (auth/SVC-STORE) bg))
+         (a2 (auth/auth-ack-revoke a1 (auth/SVC-NET) bg)))
+    (auth/auth-ack-revoke a2 (auth/SVC-AUDIO) bg)))
+
+(def- online-net ((aid str)) -> netp/NetPolicyState
+  (let* ((n0 (netp/net-init))
+         (n1 (netp/netresult-state (netp/net-set-wifi n0 (netp/WIFI-CONNECTED))))
+         (n2 (netp/net-set-wifi-metered n1 nil)))
+    (netp/netresult-state
+      (netp/net-register-app n2 aid (netp/CAP-NET-FG) 65536 t (list "api.example.com")))))
+
+(def- flip-byte-at ((s str) (pos i64)) -> str
+  (cat (sub s 0 pos) (bytes-byte (fxxor (byte s pos) 1)) (sub s (fx+ pos 1) (len s))))
+
+(def- la-kind ((la (? store/LaunchedApp))) -> i64
+  (if (null la) -1 (store/launchedapp-kind la)))
+
+(def- la-caps ((la (? store/LaunchedApp))) -> i64
+  (if (null la) -1 (store/launchedapp-granted-pkg-caps la)))
+
+(def- la-first-cert ((la (? store/LaunchedApp))) -> str
+  (if (null la)
+    ""
+    (let ((cs (store/launchedapp-apk-cert-sha256s la)))
+      (if (null cs) "" (car cs)))))
+
+(def- la-text ((la (? store/LaunchedApp)) (idx i64)) -> str
+  (if (null la)
+    ""
+    (let ((as (store/launchedapp-apk-state la)))
+      (if (null as) "" (apkrun/apk-app-widget-text as idx)))))
+
+(def- la-err ((la (? store/LaunchedApp))) -> str
+  (if (null la)
+    ""
+    (let ((as (store/launchedapp-apk-state la)))
+      (if (null as) "" (apkrun/apk-app-last-error as)))))
+
+(def- la-auth ((la (? store/LaunchedApp)) (fallback auth/AuthorityState)) -> auth/AuthorityState
+  (if (null la)
+    fallback
+    (let ((as (store/launchedapp-apk-state la)))
+      (if (null as) fallback (apkrun/apk-app-auth as)))))
+
+(def- step-touch ((st store/AppStoreState) (a auth/AuthorityState) (la (? store/LaunchedApp))
+                  (px i64) (py i64)) -> store/StoreLaunchResult
+  (if (null la)
+    (store/store-launch-selected st a (vfs/vfs-init) (online-net "com.example.apkstore") nil nil)
+    (store/store-apk-on-touch st a la px py 360 640)))
+
+(def- step-drain ((st store/AppStoreState) (a auth/AuthorityState)
+                  (la (? store/LaunchedApp))) -> (? store/StoreApkDrainResult)
+  (if (null la) nil (store/store-apk-drain-net-log st a la)))
+
+(def- step-sync ((st store/AppStoreState) (a auth/AuthorityState) (la (? store/LaunchedApp))
+                 (ns netp/NetPolicyState)) -> store/StoreLaunchResult
+  (if (null la)
+    (store/store-launch-selected st a (vfs/vfs-init) ns nil nil)
+    (store/store-apk-sync-net-policy st a la ns)))
+
+(def- step-scroll ((st store/AppStoreState) (a auth/AuthorityState) (la (? store/LaunchedApp))
+                   (dy i64)) -> store/StoreLaunchResult
+  (if (null la)
+    (store/store-launch-selected st a (vfs/vfs-init) (online-net "com.example.apkstore") nil nil)
+    (store/store-apk-on-scroll st a la dy 640)))
+
+(def- make-tombs-loop ((pfx str) (i i64) (n i64) (acc (list netp/QuotaTombstone))) -> (list netp/QuotaTombstone)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((id (cat pfx (if (fx< i 10) "0" "") (str i))))
+      (make-tombs-loop pfx (fx+ i 1) n (cons (netp/make-QuotaTombstone id (fx* (fx+ i 1) 10)) acc)))))
+
+(def- str-lt-test-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+  (cond
+    ((and (fx>= i na) (fx>= i nb)) nil)
+    ((fx>= i na) t)
+    ((fx>= i nb) nil)
+    ((fx< (byte a i) (byte b i)) t)
+    ((fx> (byte a i) (byte b i)) nil)
+    (t (str-lt-test-loop a b (fx+ i 1) na nb))))
+
+(def- tombs-sorted? ((tbs (list netp/QuotaTombstone))) -> bool
+  (cond
+    ((or (null tbs) (null (cdr tbs))) t)
+    (t (let ((a (netp/quotatombstone-app-id (car tbs)))
+             (b (netp/quotatombstone-app-id (car (cdr tbs)))))
+         (and (str-lt-test-loop a b 0 (len a) (len b)) (tombs-sorted? (cdr tbs)))))))
+
+(def- step-surface-len ((st store/AppStoreState) (a auth/AuthorityState)
+                        (la (? store/LaunchedApp))) -> i64
+  (if (null la)
+    -1
+    (let (((sf !u8-vec) (store/store-apk-encode-surface-v1 st a la 360 640 1 1 1)))
+      (len sf))))
+
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((dir (sh/mktemp-dir "mobileos-step3-test"))
+         ;; Generate two distinct ECDSA P-256 certs for APK v3 signing & wrong-pin testing
+         (kc1 (make-openssl-ec-cert dir "apk1"))
+         (cert1 (sh/read-file-or (cdr kc1) ""))
+         (spki1 (extract-spki-der (cdr kc1) dir "apk1"))
+         (pin1 (amhal/sha256-hex cert1))
+         (kc2 (make-openssl-ec-cert dir "apk2"))
+         (cert2 (sh/read-file-or (cdr kc2) ""))
+         (pin2 (amhal/sha256-hex cert2))
+         ;; Build valid pure-DEX APKs (v1 & v2) and adversarial invalid APKs
+         (apk-id "com.example.apkstore")
+         (apk-cls "Lcom/example/apkstore/MainActivity;")
+         (apk-v1-unsigned (build-unsigned-apk apk-id apk-cls t "PREF-V1" nil))
+         (apk-v1-signed (sign-apk-v3 apk-v1-unsigned (car kc1) cert1 spki1 dir "v1"))
+         (apk-v2-unsigned (build-unsigned-apk apk-id apk-cls t "PREF-V2" nil))
+         (apk-v2-signed (sign-apk-v3 apk-v2-unsigned (car kc1) cert1 spki1 dir "v2"))
+         (apk-jni (build-unsigned-apk apk-id apk-cls t "BAD" (list (cons "lib/arm64-v8a/libevil.so" "ELF"))))
+         (apk-multidex (build-unsigned-apk apk-id apk-cls t "BAD" (list (cons "classes2.dex" "dex"))))
+         (apk-noperm (build-unsigned-apk apk-id apk-cls nil "NO-NET" nil))
+         (apk-launcher (build-unsigned-apk "launcher.evil" "Llauncher/evil/MainActivity;" nil "NO" nil))
+         (apk-v1-tampered (flip-byte-at apk-v1-signed (fx- (len apk-v1-signed) 40)))
+         ;; MobileOS Ed25519 keys A & B
+         (seed-a (make-ed-seed 1))
+         (pub-a (ed-pub seed-a))
+         (seed-b (make-ed-seed 2))
+         (pub-b (ed-pub seed-b))
+         (reg0 (pkg/pkgopresult-registry
+                 (pkg/pkg-keyring-add
+                   (pkg/pkgopresult-registry
+                     (pkg/pkg-keyring-add (pkg/pkg-registry-init) "pub-a" pub-a "Pub A"))
+                   "pub-b" pub-b "Pub B")))
+         (nat-id "org.example.nativeapp")
+         (nat-pay "ALN-PKG-NATIVE-V1-PAYLOAD")
+         (e-nat (make-catalog-pkg nat-id "NATIVE APP" 1 (pkg/PKG-CAP-STORAGE) 65536 nat-pay "pub-a" seed-a))
+         (e-apk1 (make-catalog-pkg apk-id "APK STORE DEMO" 1 (pkg/PKG-CAP-NETWORK) 65536 apk-v1-signed "pub-a" seed-a))
+         (e-apk2 (make-catalog-pkg apk-id "APK STORE DEMO" 2 (pkg/PKG-CAP-NETWORK) 65536 apk-v2-signed "pub-a" seed-a))
+         (e-apk1-uns (make-catalog-pkg apk-id "APK UNSIGNED" 1 (pkg/PKG-CAP-NETWORK) 65536 apk-v1-unsigned "pub-a" seed-a))
+         (e-apk1-b (make-catalog-pkg apk-id "APK PUB B" 2 (pkg/PKG-CAP-NETWORK) 65536 apk-v2-signed "pub-b" seed-b))
+         (e-jni (make-catalog-pkg apk-id "BAD JNI" 1 (pkg/PKG-CAP-NETWORK) 65536 apk-jni "pub-a" seed-a))
+         (e-mdx (make-catalog-pkg apk-id "BAD MDEX" 1 (pkg/PKG-CAP-NETWORK) 65536 apk-multidex "pub-a" seed-a))
+         (e-tamp (make-catalog-pkg apk-id "BAD SIG" 1 (pkg/PKG-CAP-NETWORK) 65536 apk-v1-tampered "pub-a" seed-a))
+         ;; Manifest-to-APK mismatch fixtures (wrong app-id, hidden INTERNET perm, phantom NET badge)
+         (e-wrong-id (make-catalog-pkg "com.example.other" "WRONG ID" 1 (pkg/PKG-CAP-NETWORK) 65536 apk-v1-signed "pub-a" seed-a))
+         (e-hidden-perm (make-catalog-pkg apk-id "HIDDEN NET" 1 0 65536 apk-v1-signed "pub-a" seed-a))
+         (e-phantom-perm (make-catalog-pkg apk-id "PHANTOM NET" 1 (pkg/PKG-CAP-NETWORK) 65536 apk-noperm "pub-a" seed-a))
+         (e-launcher (make-catalog-pkg "launcher.evil" "LAUNCHER" 1 0 65536 apk-launcher "pub-a" seed-a))
+         (f0 0)
+         ;; 1. Bijective cap mapping & APK detection
+         (all-pkg (pkg/PKG-CAP-ALL-VALID))
+         (all-auth (pkg/pkg-caps->apk-auth-mask all-pkg))
+         (rt (pkg/pkg-apk-auth-mask->pkg-caps all-auth))
+         (bad-neg (pkg/pkg-apk-auth-mask->pkg-caps -1))
+         (bad-hi (pkg/pkg-apk-auth-mask->pkg-caps (fxshl 1 30)))
+         (f1 (fx+ f0 (check "01 Bijective PKG-CAP <-> APK auth mask + fail-closed unknown bits & APK magic detection"
+                            (and (pkg/pkg-payload-is-apk? apk-v1-signed)
+                                 (not (pkg/pkg-payload-is-apk? nat-pay))
+                                 (not (pkg/pkg-payload-is-apk? ""))
+                                 (res/ok-p rt)
+                                 (fx= (res/ok-val rt) all-pkg)
+                                 (res/err-p bad-neg)
+                                 (fx= (res/err-err bad-neg) (pkg/PKG-ERR-INVALID-CAPS))
+                                 (res/err-p bad-hi)
+                                 (fx= (res/err-err bad-hi) (pkg/PKG-ERR-INVALID-CAPS))))))
+         ;; 2. Native + signed v3 pinned APK coexist in PkgRegistry with zero ambient caps
+         (r-nat (pkg/pkg-install reg0 (store/catalogentry-manifest-text e-nat)
+                                 nat-pay (store/catalogentry-signature e-nat)))
+         (reg1 (pkg/pkgopresult-registry r-nat))
+         (r-apk (pkg/pkg-install-apk reg1 (store/catalogentry-manifest-text e-apk1)
+                                     apk-v1-signed (store/catalogentry-signature e-apk1)
+                                     t (list pin1)))
+         (reg2 (pkg/pkgopresult-registry r-apk))
+         (inst-nat (pkg/pkg-lookup-installed reg2 nat-id))
+         (inst-apk (pkg/pkg-lookup-installed reg2 apk-id))
+         (f2 (fx+ f1 (check "02 Native app + v3-signed pinned pure-DEX APK install side-by-side with 0 granted caps"
+                            (and (fx= (pkg/pkgopresult-code r-nat) (pkg/PKG-OK))
+                                 (fx= (pkg/pkgopresult-code r-apk) (pkg/PKG-OK))
+                                 (fx= (pkg/pkg-installed-count reg2) 2)
+                                 (not (null inst-nat))
+                                 (not (null inst-apk))
+                                 (fx= (pkg/installedapp-granted-caps inst-nat) 0)
+                                 (fx= (pkg/installedapp-granted-caps inst-apk) 0)
+                                 (fx= (pkg/installedapp-requested-caps inst-apk) (pkg/PKG-CAP-NETWORK))))))
+         ;; 3. Fail-closed rejections: JNI, multi-DEX, tampered v3 sig, manifest mismatches, launcher.*, pins, non-APK
+         (r-jni (pkg/pkg-install reg0 (store/catalogentry-manifest-text e-jni) apk-jni (store/catalogentry-signature e-jni)))
+         (r-mdx (pkg/pkg-install reg0 (store/catalogentry-manifest-text e-mdx) apk-multidex (store/catalogentry-signature e-mdx)))
+         (r-tamp (pkg/pkg-install reg0 (store/catalogentry-manifest-text e-tamp) apk-v1-tampered (store/catalogentry-signature e-tamp)))
+         (r-wid (pkg/pkg-install reg0 (store/catalogentry-manifest-text e-wrong-id) apk-v1-signed (store/catalogentry-signature e-wrong-id)))
+         (r-hid (pkg/pkg-install reg0 (store/catalogentry-manifest-text e-hidden-perm) apk-v1-signed (store/catalogentry-signature e-hidden-perm)))
+         (r-phm (pkg/pkg-install reg0 (store/catalogentry-manifest-text e-phantom-perm) apk-noperm (store/catalogentry-signature e-phantom-perm)))
+         (r-lch (pkg/pkg-install reg0 (store/catalogentry-manifest-text e-launcher) apk-launcher (store/catalogentry-signature e-launcher)))
+         (r-uns-req (pkg/pkg-install-apk reg0 (store/catalogentry-manifest-text e-apk1-uns) apk-v1-unsigned (store/catalogentry-signature e-apk1-uns) t nil))
+         (r-uns-pin (pkg/pkg-install-apk reg0 (store/catalogentry-manifest-text e-apk1-uns) apk-v1-unsigned (store/catalogentry-signature e-apk1-uns) nil (list pin1)))
+         (r-bad-pin (pkg/pkg-install-apk reg0 (store/catalogentry-manifest-text e-apk1) apk-v1-signed (store/catalogentry-signature e-apk1) t (list pin2)))
+         (r-non-apk (pkg/pkg-install-apk reg0 (store/catalogentry-manifest-text e-nat) nat-pay (store/catalogentry-signature e-nat) nil nil))
+         ;; Rollback (v2 -> v1) & signer mismatch (pub-b upgrading pub-a)
+         (r-up2 (pkg/pkg-install-apk reg2 (store/catalogentry-manifest-text e-apk2) apk-v2-signed (store/catalogentry-signature e-apk2) t (list pin1)))
+         (reg3 (pkg/pkgopresult-registry r-up2))
+         (r-down (pkg/pkg-install-apk reg3 (store/catalogentry-manifest-text e-apk1) apk-v1-signed (store/catalogentry-signature e-apk1) t (list pin1)))
+         (r-wrong-pub (pkg/pkg-install-apk reg2 (store/catalogentry-manifest-text e-apk1-b) apk-v2-signed (store/catalogentry-signature e-apk1-b) t (list pin1)))
+         (f3 (fx+ f2 (check "03 Fail-closed APK refusals: JNI, multi-DEX, tampered v3, manifest mismatch, launcher.*, pins, non-APK, rollback, signer-pin"
+                            (and (fx= (pkg/pkgopresult-code r-jni) (pkg/PKG-ERR-INVALID-APK))
+                                 (fx= (pkg/pkgopresult-code r-mdx) (pkg/PKG-ERR-INVALID-APK))
+                                 (fx= (pkg/pkgopresult-code r-tamp) (pkg/PKG-ERR-INVALID-APK))
+                                 (fx= (pkg/pkgopresult-code r-wid) (pkg/PKG-ERR-APK-MANIFEST-MISMATCH))
+                                 (fx= (pkg/pkgopresult-code r-hid) (pkg/PKG-ERR-APK-MANIFEST-MISMATCH))
+                                 (fx= (pkg/pkgopresult-code r-phm) (pkg/PKG-ERR-APK-MANIFEST-MISMATCH))
+                                 (fx= (pkg/pkgopresult-code r-lch) (pkg/PKG-ERR-INVALID-APP-ID))
+                                 (fx= (pkg/pkgopresult-code r-uns-req) (pkg/PKG-ERR-INVALID-APK))
+                                 (fx= (pkg/pkgopresult-code r-uns-pin) (pkg/PKG-ERR-INVALID-APK))
+                                 (fx= (pkg/pkgopresult-code r-bad-pin) (pkg/PKG-ERR-APK-SIGNER-PIN))
+                                 (fx= (pkg/pkgopresult-code r-non-apk) (pkg/PKG-ERR-INVALID-APK))
+                                 (fx= (pkg/pkgopresult-code r-up2) (pkg/PKG-OK))
+                                 (fx= (pkg/pkgopresult-code r-down) (pkg/PKG-ERR-ROLLBACK))
+                                 (fx= (pkg/pkgopresult-code r-wrong-pub) (pkg/PKG-ERR-SIGNER-MISMATCH))))))
+         ;; 4. Hybrid Ed25519+ML-DSA-65 APK install + pinned cert verification
+         (s-ed-sk (make-ed-seed 10))
+         (s-ed-pk (ed-pub s-ed-sk))
+         (s-ml-xi (make-ed-seed 11))
+         (s-ml-pk (md/keypair-pk (res/ok-val (md/mldsa-keygen 65 s-ml-xi))))
+         (s-kid (bc/bpk-key-id s-ed-pk s-ml-pk))
+         (p-ed-sk (make-ed-seed 12))
+         (p-ed-pk (ed-pub p-ed-sk))
+         (p-ml-xi (make-ed-seed 13))
+         (p-ml-pk (md/keypair-pk (res/ok-val (md/mldsa-keygen 65 p-ml-xi))))
+         (p-kid (bc/bpk-key-id p-ed-pk p-ml-pk))
+         (s-tk (bc/make-trustkey s-kid (pkg/PKG-ROLE-STORE) s-ed-pk s-ml-pk))
+         (p-tk (bc/make-trustkey p-kid (pkg/PKG-ROLE-PUBLISHER) p-ed-pk p-ml-pk))
+         (sks (list s-tk))
+         (pks (list p-tk))
+         (dev-cls 1)
+         (lin-id (c/sha256 "step3-hybrid-lineage"))
+         (hreg0 (pkg/pkgopresult-registry
+                  (pkg/pkg-keyring-add (pkg/pkg-registry-init) "pub-h1" p-ed-pk "Pub H1")))
+         (hreg1 (pkg/pkgopresult-registry (pkg/pkg-registry-set-trust-policy hreg0 sks 1 dev-cls lin-id)))
+         (hm (pkg/make-PkgManifest apk-id 1 (pkg/PKG-ABI-REV) (pkg/PKG-CAP-NETWORK) 65536
+                                   (pkg/pkg-payload-sha256-hex apk-v1-signed) "pub-h1"))
+         (hmt (pkg/pkg-manifest-encode hm))
+         (ppin (res/ok-val (pkg/pkg-pub-set-digest 1 pks)))
+         (stmt-s (pkg/pkg-manifest-stmt-hybrid (pkg/PKG-KIND-APP-STORE) hm ppin 1 dev-cls lin-id))
+         (stmt-p (pkg/pkg-manifest-stmt-hybrid (pkg/PKG-KIND-APP-PUB) hm ppin 1 dev-cls lin-id))
+         (sig-s (bc/bpk-sigblock-encode
+                  (list (bc/make-sigentry s-kid (ed-sig s-ed-sk stmt-s)
+                                          (res/ok-val (md/mldsa-sign-deterministic 65 s-ml-xi stmt-s "AOSTS1"))))))
+         (sig-p (bc/bpk-sigblock-encode
+                  (list (bc/make-sigentry p-kid (ed-sig p-ed-sk stmt-p)
+                                          (res/ok-val (md/mldsa-sign-deterministic 65 p-ml-xi stmt-p "AOSTS1"))))))
+         (hr-bad-pin (pkg/pkg-install-apk-hybrid hreg1 pks 1 hmt apk-v1-signed sig-s sig-p t (list pin2)))
+         (hr-ok (pkg/pkg-install-apk-hybrid hreg1 pks 1 hmt apk-v1-signed sig-s sig-p t (list pin1)))
+         (f4 (fx+ f3 (check "04 Hybrid Ed25519+ML-DSA-65 pkg-install-apk-hybrid enforces v3 sig & cert pin"
+                            (and (fx= (pkg/pkgopresult-code hr-bad-pin) (pkg/PKG-ERR-APK-SIGNER-PIN))
+                                 (fx= (pkg/pkgopresult-code hr-ok) (pkg/PKG-OK))
+                                 (fx= (pkg/pkg-installed-count (pkg/pkgopresult-registry hr-ok)) 1)))))
+         ;; 5. App Store candidate verification labels + mixed catalog install + side-by-side launch
+         (st0 (store/store-with-catalog
+                (store/store-with-registry (store/store-init) reg0)
+                (vec e-nat e-apk1 e-jni e-hidden-perm e-apk1-uns)))
+         (lbl-nat (store/store-candidate-verify-label reg0 e-nat))
+         (lbl-apk (store/store-candidate-verify-label reg0 e-apk1))
+         (lbl-uns (store/store-candidate-verify-label reg0 e-apk1-uns))
+         (lbl-jni (store/store-candidate-verify-label reg0 e-jni))
+         (lbl-mis (store/store-candidate-verify-label reg0 e-hidden-perm))
+         ;; Install native app (idx 0) and v3-signed pinned APK (idx 1)
+         (st1 (store/store-install-selected st0))
+         (st2 (store/store-install-apk-selected (store/store-select st1 1) t (list pin1)))
+         ;; Render mixed App Store deterministically (valid 360x800 surface)
+         (sf-store (store/store-render st2 360 800))
+         (dns-tbl (list (cons "api.example.com" (list "93.184.216.34"))))
+         (http-tbl (list (cons "https://api.example.com/ping" "HTTP:OK")))
+         ;; Launch native app alongside APK
+         (ns-ok (online-net apk-id))
+         (a-nat (unlocked-auth nat-id))
+         (ln-nat (store/store-launch-app st2 nat-id a-nat (vfs/vfs-init) ns-ok dns-tbl http-tbl nil nil))
+         (ln-nat-strict (store/store-launch-app st2 nat-id a-nat (vfs/vfs-init) ns-ok dns-tbl http-tbl t nil))
+         ;; Launch APK refusals: locked, neutral-frame pending, wrong foreground, wrong pin
+         (a-locked (auth/auth-init "1234"))
+         (a-pin-no-ack (auth/auth-focus-change (pin-accepted) apk-id 120 3))
+         (a-other-fg (unlocked-auth nat-id))
+         (a-apk0 (unlocked-auth apk-id))
+         (ln-locked (store/store-launch-selected-apk st2 a-locked (vfs/vfs-init) ns-ok dns-tbl http-tbl t (list pin1)))
+         (ln-no-ack (store/store-launch-selected-apk st2 a-pin-no-ack (vfs/vfs-init) ns-ok dns-tbl http-tbl t (list pin1)))
+         (ln-other (store/store-launch-selected-apk st2 a-other-fg (vfs/vfs-init) ns-ok dns-tbl http-tbl t (list pin1)))
+         (ln-badpin (store/store-launch-selected-apk st2 a-apk0 (vfs/vfs-init) ns-ok dns-tbl http-tbl t (list pin2)))
+         (ln-apk (store/store-launch-selected-apk st2 a-apk0 (vfs/vfs-init) ns-ok dns-tbl http-tbl t (list pin1)))
+         (la-apk (store/storelaunchresult-launched ln-apk))
+         (f5 (fx+ f4 (check "05 App Store candidate labels, mixed catalog install, & side-by-side native + v3-pinned APK launch"
+                            (and (equal lbl-nat "SIG: VERIFIED (pub-a)")
+                                 (equal lbl-apk "SIG: APK V2/V3 VERIFIED (pub-a)")
+                                 (equal lbl-uns "SIG: APK DEX VERIFIED (pub-a)")
+                                 (equal lbl-jni "SIG: INVALID APK")
+                                 (equal lbl-mis "SIG: APK MANIFEST MISMATCH")
+                                 (fx= (pkg/pkg-installed-count (store/appstorestate-registry st2)) 2)
+                                 (fx= (r/surface-w sf-store) 360)
+                                 (fx= (r/surface-h sf-store) 800)
+                                 (store/storelaunchresult-ok ln-nat)
+                                 (fx= (la-kind (store/storelaunchresult-launched ln-nat))
+                                      (store/LAUNCH-KIND-NATIVE))
+                                 (not (store/storelaunchresult-ok ln-nat-strict))
+                                 (fx= (store/storelaunchresult-code ln-nat-strict) (pkg/PKG-ERR-INVALID-APK))
+                                 (not (store/storelaunchresult-ok ln-locked))
+                                 (fx= (store/storelaunchresult-code ln-locked) (pkg/PKG-ERR-AUTHORITY-DENIED))
+                                 (not (store/storelaunchresult-ok ln-no-ack))
+                                 (fx= (store/storelaunchresult-code ln-no-ack) (pkg/PKG-ERR-AUTHORITY-DENIED))
+                                 (not (store/storelaunchresult-ok ln-other))
+                                 (fx= (store/storelaunchresult-code ln-other) (pkg/PKG-ERR-AUTHORITY-DENIED))
+                                 (not (store/storelaunchresult-ok ln-badpin))
+                                 (fx= (store/storelaunchresult-code ln-badpin) (pkg/PKG-ERR-APK-SIGNER-PIN))
+                                 (store/storelaunchresult-ok ln-apk)
+                                 (fx= (la-kind la-apk) (store/LAUNCH-KIND-APK))
+                                 (fx= (la-caps la-apk) 0)
+                                 (equal (la-first-cert la-apk) pin1)
+                                 ;; onCreate wrote SharedPreferences -> TextView 0 == "PREF-V1"
+                                 (equal (la-text la-apk 0) "PREF-V1")))))
+         ;; 6. Zero ambient authority -> P4 grant in App Store -> HTTPS ok -> live revoke discards drain!
+         ;; Even with CAP-NETWORK in AuthorityState, ungranted PkgRegistry blocks HttpURLConnection!
+         (a-wiu (grant-p4-cap a-apk0 apk-id (auth/CAP-NETWORK) (auth/LIFE-WHILE-IN-USE) 1000 10))
+         (gid-wiu (latest-grant-id a-wiu))
+         ;; Button 1 ("FETCH") sits at widget index 1 (y ~ 60..110)
+         (tap-denied (step-touch st2 a-wiu la-apk 100 125))
+         (la-denied (store/storelaunchresult-launched tap-denied))
+         ;; Full App Store P4 consent workflow: toggle-cap -> bind-intent -> apply-authority-grant
+         (st-req (store/store-toggle-cap st2 (pkg/PKG-CAP-NETWORK)))
+         (st-bnd (store/store-bind-intent-grant st-req gid-wiu))
+         (st-grt (store/store-apply-authority-grant st-bnd a-wiu apk-id (pkg/PKG-CAP-NETWORK) gid-wiu))
+         ;; Now tap FETCH on the SAME running APK -> succeeds & stages 1 HTTPS request!
+         (tap-ok (step-touch st-grt a-wiu la-apk 100 125))
+         (la-ok (store/storelaunchresult-launched tap-ok))
+         (dr-ok (step-drain st-grt a-wiu la-ok))
+         (la-after-dr (if (null dr-ok) nil (store/storeapkdrainresult-launched dr-ok)))
+         ;; Stage another request, then REVOKE NET in App Store -> drain MUST discard it!
+         (tap-ok2 (step-touch st-grt a-wiu la-after-dr 100 125))
+         (la-staged (store/storelaunchresult-launched tap-ok2))
+         (st-rev-net (store/store-toggle-cap st-grt (pkg/PKG-CAP-NETWORK)))
+         (dr-rev (step-drain st-rev-net a-wiu la-staged))
+         (la-after-rev (if (null dr-rev) nil (store/storeapkdrainresult-launched dr-rev)))
+         (tap-after-rev (step-touch st-rev-net a-wiu la-after-rev 100 125))
+         ;; Live host metered-Wi-Fi sync while locked purges staged request!
+         (tap-ok3 (step-touch st-grt a-wiu la-after-dr 100 125))
+         (la-staged3 (store/storelaunchresult-launched tap-ok3))
+         (sync-met (step-sync st-grt a-locked la-staged3 (netp/net-set-wifi-metered ns-ok t)))
+         (dr-met (step-drain st-grt a-wiu (store/storelaunchresult-launched sync-met)))
+         (f6 (fx+ f5 (check "06 Zero ambient cap -> P4 grant enables HTTPS -> live App Store revoke & metered sync discard staged drain"
+                            (and (store/storelaunchresult-ok tap-denied)
+                                 (equal (la-err la-denied) "ERR:NET-DENIED")
+                                 (fx= (store/appstorestate-last-code st-grt) (pkg/PKG-OK))
+                                 (store/storelaunchresult-ok tap-ok)
+                                 (equal (la-text la-ok 0) "HTTP:OK")
+                                 (not (null dr-ok))
+                                 (store/storeapkdrainresult-ok dr-ok)
+                                 (fx= (len (store/storeapkdrainresult-requests dr-ok)) 1)
+                                 (not (null dr-rev))
+                                 (not (store/storeapkdrainresult-ok dr-rev))
+                                 (fx= (store/storeapkdrainresult-code dr-rev) (pkg/PKG-ERR-AUTHORITY-DENIED))
+                                 (fx= (len (store/storeapkdrainresult-requests dr-rev)) 0)
+                                 (equal (la-err (store/storelaunchresult-launched tap-after-rev))
+                                        "ERR:NET-DENIED")
+                                 (store/storelaunchresult-ok sync-met)
+                                 (not (null dr-met))
+                                 (fx= (len (store/storeapkdrainresult-requests dr-met)) 0)))))
+         ;; 7. LIFE-ONCE full lifecycle through App Store (same-epoch drain=1, second tap denied!)
+         ;; Focus away (+ ack barrier) & back to expire the earlier WIU grant so ONLY LIFE-ONCE is live.
+         (a-bg (ack-barrier (auth/auth-focus-change a-wiu nat-id 2500 20)))
+         (a-fg2 (auth/auth-focus-change a-bg apk-id 2600 21))
+         (a-once (grant-p4-cap a-fg2 apk-id (auth/CAP-NETWORK) (auth/LIFE-ONCE) 3000 30))
+         (gid-once (latest-grant-id a-once))
+         (st-o1 (store/store-toggle-cap st-rev-net (pkg/PKG-CAP-NETWORK)))
+         (st-o2 (store/store-bind-intent-grant st-o1 gid-once))
+         (st-o3 (store/store-apply-authority-grant st-o2 a-once apk-id (pkg/PKG-CAP-NETWORK) gid-once))
+         (tap-o1 (step-touch st-o3 a-once la-apk 100 125))
+         (la-o1 (store/storelaunchresult-launched tap-o1))
+         (a-once-used (la-auth la-o1 a-once))
+         ;; Same-epoch drain MUST succeed (1 request) even though LIFE-ONCE is consumed!
+         (dr-o1 (step-drain st-o3 a-once-used la-o1))
+         (la-after-o1 (if (null dr-o1) nil (store/storeapkdrainresult-launched dr-o1)))
+         ;; Second tap with consumed LIFE-ONCE MUST fail ERR:NET-DENIED!
+         (tap-o2 (step-touch st-o3 a-once-used la-after-o1 100 125))
+         (f7 (fx+ f6 (check "07 LIFE-ONCE through App Store: tap#1 succeeds, same-epoch drain=1, tap#2 denied"
+                            (and (fx= (store/appstorestate-last-code st-o3) (pkg/PKG-OK))
+                                 (equal (la-text la-o1 0) "HTTP:OK")
+                                 (not (null dr-o1))
+                                 (store/storeapkdrainresult-ok dr-o1)
+                                 (fx= (len (store/storeapkdrainresult-requests dr-o1)) 1)
+                                 (equal (la-err (store/storelaunchresult-launched tap-o2))
+                                        "ERR:NET-DENIED")))))
+         ;; 8. Surface rendering (unlocked ok, locked=0B) + upgrade, uninstall & signer-revoke invalidation
+         (ok-len (step-surface-len st-grt a-wiu la-ok))
+         (lock-len (step-surface-len st-grt a-locked la-ok))
+         ;; Upgrade v1 -> v2 invalidates running v1 handle!
+         (st-up (store/store-install-apk-entry st-grt e-apk2 t (list pin1)))
+         (tap-stale-up (step-touch st-up a-wiu la-ok 100 125))
+         (up-surf-len (step-surface-len st-up a-wiu la-ok))
+         ;; Uninstall invalidates running v1 handle!
+         (st-un (store/store-uninstall-selected st-grt))
+         (tap-un (step-touch st-un a-wiu la-ok 100 125))
+         ;; Publisher key revoke invalidates running handle & blocks relaunch!
+         (reg-rev (pkg/pkgopresult-registry (pkg/pkg-keyring-revoke (store/appstorestate-registry st-grt) "pub-a")))
+         (st-revk (store/store-with-registry st-grt reg-rev))
+         (tap-revk (step-touch st-revk a-wiu la-ok 100 125))
+         (ln-revk (store/store-launch-selected-apk st-revk a-wiu (vfs/vfs-init) ns-ok dns-tbl http-tbl t (list pin1)))
+         ;; Verify real Wasm32 --lib --caps none --out-obj binaries have ZERO imports via Node
+         (ah (sh/getenv-or "ALIEN_HOME" "../alien"))
+         (alien-bin (cat ah "/build/alien"))
+         (lib-dir (cat ah "/lib"))
+         (w-pkg-out (cat dir "/pkg_sandbox.wasm"))
+         (w-st-out (cat dir "/app_store.wasm"))
+         (w-pkg (sh/exec-cmd (list alien-bin "--target" "wasm32-unknown-unknown" "--lib" "--caps" "none"
+                                   "--lib-dir" lib-dir "--lib-dir" "." "--out-obj" w-pkg-out
+                                   "--file" "core/pkg_sandbox.aln") nil))
+         (w-st (sh/exec-cmd (list alien-bin "--target" "wasm32-unknown-unknown" "--lib" "--caps" "none"
+                                  "--lib-dir" lib-dir "--lib-dir" "." "--out-obj" w-st-out
+                                  "--file" "apps/app_store.aln") nil))
+         (w-node (sh/exec-cmd (list "node" "-e"
+                                    "const fs=require('fs'); for (const p of process.argv.slice(1)) { const m=new WebAssembly.Module(fs.readFileSync(p)); if (WebAssembly.Module.imports(m).length!==0) process.exit(2); } process.stdout.write('ZERO-IMPORTS');"
+                                    w-pkg-out w-st-out) nil))
+         (f8 (fx+ f7 (check "08 Surface v1 gating, upgrade/uninstall/signer-revoke invalidation, & real Wasm32 0-import binaries"
+                            (and (fx> ok-len 64)
+                                 (fx= lock-len 0)
+                                 (fx= (store/appstorestate-last-code st-up) (pkg/PKG-OK))
+                                 (not (store/storelaunchresult-ok tap-stale-up))
+                                 (fx= (store/storelaunchresult-code tap-stale-up) (pkg/PKG-ERR-GEN-MISMATCH))
+                                 (fx= up-surf-len 0)
+                                 (not (store/storelaunchresult-ok tap-un))
+                                 (fx= (store/storelaunchresult-code tap-un) (pkg/PKG-ERR-NOT-INSTALLED))
+                                 (not (store/storelaunchresult-ok tap-revk))
+                                 (fx= (store/storelaunchresult-code tap-revk) (pkg/PKG-ERR-REVOKED-SIGNER))
+                                 (not (store/storelaunchresult-ok ln-revk))
+                                 (fx= (store/storelaunchresult-code ln-revk) (pkg/PKG-ERR-REVOKED-SIGNER))
+                                 (fx= (at w-pkg 0) 0)
+                                 (fx= (at w-st 0) 0)
+                                 (fx= (at w-node 0) 0)
+                                 (equal (at w-node 1) "ZERO-IMPORTS")))))
+         ;; 9. Opus M1 + GPT H1/H2 + Pluto M2: Revoke + scroll + sync + same-epoch regrant NEVER resurrects old req,
+         ;;    AND coexisting WIU + registry-bound LIFE-ONCE honors exact LIFE-ONCE grant!
+         (a-re2 (grant-p4-cap a-wiu apk-id (auth/CAP-NETWORK) (auth/LIFE-ONCE) 10000 50))
+         (gid-re2 (latest-grant-id a-re2))
+         (scr-while-rev (step-scroll st-rev-net a-re2 la-staged 10))
+         (sync-while-rev (step-sync st-rev-net a-re2 (store/storelaunchresult-launched scr-while-rev) ns-ok))
+         (st-re1 (store/store-toggle-cap st-rev-net (pkg/PKG-CAP-NETWORK)))
+         (st-re2 (store/store-bind-intent-grant st-re1 gid-re2))
+         (st-re3 (store/store-apply-authority-grant st-re2 a-re2 apk-id (pkg/PKG-CAP-NETWORK) gid-re2))
+         (dr-direct-re (step-drain st-re3 a-re2 la-staged))
+         (dr-after-sync (step-drain st-re3 a-re2 (store/storelaunchresult-launched sync-while-rev)))
+         (tap-exact1 (step-touch st-re3 a-re2 la-staged 100 125))
+         (la-exact1 (store/storelaunchresult-launched tap-exact1))
+         (a-exact-used (la-auth la-exact1 a-re2))
+         (dr-exact1 (step-drain st-re3 a-exact-used la-exact1))
+         (tap-exact2 (step-touch st-re3 a-exact-used
+                                 (if (null dr-exact1) nil (store/storeapkdrainresult-launched dr-exact1))
+                                 100 125))
+         (f9 (fx+ f8 (check "09 Revoke+regrant in same epoch NEVER resurrects staged req; coexisting WIU+LIFE-ONCE honors exact LIFE-ONCE grant"
+                            (and (fx= (store/appstorestate-last-code st-re3) (pkg/PKG-OK))
+                                 (not (null dr-direct-re))
+                                 (fx= (len (store/storeapkdrainresult-requests dr-direct-re)) 0)
+                                 (not (null dr-after-sync))
+                                 (fx= (len (store/storeapkdrainresult-requests dr-after-sync)) 0)
+                                 (not (null dr-exact1))
+                                 (fx= (len (store/storeapkdrainresult-requests dr-exact1)) 1)
+                                 (equal (la-err (store/storelaunchresult-launched tap-exact2))
+                                        "ERR:NET-DENIED")))))
+         ;; 10. GPT H3: Full host NetPolicy sync (firewall deny, app removal, allowlist narrowing) + monotonic quota
+         (ns-fw (netp/netresult-state
+                  (netp/net-add-fw-rule ns-ok apk-id "api.example.com" 443 (netp/FW-DENY))))
+         (ns-rm (netp/netresult-state (netp/net-remove-app ns-ok apk-id)))
+         (ns-nar (netp/netresult-state
+                   (netp/net-register-app (netp/netresult-state (netp/net-remove-app ns-ok apk-id))
+                                          apk-id (netp/CAP-NET-FG) 65536 t (list "other.example.com"))))
+         (sync-fw (step-sync st-grt a-locked la-staged ns-fw))
+         (dr-fw (step-drain st-grt a-wiu (store/storelaunchresult-launched sync-fw)))
+         (tap-fw (step-touch st-grt a-wiu (store/storelaunchresult-launched sync-fw) 100 125))
+         (sync-rm (step-sync st-grt a-locked la-staged ns-rm))
+         (dr-rm (step-drain st-grt a-wiu (store/storelaunchresult-launched sync-rm)))
+         (sync-nar (step-sync st-grt a-locked la-staged ns-nar))
+         (dr-nar (step-drain st-grt a-wiu (store/storelaunchresult-launched sync-nar)))
+         (used-before (let* ((as0 (if (null la-ok) nil (store/launchedapp-apk-state la-ok)))
+                             (a (if (null as0) nil (netp/net-find-app (apkrun/apk-app-net as0) apk-id))))
+                        (if (null a) 0 (netp/appnetpolicy-quota-used-bytes a))))
+         (sync-same (step-sync st-grt a-wiu la-ok ns-ok))
+         (used-after (let* ((l1 (store/storelaunchresult-launched sync-same))
+                            (as1 (if (null l1) nil (store/launchedapp-apk-state l1)))
+                            (a (if (null as1) nil (netp/net-find-app (apkrun/apk-app-net as1) apk-id))))
+                       (if (null a) 0 (netp/appnetpolicy-quota-used-bytes a))))
+         (f10 (fx+ f9 (check "10 Full host NetPolicy sync enforces firewall deny, app removal, & allowlist narrowing without quota rollback"
+                             (and (not (null dr-fw))
+                                  (fx= (len (store/storeapkdrainresult-requests dr-fw)) 0)
+                                  (equal (la-err (store/storelaunchresult-launched tap-fw)) "ERR:NET-DENIED")
+                                  (not (null dr-rm))
+                                  (fx= (len (store/storeapkdrainresult-requests dr-rm)) 0)
+                                  (not (null dr-nar))
+                                  (fx= (len (store/storeapkdrainresult-requests dr-nar)) 0)
+                                  (fx> used-before 0)
+                                  (fx= used-after used-before)))))
+         ;; 11. Opus M2/M3 + GPT M2 + Pluto M3: prefixed/empty/spanned ZIPs fail closed + strict APK launch refuses native even nil/nil
+         (pay-pfx-jni (cat "X" apk-jni))
+         (pay-empty-zip (cat "PK" (bytes-byte 5) (bytes-byte 6) (s/repeat (bytes-byte 0) 18)))
+         (pay-span-zip (cat "PK" (bytes-byte 7) (bytes-byte 8) "JUNK"))
+         (pay-pfx-tamp (cat "#!/bin/sh\n" apk-v1-tampered))
+         (e-pj (make-catalog-pkg apk-id "PFX JNI" 1 (pkg/PKG-CAP-NETWORK) 65536 pay-pfx-jni "pub-a" seed-a))
+         (e-ez (make-catalog-pkg apk-id "EMPTY ZIP" 1 0 65536 pay-empty-zip "pub-a" seed-a))
+         (e-sz (make-catalog-pkg apk-id "SPAN ZIP" 1 0 65536 pay-span-zip "pub-a" seed-a))
+         (e-pt (make-catalog-pkg apk-id "PFX TAMP" 1 (pkg/PKG-CAP-NETWORK) 65536 pay-pfx-tamp "pub-a" seed-a))
+         (r-pj (pkg/pkg-install reg0 (store/catalogentry-manifest-text e-pj) pay-pfx-jni (store/catalogentry-signature e-pj)))
+         (r-ez (pkg/pkg-install reg0 (store/catalogentry-manifest-text e-ez) pay-empty-zip (store/catalogentry-signature e-ez)))
+         (r-sz (pkg/pkg-install reg0 (store/catalogentry-manifest-text e-sz) pay-span-zip (store/catalogentry-signature e-sz)))
+         (r-pt (pkg/pkg-install reg0 (store/catalogentry-manifest-text e-pt) pay-pfx-tamp (store/catalogentry-signature e-pt)))
+         (st2-sel-nat (store/store-select st2 0))
+         (ln-nat-strict-nil (store/store-launch-selected-apk st2-sel-nat a-nat (vfs/vfs-init) ns-ok dns-tbl http-tbl nil nil))
+         (f11 (fx+ f10 (check "11 Prefixed/empty/spanned ZIPs fail closed as invalid APK; store-launch-selected-apk refuses native even with nil/nil"
+                              (and (pkg/pkg-payload-is-apk? pay-pfx-jni)
+                                   (pkg/pkg-payload-is-apk? pay-empty-zip)
+                                   (pkg/pkg-payload-is-apk? pay-span-zip)
+                                   (pkg/pkg-payload-is-apk? pay-pfx-tamp)
+                                   (fx= (pkg/pkgopresult-code r-pj) (pkg/PKG-ERR-INVALID-APK))
+                                   (fx= (pkg/pkgopresult-code r-ez) (pkg/PKG-ERR-INVALID-APK))
+                                   (fx= (pkg/pkgopresult-code r-sz) (pkg/PKG-ERR-INVALID-APK))
+                                   (fx= (pkg/pkgopresult-code r-pt) (pkg/PKG-ERR-INVALID-APK))
+                                   (equal (store/store-candidate-verify-label reg0 e-pj) "SIG: INVALID APK")
+                                   (not (store/storelaunchresult-ok ln-nat-strict-nil))
+                                   (fx= (store/storelaunchresult-code ln-nat-strict-nil) (pkg/PKG-ERR-INVALID-APK))))))
+         ;; 12. Same-payload upgrade invalidates handle + quota=0 blocks prefs + decoy entry refused + preinstalled Notes v1 launches + neg mask=0
+         (e-same-v2 (make-catalog-pkg apk-id "SAME PAYLOAD V2" 2 (pkg/PKG-CAP-NETWORK) 65536 apk-v1-signed "pub-a" seed-a))
+         (st-same-up (store/store-install-apk-entry st-grt e-same-v2 t (list pin1)))
+         (tap-same-stale (step-touch st-same-up a-wiu la-ok 100 125))
+         (dr-same-stale (step-drain st-same-up a-wiu la-staged))
+         (sf-same-stale (step-surface-len st-same-up a-wiu la-ok))
+         (e-q0 (make-catalog-pkg apk-id "ZERO QUOTA APK" 1 (pkg/PKG-CAP-NETWORK) 0 apk-v1-signed "pub-a" seed-a))
+         (st-q0 (store/store-install-apk-selected
+                  (store/store-with-catalog (store/store-with-registry (store/store-init) reg0) (vec e-q0))
+                  t (list pin1)))
+         (ln-q0 (store/store-launch-selected-apk st-q0 a-apk0 (vfs/vfs-init) ns-ok dns-tbl http-tbl t (list pin1)))
+         (la-q0 (store/storelaunchresult-launched ln-q0))
+         (e-decoy (store/make-CatalogEntry apk-id "SPOOFED BANK" "Fake" 1 (pkg/PKG-CAP-NETWORK) 65536
+                                           (store/catalogentry-manifest-text e-apk1)
+                                           apk-v1-signed (s/repeat "0" 128) (r/rgba 255 0 0 255)))
+         (ln-decoy (store/store-launch-entry st2 e-decoy a-apk0 (vfs/vfs-init) ns-ok dns-tbl http-tbl t (list pin1)))
+         (st-def (store/store-init))
+         (a-notes (unlocked-auth "org.alien.notes"))
+         (ln-notes (store/store-launch-app st-def "org.alien.notes" a-notes (vfs/vfs-init) ns-ok nil nil nil nil))
+         (f12 (fx+ f11 (check "12 Same-payload upgrade invalidates handle; quota=0 blocks prefs; decoy entry refused; preinstalled Notes v1 launches; neg mask=0"
+                              (and (fx= (store/appstorestate-last-code st-same-up) (pkg/PKG-OK))
+                                   (not (store/storelaunchresult-ok tap-same-stale))
+                                   (fx= (store/storelaunchresult-code tap-same-stale) (pkg/PKG-ERR-GEN-MISMATCH))
+                                   (not (null dr-same-stale))
+                                   (not (store/storeapkdrainresult-ok dr-same-stale))
+                                   (fx= (len (store/storeapkdrainresult-requests dr-same-stale)) 0)
+                                   (fx= sf-same-stale 0)
+                                   (store/storelaunchresult-ok ln-q0)
+                                   (equal (la-err la-q0) "ERR:OOM")
+                                   (not (store/storelaunchresult-ok ln-decoy))
+                                   (fx= (store/storelaunchresult-code ln-decoy) (pkg/PKG-ERR-BAD-SIGNATURE))
+                                   (store/storelaunchresult-ok ln-notes)
+                                   (fx= (la-kind (store/storelaunchresult-launched ln-notes)) (store/LAUNCH-KIND-NATIVE))
+                                   (fx= (pkg/pkg-caps->apk-auth-mask -1) 0)))))
+         ;; 13. R2: Revoke + WIU re-grant with response stub succeeds; mismatched grant-id denied (38);
+         ;;     signed manifest with different payload-sha256 refused; spoofed catalog title never leaks.
+         (a-wiu2 (grant-p4-cap a-wiu apk-id (auth/CAP-NETWORK) (auth/LIFE-WHILE-IN-USE) 20000 80))
+         (gid-wiu2 (latest-grant-id a-wiu2))
+         (st-wiu2a (store/store-toggle-cap st-rev-net (pkg/PKG-CAP-NETWORK)))
+         (st-wiu2b (store/store-bind-intent-grant st-wiu2a gid-wiu2))
+         (st-wiu2 (store/store-apply-authority-grant st-wiu2b a-wiu2 apk-id (pkg/PKG-CAP-NETWORK) gid-wiu2))
+         (tap-wiu2 (step-touch st-wiu2 a-wiu2 la-staged 100 125))
+         (la-wiu2 (store/storelaunchresult-launched tap-wiu2))
+         (dr-wiu2 (step-drain st-wiu2 (la-auth la-wiu2 a-wiu2) la-wiu2))
+         ;; Primitive exact-grant charge mismatch test: open conn under gid-wiu (1), try charging with gid-wiu2 (2) -> 38!
+         (req-prim (netp/make-NetConnectReq apk-id (netp/DIR-OUTBOUND) t nil 16 "api.example.com" 443 "93.184.216.34" 0))
+         (cm-g1 (netp/net-commit-with-exact-grant ns-ok a-wiu2 gid-wiu req-prim))
+         (ch-bad (netp/net-charge-conn-for-grant (netp/netauthresult-state cm-g1) a-wiu2 gid-wiu2
+                                                 (netp/netauthresult-conn-id cm-g1) apk-id 8))
+         (ch-zero (netp/net-charge-conn-for-grant (netp/netauthresult-state cm-g1) a-wiu2 0
+                                                  (netp/netauthresult-conn-id cm-g1) apk-id 8))
+         (ch-neg (netp/net-charge-conn-for-grant (netp/netauthresult-state cm-g1) a-wiu2 -1
+                                                 (netp/netauthresult-conn-id cm-g1) apk-id 8))
+         (ch-ok1 (netp/net-charge-conn-for-grant (netp/netauthresult-state cm-g1) a-wiu2 gid-wiu
+                                                 (netp/netauthresult-conn-id cm-g1) apk-id 8))
+         ;; Signed manifest naming a DIFFERENT payload-sha256 (apk-v2-signed) paired with installed apk-v1-signed bytes -> refused!
+         (e-diff-sig (make-catalog-pkg apk-id "DIFF DIGEST" 1 (pkg/PKG-CAP-NETWORK) 65536 apk-v2-signed "pub-a" seed-a))
+         (e-swap (store/make-CatalogEntry apk-id "DIFF DIGEST" "swap" 1 (pkg/PKG-CAP-NETWORK) 65536
+                                          (store/catalogentry-manifest-text e-diff-sig)
+                                          apk-v1-signed (store/catalogentry-signature e-diff-sig)
+                                          (r/rgba 1 2 3 255)))
+         (ln-swap (store/store-launch-entry st2 e-swap a-apk0 (vfs/vfs-init) ns-ok dns-tbl http-tbl t (list pin1)))
+         ;; Spoofed catalog title with real signature launches with signed app-id, NOT "SPOOFED BANK"
+         (e-spoof-t (store/make-CatalogEntry apk-id "SPOOFED BANK" "t" 1 (pkg/PKG-CAP-NETWORK) 65536
+                                             (store/catalogentry-manifest-text e-apk1)
+                                             apk-v1-signed (store/catalogentry-signature e-apk1)
+                                             (r/rgba 1 2 3 255)))
+         (ln-spoof-t (store/store-launch-entry st2 e-spoof-t a-apk0 (vfs/vfs-init) ns-ok dns-tbl http-tbl t (list pin1)))
+         (f13 (fx+ f12 (check "13 Revoke+WIU re-grant works end-to-end; grant-id mismatch denied (38); mismatched signed digest refused; launch uses signed app-id"
+                              (and (fx= (store/appstorestate-last-code st-wiu2) (pkg/PKG-OK))
+                                   (fx> gid-wiu2 gid-wiu)
+                                   (store/storelaunchresult-ok tap-wiu2)
+                                   (equal (la-err la-wiu2) "")
+                                   (not (null dr-wiu2))
+                                   (fx= (len (store/storeapkdrainresult-requests dr-wiu2)) 1)
+                                   (netp/netauthresult-ok cm-g1)
+                                   (not (netp/netauthresult-ok ch-bad))
+                                   (fx= (netp/netauthresult-code ch-bad) (netp/NET-ERR-CONN-NOT-FOUND))
+                                   (not (netp/netauthresult-ok ch-zero))
+                                   (fx= (netp/netauthresult-code ch-zero) (netp/NET-ERR-CONN-NOT-FOUND))
+                                   (not (netp/netauthresult-ok ch-neg))
+                                   (fx= (netp/netauthresult-code ch-neg) (netp/NET-ERR-CONN-NOT-FOUND))
+                                   (netp/netauthresult-ok ch-ok1)
+                                   (not (store/storelaunchresult-ok ln-swap))
+                                   (fx= (store/storelaunchresult-code ln-swap) (pkg/PKG-ERR-BAD-SIGNATURE))
+                                   (store/storelaunchresult-ok ln-spoof-t)
+                                   (let ((l (store/storelaunchresult-launched ln-spoof-t)))
+                                     (and (not (null l)) (equal (store/launchedapp-title l) apk-id)))
+                                   (equal (store/storelaunchresult-message ln-spoof-t) (cat "LAUNCHED APK " apk-id))))))
+         ;; 14. R2/R3: net-sync-host-policy keeps valid conns on unchanged host sync, prunes on
+         ;;     airplane/firewall/removal/route-change (+ bumps torn-down-count), preserves unknown
+         ;;     replay fence (26), applies eviction floor (from 0 -> 60 and 300), & caps tombstones<=128.
+         (ns-open (netp/netauthresult-state cm-g1))
+         (sync-keep-1 (netp/net-sync-host-policy ns-open ns-ok))
+         (sync-keep-2 (netp/net-sync-host-policy ns-open ns-open))
+         (ch-after-sync1 (netp/net-charge-conn-for-grant sync-keep-1 a-wiu2 gid-wiu
+                                                         (netp/netauthresult-conn-id cm-g1) apk-id 4))
+         (ch-after-sync2 (netp/net-charge-conn-for-grant sync-keep-2 a-wiu2 gid-wiu
+                                                         (netp/netauthresult-conn-id cm-g1) apk-id 4))
+         (ns-air (netp/net-set-airplane-sw ns-ok t))
+         ;; Metered-capable app (CAP-NET-ALL) on cellular: fresh cellular connect is allowed,
+         ;; proving route-kind equality (not metering) causes the Wi-Fi connection teardown!
+         (ns-cell-base (netp/netresult-state
+                         (netp/net-set-cellular (netp/netresult-state (netp/net-set-wifi ns-ok (netp/WIFI-OFF)))
+                                                (netp/CELL-DATA-ACTIVE))))
+         (ns-cell-all (netp/netresult-state
+                        (netp/net-register-app (netp/netresult-state (netp/net-remove-app ns-cell-base apk-id))
+                                               apk-id (netp/CAP-NET-ALL) 65536 t (list "api.example.com"))))
+         (ev-cell-ok (netp/net-eval-connect ns-cell-all
+                                            (netp/make-NetConnectReq apk-id (netp/DIR-OUTBOUND) t t 1
+                                                                     "api.example.com" 443 "93.184.216.34" 0)))
+         ;; Auth barrier boundary: equal barrier keeps conn, +1 barrier prunes conn
+         (c-bg (netp/activeconn-auth-barrier-gen (car (netp/netpolicystate-active-conns ns-open))))
+         (ns-bg-eq (netp/net-restore-fences ns-ok (netp/make-NetReplayFences c-bg c-bg nil 0)))
+         (ns-bg-hi (netp/net-restore-fences ns-ok (netp/make-NetReplayFences (fx+ c-bg 1) (fx+ c-bg 1) nil 0)))
+         (sync-bg-eq (netp/net-sync-host-policy ns-open ns-bg-eq))
+         (sync-bg-hi (netp/net-sync-host-policy ns-open ns-bg-hi))
+         (sync-air-c (netp/net-sync-host-policy ns-open ns-air))
+         (sync-fw-c (netp/net-sync-host-policy ns-open ns-fw))
+         (sync-rm-c (netp/net-sync-host-policy ns-open ns-rm))
+         (sync-rt-c (netp/net-sync-host-policy ns-open ns-cell-all))
+         ;; Unknown replay fence constructed via make-NetPolicyState with non-zero allowed-count and no restore
+         (ns-unk (netp/make-NetPolicyState
+                   (netp/WIFI-CONNECTED) (netp/CELL-OFF) (netp/BT-OFF) nil nil nil nil nil nil nil nil
+                   nil nil nil (netp/netpolicystate-apps ns-ok) nil 300 nil nil 5 1 0 1 0))
+         (sync-unk (netp/net-sync-host-policy ns-unk ns-ok))
+         (cm-unk (netp/net-commit-with-exact-grant sync-unk a-wiu gid-wiu req-prim))
+         ;; Unmasked floor=0 eviction test: 70+70 tombstones -> capped at 128, floor raised to 60, applied to new app
+         (tbs-a (make-tombs-loop "com.a.t" 0 70 nil))
+         (tbs-b (make-tombs-loop "com.b.t" 0 70 nil))
+         (ns-tb-l (netp/make-NetPolicyState
+                    (netp/WIFI-CONNECTED) (netp/CELL-OFF) (netp/BT-OFF) nil nil nil nil nil nil nil nil
+                    nil nil nil nil tbs-a 0 nil nil 1 1 0 0 0))
+         (ns-tb-h (netp/make-NetPolicyState
+                    (netp/WIFI-CONNECTED) (netp/CELL-OFF) (netp/BT-OFF) nil nil nil nil nil nil nil nil
+                    nil nil nil (netp/netpolicystate-apps ns-ok) tbs-b 0 nil nil 1 1 0 0 0))
+         (sync-tb (netp/net-sync-host-policy ns-tb-l ns-tb-h))
+         (new-app (netp/net-find-app sync-tb apk-id))
+         (f14 (fx+ f13 (check "14 net-sync-host-policy keeps valid conns, prunes airplane/fw/rm/route/barrier, preserves unknown fence (26), & caps tombstones<=128"
+                              (and (fx= (len (netp/netpolicystate-active-conns sync-keep-1)) 1)
+                                   (fx= (netp/netpolicystate-torn-down-count sync-keep-1) 0)
+                                   (fx= (len (netp/netpolicystate-active-conns sync-keep-2)) 1)
+                                   (fx= (netp/netpolicystate-torn-down-count sync-keep-2) 0)
+                                   (netp/netauthresult-ok ch-after-sync1)
+                                   (netp/netauthresult-ok ch-after-sync2)
+                                   (netp/netresult-allowed ev-cell-ok)
+                                   (fx= (len (netp/netpolicystate-active-conns sync-bg-eq)) 1)
+                                   (fx= (netp/netpolicystate-torn-down-count sync-bg-eq) 0)
+                                   (fx= (len (netp/netpolicystate-active-conns sync-bg-hi)) 0)
+                                   (fx= (netp/netpolicystate-torn-down-count sync-bg-hi) 1)
+                                   (fx= (len (netp/netpolicystate-active-conns sync-air-c)) 0)
+                                   (fx= (netp/netpolicystate-torn-down-count sync-air-c) 1)
+                                   (fx= (len (netp/netpolicystate-active-conns sync-fw-c)) 0)
+                                   (fx= (netp/netpolicystate-torn-down-count sync-fw-c) 1)
+                                   (fx= (len (netp/netpolicystate-active-conns sync-rm-c)) 0)
+                                   (fx= (netp/netpolicystate-torn-down-count sync-rm-c) 1)
+                                   (fx= (len (netp/netpolicystate-active-conns sync-rt-c)) 0)
+                                   (fx= (netp/netpolicystate-torn-down-count sync-rt-c) 1)
+                                   (not (netp/netauthresult-ok cm-unk))
+                                   (fx= (netp/netauthresult-code cm-unk) (netp/DENY-AUTH-REVOKED))
+                                   (not (null new-app))
+                                   (fx= (netp/appnetpolicy-quota-used-bytes new-app) 60)
+                                   (fx= (len (netp/netpolicystate-quota-tombstones sync-tb)) (netp/MAX-TOMBSTONES))
+                                   (tombs-sorted? (netp/netpolicystate-quota-tombstones sync-tb))
+                                   (fx= (netp/netpolicystate-evicted-quota-floor sync-tb) 60)))))
+         (_ (sh/exec-cmd (list "rm" "-rf" dir) nil)))
+    (if (fx= f14 0)
+      (progn (print "[PASS] test_apk_store_install (all 14 Step 3 checks passed)") 0)
+      (progn (print (cat "[FAIL] test_apk_store_install (" (str f14) " failure(s))")) 1))))

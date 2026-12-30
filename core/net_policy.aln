@@ -94,7 +94,7 @@
     net-set-airplane-sw net-set-airplane-hw
     net-set-wifi net-set-cellular net-set-bluetooth
     net-set-wifi-metered net-set-doze net-set-low-power net-set-data-saver
-    net-sync-power-hints net-sync-authority net-revoke-all-with-auth
+    net-sync-power-hints net-sync-authority net-sync-host-policy net-revoke-all-with-auth
     net-normalize-host net-normalize-pattern net-normalize-fw-deny-pattern
     net-host-allowed? net-ip-public? net-port-allowed?
     net-app-count net-find-app net-register-app net-set-app-ports
@@ -102,8 +102,8 @@
     net-active-conn-count net-app-conn-count net-find-conn net-close-conn
     net-fw-rule-count net-add-fw-rule net-remove-fw-rule
     net-check-request net-check-connect net-eval-request net-eval-connect
-    net-evaluate-with-auth net-commit-with-auth
-    net-charge-conn net-redirect-conn
+    net-evaluate-with-auth net-commit-with-auth net-commit-with-exact-grant
+    net-charge-conn net-charge-conn-for-grant net-redirect-conn
     net-policy-hash)
 
   (import os.net_policy :as up)
@@ -567,6 +567,230 @@
                 (netreplayfences-min-barrier-gen f))
         (at used 0) (at used 1))))
 
+  ;; Lexicographic byte-string ordering (a < b).
+  (def- str-lt-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+    (cond
+      ((and (fx>= i na) (fx>= i nb)) nil)
+      ((fx>= i na) t)
+      ((fx>= i nb) nil)
+      ((fx< (byte a i) (byte b i)) t)
+      ((fx> (byte a i) (byte b i)) nil)
+      (t (str-lt-loop a b (fx+ i 1) na nb))))
+
+  (def- str-lt? ((a str) (b str)) -> bool (str-lt-loop a b 0 (len a) (len b)))
+
+  ;; Look up AppNetPolicy for aid in list apps, or nil.
+  (def- find-app-in ((apps (list AppNetPolicy)) (aid str)) -> (? AppNetPolicy)
+    (cond
+      ((null apps) nil)
+      ((equal (up/appnetpolicy-app-id (car apps)) aid) (car apps))
+      (t (find-app-in (cdr apps) aid))))
+
+  ;; Look up QuotaTombstone used-bytes for aid in tbs, or 0.
+  (def- find-tb-used ((tbs (list QuotaTombstone)) (aid str)) -> i64
+    (cond
+      ((null tbs) 0)
+      ((equal (up/quotatombstone-app-id (car tbs)) aid) (up/quotatombstone-used-bytes (car tbs)))
+      (t (find-tb-used (cdr tbs) aid))))
+
+  ;; True when aid already has an entry in tbs.
+  (def- has-tb? ((tbs (list QuotaTombstone)) (aid str)) -> bool
+    (cond
+      ((null tbs) nil)
+      ((equal (up/quotatombstone-app-id (car tbs)) aid) t)
+      (t (has-tb? (cdr tbs) aid))))
+
+  ;; Remove aid from tombstone list tbs.
+  (def- remove-tb ((tbs (list QuotaTombstone)) (aid str)) -> (list QuotaTombstone)
+    (cond
+      ((null tbs) nil)
+      ((equal (up/quotatombstone-app-id (car tbs)) aid) (cdr tbs))
+      (t (cons (car tbs) (remove-tb (cdr tbs) aid)))))
+
+  ;; Upsert (aid, used) into tombstone list sorted by app-id, keeping max used-bytes.
+  (def- upsert-tb-sorted ((tbs (list QuotaTombstone)) (aid str) (used i64)) -> (list QuotaTombstone)
+    (cond
+      ((null tbs) (list (up/make-QuotaTombstone aid used)))
+      ((equal (up/quotatombstone-app-id (car tbs)) aid)
+       (cons (up/make-QuotaTombstone aid (larger used (up/quotatombstone-used-bytes (car tbs)))) (cdr tbs)))
+      ((str-lt? aid (up/quotatombstone-app-id (car tbs)))
+       (cons (up/make-QuotaTombstone aid used) tbs))
+      (t (cons (car tbs) (upsert-tb-sorted (cdr tbs) aid used)))))
+
+  ;; Find the tombstone with minimum used-bytes in a non-empty list.
+  (def- find-min-tb ((tbs (list QuotaTombstone)) (best QuotaTombstone)) -> QuotaTombstone
+    (if (null tbs)
+      best
+      (let ((cur (car tbs)))
+        (find-min-tb (cdr tbs)
+                     (if (fx< (up/quotatombstone-used-bytes cur) (up/quotatombstone-used-bytes best))
+                       cur best)))))
+
+  ;; Record (aid, used) into sorted tombstones capped at MAX-TOMBSTONES (128), matching upstream
+  ;; eviction-floor semantics. Returns (pair sorted-tombstones updated-floor).
+  (def- record-tb-capped ((tbs (list QuotaTombstone)) (floor i64) (aid str)
+                          (used i64)) -> (pair (list QuotaTombstone) i64)
+    (cond
+      ((fx<= used 0) (cons tbs floor))
+      ((or (has-tb? tbs aid) (fx< (len tbs) (MAX-TOMBSTONES)))
+       (cons (upsert-tb-sorted tbs aid used) floor))
+      (t
+       (let* ((lo (find-min-tb (cdr tbs) (car tbs)))
+              (lo-used (up/quotatombstone-used-bytes lo))
+              (fl1 (larger floor (if (fx> used lo-used) lo-used used)))
+              (t1 (if (fx> used lo-used)
+                    (upsert-tb-sorted (remove-tb tbs (up/quotatombstone-app-id lo)) aid used)
+                    tbs)))
+         (cons t1 fl1)))))
+
+  ;; Merge tombstone list src into (tbs . floor) with sorted 128-entry cap and monotonic floor.
+  (def- merge-tbs-capped ((src (list QuotaTombstone)) (tbs (list QuotaTombstone))
+                          (floor i64)) -> (pair (list QuotaTombstone) i64)
+    (if (null src)
+      (cons tbs floor)
+      (let ((r (record-tb-capped tbs floor (up/quotatombstone-app-id (car src))
+                                 (up/quotatombstone-used-bytes (car src)))))
+        (merge-tbs-capped (cdr src) (car r) (cdr r)))))
+
+  ;; Record used-bytes of any local app removed on host into bounded tombstones + eviction floor.
+  (def- tombstone-removed-apps ((local-apps (list AppNetPolicy)) (host-apps (list AppNetPolicy))
+                                (tbs (list QuotaTombstone)) (floor i64)) -> (pair (list QuotaTombstone) i64)
+    (if (null local-apps)
+      (cons tbs floor)
+      (let* ((la (car local-apps))
+             (aid (up/appnetpolicy-app-id la))
+             (ha (find-app-in host-apps aid))
+             (r (if (null ha)
+                  (record-tb-capped tbs floor aid (up/appnetpolicy-quota-used-bytes la))
+                  (cons tbs floor))))
+        (tombstone-removed-apps (cdr local-apps) host-apps (car r) (cdr r)))))
+
+  ;; Build synced app list from host-apps while retaining max(local-used, host-used, tombstone-used, floor).
+  (def- merge-host-apps ((host-apps (list AppNetPolicy)) (local-apps (list AppNetPolicy))
+                         (tbs (list QuotaTombstone)) (floor i64)
+                         (acc (list AppNetPolicy))) -> (list AppNetPolicy)
+    (if (null host-apps)
+      (reverse acc)
+      (let* ((ha (car host-apps))
+             (aid (up/appnetpolicy-app-id ha))
+             (la (find-app-in local-apps aid))
+             (l-used (if (null la) 0 (up/appnetpolicy-quota-used-bytes la)))
+             (t-used (find-tb-used tbs aid))
+             (used (larger (larger (up/appnetpolicy-quota-used-bytes ha) l-used)
+                           (larger t-used floor)))
+             (merged (up/make-AppNetPolicy aid (up/appnetpolicy-cap-mask ha)
+                                           (up/appnetpolicy-quota-limit-bytes ha) used
+                                           (up/appnetpolicy-sandboxed ha)
+                                           (up/appnetpolicy-allowlist ha)
+                                           (up/appnetpolicy-port-allowlist ha))))
+        (merge-host-apps (cdr host-apps) local-apps tbs floor (cons merged acc)))))
+
+  ;; True when an active connection c still satisfies the merged host policy (route, auth barrier,
+  ;; kill switches, app presence, quota, caps, allowlists, ports, and firewall rules).
+  (def- conn-survives-sync? ((probe-st NetPolicyState) (c ActiveConn)) -> bool
+    (if (or (up/netpolicystate-airplane-hw probe-st)
+            (up/netpolicystate-airplane-sw probe-st)
+            (up/netpolicystate-critical-shutdown-active probe-st)
+            (up/netpolicystate-auth-locked probe-st)
+            (up/netpolicystate-auth-revocation-pending probe-st)
+            (up/netpolicystate-svc-net-quarantined probe-st)
+            (fences-unknown? probe-st)
+            (not (fx= (up/activeconn-route-kind c) (up/net-active-route probe-st)))
+            (fx< (up/activeconn-auth-barrier-gen c)
+                 (larger (up/netpolicystate-min-barrier-gen probe-st)
+                         (up/netpolicystate-last-barrier-gen probe-st))))
+      nil
+      (let ((app (up/net-find-app probe-st (up/activeconn-app-id c))))
+        (if (null app)
+          nil
+          (let ((lim (up/appnetpolicy-quota-limit-bytes app))
+                (used (up/appnetpolicy-quota-used-bytes app)))
+            (if (or (fx<= lim 0) (fx>= used lim))
+              nil
+              (let ((ev (up/net-eval-connect
+                          probe-st
+                          (up/make-NetConnectReq
+                            (up/activeconn-app-id c) (DIR-OUTBOUND)
+                            (up/activeconn-is-foreground c)
+                            (or (up/activeconn-conn-metered c) (up/net-transport-metered? probe-st))
+                            1 (up/activeconn-endpoint c) (up/activeconn-port c)
+                            (up/activeconn-resolved-ip c) (up/activeconn-redirect-hops c)))))
+                (up/netresult-allowed ev))))))))
+
+  ;; Filter active connections against merged host policy, preserving order.
+  (def- prune-conns-for-sync ((probe-st NetPolicyState) (conns (list ActiveConn))
+                              (acc (list ActiveConn))) -> (list ActiveConn)
+    (if (null conns)
+      (reverse acc)
+      (let ((c (car conns)))
+        (prune-conns-for-sync probe-st (cdr conns)
+                              (if (conn-survives-sync? probe-st c) (cons c acc) acc)))))
+
+  ;; Monotonically merge full host NetPolicyState into local: applies ALL live host radio, toggle,
+  ;; metering, thermal/shutdown, firewall rules, app removals, and allowlist/port/cap changes while
+  ;; preserving local quota usage, bounded sorted tombstones + eviction floor, unknown/raised replay
+  ;; fences, and retiring active connections that violate the merged policy.
+  (def net-sync-host-policy ((local NetPolicyState) (host NetPolicyState)) -> NetPolicyState
+    (let* ((l-apps (up/netpolicystate-apps local))
+           (h-apps (up/netpolicystate-apps host))
+           (fl0 (larger (up/netpolicystate-evicted-quota-floor local)
+                        (up/netpolicystate-evicted-quota-floor host)))
+           (tb-a (merge-tbs-capped (up/netpolicystate-quota-tombstones host) nil fl0))
+           (tb-b (merge-tbs-capped (up/netpolicystate-quota-tombstones local) (car tb-a) (cdr tb-a)))
+           (tb-c (tombstone-removed-apps l-apps h-apps (car tb-b) (cdr tb-b)))
+           (tbs1 (car tb-c))
+           (fl1 (cdr tb-c))
+           (m-apps (merge-host-apps h-apps l-apps tbs1 fl1 nil))
+           (last-bg (larger (up/netpolicystate-last-barrier-gen local)
+                            (up/netpolicystate-last-barrier-gen host)))
+           (min-bg (if (or (fences-unknown? local) (fences-unknown? host))
+                     (UNKNOWN-FENCES)
+                     (larger (up/netpolicystate-min-barrier-gen local)
+                             (up/netpolicystate-min-barrier-gen host))))
+           (saved-u (record-used (up/netpolicystate-consumed-once-ids host) nil
+                                 (larger (up/netpolicystate-consumed-once-floor local)
+                                         (up/netpolicystate-consumed-once-floor host))))
+           (used-u (record-used (up/netpolicystate-consumed-once-ids local)
+                                (at saved-u 0) (at saved-u 1)))
+           (locked (or (up/netpolicystate-auth-locked local) (up/netpolicystate-auth-locked host)))
+           (rev-p (or (up/netpolicystate-auth-revocation-pending local)
+                      (up/netpolicystate-auth-revocation-pending host)))
+           (qnet (or (up/netpolicystate-svc-net-quarantined local)
+                     (up/netpolicystate-svc-net-quarantined host)))
+           (ncid (larger (up/netpolicystate-next-conn-id local) (up/netpolicystate-next-conn-id host)))
+           (nfid (larger (up/netpolicystate-next-fw-rule-id local) (up/netpolicystate-next-fw-rule-id host)))
+           (probe-st (up/make-NetPolicyState
+                       (up/netpolicystate-wifi-state host) (up/netpolicystate-cell-state host)
+                       (up/netpolicystate-bt-state host) (up/netpolicystate-airplane-hw host)
+                       (up/netpolicystate-airplane-sw host) (up/netpolicystate-wifi-metered host)
+                       (up/netpolicystate-doze-active host) (up/netpolicystate-low-power-active host)
+                       (up/netpolicystate-data-saver-active host)
+                       (up/netpolicystate-thermal-bg-suspended host)
+                       (up/netpolicystate-critical-shutdown-active host)
+                       locked rev-p qnet m-apps tbs1 fl1 nil
+                       (up/netpolicystate-fw-rules host) ncid nfid
+                       (up/netpolicystate-torn-down-count local)
+                       (up/netpolicystate-allowed-count local)
+                       (up/netpolicystate-denied-count local)
+                       last-bg min-bg (at used-u 0) (at used-u 1)))
+           (old-conns (up/netpolicystate-active-conns local))
+           (kept-conns (prune-conns-for-sync probe-st old-conns nil))
+           (dropped (fx- (len old-conns) (len kept-conns))))
+      (up/make-NetPolicyState
+        (up/netpolicystate-wifi-state host) (up/netpolicystate-cell-state host)
+        (up/netpolicystate-bt-state host) (up/netpolicystate-airplane-hw host)
+        (up/netpolicystate-airplane-sw host) (up/netpolicystate-wifi-metered host)
+        (up/netpolicystate-doze-active host) (up/netpolicystate-low-power-active host)
+        (up/netpolicystate-data-saver-active host)
+        (up/netpolicystate-thermal-bg-suspended host)
+        (up/netpolicystate-critical-shutdown-active host)
+        locked rev-p qnet m-apps tbs1 fl1 kept-conns
+        (up/netpolicystate-fw-rules host) ncid nfid
+        (fx+ (up/netpolicystate-torn-down-count local) dropped)
+        (up/netpolicystate-allowed-count local)
+        (up/netpolicystate-denied-count local)
+        last-bg min-bg (at used-u 0) (at used-u 1))))
+
   ;; Structured return tuple from network control and legacy decision transitions.
   (type NetResult up/NetResult)
   ;; Construct a NetResult.
@@ -895,6 +1119,45 @@
           (auth/authresult-state (auth/auth-consume-once auth-st app-id (auth/CAP-NETWORK)))
           auth-st))))
 
+  ;; Find the exact live CapGrant for (app-id, CAP-NETWORK, target-gid) in gs matching (fep, sep).
+  (def- find-exact-net-grant ((gs (list auth/CapGrant)) (app-id str) (target-gid i64)
+                              (fep i64) (sep i64)) -> (? auth/CapGrant)
+    (if (null gs)
+      nil
+      (let ((g (car gs)))
+        (if (and (auth/capgrant-active g)
+                 (fx= (auth/capgrant-grant-id g) target-gid)
+                 (equal (auth/capgrant-app-id g) app-id)
+                 (fx= (auth/capgrant-cap-kind g) (auth/CAP-NETWORK))
+                 (fx= (auth/capgrant-focus-epoch g) fep)
+                 (fx= (auth/capgrant-session-epoch g) sep))
+          g
+          (find-exact-net-grant (cdr gs) app-id target-gid fep sep)))))
+
+  ;; Build NetAuthPolicy bound strictly to target-gid (NEVER substituting a coexisting WIU grant!).
+  (def- exact-grant-context ((auth-st auth/AuthorityState) (app-id str)
+                              (target-gid i64)) -> up/NetAuthPolicy
+    (if (or (fx<= target-gid 0) (auth/lock-fenced? auth-st))
+      (auth-context auth-st app-id 0 nil)
+      (let ((g (find-exact-net-grant (auth/authoritystate-grants auth-st) app-id target-gid
+                                     (auth/authoritystate-focus-epoch auth-st)
+                                     (auth/authoritystate-session-epoch auth-st))))
+        (if (null g)
+          (auth-context auth-st app-id 0 nil)
+          (auth-context auth-st app-id target-gid (fx= (auth/capgrant-lifetime g) (auth/LIFE-ONCE)))))))
+
+  ;; Admit and open a connection bound strictly to exact grant-id (preserving LIFE-ONCE semantics
+  ;; even when a separate LIFE-WHILE-IN-USE grant coexists in AuthorityState).
+  (def net-commit-with-exact-grant ((st NetPolicyState) (auth-st auth/AuthorityState)
+                                    (grant-id i64) (req NetConnectReq)) -> NetAuthResult
+    (let* ((app-id (up/netconnectreq-app-id req))
+           (r (up/net-commit-with-auth (net-sync-authority st auth-st)
+                                       (exact-grant-context auth-st app-id grant-id) req)))
+      (with-authority st r
+        (if (up/netauthresult-consumed-once r)
+          (auth/authresult-state (auth/auth-consume-once-by-id auth-st app-id (auth/CAP-NETWORK) grant-id))
+          auth-st))))
+
   ;; Dry-run a NetConnectReq against st and a live AuthorityState without changing either. It runs the real
   ;; commit and drops the outcome, so expired connections and connection caps give the same answer.
   (def net-evaluate-with-auth ((st NetPolicyState) (auth-st auth/AuthorityState)
@@ -910,6 +1173,31 @@
       (up/net-charge-conn (net-sync-authority st auth-st) (open-conn-context auth-st app-id)
                           conn-id app-id bytes)
       auth-st))
+
+  ;; Charge stream bytes on a connection strictly bound to exact grant-id (both LIFE-ONCE and
+  ;; LIFE-WHILE-IN-USE). Refuses non-positive grant-ids and any connection whose grant-id does not
+  ;; match grant-id, and honors exact WIU and LIFE-ONCE grants even when multiple grants coexist.
+  (def net-charge-conn-for-grant ((st NetPolicyState) (auth-st auth/AuthorityState)
+                                  (grant-id i64) (conn-id i64) (app-id str)
+                                  (bytes i64)) -> NetAuthResult
+    (if (fx<= grant-id 0)
+      (make-NetAuthResult st auth-st nil (NET-ERR-CONN-NOT-FOUND) 0 0)
+      (let ((c (up/net-find-conn st conn-id)))
+        (cond
+          ((null c)
+           (with-authority st
+             (up/net-charge-conn st (exact-grant-context auth-st app-id grant-id) conn-id app-id bytes)
+             auth-st))
+          ((not (fx= (up/activeconn-grant-id c) grant-id))
+           (make-NetAuthResult st auth-st nil (NET-ERR-CONN-NOT-FOUND) 0 0))
+          ((up/activeconn-once-bound c)
+           (with-authority st
+             (up/net-charge-conn st (auth-context auth-st app-id 0 nil) conn-id app-id bytes)
+             auth-st))
+          (t
+           (with-authority st
+             (up/net-charge-conn st (exact-grant-context auth-st app-id grant-id) conn-id app-id bytes)
+             auth-st))))))
 
   ;; Follow a redirect on an open connection. The hop count is tracked here, not by the caller, up to
   ;; MAX-REDIRECT-HOPS, and the new host, IP, port and quota are checked again.

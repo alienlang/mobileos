@@ -36,6 +36,10 @@
     PKG-ERR-CAP-NOT-DECLARED PKG-ERR-INVALID-CONSENT PKG-ERR-STALE-HANDLE
     PKG-ERR-QUOTA-EXCEEDED PKG-ERR-REGISTRY-FULL PKG-ERR-GEN-MISMATCH
     PKG-ERR-AUTHORITY-DENIED PKG-ERR-EPOCH-EXHAUSTED PKG-ERR-RESERVED-ID
+    PKG-ERR-INVALID-APK PKG-ERR-APK-MANIFEST-MISMATCH PKG-ERR-APK-SIGNER-PIN
+    PKG-ERR-INVALID-LAUNCH
+    ApkVerifyInfo apkverifyinfo-p
+    apkverifyinfo-bundle apkverifyinfo-signed apkverifyinfo-cert-sha256s
     PkgManifest make-pkgmanifest pkgmanifest-p
     pkgmanifest-app-id pkgmanifest-version-code pkgmanifest-abi-rev
     pkgmanifest-requested-caps pkgmanifest-storage-quota-bytes
@@ -77,7 +81,12 @@
     pkg-keyring-lookup pkg-keyring-add pkg-keyring-revoke
     pkg-lookup-installed pkg-lookup-gen pkg-lookup-gen-record pkg-installed-count
     pkg-app-reg-state
-    pkg-install pkg-install-hybrid pkg-rotate-publisher-key pkg-uninstall
+    pkg-install pkg-install-hybrid pkg-install-apk pkg-install-apk-hybrid
+    pkg-rotate-publisher-key pkg-uninstall
+    pkg-payload-is-apk? pkg-apk-auth-mask->pkg-caps pkg-caps->apk-auth-mask
+    pkg-installed-signers-status pkg-installed-cap-binding
+    pkg-live-authorized-caps pkg-effective-apk-auth-mask
+    pkg-verify-apk-payload pkg-verify-installed-apk
     pkg-grant-cap pkg-sync-grant-from-authority pkg-revoke-cap
     pkg-has-cap? pkg-has-authorized-cap?
     pkg-check-cap-handle pkg-handle-valid?
@@ -91,6 +100,9 @@
   (import os.pkg_sandbox :as up)
   (import core.amhal :as amhal)
   (import core.authority :as auth)
+  (import core.vfs :as vfs)
+  (import core.apk_signature :as asig)
+  (import core.apk_dex :as apk)
 
   ;; Current pure-Alien mobile package ABI revision.
   (def PKG-ABI-REV () -> i64 (up/PKG-ABI-REV))
@@ -256,6 +268,24 @@
 
   ;; Operation result code: third-party package claimed a reserved system app-id (app.*, sys or sys.*).
   (def PKG-ERR-RESERVED-ID () -> i64 (up/PKG-ERR-RESERVED-ID))
+
+  ;; Operation result code: pure-DEX APK payload failed ZIP/AXML/DEX/JNI/signature verification.
+  (def PKG-ERR-INVALID-APK () -> i64 24)
+
+  ;; Operation result code: APK AndroidManifest.xml package or permissions did not match PkgManifest.
+  (def PKG-ERR-APK-MANIFEST-MISMATCH () -> i64 25)
+
+  ;; Operation result code: verified APK v2/v3 signer certificate fingerprint did not match caller pins.
+  (def PKG-ERR-APK-SIGNER-PIN () -> i64 26)
+
+  ;; Operation result code: launch rejected (invalid state, payload mismatch, or policy denial).
+  (def PKG-ERR-INVALID-LAUNCH () -> i64 27)
+
+  ;; Verified pure-DEX APK bundle plus v2/v3 signature status and verified cert SHA-256 fingerprints.
+  (struct ApkVerifyInfo
+    (bundle apk/ApkBundle)
+    (signed bool)
+    (cert-sha256s (list str)))
 
   ;; Validated canonical manifest describing a pure-Alien mobile app package.
   (type PkgManifest up/PkgManifest)
@@ -858,15 +888,256 @@
     (up/pkg-lookup-gen (sealedregistry-raw reg) app-id))
 
   ;; ---------------------------------------------------------------------------
-  ;; Signed package installer with cross-uninstall anti-rollback & signer pinning.
-  ;; The local signature checks below are a gate in front of upstream: upstream repeats every check
-  ;; except the local sys and sys.* reservation and is the only code that can commit a registry change,
-  ;; so both must accept a package.
+  ;; Pure-DEX APK verification, manifest-to-APK binding, and live capability projection
   ;; ---------------------------------------------------------------------------
 
-  ;; Parse manifest, reject reserved app.*, sys, and sys.* IDs, verify RFC 8032 Ed25519 signature and
-  ;; payload SHA-256, and install or upgrade into the package registry.
-  (def pkg-install ((reg PkgRegistry) (manifest-text str) (payload str) (signature str)) -> PkgOpResult
+  ;; Scan backwards from pos down to floor for ZIP EOCD signature PK\x05\x06 (0x50 0x4B 0x05 0x06).
+  (def- has-zip-eocd-tail? ((s str) (pos i64) (floor i64)) -> bool
+    (cond
+      ((fx< pos floor) nil)
+      ((and (fx= (byte s pos) 80)
+            (fx= (byte s (fx+ pos 1)) 75)
+            (fx= (byte s (fx+ pos 2)) 5)
+            (fx= (byte s (fx+ pos 3)) 6))
+       t)
+      (t (has-zip-eocd-tail? s (fx- pos 1) floor))))
+
+  ;; True when payload carries a leading PKZIP signature (PK\x03\x04, PK\x05\x06, PK\x07\x08, PK\x01\x02)
+  ;; OR a ZIP End-of-Central-Directory signature (PK\x05\x06) within the standard 65,557-byte tail window.
+  ;; Routes prefixed/polyglot/empty ZIP payloads into strict APK verification so they fail closed.
+  (def pkg-payload-is-apk? ((payload str)) -> bool
+    (let ((n (len payload)))
+      (if (fx< n 4)
+        nil
+        (let ((b0 (byte payload 0))
+              (b1 (byte payload 1))
+              (b2 (byte payload 2))
+              (b3 (byte payload 3)))
+          (cond
+            ((and (fx= b0 80) (fx= b1 75)
+                  (or (and (fx= b2 3) (fx= b3 4))
+                      (and (fx= b2 5) (fx= b3 6))
+                      (and (fx= b2 7) (fx= b3 8))
+                      (and (fx= b2 1) (fx= b3 2))))
+             t)
+            ((fx>= n 22)
+             (let* ((start (fx- n 22))
+                    (fl0 (fx- n 65557))
+                    (floor (if (fx< fl0 0) 0 fl0)))
+               (has-zip-eocd-tail? payload start floor)))
+            (t nil))))))
+
+  ;; Convert a vector of strings into an ordered list.
+  (def- vec-str->list ((vs (vec str)) (i i64) (acc (list str))) -> (list str)
+    (if (fx>= i (len vs))
+      (reverse acc)
+      (vec-str->list vs (fx+ i 1) (cons (at vs i) acc))))
+
+  ;; Bitmask of all core/authority capability bits representable in MobileOS PKG-CAP-*.
+  (def- valid-apk-auth-mask () -> i64
+    (fxor (fxshl 1 (auth/CAP-STORAGE-EXPORT))
+          (fxor (fxshl 1 (auth/CAP-CAMERA))
+                (fxor (fxshl 1 (auth/CAP-MIC))
+                      (fxor (fxshl 1 (auth/CAP-NETWORK))
+                            (fxshl 1 (auth/CAP-LOCATION)))))))
+
+  ;; Bijectively map an APK declared core/authority cap mask (1 << CAP-*) to PKG-CAP-* bits.
+  ;; Rejects negative or unknown capability bits fail-closed with PKG-ERR-INVALID-CAPS.
+  (def pkg-apk-auth-mask->pkg-caps ((auth-mask i64)) -> (res/Result i64 i64)
+    (if (or (fx< auth-mask 0)
+            (not (fx= (fxand auth-mask (valid-apk-auth-mask)) auth-mask)))
+      (res/Err (PKG-ERR-INVALID-CAPS))
+      (let* ((m0 0)
+             (m1 (if (not (fx= (fxand auth-mask (fxshl 1 (auth/CAP-STORAGE-EXPORT))) 0))
+                   (fxor m0 (PKG-CAP-STORAGE)) m0))
+             (m2 (if (not (fx= (fxand auth-mask (fxshl 1 (auth/CAP-CAMERA))) 0))
+                   (fxor m1 (PKG-CAP-CAMERA)) m1))
+             (m3 (if (not (fx= (fxand auth-mask (fxshl 1 (auth/CAP-MIC))) 0))
+                   (fxor m2 (PKG-CAP-MIC)) m2))
+             (m4 (if (not (fx= (fxand auth-mask (fxshl 1 (auth/CAP-NETWORK))) 0))
+                   (fxor m3 (PKG-CAP-NETWORK)) m3))
+             (m5 (if (not (fx= (fxand auth-mask (fxshl 1 (auth/CAP-LOCATION))) 0))
+                   (fxor m4 (PKG-CAP-LOCATION)) m4)))
+        (res/Ok m5))))
+
+  ;; Bijectively map a non-negative PKG-CAP-* bitmask to a core/authority capability bitmask (1 << CAP-*).
+  ;; Non-positive masks return 0; unknown bits outside PKG-CAP-ALL-VALID are masked off.
+  (def pkg-caps->apk-auth-mask ((pkg-caps i64)) -> i64
+    (if (fx<= pkg-caps 0)
+      0
+      (let* ((c0 (fxand pkg-caps (PKG-CAP-ALL-VALID)))
+             (m0 0)
+             (m1 (if (not (fx= (fxand c0 (PKG-CAP-STORAGE)) 0))
+                   (fxor m0 (fxshl 1 (auth/CAP-STORAGE-EXPORT))) m0))
+             (m2 (if (not (fx= (fxand c0 (PKG-CAP-CAMERA)) 0))
+                   (fxor m1 (fxshl 1 (auth/CAP-CAMERA))) m1))
+             (m3 (if (not (fx= (fxand c0 (PKG-CAP-MIC)) 0))
+                   (fxor m2 (fxshl 1 (auth/CAP-MIC))) m2))
+             (m4 (if (not (fx= (fxand c0 (PKG-CAP-NETWORK)) 0))
+                   (fxor m3 (fxshl 1 (auth/CAP-NETWORK))) m3))
+             (m5 (if (not (fx= (fxand c0 (PKG-CAP-LOCATION)) 0))
+                   (fxor m4 (fxshl 1 (auth/CAP-LOCATION))) m4)))
+        m5)))
+
+  ;; Map a single PKG-CAP-* bit to its 0..4 slot index, or -1 if invalid.
+  (def- cap-bit-slot ((cap-bit i64)) -> i64
+    (cond
+      ((fx= cap-bit (PKG-CAP-STORAGE)) 0)
+      ((fx= cap-bit (PKG-CAP-CAMERA)) 1)
+      ((fx= cap-bit (PKG-CAP-MIC)) 2)
+      ((fx= cap-bit (PKG-CAP-NETWORK)) 3)
+      ((fx= cap-bit (PKG-CAP-LOCATION)) 4)
+      (t -1)))
+
+  ;; Return (cons grant-id cap-epoch) bound to cap-bit on installed app-id when installed, active
+  ;; signers hold, and cap-bit is currently declared & granted in reg; otherwise (cons 0 0).
+  (def pkg-installed-cap-binding ((reg PkgRegistry) (app-id str) (cap-bit i64)) -> (pair i64 i64)
+    (let ((slot (cap-bit-slot cap-bit))
+          (inst (pkg-lookup-installed reg app-id)))
+      (if (or (fx< slot 0)
+              (null inst)
+              (not (fx= (pkg-installed-signers-status reg inst) (PKG-OK)))
+              (not (pkg-has-cap? reg app-id cap-bit)))
+        (cons 0 0)
+        (let ((gids (installedapp-cap-grant-ids inst))
+              (eps (installedapp-cap-epochs inst)))
+          (if (or (fx>= slot (len gids)) (fx>= slot (len eps)))
+            (cons 0 0)
+            (cons (at gids slot) (at eps slot)))))))
+
+  ;; Check that every key ID in ks exists in reg's keyring and is not revoked.
+  (def- check-signer-id-list ((reg PkgRegistry) (ks (list str))) -> i64
+    (if (null ks)
+      (PKG-OK)
+      (let ((tk (pkg-keyring-lookup reg (car ks))))
+        (cond
+          ((null tk) (PKG-ERR-UNTRUSTED-SIGNER))
+          ((trustedkey-revoked tk) (PKG-ERR-REVOKED-SIGNER))
+          (t (check-signer-id-list reg (cdr ks)))))))
+
+  ;; Verify that an InstalledApp's primary signer and ALL payload-authorizing signer keys are present
+  ;; and active (unrevoked) in reg.
+  (def pkg-installed-signers-status ((reg PkgRegistry) (inst InstalledApp)) -> i64
+    (let* ((sid (installedapp-signer-key-id inst))
+           (tk (pkg-keyring-lookup reg sid)))
+      (cond
+        ((null tk) (PKG-ERR-UNTRUSTED-SIGNER))
+        ((trustedkey-revoked tk) (PKG-ERR-REVOKED-SIGNER))
+        (t (check-signer-id-list reg (installedapp-payload-signer-ids inst))))))
+
+  ;; Accumulate live-authorized PKG-CAP-* bits across k in 0..4.
+  (def- live-caps-loop ((reg PkgRegistry) (ast auth/AuthorityState) (app-id str)
+                        (k i64) (acc i64)) -> i64
+    (if (fx>= k 5)
+      acc
+      (let ((bit (fxshl 1 k)))
+        (live-caps-loop reg ast app-id (fx+ k 1)
+                        (if (pkg-has-authorized-cap? reg ast app-id bit)
+                          (fxor acc bit)
+                          acc)))))
+
+  ;; Return the exact PKG-CAP-* bitmask currently installed, declared, granted in reg, backed by
+  ;; unrevoked payload signers, and authorized by live core/authority grants in unlocked ast.
+  (def pkg-live-authorized-caps ((reg PkgRegistry) (ast auth/AuthorityState) (app-id str)) -> i64
+    (live-caps-loop reg ast app-id 0 0))
+
+  ;; Return the core/authority capability bitmask (1 << CAP-*) live-authorized for app-id in reg + ast.
+  (def pkg-effective-apk-auth-mask ((reg PkgRegistry) (ast auth/AuthorityState) (app-id str)) -> i64
+    (pkg-caps->apk-auth-mask (pkg-live-authorized-caps reg ast app-id)))
+
+  ;; Map APK verify error code to readable failure message.
+  (def- apk-verify-err-msg ((code i64)) -> str
+    (cond
+      ((fx= code (PKG-ERR-RESERVED-ID)) "reserved built-in system app-id")
+      ((fx= code (PKG-ERR-INVALID-APP-ID)) "APK package ID failed strict third-party validation")
+      ((fx= code (PKG-ERR-PAYLOAD-HASH-MISMATCH)) "APK payload SHA-256 mismatch or size exceeded")
+      ((fx= code (PKG-ERR-APK-SIGNER-PIN)) "APK v2/v3 signer certificate did not match pin")
+      ((fx= code (PKG-ERR-APK-MANIFEST-MISMATCH)) "APK AndroidManifest.xml package or permissions mismatch")
+      (t "pure-DEX APK verification failed")))
+
+  ;; Parse and verify APK bytes using pinned, signed, or unsigned pure-DEX entry points.
+  (def- parse-apk-checked ((payload str) (require-apk-sig bool)
+                            (pinned-cert-sha256s (list str))) -> (res/Result apk/ApkBundle i64)
+    (cond
+      ((not (null pinned-cert-sha256s))
+       (match (apk/apk-parse-signed-bundle-pinned payload pinned-cert-sha256s)
+         ((apk/ApkErr _ code)
+          (res/Err (if (fx= code (apk/APK-ERR-SIGNATURE-PIN))
+                     (PKG-ERR-APK-SIGNER-PIN)
+                     (PKG-ERR-INVALID-APK))))
+         ((apk/ApkOk b) (res/Ok b))))
+      ((or require-apk-sig (asig/apk-has-signing-block? payload))
+       (match (apk/apk-parse-signed-bundle payload)
+         ((apk/ApkErr _ _) (res/Err (PKG-ERR-INVALID-APK)))
+         ((apk/ApkOk b) (res/Ok b))))
+      (t
+       (match (apk/apk-parse-bundle payload)
+         ((apk/ApkErr _ _) (res/Err (PKG-ERR-INVALID-APK)))
+         ((apk/ApkOk b) (res/Ok b))))))
+
+  ;; Verify pure-DEX APK payload against expected (app-id, requested-caps, payload-sha256), enforcing
+  ;; third-party ID rules, payload digest, pure-DEX/no-JNI/no-multidex verification, APK v2/v3
+  ;; signatures (when required, pinned, or present), and exact package-name & capability parity.
+  (def- verify-apk-for-meta ((aid str) (req-caps i64) (expected-sha256 str) (payload str)
+                             (require-apk-sig bool)
+                             (pinned-cert-sha256s (list str))) -> (res/Result ApkVerifyInfo i64)
+    (cond
+      ((fx> (len payload) (PKG-MAX-PAYLOAD-BYTES)) (res/Err (PKG-ERR-PAYLOAD-HASH-MISMATCH)))
+      ((pkg-reserved-app-id? aid) (res/Err (PKG-ERR-RESERVED-ID)))
+      ((not (vfs/vfs-valid-third-party-pkg? aid)) (res/Err (PKG-ERR-INVALID-APP-ID)))
+      ((not (pkg-payload-is-apk? payload)) (res/Err (PKG-ERR-INVALID-APK)))
+      ((not (c/ct-eq (pkg-payload-sha256-hex payload) expected-sha256))
+       (res/Err (PKG-ERR-PAYLOAD-HASH-MISMATCH)))
+      (t
+       (match (parse-apk-checked payload require-apk-sig pinned-cert-sha256s)
+         ((res/Err err-code) (res/Err err-code))
+         ((res/Ok b)
+          (let ((am (apk/apkbundle-manifest b)))
+            (if (not (equal (apk/apkmanifest-package-name am) aid))
+              (res/Err (PKG-ERR-APK-MANIFEST-MISMATCH))
+              (match (pkg-apk-auth-mask->pkg-caps (apk/apkbundle-declared-cap-mask b))
+                ((res/Err _) (res/Err (PKG-ERR-APK-MANIFEST-MISMATCH)))
+                ((res/Ok apk-pkg-caps)
+                 (if (not (fx= apk-pkg-caps req-caps))
+                   (res/Err (PKG-ERR-APK-MANIFEST-MISMATCH))
+                   (res/Ok (make-ApkVerifyInfo b (apk/apkbundle-signed b)
+                                               (vec-str->list (apk/apkbundle-signer-cert-sha256s b) 0 nil)))))))))))))
+
+  ;; Verify pure-DEX APK payload against a parsed MobileOS PkgManifest.
+  (def pkg-verify-apk-payload ((m PkgManifest) (payload str) (require-apk-sig bool)
+                               (pinned-cert-sha256s (list str))) -> (res/Result ApkVerifyInfo i64)
+    (verify-apk-for-meta (pkgmanifest-app-id m) (pkgmanifest-requested-caps m)
+                         (pkgmanifest-payload-sha256 m) payload require-apk-sig pinned-cert-sha256s))
+
+  ;; Verify that app-id is installed in reg with active unrevoked signers and that apk-bytes matches
+  ;; InstalledApp's exact payload SHA-256, pure-DEX rules, APK v2/v3 signatures/pins, and capabilities.
+  (def pkg-verify-installed-apk ((reg PkgRegistry) (app-id str) (apk-bytes str)
+                                 (require-apk-sig bool)
+                                 (pinned-cert-sha256s (list str))) -> (res/Result ApkVerifyInfo i64)
+    (if (pkg-reserved-app-id? app-id)
+      (res/Err (PKG-ERR-RESERVED-ID))
+      (let ((inst (pkg-lookup-installed reg app-id)))
+        (if (null inst)
+          (res/Err (PKG-ERR-NOT-INSTALLED))
+          (let ((s-code (pkg-installed-signers-status reg inst)))
+            (if (not (fx= s-code (PKG-OK)))
+              (res/Err s-code)
+              (verify-apk-for-meta app-id (installedapp-requested-caps inst)
+                                   (installedapp-payload-sha256 inst)
+                                   apk-bytes require-apk-sig pinned-cert-sha256s)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Signed package installer with cross-uninstall anti-rollback & signer pinning.
+  ;; The local signature checks below are a gate in front of upstream: upstream repeats every check
+  ;; except the local sys and sys.* reservation and pure-DEX APK verification, and is the only code
+  ;; that can commit a registry change, so both must accept a package.
+  ;; ---------------------------------------------------------------------------
+
+  ;; Shared Ed25519 package installer enforcing optional strict APK verification + cert pinning.
+  ;; Automatically enforces pure-DEX APK verification whenever payload carries PKZIP magic PK\x03\x04.
+  (def- pkg-install-core ((reg PkgRegistry) (manifest-text str) (payload str) (signature str)
+                           (force-apk bool) (require-apk-sig bool)
+                           (pinned-cert-sha256s (list str))) -> PkgOpResult
     (if (fx> (len payload) (PKG-MAX-PAYLOAD-BYTES))
       (make-PkgOpResult reg (PKG-ERR-PAYLOAD-HASH-MISMATCH) "payload exceeds maximum size" nil)
       (match (pkg-manifest-parse manifest-text)
@@ -883,8 +1154,26 @@
                 (make-PkgOpResult reg (PKG-ERR-REVOKED-SIGNER) "signer key-id is revoked" nil))
                ((not (pkg-verify-ed25519 tk (pkg-manifest-signing-bytes m) signature))
                 (make-PkgOpResult reg (PKG-ERR-BAD-SIGNATURE) "manifest signature verification failed" nil))
+               ((or force-apk (pkg-payload-is-apk? payload))
+                (match (pkg-verify-apk-payload m payload require-apk-sig pinned-cert-sha256s)
+                  ((res/Err err-code)
+                   (make-PkgOpResult reg err-code (apk-verify-err-msg err-code) nil))
+                  ((res/Ok _)
+                   (lift-result (up/pkg-install (sealedregistry-raw reg) manifest-text payload signature)))))
                ;; Upstream checks the payload digest, signer pin and rollback floor, then commits.
                (t (lift-result (up/pkg-install (sealedregistry-raw reg) manifest-text payload signature))))))))))
+
+  ;; Parse manifest, reject reserved app.*, sys, and sys.* IDs, verify RFC 8032 Ed25519 signature and
+  ;; payload SHA-256 (plus pure-DEX APK verification when payload is an APK), and install or upgrade.
+  (def pkg-install ((reg PkgRegistry) (manifest-text str) (payload str) (signature str)) -> PkgOpResult
+    (pkg-install-core reg manifest-text payload signature nil nil nil))
+
+  ;; Install or upgrade a verified pure-DEX APK via Ed25519 MobileOS manifest signature PLUS
+  ;; mandatory pure-DEX APK verification, optional mandatory v2/v3 APK signature verification,
+  ;; and optional all-signer APK certificate SHA-256 pinning.
+  (def pkg-install-apk ((reg PkgRegistry) (manifest-text str) (apk-bytes str) (signature str)
+                        (require-apk-sig bool) (pinned-cert-sha256s (list str))) -> PkgOpResult
+    (pkg-install-core reg manifest-text apk-bytes signature t require-apk-sig pinned-cert-sha256s))
 
   ;; Verify dual-role hybrid SigBlocks against provisioned tp, binding pub-pin, thr-pub, dev-class,
   ;; and lineage-id into both signed AOSTS1 statements, and require the named signer-key-id to have
@@ -929,13 +1218,13 @@
                     (res/Ok (cons pub-pin v-sids))
                     (res/Err (PKG-ERR-BAD-SIGNATURE)))))))))))
 
-  ;; Parse manifest, reject reserved app.*, sys, and sys.* IDs, verify STORE + PUBLISHER hybrid
-  ;; Ed25519+ML-DSA-65 signatures strictly against reg's provisioned StoreTrustPolicy (binding AOSPUB1 pub-pin,
-  ;; threshold, device-class, and lineage-id into both signed statements), require manifest
-  ;; signer-key-id to have actually signed, verify payload SHA-256, and commit.
-  (def pkg-install-hybrid ((reg PkgRegistry) (pub-keys (list bc/TrustKey)) (thr-pub i64)
-                           (manifest-text str) (payload str)
-                           (store-sigblock str) (pub-sigblock str)) -> PkgOpResult
+  ;; Shared hybrid STORE+PUBLISHER package installer enforcing optional strict APK verification.
+  ;; Automatically enforces pure-DEX APK verification whenever payload carries PKZIP magic PK\x03\x04.
+  (def- pkg-install-hybrid-core ((reg PkgRegistry) (pub-keys (list bc/TrustKey)) (thr-pub i64)
+                                  (manifest-text str) (payload str)
+                                  (store-sigblock str) (pub-sigblock str)
+                                  (force-apk bool) (require-apk-sig bool)
+                                  (pinned-cert-sha256s (list str))) -> PkgOpResult
     (let ((tp (pkgregistry-trust-policy reg)))
       (cond
         ((fx> (len payload) (PKG-MAX-PAYLOAD-BYTES))
@@ -984,11 +1273,39 @@
                            ((res/Err sig-err)
                             (make-PkgOpResult reg sig-err
                                               "hybrid store/publisher signature verification failed" nil))
-                           ;; Upstream checks the payload digest, AOSPUB1 pin and rollback floor, then commits.
                            ((res/Ok _)
-                            (lift-result
-                              (up/pkg-install-hybrid (sealedregistry-raw reg) pub-keys thr-pub manifest-text payload
-                                                     store-sigblock pub-sigblock))))))))))))))))))
+                            (if (or force-apk (pkg-payload-is-apk? payload))
+                              (match (pkg-verify-apk-payload m payload require-apk-sig pinned-cert-sha256s)
+                                ((res/Err err-code)
+                                 (make-PkgOpResult reg err-code (apk-verify-err-msg err-code) nil))
+                                ((res/Ok _)
+                                 (lift-result
+                                   (up/pkg-install-hybrid (sealedregistry-raw reg) pub-keys thr-pub manifest-text
+                                                          payload store-sigblock pub-sigblock))))
+                              ;; Upstream checks the payload digest, AOSPUB1 pin and rollback floor, then commits.
+                              (lift-result
+                                (up/pkg-install-hybrid (sealedregistry-raw reg) pub-keys thr-pub manifest-text
+                                                       payload store-sigblock pub-sigblock)))))))))))))))))))
+
+  ;; Parse manifest, reject reserved app.*, sys, and sys.* IDs, verify STORE + PUBLISHER hybrid
+  ;; Ed25519+ML-DSA-65 signatures strictly against reg's provisioned StoreTrustPolicy (binding AOSPUB1 pub-pin,
+  ;; threshold, device-class, and lineage-id into both signed statements), require manifest
+  ;; signer-key-id to have actually signed, verify payload SHA-256 (plus APK rules if APK), and commit.
+  (def pkg-install-hybrid ((reg PkgRegistry) (pub-keys (list bc/TrustKey)) (thr-pub i64)
+                           (manifest-text str) (payload str)
+                           (store-sigblock str) (pub-sigblock str)) -> PkgOpResult
+    (pkg-install-hybrid-core reg pub-keys thr-pub manifest-text payload store-sigblock pub-sigblock
+                             nil nil nil))
+
+  ;; Install or upgrade a verified pure-DEX APK via STORE + PUBLISHER hybrid Ed25519+ML-DSA-65
+  ;; signatures PLUS mandatory pure-DEX APK verification, optional mandatory v2/v3 APK signature
+  ;; verification, and optional all-signer APK certificate SHA-256 pinning.
+  (def pkg-install-apk-hybrid ((reg PkgRegistry) (pub-keys (list bc/TrustKey)) (thr-pub i64)
+                               (manifest-text str) (apk-bytes str)
+                               (store-sigblock str) (pub-sigblock str)
+                               (require-apk-sig bool) (pinned-cert-sha256s (list str))) -> PkgOpResult
+    (pkg-install-hybrid-core reg pub-keys thr-pub manifest-text apk-bytes store-sigblock pub-sigblock
+                             t require-apk-sig pinned-cert-sha256s))
 
   ;; Rotate app-id's future update authority using an upstream tri-signed AOSPR1 certificate verified
   ;; strictly against reg's provisioned StoreTrustPolicy. Advances rot-seq by +1, pins the new
