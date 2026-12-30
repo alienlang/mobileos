@@ -586,6 +586,19 @@ state by name, and the phone stays locked until the owner can supply the real se
 - **Direct kernel interfaces** instead of `libinput` and PipeWire. Alien binaries are static with no libc, so C
   libraries would add a libc to the trusted code. Device quirks, calibration and loss recovery stay behind the HAL, so
   a broker using those libraries can be added later without changing apps.
+- **USB debugging:** `hal/linux/usb_debug_auth_policy.aln` is the pure (`--caps none`) policy for the debug
+  daemon. It owns debug-daemon host-key authorization, challenge-response session gating, and key-store
+  revocation, and nothing else: physical USB gadget functions and data-role admission belong to the separate
+  `usb_gadget_policy`, so admitting a gadget function never authorizes a debug host. Debugging is off by
+  default, needs developer mode plus a fresh single-use PIN proof in the current authority epoch, and any lock,
+  before-first-unlock, or lockdown observation -- judged by the real `auth/lock-fenced?` over
+  `core/authority.aln`, even with a bad clock -- turns it off and kills every session, challenge, and prompt.
+  A host first proves possession of its Ed25519 or RSA-PSS key against a policy-derived 256-bit challenge whose
+  strictly increasing id makes replay impossible across reconnects, and only then can an unknown host reach a
+  30-second interactive prompt showing its exact SHA-256 fingerprint. At most 16 hosts are stored, stored
+  hosts expire after seven days without use on `CLOCK_BOOTTIME`, signature failures are rate limited per host
+  and globally, and revoke-all empties the key table without needing a clock. The socket, the CSPRNG, signature
+  verification, and the prompt UI stay with the caller, and no debug daemon runs yet.
 - **Modem and Wi-Fi:** ModemManager and NetworkManager as separate daemons over D-Bus. Optional, sandboxed, and not in
   Milestone 1.
 - **App sandbox:** separate mount, PID, IPC and network namespaces set up by PID 1, an unprivileged user id,
