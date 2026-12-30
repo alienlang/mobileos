@@ -1,0 +1,1240 @@
+#!/usr/bin/env alien-run
+;;; tests/linux/test_linux_init_optional_devices_and_cap.aln -- Backend B PID 1 supervision:
+;;;   - A compositor start waits up to exactly 5000 ms for an absent touchscreen or key. Until then no display or input
+;;;     device is open and nothing is started or queued, so locks, other roles and a shutdown act at once.
+;;;   - After the wait the start runs without that descriptor, keeps every other number, tells the child by
+;;;     --missing=..., and the next start tries the device again.
+;;;   - Only ENOENT/ENODEV wait or degrade. Any other error and any required device fail closed. Six exits in 60 s stop
+;;;     the system, and the waits do not stretch that window. Time beyond the 5000 ms of a wait lets old exits expire.
+;;;   - Keys0 is the KEY_POWER device, not the lowest event number, and a planned power key must be present.
+;;;     plan-boot keeps at most 8 keys (power first, then lowest first) with one summary note.
+;;; Nothing here mounts, forks, signals or reboots: the machine only ever talks to `fake-sys` below.
+
+(import result :as res)
+(import str :as s)
+(import os.init :as oi)
+(import hal.linux.init_linux :as li)
+(import hal.linux.role_wire :as rw)
+
+;; Print one test result line and return 0 on pass or 1 on failure.
+(def- check ((name str) (ok bool)) -> i64 !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") name))
+    (if ok 0 1)))
+
+;; ---------------------------------------------------------------------------
+;; Device fixtures
+;; ---------------------------------------------------------------------------
+
+;; Shorthand for one device node without the KEY_POWER flag.
+(def- dn ((k i64) (p str)) -> li/DevNode (li/make-devnode k p nil))
+
+;; Device node with an explicit KEY_POWER flag.
+(def- dnp ((k i64) (p str) (pw bool)) -> li/DevNode (li/make-devnode k p pw))
+
+;; The devices every boot needs.
+(def- required-devs () -> (list li/DevNode)
+  (list (dn (li/DEV-NULL) "/dev/null") (dn (li/DEV-LOG) "/dev/kmsg") (dn (li/DEV-CARD) "/dev/dri/card0")
+        (dn (li/DEV-TOUCH) "/dev/input/event1") (dn (li/DEV-DATA) "/dev/vda2")))
+
+;; The plan for ds, or nil when it is refused.
+(def- plan-of ((ds (list li/DevNode))) -> (? li/BootPlan)
+  (let ((r (li/plan-boot ds))) (if (res/err-p r) nil (res/ok-val r))))
+
+;; The refusal text for ds, or "" when a plan was made.
+(def- refusal ((ds (list li/DevNode))) -> str
+  (let ((r (li/plan-boot ds))) (if (res/err-p r) (res/err-err r) "")))
+
+;; Render a descriptor table as "number=path/flags" with channels as "number=<name>".
+(def- fds-str ((fds (list li/FdPlan))) -> str
+  (if (null fds) ""
+    (let* ((f (car fds)) (n (str (li/fdplan-num f))) (p (li/fdplan-path f)))
+      (cat (if (= (li/fdplan-kind f) (li/SRC-CHAN)) (cat n "=<" p ">") (cat n "=" p "/" (str (li/fdplan-flags f))))
+           (if (null (cdr fds)) "" " ") (fds-str (cdr fds))))))
+
+;; Role r of a plan, or an empty row (role 0, user id 0) that fails every comparison.
+(def- role-of ((rs (list li/RolePlan)) (r i64)) -> li/RolePlan
+  (let ((x (li/plan-role rs r))) (if (null x) (li/make-roleplan 0 "" 0 0 nil) x)))
+
+;; Rendered descriptor table of role r in plan p, or "absent".
+(def- role-str ((p li/BootPlan) (r i64)) -> str
+  (let ((rp (li/plan-role (li/bootplan-roles p) r))) (if (null rp) "absent" (fds-str (li/roleplan-fds rp)))))
+
+;; One key device node for event number e.
+(def- key-dn ((e i64)) -> li/DevNode (dn (li/DEV-KEYS) (cat "/dev/input/event" (str e))))
+
+;; Key device nodes for the event numbers in evs, in order.
+(def- key-devs ((evs (list i64))) -> (list li/DevNode)
+  (if (null evs) nil (cons (key-dn (car evs)) (key-devs (cdr evs)))))
+
+;; Required devices plus keys for the event numbers in evs.
+(def- devs-with-keys ((evs (list i64))) -> (list li/DevNode)
+  (append (required-devs) (key-devs evs)))
+
+;; One key device node for event number e with an explicit KEY_POWER flag.
+(def- key-pdn ((e i64) (pw bool)) -> li/DevNode (dnp (li/DEV-KEYS) (cat "/dev/input/event" (str e)) pw))
+
+;; Key device nodes for the event numbers in evs, all with flag pw.
+(def- key-devs-pw ((evs (list i64)) (pw bool)) -> (list li/DevNode)
+  (if (null evs) nil (cons (key-pdn (car evs) pw) (key-devs-pw (cdr evs) pw))))
+
+;; Required devices plus two keys: event0 (keys0) and event2 (keys1). Touch stays on event1.
+(def- devs-2keys () -> (list li/DevNode) (devs-with-keys (list 0 2)))
+
+;; Required devices plus keys for pw-evs (power) and plain-evs (volume-only), power first in the list.
+(def- devs-pw-keys ((pw-evs (list i64)) (plain-evs (list i64))) -> (list li/DevNode)
+  (append (required-devs) (append (if (null pw-evs) nil (key-devs-pw pw-evs t)) (if (null plain-evs) nil (key-devs-pw plain-evs nil)))))
+
+;; Numbers from lo to hi inclusive, in order.
+(def- range ((lo i64) (hi i64)) -> (list i64)
+  (if (> lo hi) nil (cons lo (range (+ lo 1) hi))))
+
+;; Event numbers for n keys that avoid touch event1: 0 then 2 and up.
+(def- key-evs-n ((n i64)) -> (list i64)
+  (if (<= n 0) nil (cons 0 (range 2 (+ n 0)))))
+
+;; True when every string in xs equals the matching string in ys.
+(def- strs-eq? ((xs (list str)) (ys (list str))) -> bool
+  (cond ((and (null xs) (null ys)) t)
+        ((or (null xs) (null ys)) nil)
+        ((equal (car xs) (car ys)) (strs-eq? (cdr xs) (cdr ys)))
+        (t nil)))
+
+;; ---------------------------------------------------------------------------
+;; Fake system
+;; ---------------------------------------------------------------------------
+
+;; Fake kernel: open descriptors and what they are, live children, requests since the last tick (newest first), one
+;; optional injected failure, and `bad`, which records any call a real kernel would punish. `next` only labels socket
+;; pairs. `own` says whose descriptor each number is, and `who` which role each process number is.
+(struct Fake
+  (now i64) (next i64) (open (map i64 str)) (kids (map i64 str)) (reqs (list li/SysReq)) (nodes (list li/DevNode))
+  (fail-op i64) (fail-name str) (fail-rc i64) (fail2-op i64) (fail2-name str) (fail2-rc i64) (bad str) (own (map i64 str)) (who (map i64 i64)) (pid-next i64) (pid-max i64))
+
+;; One simulated machine at rest: init state, fake kernel, whether init has finished, and the OP-WAIT request that init
+;; is blocked in. Events are the result of exactly that request, so a test cannot deliver them at any other point.
+(struct Sim (st li/InitState) (fk Fake) (done bool) (pend (? li/SysReq)))
+
+;; A plain result with first value rc.
+(def- rc-res ((fk Fake) (rc i64)) -> (pair Fake li/SysRes)
+  (cons fk (li/make-sysres rc -1 (fake-now fk) nil nil)))
+
+;; Record a call that must never happen.
+(def- flag ((fk Fake) (why str)) -> Fake
+  (fake-with-bad fk (cat (fake-bad fk) why ";")))
+
+;; Render the table a child receives, reading each descriptor from the fake kernel.
+(def- table-str ((fds (list (pair i64 i64))) (open (map i64 str))) -> str
+  (if (null fds) ""
+    (cat (str (car (car fds))) "=" (get-or open (cdr (car fds)) "CLOSED") (if (null (cdr fds)) "" " ")
+         (table-str (cdr fds) open))))
+
+;; A fake kernel at power-on. Process numbers run from 100 to pid-max and then start again.
+(def- new-fake ((nodes (list li/DevNode)) (fail-op i64) (fail-name str) (fail-rc i64) (pid-max i64)) -> Fake
+  (make-fake 1000 100 (map) (map) nil nodes fail-op fail-name fail-rc 0 "" 0 "" (map) (map) 100 pid-max))
+
+;; Lowest free descriptor number from n up, which is the one a real kernel picks.
+(def- low-fd ((open (map i64 str)) (n i64)) -> i64 (if (has open n) (low-fd open (+ n 1)) n))
+
+;; Next free process number from n up, starting again at 100 after hi, or -11 (EAGAIN) when none is free.
+(def- free-pid ((kids (map i64 str)) (n i64) (hi i64) (tries i64)) -> i64
+  (cond ((> tries (+ (map-len kids) 1)) -11) ((> n hi) (free-pid kids 100 hi tries))
+        ((has kids n) (free-pid kids (+ n 1) hi (+ tries 1))) (t n)))
+
+;; Open descriptor fd as `what`, owned by `owner`: "R:NAME" for role R's descriptor NAME, "init:R" for init's own end
+;; of the control channel of R. These are the names init uses, worked out here a second time.
+(def- put-fd ((fk Fake) (fd i64) (what str) (owner str)) -> Fake
+  (fake-with-own (fake-with-open fk (put (fake-open fk) fd what)) (put (fake-own fk) fd owner)))
+
+;; Owner of the second end of channel c that is made for role r. Every channel between roles has authority on one side.
+(def- far-owner ((r i64) (c str)) -> str
+  (cond ((equal c "ctl") (cat "init:" (str r))) ((not (= r 3)) (cat "3:" c)) ((equal c "compositor-authority") (cat "2:" c))
+        ((equal c "authority-store") (cat "4:" c)) ((equal c "authority-net") (cat "5:" c)) (t (cat "6:" c))))
+
+;; True when descriptor fd is open and belongs to `owner`. A stale number that now means something else fails.
+(def- owns? ((fk Fake) (fd i64) (owner str)) -> bool
+  (and (has (fake-open fk) fd) (equal (get-or (fake-own fk) fd "") owner)))
+
+;; True when process pid is alive and runs role r.
+(def- runs? ((fk Fake) (pid i64) (r i64)) -> bool
+  (and (> pid 1) (has (fake-kids fk) pid) (= (get-or (fake-who fk) pid 0) r)))
+
+;; True when every descriptor handed to a child of role r is one that was opened for r.
+(def- all-own? ((fk Fake) (fds (list (pair i64 i64))) (r i64)) -> bool
+  (or (null fds) (and (has (fake-open fk) (cdr (car fds))) (s/starts-with (get-or (fake-own fk) (cdr (car fds)) "") (cat (str r) ":"))
+                      (all-own? fk (cdr fds) r))))
+
+;; True when injected failure code `f` breaks request op. A missing device breaks opens and probes alike; code 104 breaks
+;; only the open, as when the device vanishes after its probe.
+(def- fails-op? ((f i64) (op i64)) -> bool
+  (or (= f op) (and (= f (li/OP-OPEN)) (= op (li/OP-PROBE))) (and (= f 104) (= op (li/OP-OPEN)))))
+
+;; Serve one request. As in a real kernel, a freed descriptor number is used again at once and process numbers come
+;; round again, so each use is checked against the owner of the number and not only against its being open.
+(def- fake-sys ((fk0 Fake) (q li/SysReq)) -> (pair Fake li/SysRes)
+  (let* ((fk (fake-with-reqs fk0 (cons q (fake-reqs fk0)))) (op (li/sysreq-op q)) (n (li/sysreq-num q)) (id (fake-next fk))
+         (nm (li/sysreq-name q)) (r (li/sysreq-role q)) (open (fake-open fk)) (a (low-fd open 3)))
+    (cond
+      ((and (fails-op? (fake-fail-op fk) op)
+            (or (equal (fake-fail-name fk) "") (equal (fake-fail-name fk) nm) (equal (fake-fail-name fk) (li/sysreq-path q))))
+       (rc-res fk (fake-fail-rc fk)))
+      ((and (fails-op? (fake-fail2-op fk) op)
+            (or (equal (fake-fail2-name fk) "") (equal (fake-fail2-name fk) nm) (equal (fake-fail2-name fk) (li/sysreq-path q))))
+       (rc-res fk (fake-fail2-rc fk)))
+      ((= op (li/OP-SCAN)) (cons fk (li/make-sysres 0 -1 (fake-now fk) (fake-nodes fk) nil)))
+      ((= op (li/OP-OPEN)) (rc-res (put-fd (fake-with-next fk (+ id 1)) a (li/sysreq-path q) (cat (str r) ":" nm)) a))
+      ((= op (li/OP-PAIR))
+       (let ((d (cat "<" nm "#" (str id) ">")) (b (low-fd open (+ a 1))))
+         (cons (put-fd (put-fd (fake-with-next fk (+ id 2)) a d (cat (str r) ":" nm)) b d (far-owner r nm))
+               (li/make-sysres a b (fake-now fk) nil nil))))
+      ((= op (li/OP-SPAWN))
+       (let ((pid (free-pid (fake-kids fk) (fake-pid-next fk) (fake-pid-max fk) 0)) (fds (li/sysreq-fds q))
+             (f1 (if (all-own? fk (li/sysreq-fds q) r) fk (flag fk (cat "spawn " nm)))))
+         (if (< pid 0) (rc-res f1 pid)
+           (rc-res (fake-with-who (fake-with-kids (fake-with-pid-next (fake-with-next f1 (+ id 1)) (+ pid 1))
+                                                  (put (fake-kids fk) pid (table-str fds open)))
+                                  (put (fake-who fk) pid r)) pid))))
+      ((= op (li/OP-CLOSE))
+       (if (owns? fk n nm) (rc-res (fake-with-open fk (del open n)) 0) (rc-res (flag fk (cat "close " nm)) -9)))
+      ((= op (li/OP-PASS))
+       (let ((f (car (li/sysreq-fds q))))
+         (rc-res (if (and (owns? fk (car f) (cat "init:" (str r))) (owns? fk (cdr f) (cat (str r) ":" nm))) fk
+                   (flag fk (cat "pass " nm))) 0)))
+      ((= op (li/OP-TELL)) (rc-res (if (owns? fk n (cat "init:" (str r))) fk (flag fk (cat "tell " nm))) 0))
+      ((= op (li/OP-KILL)) (rc-res (if (runs? fk n r) fk (flag fk (cat "kill " (str n)))) 0))
+      ((= op (li/OP-OOM)) (rc-res (if (runs? fk n r) fk (flag fk (cat "oom " (str n)))) 0))
+      (t (rc-res fk 0)))))
+
+;; Run requests until init waits or finishes.
+(def- pump ((m Sim)) -> Sim
+  (let* ((n (li/init-next (sim-st m))) (q (cdr n)))
+    (cond ((null q) (make-sim (car n) (sim-fk m) t nil))
+          ((= (li/sysreq-op q) (li/OP-WAIT)) (make-sim (car n) (sim-fk m) nil q))
+          (t (let ((x (fake-sys (sim-fk m) q))) (pump (make-sim (li/init-result (car n) q (cdr x)) (car x) nil nil)))))))
+
+;; How long init asked to wait, or 0 when it does not wait.
+(def- sim-pend-ms ((m Sim)) -> i64 (let ((q (sim-pend m))) (if (null q) 0 (li/sysreq-num q))))
+
+;; Drop exited children from the fake kernel.
+(def- bury ((kids (map i64 str)) (es (list li/InitEvent))) -> (map i64 str)
+  (if (null es) kids
+    (bury (if (= (li/initevent-kind (car es)) (li/EV-EXIT)) (del kids (li/initevent-pid (car es))) kids) (cdr es))))
+
+;; Let dt ms pass, deliver events as the result of the pending wait, and run init until it waits again.
+(def- tick ((m Sim) (dt i64) (es (list li/InitEvent))) -> Sim
+  (let ((q (sim-pend m)))
+    (if (null q) m
+      (let* ((f0 (sim-fk m)) (now (+ (fake-now f0) dt))
+             (fk (fake-with-kids (fake-with-reqs (fake-with-now f0 now) nil) (bury (fake-kids f0) es))))
+        (pump (make-sim (li/init-result (sim-st m) q (li/make-sysres 0 -1 now nil es)) fk nil nil))))))
+
+;; A machine at power-on with the given devices and injected failure.
+(def- power-on ((nodes (list li/DevNode)) (fail-op i64) (fail-name str) (fail-rc i64)) -> Sim
+  (pump (make-sim (li/init-new 1000) (new-fake nodes fail-op fail-name fail-rc 4194304) nil nil)))
+
+;; Pid of role r, or 0 when it does not run.
+(def- pid-of ((m Sim) (r i64)) -> i64
+  (let ((p (li/init-live (li/initstate-procs (sim-st m)) r))) (if (null p) 0 (li/roleproc-pid p))))
+
+;; Readiness version init expects from role r.
+(def- rver ((m Sim) (r i64)) -> i64
+  (let ((rt (oi/init-rt-of (li/initstate-sup (sim-st m)) r))) (if (null rt) 0 (oi/svcrt-ready-ver rt))))
+
+;; os.init state of role r, or -1.
+(def- rstate ((m Sim) (r i64)) -> i64
+  (let ((rt (oi/init-rt-of (li/initstate-sup (sim-st m)) r))) (if (null rt) -1 (oi/svcrt-state rt))))
+
+;; Event of kind k from role r.
+(def- ev ((m Sim) (k i64) (r i64) (n i64)) -> li/InitEvent (li/make-initevent k (pid-of m r) n))
+
+;; Ready events, with the expected version, for the roles in rs that run.
+(def- readies ((m Sim) (rs (list i64))) -> (list li/InitEvent)
+  (cond ((null rs) nil) ((= (pid-of m (car rs)) 0) (readies m (cdr rs)))
+        (t (cons (ev m (li/EV-READY) (car rs) (rver m (car rs))) (readies m (cdr rs))))))
+
+;; Heartbeats from the roles in rs that run.
+(def- beats ((m Sim) (rs (list i64))) -> (list li/InitEvent)
+  (cond ((null rs) nil) ((= (pid-of m (car rs)) 0) (beats m (cdr rs)))
+        (t (cons (ev m (li/EV-BEAT) (car rs) 0) (beats m (cdr rs))))))
+
+;; Let time pass in 500 ms steps with heartbeats from the roles in rs.
+(def- idle ((m Sim) (steps i64) (rs (list i64))) -> Sim
+  (if (<= steps 0) m (idle (tick m 500 (beats m rs)) (- steps 1) rs)))
+
+;; Idle in 500 ms steps until the compositor runs (or the steps run out), so the trace of the returned
+;; machine is the spawn tick itself. Degraded spawns land about ten steps after the crash.
+(def- wait-pid ((m Sim) (steps i64) (rs (list i64))) -> Sim
+  (if (or (<= steps 0) (> (pid-of m 2) 0) (sim-done m)) m
+    (wait-pid (tick m 500 (beats m rs)) (- steps 1) rs)))
+
+;; Idle until a log line appears (or the steps run out), so the trace is the failure tick itself.
+(def- wait-log ((m Sim) (steps i64) (rs (list i64)) (txt str)) -> Sim
+  (if (or (<= steps 0) (sim-done m) (logged? m txt)) m
+    (wait-log (tick m 500 (beats m rs)) (- steps 1) rs txt)))
+
+;; All role ids.
+(def- all-roles () -> (list i64) (list 2 3 4 5 6))
+
+;; Make every role of a machine at power-on ready.
+(def- all-ready ((m0 Sim)) -> Sim
+  (let ((m1 (tick m0 10 (readies m0 (all-roles))))) (tick m1 10 (readies m1 (list 4 5 6)))))
+
+;; Report a verified PIN from authority for the current epoch.
+(def- unlock ((m Sim)) -> Sim
+  (tick m 10 (list (ev m (li/EV-UNLOCK) 3 (li/initstate-epoch (sim-st m))))))
+
+;; True when init holds the system locked.
+(def- locked? ((m Sim)) -> bool (li/initstate-locked (sim-st m)))
+
+;; Render one request, or "" for a log line.
+(def- req-str ((q li/SysReq)) -> str
+  (let ((op (li/sysreq-op q)) (n (li/sysreq-name q)) (p (li/sysreq-path q)) (r (li/role-name (li/sysreq-role q))))
+    (cond ((= op 1) "") ((= op 2) (cat "mount " p)) ((= op 3) "scan") ((= op 4) (cat "open " p)) ((= op 5) (cat "pair " n))
+          ((= op 6) (cat "spawn " (s/join-nonempty (li/sysreq-argv q) " "))) ((= op 7) (cat "close " n))
+          ((= op 8) (cat "pass " r " " (li/sysreq-data q))) ((= op 9) (cat "tell " r " " (li/sysreq-data q)))
+          ((= op 10) (cat "kill " r)) ((= op 11) (cat "oom " r " " (str (li/sysreq-flags q)))) ((= op 13) "sync")
+          ((= op 14) (cat "umount " p)) ((= op 15) (cat "reboot " (str (li/sysreq-num q)))) (t "?"))))
+
+;; Requests since the last tick, oldest first, joined by " | ". Kinds listed in `skip` are left out.
+(def- trace-of ((qs (list li/SysReq)) (skip (list i64)) (acc str)) -> str
+  (if (null qs) acc
+    (let ((x (if (null (member (li/sysreq-op (car qs)) skip)) (req-str (car qs)) "")))
+      (trace-of (cdr qs) skip (cond ((equal x "") acc) ((equal acc "") x) (t (cat x " | " acc)))))))
+
+;; Trace without opens, probes, pairs and closes.
+(def- trace ((m Sim)) -> str (trace-of (fake-reqs (sim-fk m)) (list 1 4 5 7 16) ""))
+
+;; True when a log line since the last tick contains txt.
+(def- logged-in? ((qs (list li/SysReq)) (txt str)) -> bool
+  (and (not (null qs))
+       (or (and (= (li/sysreq-op (car qs)) 1) (s/contains (li/sysreq-data (car qs)) txt)) (logged-in? (cdr qs) txt))))
+
+;; logged-in? for a machine.
+(def- logged? ((m Sim) (txt str)) -> bool (logged-in? (fake-reqs (sim-fk m)) txt))
+
+;; What init still holds open, in descriptor order.
+(def- held-of ((ks (list i64)) (open (map i64 str))) -> (list str)
+  (if (null ks) nil (cons (get open (car ks)) (held-of (cdr ks) open))))
+
+;; held-of for a machine.
+(def- held ((m Sim)) -> (list str)
+  (let ((o (fake-open (sim-fk m)))) (held-of (s/sort-i64s (map-keys o)) o)))
+
+;; Descriptor table of the running process of role r, as the fake kernel handed it over.
+(def- table ((m Sim) (r i64)) -> str (get-or (fake-kids (sim-fk m)) (pid-of m r) ""))
+
+;; True when the fake kernel saw no invalid close, message, hand-over or signal.
+(def- clean? ((m Sim)) -> bool (equal (fake-bad (sim-fk m)) ""))
+
+;; Remove the pair number from each channel, so "<ctl#103>" becomes "<ctl>".
+(def- unserial ((parts (list str)) (acc !strbuf)) -> !strbuf
+  (if (null parts) acc
+    (let ((x (car parts))) (unserial (cdr parts) (strbuf-push-str! acc (sub x (s/index-of x ">") (len x)))))))
+
+;; Descriptor table of role r without pair numbers.
+(def- plain-table ((m Sim) (r i64)) -> str
+  (let ((ps (s/split-str (table m r) "#")))
+    (if (null ps) "" (strbuf-to-str (unserial (cdr ps) (strbuf-push-str! (strbuf-new 64) (car ps)))))))
+
+;; True when every string in xs starts with p.
+(def- all-start? ((xs (list str)) (p str)) -> bool
+  (or (null xs) (and (s/starts-with (car xs) p) (all-start? (cdr xs) p))))
+
+;; Make every later request of kind op to `name` fail with rc.
+(def- with-fail ((m Sim) (op i64) (name str) (rc i64)) -> Sim
+  (sim-with-fk m (fake-with-fail-rc (fake-with-fail-name (fake-with-fail-op (sim-fk m) op) name) rc)))
+
+;; A second independent failure slot, so two devices can be missing at once.
+(def- with2-fail ((m Sim) (op i64) (name str) (rc i64)) -> Sim
+  (sim-with-fk m (fake-with-fail2-rc (fake-with-fail2-name (fake-with-fail2-op (sim-fk m) op) name) rc)))
+
+;; Stop injecting failures: the device has returned.
+(def- clear-fail ((m Sim)) -> Sim
+  (sim-with-fk m (fake-with-fail2-op (fake-with-fail-op (sim-fk m) 0) 0)))
+
+;; The full, degraded-touch and degraded-keys1 compositor tables, exact and without pair numbers.
+(def- full-table () -> str
+  "0=/dev/null 1=/dev/kmsg 2=/dev/kmsg 3=<ctl> 4=<compositor-authority> 5=/dev/dri/card0 6=/dev/input/event1 7=/dev/input/event0 8=/dev/input/event2")
+
+;; Compositor table with the touchscreen closed: every other number is unchanged.
+(def- touch-table () -> str
+  "0=/dev/null 1=/dev/kmsg 2=/dev/kmsg 3=<ctl> 4=<compositor-authority> 5=/dev/dri/card0 7=/dev/input/event0 8=/dev/input/event2")
+
+;; Compositor table with keys1 closed: numbers 0 to 7 are unchanged.
+(def- keys1-table () -> str
+  "0=/dev/null 1=/dev/kmsg 2=/dev/kmsg 3=<ctl> 4=<compositor-authority> 5=/dev/dri/card0 6=/dev/input/event1 7=/dev/input/event0")
+
+;; Exit of role r with a wait status.
+(def- died ((m Sim) (r i64) (status i64)) -> (list li/InitEvent) (list (ev m (li/EV-EXIT) r status)))
+
+;; Exits of the roles in rs that run.
+(def- exits ((m Sim) (rs (list i64))) -> (list li/InitEvent)
+  (cond ((null rs) nil) ((= (pid-of m (car rs)) 0) (exits m (cdr rs)))
+        (t (cons (ev m (li/EV-EXIT) (car rs) 0) (exits m (cdr rs))))))
+
+;; True when the machine finished and reported failure.
+(def- failed? ((m Sim)) -> bool (and (sim-done m) (li/initstate-failed (sim-st m))))
+
+;; Number of times needle occurs in txt.
+(def- count-of ((txt str) (needle str)) -> i64 (- (len (s/split-str txt needle)) 1))
+
+;; Phase of the machine.
+(def- phase-of ((m Sim)) -> i64 (li/initstate-phase (sim-st m)))
+
+;; A fully started minimal machine (compositor, authority, store) with two keys, still locked.
+(def- started-2keys () -> Sim (all-ready (power-on (devs-2keys) 0 "" 0)))
+
+;; Crash role r once, let its backoff pass, and make it ready again. The wait covers the 5000 ms device
+;; wait plus backoff, so a degraded restart completes inside one cycle.
+(def- crash-cycle ((m Sim) (r i64)) -> Sim
+  (let* ((m1 (tick m 10 (died m r 139))) (m2 (wait-pid m1 20 (all-roles)))) (tick m2 10 (readies m2 (all-roles)))))
+
+;; Repeat crash-cycle n times, idling `gap` half seconds after each.
+(def- crash-times ((m Sim) (r i64) (n i64) (gap i64)) -> Sim
+  (if (or (<= n 0) (sim-done m) (= (pid-of m r) 0)) m (crash-times (idle (crash-cycle m r) gap (all-roles)) r (- n 1) gap)))
+
+;; ---------------------------------------------------------------------------
+;; Bug 1: unplugged optional keys1 must not power off the system
+;; ---------------------------------------------------------------------------
+
+;; One compositor crash with keys1 unplugged (rc -2 or -19) for a full 6 s outage: the start waits
+;; 5000 ms, then restarts degraded with display and keys0. The table is exact, the spawn
+;; carries --missing=keys1, and the plan is never rewritten.
+(def- repro-once ((rc i64)) -> i64 !io
+  (let* ((m (unlock (started-2keys))) (e0 (li/initstate-epoch (sim-st m)))
+         (c1 (tick (with-fail m (li/OP-OPEN) "keys1" rc) 10 (died m 2 139)))
+         (c2 (wait-pid c1 20 (list 3 4))) (c3 (tick c2 10 (readies c2 (list 2)))) (ok (unlock c3)))
+    (+ (check (cat "keys1 unplugged (" (str rc) "): crash locks at once with a new epoch")
+         (and (not (locked? m)) (locked? c1) (= (pid-of c1 2) 0) (= (li/initstate-epoch (sim-st c1)) (+ e0 1))
+              (equal (plain-table m 2) (full-table))))
+       (check (cat "keys1 unplugged (" (str rc) "): compositor restarts degraded after the wait, no power-off")
+         (and (> (pid-of c2 2) 0) (= (phase-of c2) (li/PH-RUN)) (not (sim-done c2)) (not (li/initstate-failed (sim-st c2)))
+              (> (- (fake-now (sim-fk c2)) (fake-now (sim-fk c1))) 5000)
+              (s/contains (trace c2) "spawn /system/compositor") (s/contains (trace c2) "--missing=keys1")
+              (logged? c2 "optional keys1 missing: this start runs without fd 8")))
+       (check (cat "keys1 unplugged (" (str rc) "): restarted table is exact, numbers unchanged")
+         (equal (plain-table c2 2) (keys1-table)))
+       (check (cat "keys1 unplugged (" (str rc) "): restarted compositor reaches ready and unlocks cleanly")
+         (and (locked? c3) (= (rstate c3 2) 2) (not (locked? ok)) (equal (trace ok) "tell compositor unlock 2") (clean? ok))))))
+
+;; Bug 1 repro for both ENOENT (-2) and ENODEV (-19).
+(def- test-bug1-repro () -> i64 !io (+ (repro-once -2) (repro-once -19)))
+
+;; An unplugged touchscreen also degrades after the wait: FD 6 stays closed, keys0 stays at 7.
+(def- test-bug1-touch () -> i64 !io
+  (let* ((m (unlock (started-2keys))) (c1 (tick (with-fail m (li/OP-OPEN) "touch" -2) 10 (died m 2 139)))
+         (c2 (wait-pid c1 20 (list 3 4))) (c3 (tick c2 10 (readies c2 (list 2)))) (ok (unlock c3)))
+    (+ (check "touch unplugged: compositor restarts degraded after the wait, no power-off"
+         (and (> (pid-of c2 2) 0) (= (phase-of c2) (li/PH-RUN)) (not (sim-done c2))
+              (> (- (fake-now (sim-fk c2)) (fake-now (sim-fk c1))) 5000)
+              (s/contains (trace c2) "--missing=touch") (logged? c2 "optional touch missing: this start runs without fd 6")))
+       (check "touch unplugged: restarted table is exact, nothing shifts"
+         (equal (plain-table c2 2) (touch-table)))
+       (check "touch unplugged: restarted compositor reaches ready and unlocks"
+         (and (= (rstate c3 2) 2) (not (locked? ok)) (clean? ok))))))
+
+;; Required display unplugged: PID 1 fails closed, never spawns a blind compositor. Key devices count
+;; together: keys0 alone may be skipped while another key is held, but unplugging every key device fails.
+(def- test-bug1-negative () -> i64 !io
+  (let* ((m (unlock (started-2keys)))
+         (d1 (tick (with-fail m (li/OP-OPEN) "card" -2) 10 (died m 2 139))) (d2 (idle d1 1 (list 3 4))))
+
+    (+ (check "display unplugged: no blind compositor is spawned"
+         (and (= (pid-of d2 2) 0) (= (phase-of d2) (li/PH-RUN)) (locked? d2) (not (s/contains (trace d2) "spawn"))
+              (logged? d2 "[FAIL] start compositor: open card")))
+       (check "keys0 unplugged with keys1 held: restarts degraded, never powers off"
+         (let* ((k1 (tick (with-fail m (li/OP-OPEN) "keys0" -19) 10 (died m 2 139))) (k2 (wait-pid k1 20 (list 3 4)))
+                (k3 (tick k2 10 (readies k2 (list 2)))) (ok (unlock k3)))
+           (and (> (pid-of k2 2) 0) (= (phase-of k2) (li/PH-RUN)) (not (sim-done k2))
+                (> (- (fake-now (sim-fk k2)) (fake-now (sim-fk k1))) 5000)
+                (s/contains (trace k2) "--missing=keys0")
+                (equal (plain-table k2 2)
+                       "0=/dev/null 1=/dev/kmsg 2=/dev/kmsg 3=<ctl> 4=<compositor-authority> 5=/dev/dri/card0 6=/dev/input/event1 8=/dev/input/event2")
+                (not (locked? ok)) (clean? ok))))
+       (check "every key device unplugged: no keyless compositor is spawned"
+         (let* ((z1 (tick (with2-fail (with-fail m (li/OP-OPEN) "keys0" -19) (li/OP-OPEN) "keys1" -2) 10 (died m 2 139)))
+                (z2 (wait-log z1 20 (list 3 4) "[FAIL] start compositor: descriptor missing")))
+           (and (= (pid-of z2 2) 0) (= (phase-of z2) (li/PH-RUN)) (locked? z2) (not (s/contains (trace z2) "spawn"))
+                (logged? z2 "[FAIL] start compositor: descriptor missing") (clean? z2))))
+       (check "required failures stay fail-closed and clean" (clean? d2)))))
+
+;; Even with keys1 unplugged, six compositor crashes in a minute still stop the system.
+(def- test-crash-loop () -> i64 !io
+  (let* ((m (with-fail (unlock (started-2keys)) (li/OP-OPEN) "keys1" -2)) (c5 (crash-times m 2 5 0))
+         (c6 (tick c5 10 (died c5 2 139))) (c7 (tick c6 10 (exits c6 (list 4)))) (c8 (tick c7 10 (exits c7 (list 3)))))
+    (+ (check "with keys1 unplugged, five crashes still restart degraded, always locked"
+         (and (> (pid-of c5 2) 0) (locked? c5) (equal (plain-table c5 2) (keys1-table))))
+       (check "with keys1 unplugged, the sixth crash stops the system, still locked"
+         (and (logged? c6 "[FATAL] compositor failed too often") (locked? c6) (not (s/contains (trace c6) "spawn"))
+              (failed? c8) (locked? c8) (equal (trace c8) "sync | umount /data | sync | reboot 1")))
+       (check "crash-loop safety with degraded keys stays clean" (and (clean? c5) (clean? c8))))))
+
+;; ---------------------------------------------------------------------------
+;; Bug 2: more than 8 key devices cap deterministically instead of refusing boot
+;; ---------------------------------------------------------------------------
+
+;; Plan checks for n keys: success, primary retained, FD cap, security, notes.
+(def- cap-case ((n i64) (want-notes i64)) -> i64 !io
+  (let ((p (plan-of (devs-with-keys (key-evs-n n)))))
+    (if (null p) (check (cat (str n) " keys: plan-boot succeeds") nil)
+      (let* ((rs (li/bootplan-roles p)) (co (li/roleplan-fds (role-of rs 2))) (ns (li/bootplan-notes p)))
+        (+ (check (cat (str n) " keys: plan-boot succeeds with empty refusal")
+             (equal (refusal (devs-with-keys (key-evs-n n))) ""))
+           (check (cat (str n) " keys: primary power key event0 is retained at fd 7")
+             (s/contains (role-str p 2) "7=/dev/input/event0/192"))
+           (check (cat (str n) " keys: compositor stays within the FD cap at 15 descriptors")
+             (= (len co) 15))
+           (check (cat (str n) " keys: role-open security checks still pass")
+             (res/ok-p (li/role-fds-check 2 co)))
+           (check (cat (str n) " keys: dropped keys are noted, nothing else is masked")
+             (= (len ns) want-notes)))))))
+
+;; Cap cases for 8, 9, 12, 16 and 32 keys, plus the keyless note. Any over-cap boot adds exactly one bounded
+;; summary note ("dropped N extra key devices above cap 8"), so the note count stops growing.
+(def- test-cap-cases () -> i64 !io
+  (let ((p0 (plan-of (required-devs))) (p8 (plan-of (devs-with-keys (key-evs-n 8)))))
+    (+ (cap-case 8 2) (cap-case 9 3) (cap-case 12 3) (cap-case 16 3) (cap-case 32 3)
+       (check "8 keys: no summary note is added"
+         (and (not (null p8)) (null (member "dropped 0 extra key devices above cap 8" (li/bootplan-notes p8)))
+              (null (member "extra key device not used: /dev/input/event9" (li/bootplan-notes p8)))))
+       (check "9 keys: one bounded summary note counts the dropped key"
+         (let ((p (plan-of (devs-with-keys (key-evs-n 9)))))
+           (and (not (null p)) (not (null (member "dropped 1 extra key devices above cap 8" (li/bootplan-notes p))))
+                (= (len (li/bootplan-notes p)) 3))))
+       (check "32 keys: one bounded summary note counts all 24 dropped keys"
+         (let ((p (plan-of (devs-with-keys (key-evs-n 32)))))
+           (and (not (null p)) (not (null (member "dropped 24 extra key devices above cap 8" (li/bootplan-notes p))))
+                (= (len (li/bootplan-notes p)) 3))))
+       (check "no keys: boot still succeeds with the keyless note"
+         (and (not (null p0)) (equal (refusal (required-devs)) "")
+              (not (null (member "no power or volume key found" (li/bootplan-notes p0)))))))))
+
+;; Determinism: scan order never changes the kept prefix; a late power key still wins.
+(def- test-cap-determinism () -> i64 !io
+  (let* ((sorted-evs (list 0 2 3 4 5 6 7 8 9)) (late-evs (list 9 8 7 6 5 4 3 2 0))
+         (p1 (plan-of (devs-with-keys sorted-evs))) (p2 (plan-of (devs-with-keys late-evs)))
+         (big-sorted (key-evs-n 32)) (big-late (reverse big-sorted))
+         (q1 (plan-of (devs-with-keys big-sorted))) (q2 (plan-of (devs-with-keys big-late))))
+    (if (or (null p1) (null p2) (null q1) (null q2)) (check "cap determinism: all four plans succeed" nil)
+      (+ (check "cap determinism: 9 keys keep the same prefix in any scan order"
+           (and (equal (role-str p1 2) (role-str p2 2)) (strs-eq? (li/bootplan-notes p1) (li/bootplan-notes p2))
+                (s/contains (role-str p2 2) "7=/dev/input/event0/192")
+                (not (s/contains (role-str p2 2) "/dev/input/event9"))))
+         (check "cap determinism: power key late in the scan list is still retained"
+           (s/contains (role-str p2 2) "/dev/input/event0"))
+         (check "cap determinism: 32 keys keep the same prefix in any scan order"
+           (and (equal (role-str q1 2) (role-str q2 2)) (strs-eq? (li/bootplan-notes q1) (li/bootplan-notes q2))
+                (= (len (li/roleplan-fds (role-of (li/bootplan-roles q2) 2))) 15)))))))
+
+;; Zero masked refusals: every success has an empty refusal, every known refusal is exact.
+(def- test-no-masked () -> i64 !io
+  (let ((fd (devs-with-keys (key-evs-n 9))))
+    (+ (check "zero masked refusals: capped boot has an empty refusal"
+         (equal (refusal fd) ""))
+       (check "zero masked refusals: keyless boot has an empty refusal"
+         (equal (refusal (required-devs)) ""))
+       (check "zero masked refusals: 2-key boot has an empty refusal"
+         (equal (refusal (devs-with-keys (list 0 2))) ""))
+       (check "zero masked refusals: filtered display refusal is exact"
+         (let ((ds (list (dn (li/DEV-NULL) "/dev/null") (dn (li/DEV-LOG) "/dev/kmsg")
+                         (dn (li/DEV-TOUCH) "/dev/input/event1") (dn (li/DEV-DATA) "/dev/vda2"))))
+           (equal (refusal ds) "required device missing: display card"))))))
+
+;; ---------------------------------------------------------------------------
+;; Recovery: a returned device is opened again on the next restart at once
+;; ---------------------------------------------------------------------------
+
+;; Keys1 lost then returned: degraded once, full at once after the return, no --missing then.
+(def- test-recovery () -> i64 !io
+  (let* ((m (unlock (started-2keys)))
+         (c1 (tick (with-fail m (li/OP-OPEN) "keys1" -2) 10 (died m 2 139))) (c2 (wait-pid c1 20 (list 3 4)))
+         (d1 (tick (clear-fail c2) 10 (died c2 2 139))) (d2 (idle d1 1 (list 3 4)))
+         (d3 (tick d2 10 (readies d2 (list 2)))) (ok (unlock d3)))
+    (+ (check "recovery: first restart degrades with fd 8 closed"
+         (and (equal (plain-table c2 2) (keys1-table)) (s/contains (trace c2) "--missing=keys1")))
+       (check "recovery: next restart after return is full again"
+         (and (equal (plain-table d2 2) (full-table)) (s/contains (trace d2) "spawn /system/compositor")
+              (not (s/contains (trace d2) "--missing=")) (logged? d2 "recovered optional keys1 at fd 8")))
+       (check "recovery: returned compositor readies and unlocks cleanly"
+         (and (= (rstate d3 2) 2) (not (locked? ok)) (equal (trace ok) "tell compositor unlock 3") (clean? ok))))))
+
+;; The touchscreen lost then returned: FD 6 comes back and keys0 never moved.
+(def- test-recovery-touch () -> i64 !io
+  (let* ((m (unlock (started-2keys)))
+         (c1 (tick (with-fail m (li/OP-OPEN) "touch" -19) 10 (died m 2 139))) (c2 (wait-pid c1 20 (list 3 4)))
+         (d1 (tick (clear-fail c2) 10 (died c2 2 139))) (d2 (idle d1 1 (list 3 4)))
+         (d3 (tick d2 10 (readies d2 (list 2)))) (ok (unlock d3)))
+    (+ (check "touch recovery: first restart has the exact hole at fd 6"
+         (equal (plain-table c2 2) (touch-table)))
+       (check "touch recovery: next restart after return has the full table"
+         (and (equal (plain-table d2 2) (full-table)) (not (s/contains (trace d2) "--missing="))
+              (logged? d2 "recovered optional touch at fd 6")))
+       (check "touch recovery: returned compositor readies and unlocks"
+         (and (= (rstate d3 2) 2) (not (locked? ok)) (clean? ok))))))
+
+;; ---------------------------------------------------------------------------
+;; EACCES/EIO stay fail-closed: a fault is not an unplug
+;; ---------------------------------------------------------------------------
+
+;; EACCES on keys1 and EIO on touch never degrade: no spawn, locked, [FAIL].
+(def- test-errnos () -> i64 !io
+  (let* ((m (unlock (started-2keys)))
+         (a1 (tick (with-fail m (li/OP-OPEN) "keys1" -13) 10 (died m 2 139))) (a2 (idle a1 1 (list 3 4)))
+         (b1 (tick (with-fail m (li/OP-OPEN) "touch" -5) 10 (died m 2 139))) (b2 (idle b1 1 (list 3 4))))
+    (+ (check "EACCES on keys1: no degraded spawn, fail-closed"
+         (and (= (pid-of a2 2) 0) (= (phase-of a2) (li/PH-RUN)) (locked? a2) (not (s/contains (trace a2) "spawn"))
+              (not (s/contains (trace a2) "--missing=")) (logged? a2 "[FAIL] start compositor: open keys1")))
+       (check "EIO on touch: no degraded spawn, fail-closed"
+         (and (= (pid-of b2 2) 0) (= (phase-of b2) (li/PH-RUN)) (locked? b2) (not (s/contains (trace b2) "spawn"))
+              (not (s/contains (trace b2) "--missing=")) (logged? b2 "[FAIL] start compositor: open touch")))
+       (check "EACCES/EIO stay clean and never mark missing"
+         (and (clean? a2) (clean? b2) (equal (map-len (li/initstate-missing (sim-st a2))) 0)
+              (equal (map-len (li/initstate-missing (sim-st b2))) 0))))))
+
+;; ---------------------------------------------------------------------------
+;; ENXIO and EBUSY stay fail-closed too: hardware busy or no such device at open is not "unplugged"
+;; ---------------------------------------------------------------------------
+
+;; ENXIO on touch and EBUSY on keys0 never degrade: no spawn, locked, [FAIL], nothing marked missing.
+(def- test-errnos-busy () -> i64 !io
+  (let* ((m (unlock (started-2keys)))
+         (a1 (tick (with-fail m (li/OP-OPEN) "keys0" -6) 10 (died m 2 139))) (a2 (idle a1 1 (list 3 4)))
+         (b1 (tick (with-fail m (li/OP-OPEN) "touch" -16) 10 (died m 2 139))) (b2 (idle b1 1 (list 3 4))))
+    (+ (check "ENXIO on keys0: no degraded spawn, fail-closed"
+         (and (= (pid-of a2 2) 0) (= (phase-of a2) (li/PH-RUN)) (locked? a2) (not (s/contains (trace a2) "spawn"))
+              (not (s/contains (trace a2) "--missing=")) (logged? a2 "[FAIL] start compositor: open keys0")))
+       (check "EBUSY on touch: no degraded spawn, fail-closed"
+         (and (= (pid-of b2 2) 0) (= (phase-of b2) (li/PH-RUN)) (locked? b2) (not (s/contains (trace b2) "spawn"))
+              (not (s/contains (trace b2) "--missing=")) (logged? b2 "[FAIL] start compositor: open touch")))
+       (check "ENXIO/EBUSY stay clean and never mark missing"
+         (and (clean? a2) (clean? b2) (equal (map-len (li/initstate-missing (sim-st a2))) 0)
+              (equal (map-len (li/initstate-missing (sim-st b2))) 0))))))
+
+;; ---------------------------------------------------------------------------
+;; Two optional devices missing at once: both names in exact plan order, holes at both numbers
+;; ---------------------------------------------------------------------------
+
+;; The touchscreen (fd 6) and keys2 (event3, fd 9) gone at once: the restart lists
+;; --missing=touch,keys2 in plan order, every other number is unchanged, and role_wire decodes both holes.
+(def- test-two-missing () -> i64 !io
+  (let* ((m (unlock (all-ready (power-on (devs-with-keys (list 0 2 3 4)) 0 "" 0))))
+         (f1 (with2-fail (with-fail m (li/OP-OPEN) "touch" -2) (li/OP-OPEN) "keys2" -19))
+         (c1 (tick f1 10 (died m 2 139))) (c2 (wait-pid c1 20 (list 3 4))) (c3 (tick c2 10 (readies c2 (list 2))))
+         (ok (unlock c3)) (argv (spawn-argv-of (fake-reqs (sim-fk c2)) 2)))
+    (+ (check "two missing: compositor restarts degraded after the wait, no power-off"
+         (and (> (pid-of c2 2) 0) (= (phase-of c2) (li/PH-RUN)) (not (sim-done c2))
+              (> (- (fake-now (sim-fk c2)) (fake-now (sim-fk c1))) 5000)
+              (s/contains (trace c2) "--missing=touch,keys2")
+              (logged? c2 "optional touch missing: this start runs without fd 6")
+              (logged? c2 "optional keys2 missing: this start runs without fd 9")))
+       (check "two missing: restarted table has exact holes at fd 6 and fd 9, nothing shifts"
+         (equal (plain-table c2 2)
+                "0=/dev/null 1=/dev/kmsg 2=/dev/kmsg 3=<ctl> 4=<compositor-authority> 5=/dev/dri/card0 7=/dev/input/event0 8=/dev/input/event2 10=/dev/input/event4"))
+       (check "two missing: role_wire decodes both closed holes in the same order"
+         (and (not (null argv)) (equal (rw/role-start-missing argv) (list "touch" "keys2"))))
+       (check "two missing: degraded compositor readies and unlocks cleanly"
+         (and (= (rstate c3 2) 2) (not (locked? ok)) (clean? ok))))))
+
+;; ---------------------------------------------------------------------------
+;; Later keys: keys2 and keys3 degrade after the wait
+;; ---------------------------------------------------------------------------
+
+;; Four keys, keys2 (event3, fd 9) lost: exact hole at fd 9 after the window.
+;; Four keys, keys3 (event4, fd 10) lost: exact hole at the tail after the window.
+(def- test-later-keys () -> i64 !io
+  (let* ((m (unlock (all-ready (power-on (devs-with-keys (list 0 2 3 4)) 0 "" 0))))
+         (g1 (tick (with-fail m (li/OP-OPEN) "keys2" -19) 10 (died m 2 139))) (g2 (wait-pid g1 20 (list 3 4)))
+         (g3 (tick g2 10 (readies g2 (list 2)))) (gok (unlock g3))
+         (c1 (tick (with-fail m (li/OP-OPEN) "keys3" -2) 10 (died m 2 139))) (c2 (wait-pid c1 20 (list 3 4)))
+         (c3 (tick c2 10 (readies c2 (list 2)))) (ok (unlock c3)))
+    (+ (check "keys2 unplugged: compositor restarts degraded after the wait, no power-off"
+         (and (> (pid-of g2 2) 0) (= (phase-of g2) (li/PH-RUN)) (not (sim-done g2))
+              (> (- (fake-now (sim-fk g2)) (fake-now (sim-fk g1))) 5000)
+              (s/contains (trace g2) "--missing=keys2") (logged? g2 "optional keys2 missing: this start runs without fd 9")))
+       (check "keys2 unplugged: restarted table is exact"
+         (equal (plain-table g2 2)
+                "0=/dev/null 1=/dev/kmsg 2=/dev/kmsg 3=<ctl> 4=<compositor-authority> 5=/dev/dri/card0 6=/dev/input/event1 7=/dev/input/event0 8=/dev/input/event2 10=/dev/input/event4"))
+       (check "keys2 unplugged: restarted compositor readies and unlocks"
+         (and (= (rstate g3 2) 2) (not (locked? gok)) (clean? gok)))
+       (check "keys3 unplugged: compositor restarts degraded after the wait, no power-off"
+         (and (> (pid-of c2 2) 0) (= (phase-of c2) (li/PH-RUN)) (not (sim-done c2))
+              (> (- (fake-now (sim-fk c2)) (fake-now (sim-fk c1))) 5000)
+              (s/contains (trace c2) "--missing=keys3") (logged? c2 "optional keys3 missing: this start runs without fd 10")))
+       (check "keys3 unplugged: restarted table is exact"
+         (equal (plain-table c2 2)
+                "0=/dev/null 1=/dev/kmsg 2=/dev/kmsg 3=<ctl> 4=<compositor-authority> 5=/dev/dri/card0 6=/dev/input/event1 7=/dev/input/event0 8=/dev/input/event2 9=/dev/input/event3"))
+       (check "keys3 unplugged: restarted compositor readies and unlocks"
+         (and (= (rstate c3 2) 2) (not (locked? ok)) (clean? ok))))))
+
+;; ---------------------------------------------------------------------------
+;; Power selection: KEY_POWER capability, not the lowest event number
+;; ---------------------------------------------------------------------------
+
+;; Bitmaps: power bit 116 is the only KEY_POWER marker; volume bits are not.
+(def- test-power-bitmap () -> i64 !io
+  (+ (check "KEY_POWER bit is 116 and volume bits are 114 and 115"
+       (and (= (li/KEY-POWER) 116) (= (li/KEY-VOLUMEDOWN) 114) (= (li/KEY-VOLUMEUP) 115)))
+     (check "power bitmap is seen as power, volume-only is not"
+       (and (li/power-key? "10000000000000 0\n") (not (li/power-key? "8000000000000 0\n"))
+            (not (li/power-key? "4000000000000 0\n")) (not (li/power-key? ""))))
+     (check "volume-only still classifies as a key device"
+       (and (= (li/classify-input "0\n" "8000000000000 0\n") (li/DEV-KEYS))
+            (= (li/classify-input "0\n" "10000000000000 0\n") (li/DEV-KEYS))))))
+
+;; One damaged character anywhere in a bitmap file voids all of it, even when bit 116 itself reads as set.
+(def- test-damaged-bitmap () -> i64 !io
+  (+ (check "well-formed bitmaps are accepted with and without the newline"
+       (and (li/bitmap-ok? "0\n") (li/bitmap-ok? "10000000000000 0") (li/bitmap-ok? "ffffffffffffffff 7ff9c11fff000000\n")))
+     (check "damaged text is no bitmap"
+       (and (not (li/bitmap-ok? "")) (not (li/bitmap-ok? "\n")) (not (li/bitmap-ok? "0 \n")) (not (li/bitmap-ok? " 0"))
+            (not (li/bitmap-ok? "1  0")) (not (li/bitmap-ok? "0\n\n")) (not (li/bitmap-ok? "F 0")) (not (li/bitmap-ok? "0x1"))
+            (not (li/bitmap-ok? "10000000000000000 0")) (not (li/bitmap-ok? "1\t0"))))
+     (check "a damaged bitmap names no power key and no key device"
+       (and (not (li/power-key? "z10000000000000 nothex\n")) (not (li/power-key? "z10000000000000 0\n"))
+            (not (li/power-key? "10000000000000 nothex\n")) (= (li/classify-input "0\n" "z10000000000000 0\n") 0)
+            (= (li/classify-input "0\n" "10000000000000 nothex\n") 0)))
+     (check "a damaged abs bitmap is no touchscreen" (= (li/classify-input "zz 260800000000003\n" "0\n") 0))))
+
+;; Highest vs lowest: with power devices at events 2 and 5, the lowest one is keys0 and the higher follows;
+;; volume-only keys sort after every power device, lowest first.
+(def- test-power-order () -> i64 !io
+  (let ((p (plan-of (devs-pw-keys (list 2 5) (list 0 3)))))
+    (if (null p) (check "power order: plan succeeds" nil)
+      (check "power order: lowest power key is keys0, the higher power device follows"
+        (equal (role-str p 2)
+               "0=/dev/null/64 1=/dev/kmsg/65 2=/dev/kmsg/65 3=<ctl> 4=<compositor-authority> 5=/dev/dri/card0/194 6=/dev/input/event1/192 7=/dev/input/event2/192 8=/dev/input/event5/192 9=/dev/input/event0/192 10=/dev/input/event3/192")))))
+;; The flagged power device is keys0 wherever it sits, and it survives the 8-key cap.
+(def- test-power-select () -> i64 !io
+  (let* ((p (plan-of (devs-pw-keys (list 5) (list 0 2))))
+        (c (plan-of (devs-pw-keys (list 9) (list 0 2 3 4 5 6 7 8)))))
+    (if (or (null p) (null c)) (check "power selection: both plans succeed" nil)
+      (+ (check "power selection: keys0 is the power device, not event0"
+           (equal (role-str p 2)
+                  "0=/dev/null/64 1=/dev/kmsg/65 2=/dev/kmsg/65 3=<ctl> 4=<compositor-authority> 5=/dev/dri/card0/194 6=/dev/input/event1/192 7=/dev/input/event5/192 8=/dev/input/event0/192 9=/dev/input/event2/192"))
+         (check "power selection: late power device stays keys0 under the 8-key cap"
+           (equal (role-str c 2)
+                  "0=/dev/null/64 1=/dev/kmsg/65 2=/dev/kmsg/65 3=<ctl> 4=<compositor-authority> 5=/dev/dri/card0/194 6=/dev/input/event1/192 7=/dev/input/event9/192 8=/dev/input/event0/192 9=/dev/input/event2/192 10=/dev/input/event3/192 11=/dev/input/event4/192 12=/dev/input/event5/192 13=/dev/input/event6/192 14=/dev/input/event7/192"))
+         (check "power selection: the capped-out volume key is counted by one summary note"
+           (not (null (member "dropped 1 extra key devices above cap 8" (li/bootplan-notes c)))))))))
+
+;; 9-key fallback table is exact: power-less scan keeps lowest-first order.
+(def- test-cap-exact () -> i64 !io
+  (let ((p (plan-of (devs-with-keys (key-evs-n 9)))))
+    (if (null p) (check "9 keys: plan succeeds" nil)
+      (check "9 keys: capped table is exact at 15 rows"
+        (equal (role-str p 2)
+               "0=/dev/null/64 1=/dev/kmsg/65 2=/dev/kmsg/65 3=<ctl> 4=<compositor-authority> 5=/dev/dri/card0/194 6=/dev/input/event1/192 7=/dev/input/event0/192 8=/dev/input/event2/192 9=/dev/input/event3/192 10=/dev/input/event4/192 11=/dev/input/event5/192 12=/dev/input/event6/192 13=/dev/input/event7/192 14=/dev/input/event8/192")))))
+
+;; ---------------------------------------------------------------------------
+;; A USB keyboard with KEY_POWER at event0 must never power off the phone while the built-in
+;; power key at event2 still opens: the restart runs with it and --missing=keys0.
+;; ---------------------------------------------------------------------------
+
+;; The fixture: event0 (USB keyboard, KEY_POWER) and event2 (built-in power key) are keys0 and keys1;
+;; touch stays on event1.
+(def- started-pw2keys () -> Sim (all-ready (power-on (devs-pw-keys (list 0 2) nil) 0 "" 0)))
+
+;; Unplugging event0 (keys0) for a full 6 s outage: the start waits, then degrades with keys1, never a
+;; power-off; after the return the next start is full again.
+(def- test-usb-power-keyboard () -> i64 !io
+  (let* ((m (unlock (started-pw2keys)))
+         (c1 (tick (with-fail m (li/OP-OPEN) "keys0" -19) 10 (died m 2 139))) (c2 (wait-pid c1 20 (list 3 4)))
+         (c3 (tick c2 10 (readies c2 (list 2)))) (ok (unlock c3))
+         (d1 (tick (clear-fail c2) 10 (died c2 2 139))) (d2 (idle d1 1 (list 3 4)))
+         (d3 (tick d2 10 (readies d2 (list 2)))) (dok (unlock d3)))
+    (+ (check "power keyboard: unplugged USB power keyboard does not power off the phone"
+         (and (> (pid-of c2 2) 0) (= (phase-of c2) (li/PH-RUN)) (not (sim-done c2))
+              (not (li/initstate-failed (sim-st c2))) (s/contains (trace c2) "--missing=keys0")
+              (logged? c2 "optional keys0 missing: this start runs without fd 7")))
+       (check "power keyboard: restarted compositor holds the built-in power key, with a hole at fd 7"
+         (equal (plain-table c2 2)
+                "0=/dev/null 1=/dev/kmsg 2=/dev/kmsg 3=<ctl> 4=<compositor-authority> 5=/dev/dri/card0 6=/dev/input/event1 8=/dev/input/event2"))
+       (check "power keyboard: degraded compositor readies and unlocks cleanly"
+         (and (= (rstate c3 2) 2) (not (locked? ok)) (clean? ok)))
+       (check "power keyboard: replugging the keyboard recovers keys0 on the next restart"
+         (and (equal (plain-table d2 2)
+                     "0=/dev/null 1=/dev/kmsg 2=/dev/kmsg 3=<ctl> 4=<compositor-authority> 5=/dev/dri/card0 6=/dev/input/event1 7=/dev/input/event0 8=/dev/input/event2")
+              (not (s/contains (trace d2) "--missing=")) (logged? d2 "recovered optional keys0 at fd 7")
+              (not (locked? dok)) (clean? dok))))))
+
+;; ---------------------------------------------------------------------------
+;; The wait for absent devices. Every test below first proves with `waits-for?` that init really waits, and only then
+;; injects its event. During the wait init holds no device, os.init knows of no start, and nothing is queued.
+;; ---------------------------------------------------------------------------
+
+;; Monotonic time of the fake kernel.
+(def- clock ((m Sim)) -> i64 (fake-now (sim-fk m)))
+
+;; When the current wait for devices began, or 0 when init does not wait.
+(def- wait-start ((m Sim)) -> i64
+  (let ((w (li/initstate-devwait (sim-st m)))) (if (null w) 0 (li/devwait-start w))))
+
+;; True when no string in xs starts with p.
+(def- none-start? ((xs (list str)) (p str)) -> bool
+  (or (null xs) (and (not (s/starts-with (car xs) p)) (none-start? (cdr xs) p))))
+
+;; True when the compositor start waits right now for exactly `names`: no compositor runs, none was spawned, os.init
+;; has it stopped (0) or in backoff (3), init holds no input device or display, and init itself rests in OP-WAIT.
+(def- waits-for? ((m Sim) (names (list str))) -> bool
+  (let ((w (li/initstate-devwait (sim-st m))))
+    (and (not (null w)) (strs-eq? (li/devwait-absent w) names) (= (pid-of m 2) 0) (= (phase-of m) (li/PH-RUN))
+         (or (= (rstate m 2) 0) (= (rstate m 2) 3)) (not (s/contains (trace m) "spawn /system/compositor"))
+         (none-start? (held m) "/dev/input/") (none-start? (held m) "/dev/dri/") (> (sim-pend-ms m) 0) (not (sim-done m)))))
+
+;; Crash the compositor of m and let its 100 ms backoff pass in one step, so the wait begins at the returned moment. The
+;; roles in rs beat meanwhile.
+(def- crash-with ((m Sim) (rs (list i64))) -> Sim
+  (let ((c (tick m 10 (died m 2 139)))) (tick c 100 (beats c rs))))
+
+;; crash-with while authority and store beat.
+(def- crash-to-wait ((m Sim)) -> Sim (crash-with m (list 3 4)))
+
+;; Let time pass exactly as the kernel would without early events: each step lasts as long as init asked to wait.
+(def- waits ((m Sim) (steps i64)) -> Sim
+  (if (or (<= steps 0) (sim-done m)) m (waits (tick m (sim-pend-ms m) (beats m (all-roles))) (- steps 1))))
+
+;; Unplug the device `name` at `path`: its opens and probes fail with rc, and descriptors open on it are dead for good.
+(def- unplug ((m Sim) (name str) (path str) (rc i64)) -> Sim
+  (let* ((f (with-fail m (li/OP-OPEN) name rc)) (fk (sim-fk f)))
+    (sim-with-fk f (fake-with-open fk (mark-dead (fake-open fk) (map-keys (fake-open fk)) path)))))
+
+;; unplug in the second failure slot.
+(def- unplug2 ((m Sim) (name str) (path str) (rc i64)) -> Sim
+  (let* ((f (with2-fail m (li/OP-OPEN) name rc)) (fk (sim-fk f)))
+    (sim-with-fk f (fake-with-open fk (mark-dead (fake-open fk) (map-keys (fake-open fk)) path)))))
+
+;; Mark every descriptor in ks that is open on path as dead.
+(def- mark-dead ((open (map i64 str)) (ks (list i64)) (path str)) -> (map i64 str)
+  (cond ((null ks) open)
+        ((equal (get-or open (car ks) "") path) (mark-dead (put open (car ks) (cat path "(dead)")) (cdr ks) path))
+        (t (mark-dead open (cdr ks) path))))
+
+;; Plug the second device back in.
+(def- plug2 ((m Sim)) -> Sim (sim-with-fk m (fake-with-fail2-op (sim-fk m) 0)))
+
+;; A device that is absent at the first probe and back `span` ms later: the start waits, holds nothing, and spawns the
+;; full table at the first probe after the return, without --missing and without a kill.
+(def- short-outage ((name str) (span i64) (spawn-at i64) (tag str)) -> i64 !io
+  (let* ((w (crash-to-wait (with-fail (unlock (started-2keys)) (li/OP-OPEN) name -2))) (t0 (wait-start w))
+         (g (run-until w (+ t0 span))) (b (run-until (clear-fail g) (+ t0 spawn-at)))
+         (r (tick b 10 (readies b (list 2)))) (ok (unlock r)))
+    (+ (check (cat tag ": the first probe fails and the wait begins") (and (waits-for? w (list name)) (= t0 (clock w))))
+       (check (cat tag ": init still waits when the device returns")
+         (and (waits-for? g (list name)) (= (- (clock g) t0) span)))
+       (check (cat tag ": the next probe finds it and the full table is spawned")
+         (and (> (pid-of b 2) 0) (= (- (clock b) t0) spawn-at) (= (wait-start b) 0) (equal (plain-table b 2) (full-table))
+              (s/contains (trace b) "spawn /system/compositor") (not (s/contains (trace b) "--missing="))
+              (not (s/contains (trace b) "kill"))))
+       (check (cat tag ": the compositor readies and unlocks") (and (= (rstate r 2) 2) (not (locked? ok)) (clean? ok))))))
+
+;; Run with beats until the clock reads `at`, waking early only for the last step.
+(def- run-until ((m Sim) (at i64)) -> Sim
+  (let ((left (- at (clock m))))
+    (if (or (<= left 0) (sim-done m)) m
+      (run-until (tick m (if (< left (sim-pend-ms m)) left (sim-pend-ms m)) (beats m (all-roles))) at))))
+
+;; Outages of 0.1 s, 1 s and 4.6 s of the touchscreen and of a key end before the 5000 ms limit.
+(def- test-short-outages () -> i64 !io
+  (+ (short-outage "touch" 100 250 "0.1s touch") (short-outage "touch" 1000 1250 "1s touch")
+     (short-outage "touch" 4600 4750 "4.6s touch") (short-outage "keys0" 100 250 "0.1s keys0")
+     (short-outage "keys0" 1000 1250 "1s keys0") (short-outage "keys0" 4600 4750 "4.6s keys0")))
+
+;; An outage longer than 5000 ms: the degraded start comes at exactly 5000 ms, and the next start is full again.
+(def- test-long-outage () -> i64 !io
+  (let* ((w (crash-to-wait (with-fail (unlock (started-2keys)) (li/OP-OPEN) "touch" -19))) (t0 (wait-start w))
+         (g (run-until w (+ t0 4999))) (c (run-until g (+ t0 5000))) (r (tick c 10 (readies c (list 2)))) (ok (unlock r))
+         (d1 (tick (clear-fail c) 10 (died c 2 139))) (d2 (idle d1 1 (list 3 4))) (d3 (tick d2 10 (readies d2 (list 2)))))
+    (+ (check "long outage: init waits for the touchscreen up to 4999 ms" (and (waits-for? w (list "touch")) (waits-for? g (list "touch"))))
+       (check "long outage: the degraded start comes at exactly 5000 ms and works"
+         (and (> (pid-of c 2) 0) (= (- (clock c) t0) 5000) (equal (plain-table c 2) (touch-table))
+              (s/contains (trace c) "--missing=touch") (= (rstate r 2) 2) (not (locked? ok)) (clean? ok)))
+       (check "long outage: the next start after the return has the full table"
+         (and (equal (plain-table d2 2) (full-table)) (not (s/contains (trace d2) "--missing=")) (= (rstate d3 2) 2) (clean? d3))))))
+
+;; A touchscreen that is lost during boot and never returns: authority and store start during the wait, the compositor
+;; starts degraded after it, and 300 s later it is still the same process.
+(def- test-absent-from-boot () -> i64 !io
+  (let* ((w (power-on (devs-2keys) (li/OP-OPEN) "touch" -2)) (a (tick w 10 (readies w (list 3)))) (v (tick a 10 (readies a (list 4))))
+         (c (run-until v (+ (wait-start w) 5000))) (u (unlock (tick c 10 (readies c (all-roles))))) (pid0 (pid-of u 2)) (long (idle u 600 (all-roles))))
+    (+ (check "absent at boot: authority and store start and become ready while the compositor start waits"
+         (and (waits-for? w (list "touch")) (> (pid-of w 3) 0) (waits-for? v (list "touch")) (= (rstate v 3) 2) (= (rstate v 4) 2)))
+       (check "absent at boot: the compositor starts degraded, gets the channel to authority, and unlocks"
+         (and (equal (plain-table c 2) (touch-table)) (not (locked? u)) (clean? u)))
+       (check "absent for 300 s: same process, same table, nothing killed and no power-off"
+         (and (> pid0 0) (= (pid-of long 2) pid0) (= (phase-of long) (li/PH-RUN)) (not (locked? long))
+              (equal (plain-table long 2) (touch-table)) (clean? long))))))
+
+;; A device that vanishes between a good probe and the open is a hole at once. A fault found by a probe fails the start
+;; at once, even while another device is absent and even though the opens after it would work.
+(def- test-probe-edges () -> i64 !io
+  (let* ((m (unlock (started-2keys))) (v (crash-to-wait (with-fail m (OPEN-ONLY) "keys1" -2)))
+         (w (crash-to-wait (with-fail m (li/OP-OPEN) "touch" -2))) (f (waits (with2-fail w (li/OP-OPEN) "keys0" -5) 1))
+         (p (crash-to-wait (with-fail m (li/OP-PROBE) "keys1" -13))) (o (crash-to-wait (with-fail m (OPEN-ONLY) "touch" -5))))
+    (+ (check "a device that vanishes after its probe is a hole of this start, without a wait"
+         (and (> (pid-of v 2) 0) (= (wait-start v) 0) (equal (plain-table v 2) (keys1-table)) (s/contains (trace v) "--missing=keys1") (clean? v)))
+       (check "EIO of keys0 ends the wait for touch at once as a failed start"
+         (and (waits-for? w (list "touch")) (= (pid-of f 2) 0) (= (wait-start f) 0) (logged? f "[FAIL] start compositor: open keys0")
+              (not (s/contains (trace f) "spawn")) (= (rstate f 2) 3) (= (opens-of (fake-reqs (sim-fk f)) "/dev/dri/card0") 0)
+              (= (map-len (li/initstate-missing (sim-st f))) 0) (clean? f)))
+       (check "EACCES of a probe fails the start before any device is opened"
+         (and (= (pid-of p 2) 0) (= (wait-start p) 0) (logged? p "[FAIL] start compositor: open keys1") (= (rstate p 2) 3)
+              (= (opens-of (fake-reqs (sim-fk p)) "/dev/input/event1") 0) (clean? p)))
+       (check "EIO of an open after a good probe fails the start and is not taken for an absent device"
+         (and (= (pid-of o 2) 0) (= (wait-start o) 0) (logged? o "[FAIL] start compositor: open touch") (= (rstate o 2) 3)
+              (not (s/contains (trace o) "spawn")) (= (map-len (li/initstate-missing (sim-st o))) 0) (clean? o))))))
+
+;; Failure code for with-fail that breaks opens but not probes.
+(def- OPEN-ONLY () -> i64 104)
+
+;; A lock request during the wait: the compositor starts with the epoch of its real start, not that of the wait.
+(def- test-lock-in-wait () -> i64 !io
+  (let* ((w (crash-to-wait (with-fail (unlock (started-2keys)) (li/OP-OPEN) "touch" -2))) (l (tick w 10 (list (ev w (li/EV-LOCK) 3 0))))
+         (c (run-until l (+ (wait-start w) 5000))) (argv (spawn-argv-of (fake-reqs (sim-fk c)) 2))
+         (r (tick c 10 (readies c (list 2)))) (ok (unlock r)))
+    (+ (check "lock in the wait: the crash made epoch 2 and the request makes epoch 3 while init waits"
+         (and (waits-for? w (list "touch")) (= (li/initstate-epoch (sim-st w)) 2) (waits-for? l (list "touch"))
+              (= (li/initstate-epoch (sim-st l)) 3) (equal (trace l) "tell authority lock 3")))
+       (check "lock in the wait: the compositor starts with --epoch=3 and never sees epoch 2"
+         (and (not (null argv)) (not (null (member "--epoch=3" argv))) (null (member "--epoch=2" argv))))
+       (check "lock in the wait: the PIN for epoch 3 unlocks" (and (not (locked? ok)) (equal (trace ok) "tell compositor unlock 3") (clean? ok))))))
+
+;; Failures of other roles during the wait act in the very step that reports them.
+(def- test-others-in-wait () -> i64 !io
+  (let* ((m (unlock (started-2keys))) (w (crash-to-wait (with-fail m (li/OP-OPEN) "touch" -2))) (t0 (wait-start w))
+         (a (tick w 10 (died w 3 139))) (b (tick a 100 (beats a (list 4)))) (c (tick b 10 (readies b (list 3))))
+         (e (tick (with2-fail w (li/OP-TELL) "store" -32) 10 (died w 3 139)))
+         (q (crash-with (with-fail (idle m 6 (list 2 3)) (li/OP-OPEN) "touch" -2) (list 3)))
+         (s1 (silent-until q 1880)) (s2 (tick s1 20 (beats s1 (list 3)))))
+    (+ (check "authority crash in the wait: the store hears drop-grants in the same step"
+         (and (waits-for? w (list "touch")) (waits-for? a (list "touch")) (equal (trace a) "tell store drop-grants 3")))
+       (check "authority restart in the wait: it starts after its own backoff and the store hears rebind when it is ready"
+         (and (waits-for? b (list "touch")) (s/contains (trace b) "spawn /system/authority") (waits-for? c (list "touch"))
+              (equal (trace c) (cat "tell store rebind " (str (rver c 4)))) (< (- (clock c) t0) 250)))
+       (check "EPIPE in the wait: a store that cannot hear drop-grants is killed in the same step"
+         (and (waits-for? e (list "touch")) (equal (trace e) "tell store drop-grants 3 | kill store")))
+       (check "silent store in the wait: it is killed in the first step after its 5000 ms heartbeat deadline"
+         (and (waits-for? s1 (list "touch")) (not (s/contains (trace s1) "kill")) (waits-for? s2 (list "touch")) (equal (trace s2) "kill store")))
+       (check "failures in the wait: every call was valid" (and (clean? c) (clean? e) (clean? s2))))))
+
+;; Let `ms` pass while only authority beats.
+(def- silent-until ((m Sim) (ms i64)) -> Sim
+  (if (<= ms 0) m
+    (let ((d (if (< ms (sim-pend-ms m)) ms (sim-pend-ms m)))) (silent-until (tick m d (beats m (list 3))) (- ms d)))))
+
+;; Finish a stop: each step reports the exit of every role that was told to stop.
+(def- finish-stop ((m Sim) (steps i64)) -> Sim
+  (if (or (<= steps 0) (sim-done m)) m
+    (finish-stop (tick m 10 (exits m (if (> (pid-of m 4) 0) (list 4) (list 3)))) (- steps 1))))
+
+;; One shutdown during the wait of w: it ends at once, without a failure, a spawn, a kill or an open descriptor.
+(def- shutdown-case ((w Sim) (epoch i64) (tag str)) -> i64 !io
+  (let* ((s1 (tick w 10 (list (li/make-initevent (li/EV-SHUTDOWN) 0 1)))) (z (finish-stop s1 10)))
+    (+ (check (cat tag ": init waits for the touchscreen when the shutdown comes")
+         (and (waits-for? w (list "touch")) (> (pid-of w 3) 0) (> (pid-of w 4) 0)))
+       (check (cat tag ": the stop drops the waiting start in the same step")
+         (and (= (phase-of s1) (li/PH-STOP)) (= (wait-start s1) 0) (= (rstate s1 2) 0) (equal (trace s1) (cat "tell authority lock " (str epoch) " | tell store stop"))))
+       (check (cat tag ": the stop completes within 100 ms, without failure")
+         (and (sim-done z) (not (li/initstate-failed (sim-st z))) (<= (- (clock z) (clock w)) 100)
+              (equal (trace z) "sync | umount /data | sync | reboot 1")))
+       (check (cat tag ": no descriptor is left open and every call was valid") (and (null (held z)) (clean? z))))))
+
+;; Shutdown during the wait after a crash and during the wait at boot, when init holds a channel end for the compositor.
+(def- test-shutdown-in-wait () -> i64 !io
+  (let ((b (power-on (devs-2keys) (li/OP-OPEN) "touch" -2)))
+    (+ (shutdown-case (crash-to-wait (with-fail (unlock (started-2keys)) (li/OP-OPEN) "touch" -2)) 3 "shutdown in the wait")
+       (shutdown-case (tick b 10 (readies b (list 3))) 2 "shutdown in the wait at boot"))))
+
+;; State of a run with a compositor that never becomes ready: machine, when its kill was sent (0 when none is
+;; pending), time of its first and latest exit, and number of exits.
+(struct Hang (m Sim) (kill-at i64) (first i64) (last i64) (exits i64))
+
+;; Run a hanging compositor in steps as long as init asks. Each killed one exits 1500 ms after its kill.
+(def- hang-run ((h Hang) (steps i64)) -> Hang
+  (let* ((m (hang-m h)) (left (- (+ (hang-kill-at h) 1500) (clock m))) (dying (> (hang-kill-at h) 0)))
+    (if (or (<= steps 0) (sim-done m) (not (= (phase-of m) (li/PH-RUN)))) h
+      (let* ((dt (if (and dying (< left (sim-pend-ms m))) left (sim-pend-ms m))) (gone (and dying (= dt left)))
+             (n (tick m dt (append (beats m (list 3 4)) (if gone (died m 2 9) nil)))) (now (clock n)))
+        (hang-run (make-hang n (cond ((s/contains (trace n) "kill compositor") now) (gone 0) (t (hang-kill-at h)))
+                             (if (and gone (= (hang-exits h) 0)) now (hang-first h)) (if gone now (hang-last h))
+                             (+ (hang-exits h) (if gone 1 0)))
+                  (- steps 1))))))
+
+;; A compositor that hangs at every start stops the system at its sixth exit, inside 60 s as without this feature. With
+;; a device absent for good the waits add to the clock, but not to the crash window, so the sixth exit still stops it.
+(def- test-hang-limit () -> i64 !io
+  (let* ((m (unlock (started-2keys))) (h (hang-run (make-hang m 0 0 0 0) 2000))
+         (w (hang-run (make-hang (with-fail m (li/OP-OPEN) "keys1" -2) 0 0 0 0) 2000)) (span (- (hang-last h) (hang-first h)))
+         (span-w (- (hang-last w) (hang-first w))))
+    (+ (check (cat "hanging compositor: the sixth exit stops the system inside 60 s (" (str span) " ms)")
+         (and (= (hang-exits h) 6) (< span 60000) (= (phase-of (hang-m h)) (li/PH-STOP))
+              (logged? (hang-m h) "[FATAL] compositor failed too often") (locked? (hang-m h)) (clean? (hang-m h))))
+       (check (cat "hanging compositor, keys1 absent for good: five full waits do not evade the limit (" (str span-w) " ms)")
+         (and (= (hang-exits w) 6) (>= (- span-w span) 25000) (> span-w 60000) (= (phase-of (hang-m w)) (li/PH-STOP))
+              (logged? (hang-m w) "[FATAL] compositor failed too often") (clean? (hang-m w))))
+       (check "ready deadline: a compositor that started after a wait is killed only after its own 5000 ms"
+         (let* ((c (crash-to-wait (with-fail m (li/OP-OPEN) "touch" -2))) (g (run-until c (+ (wait-start c) 5000)))
+                (a (run-until g (+ (clock g) 5000))) (k (run-until a (+ (clock g) 5001))))
+           (and (waits-for? c (list "touch")) (> (pid-of g 2) 0) (not (s/contains (trace a) "kill")) (s/contains (trace k) "kill compositor")))))))
+
+;; Crash the compositor of m at once, then restart it with every device present and make it ready, n times.
+(def- quick-crashes ((m Sim) (n i64)) -> Sim
+  (if (or (<= n 0) (= (pid-of m 2) 0)) m
+    (let ((c (wait-pid (tick m 10 (died m 2 139)) 10 (list 3 4)))) (quick-crashes (tick c 10 (readies c (list 2))) (- n 1)))))
+
+;; Step until the compositor start begins to wait for a device. The backoff grows with each crash, so it is not fixed.
+(def- to-wait ((m Sim) (steps i64)) -> Sim
+  (if (or (<= steps 0) (> (wait-start m) 0)) m (to-wait (tick m (sim-pend-ms m) (beats m (list 3 4))) (- steps 1))))
+
+;; Crash the compositor of m while keys1 is gone, and step until the start waits for it.
+(def- crash-keys1-gone ((m Sim)) -> Sim
+  (let ((f (with-fail m (li/OP-OPEN) "keys1" -2))) (to-wait (tick f 10 (died f 2 139)) 40)))
+
+;; Let `steps` times 100 ms pass while every running role beats and reports ready.
+(def- settle ((m Sim) (steps i64)) -> Sim
+  (if (<= steps 0) m (settle (tick m 100 (append (beats m (all-roles)) (readies m (all-roles)))) (- steps 1))))
+
+;; Five compositor crashes, the fifth with keys1 gone, and the last OP-WAIT before the 5000 ms limit returns `late` ms
+;; after it. The old crashes have expired by then, so one more crash is an ordinary restart and no power-off. No
+;; heartbeat was read for that long, so init also kills authority and store once; they exit and start again.
+(def- late-case ((late i64) (tag str)) -> i64 !io
+  (let* ((m (quick-crashes (unlock (started-2keys)) 4)) (w (crash-keys1-gone m)) (t0 (wait-start w))
+         (g (run-until w (+ t0 4750))) (c (tick g (+ (sim-pend-ms g) late) nil))
+         (r (settle (tick c 10 (append (readies c (list 2)) (exits c (list 3 4)))) 5))
+         (x (tick (clear-fail r) 10 (died r 2 139))) (z (settle x 5)) (ok (unlock z)))
+    (+ (check (cat tag ": five crashes, and init waits for keys1 after the fifth")
+         (and (= (rstate m 2) 2) (waits-for? w (list "keys1")) (waits-for? g (list "keys1"))))
+       (check (cat tag ": the degraded start comes when the wait returns, and every role becomes ready")
+         (and (= (- (clock c) t0) (+ 5000 late)) (> (pid-of c 2) 0) (equal (plain-table c 2) (keys1-table))
+              (s/contains (trace c) "--ready=6 ") (= (rstate r 2) 2) (= (rstate r 3) 2) (= (rstate r 4) 2)))
+       (check (cat tag ": one more crash restarts the compositor and does not stop the system")
+         (and (= (phase-of x) (li/PH-RUN)) (not (logged? x "failed too often")) (= (phase-of z) (li/PH-RUN)) (= (rstate z 2) 2)
+              (equal (plain-table z 2) (full-table)) (not (locked? ok)) (clean? ok))))))
+
+;; Six exits with one full wait between the fifth and the sixth, whose last OP-WAIT returns `late` ms after the 5000 ms
+;; limit. The sixth comes `span` ms after the first on the clock; without the wait that is span - 5000, whatever `late`
+;; is. Returns the machine right after the sixth exit.
+(def- edge-run ((span i64) (late i64)) -> Sim
+  (let* ((m (unlock (started-2keys))) (t1 (+ (clock m) 10)) (q (quick-crashes m 4))
+         (w (crash-keys1-gone q)) (g (run-until w (+ (wait-start w) 4750)))
+         (c (tick g (+ (sim-pend-ms g) late) (beats g (list 3 4)))) (r (run-until (tick c 10 (readies c (list 2))) (- (+ t1 span) 10))))
+    (if (and (waits-for? w (list "keys1")) (= (rstate r 2) 2)) (tick r 10 (died r 2 139)) w)))
+
+;; Both sides of the crash window after a wait that returns `late` ms after its limit.
+(def- edge-case ((late i64) (tag str)) -> i64 !io
+  (let* ((in (edge-run 64999 late)) (out (edge-run 65000 late)) (z (wait-pid (clear-fail out) 10 (list 3 4))))
+    (+ (check (cat "crash window, " tag ": a sixth exit 59999 ms after the first, without the wait, stops the system")
+         (and (= (phase-of in) (li/PH-STOP)) (logged? in "[FATAL] compositor failed too often") (clean? in)))
+       (check (cat "crash window, " tag ": a sixth exit 60000 ms after the first, without the wait, is an ordinary restart")
+         (and (= (phase-of out) (li/PH-RUN)) (logged? out "compositor exited") (> (pid-of z 2) 0) (= (phase-of z) (li/PH-RUN)) (clean? z))))))
+
+;; A wait takes its own length out of the 60 s, at most 5000 ms and not twice, also when OP-WAIT returns late.
+(def- test-wait-window () -> i64 !io
+  (+ (late-case 60000 "wait returns 60 s late") (late-case 3600000 "wait returns 1 hour late")
+     (edge-case 0 "wait on time") (edge-case 1000 "wait 1 s late")))
+
+;; A probe result for role r and device keys1 that no request of init asked for.
+(def- stray-probe ((st li/InitState) (r i64) (rc i64)) -> li/InitState
+  (li/init-result st (li/make-sysreq (li/OP-PROBE) r "keys1" "/dev/input/event2" "" 192 0 nil nil)
+                  (li/make-sysres rc -1 (li/initstate-now st) nil nil)))
+
+;; Names that the current round of st has found absent so far, joined by commas, or "none" without a wait.
+(def- absent-of ((st li/InitState)) -> str
+  (let ((w (li/initstate-devwait st))) (if (null w) "none" (s/join-nonempty (li/devwait-absent w) ","))))
+
+;; True when st after a stray probe still waits as before: same absent devices, and no start was made or failed.
+(def- unmoved? ((st li/InitState) (names str)) -> bool
+  (let ((rt (oi/init-rt-of (li/initstate-sup st) 2)))
+    (and (equal (absent-of st) names) (= (li/initstate-phase st) (li/PH-RUN)) (not (null rt)) (= (oi/svcrt-state rt) 3))))
+
+;; Only a result for the compositor inside a round of probes counts. Any other one neither adds an absent device nor
+;; fails the start, whatever its error.
+(def- test-stray-probe () -> i64 !io
+  (let* ((w (crash-to-wait (with-fail (unlock (started-2keys)) (li/OP-OPEN) "touch" -2))) (rest (sim-st w)) (q (sim-pend w)))
+    (if (null q) (check "stray probe: init waits first" nil)
+      (let* ((n (li/init-next (li/init-result rest q (li/make-sysres 0 -1 (+ (li/initstate-now rest) 250) nil nil)))) (p (cdr n)) (in (car n))
+             (run (sim-st (unlock (started-2keys)))) (hit (stray-probe run 2 -5)))
+        (+ (check "stray probe: init waits for touch, and the next request is a probe of touch"
+             (and (waits-for? w (list "touch")) (not (null p)) (= (li/sysreq-op p) (li/OP-PROBE)) (equal (li/sysreq-name p) "touch")
+                  (unmoved? in "")))
+           (check "stray probe of another role in a round is ignored"
+             (and (unmoved? (stray-probe in 3 -2) "") (unmoved? (stray-probe in 4 -19) "") (unmoved? (stray-probe in 3 -5) "")))
+           (check "stray probe between two rounds is ignored"
+             (and (unmoved? (stray-probe rest 2 -2) "touch") (unmoved? (stray-probe rest 2 -5) "touch") (unmoved? (stray-probe rest 3 -5) "touch")))
+           (check "stray probe without a wait is ignored"
+             (and (equal (absent-of hit) "none") (= (li/initstate-phase hit) (li/PH-RUN)) (not (li/initstate-locked hit))))
+           (check "a compositor probe inside a round still counts"
+             (and (equal (absent-of (stray-probe in 2 -2)) "keys1") (equal (absent-of (stray-probe in 2 -5)) "none"))))))))
+
+;; The touchscreen works, disconnects and returns while init waits for keys0. The start must open it afresh: a
+;; descriptor from before the disconnect is dead.
+(def- test-replug-in-wait () -> i64 !io
+  (let* ((w (crash-to-wait (unplug (unlock (started-2keys)) "keys0" "/dev/input/event0" -2)))
+         (g (waits (unplug2 w "touch" "/dev/input/event1" -19) 1)) (h (waits (plug2 g) 1)) (c (waits (clear-fail h) 1)))
+    (+ (check "replug in the wait: the wait sees touch present, absent and present again, and holds no device"
+         (and (waits-for? w (list "keys0")) (waits-for? g (list "touch" "keys0")) (waits-for? h (list "keys0"))))
+       (check "replug in the wait: the start opens touch afresh for fd 6"
+         (and (equal (plain-table c 2) (full-table)) (= (opens-of (fake-reqs (sim-fk c)) "/dev/input/event1") 1)
+              (not (s/contains (table c 2) "(dead)")) (clean? c))))))
+
+;; An early wakeup never moves the 5000 ms limit: a wakeup at 4900 ms between probes, and one that is itself a probe.
+(def- test-exact-limit () -> i64 !io
+  (let* ((w (crash-to-wait (with-fail (unlock (started-2keys)) (li/OP-OPEN) "touch" -2))) (t0 (wait-start w))
+         (a (tick (run-until w (+ t0 4750)) 150 (beats w (list 3)))) (b (waits a 1))
+         (p (tick (run-until w (+ t0 4500)) 400 (beats w (list 3 4)))) (q (waits p 1)))
+    (+ (check "4900 ms wakeup between probes: init asks for 100 ms and starts at exactly 5000 ms"
+         (and (waits-for? a (list "touch")) (= (- (clock a) t0) 4900) (= (opens-of (fake-reqs (sim-fk a)) "/dev/input/event1") 0)
+              (= (sim-pend-ms a) 100) (= (- (clock b) t0) 5000) (> (pid-of b 2) 0) (s/contains (trace b) "--missing=touch")))
+       (check "probe at 4900 ms: the start is due at 5000 ms and not at 5150 ms"
+         (and (waits-for? p (list "touch")) (= (- (clock p) t0) 4900) (= (sim-pend-ms p) 100) (= (- (clock q) t0) 5000) (> (pid-of q 2) 0))))))
+
+;; Flap keys1 every 500 ms from step i up to step n: back in even steps, gone in odd ones. Returns the machine and, added over all steps,
+;; how many compositors were spawned and how many roles were killed.
+(def- flap-run ((m Sim) (i i64) (n i64) (spawns i64) (kills i64)) -> (pair Sim (pair i64 i64))
+  (if (>= i n) (cons m (cons spawns kills))
+    (let* ((f (if (= (mod i 2) 0) (clear-fail m) (unplug m "keys1" "/dev/input/event2" -19)))
+           (z (tick f 500 (append (beats f (all-roles)) (if (= (rstate f 2) 1) (readies f (list 2)) nil)))) (x (trace z)))
+      (flap-run z (+ i 1) n (+ spawns (count-of x "spawn /system/compositor")) (+ kills (count-of x "kill "))))))
+
+;; A key that comes and goes for 60 s: the wait ends at its first return, and after that the running compositor is
+;; neither killed nor restarted, whatever the key does.
+(def- test-flapping-key () -> i64 !io
+  (let* ((w (crash-to-wait (unplug (unlock (started-2keys)) "keys1" "/dev/input/event2" -19))) (r (flap-run w 0 120 0 0)) (z (car r)))
+    (+ (check "flapping keys1: init waits for it first" (waits-for? w (list "keys1")))
+       (check "flapping keys1 for 60 s: one start with the full table, no kill and no restart"
+         (and (= (- (clock z) (clock w)) 60000) (= (car (cdr r)) 1) (= (cdr (cdr r)) 0) (= (rstate z 2) 2)
+              (equal (plain-table z 2) (full-table)) (= (phase-of z) (li/PH-RUN)) (clean? z)))
+       (check "flapping keys1: the key was really absent and present in turn"
+         (let ((a (car (flap-run w 0 119 0 0))))
+           (and (= (fake-fail-op (sim-fk a)) 0) (> (pid-of a 2) 0) (= (pid-of a 2) (pid-of z 2))
+                (= (fake-fail-op (sim-fk z)) (li/OP-OPEN)) (equal (fake-fail-name (sim-fk z)) "keys1")))))))
+
+;; The boot planned a power key (keys0) and a volume key (keys1). Without the power key no compositor may start, although
+;; the volume key opens: the user could not turn the screen or the phone off. A phone without any power key may start.
+(def- test-volume-key-only () -> i64 !io
+  (let* ((m (unlock (all-ready (power-on (devs-pw-keys (list 0) (list 2)) 0 "" 0))))
+         (w (crash-to-wait (with-fail m (li/OP-OPEN) "keys0" -19))) (c (run-until w (+ (wait-start w) 5000)))
+         (n (crash-to-wait (with-fail (unlock (started-2keys)) (li/OP-OPEN) "keys0" -19))) (d (run-until n (+ (wait-start n) 5000))))
+    (+ (check "volume key only: init waits for the power key with the volume key present" (waits-for? w (list "keys0")))
+       (check "volume key only: after the wait the start fails instead of running without a power key"
+         (and (= (pid-of c 2) 0) (= (rstate c 2) 3) (not (s/contains (trace c) "spawn")) (locked? c)
+              (= (opens-of (fake-reqs (sim-fk c)) "/dev/input/event2") 1)
+              (logged? c "[FAIL] start compositor: descriptor missing") (none-start? (held c) "/dev/") (clean? c)))
+       (check "volume key only: allowed when the boot found no power key"
+         (and (waits-for? n (list "keys0")) (> (pid-of d 2) 0) (s/contains (trace d) "--missing=keys0"))))))
+
+;; Number of OP-OPEN requests for `path` in qs.
+(def- opens-of ((qs (list li/SysReq)) (path str)) -> i64
+  (if (null qs) 0
+    (+ (if (and (= (li/sysreq-op (car qs)) (li/OP-OPEN)) (equal (li/sysreq-path (car qs)) path)) 1 0)
+       (opens-of (cdr qs) path))))
+
+;; ---------------------------------------------------------------------------
+;; A failed authority, store or audio open while the compositor is ready never degrades.
+;; ---------------------------------------------------------------------------
+
+;; One case: crash `r` with `path/name` failing; the compositor stays ready, `r` never spawns with
+;; --missing, and the start fails closed.
+(def- required-one ((r i64) (deco str) (rc i64) (tag str)) -> i64 !io
+  (let* ((m (unlock (started-2keys))) (pid2 (pid-of m 2))
+         (c1 (tick (with-fail m (li/OP-OPEN) deco rc) 10 (died m r 139))) (c2 (idle c1 3 (list 3 4 2))))
+    (check (cat tag ": stays fail-closed with a ready compositor and no missing")
+      (and (= (pid-of c2 2) pid2) (= (rstate c2 2) 2) (= (pid-of c2 r) 0) (= (phase-of c2) (li/PH-RUN))
+           (not (s/contains (trace c2) "spawn")) (not (s/contains (trace c2) "--missing="))
+           (not (s/contains (trace c2) "--missing=data"))
+           (logged? c2 (cat "[FAIL] start " (li/role-name r) ": open ")) (clean? c2)))))
+
+;; Authority never degrades: /data/authority EIO and ENOENT both fail closed while the compositor is ready.
+(def- test-required-authority () -> i64 !io
+  (+ (required-one 3 "data" -5 "required authority data EIO") (required-one 3 "data" -2 "required authority data ENOENT")))
+
+;; Store never degrades: /data/store EIO fails closed.
+(def- test-required-store () -> i64 !io (required-one 4 "data" -5 "required store data EIO"))
+
+;; Audio never degrades: PCM EBUSY fails closed.
+(def- test-required-audio () -> i64 !io
+  (let* ((base (devs-with-keys (list 0 2))) (full (append base (list (dn (li/DEV-PCM) "/dev/snd/pcmC0D0p")
+                (dn (li/DEV-MIXER) "/dev/snd/controlC0"))))
+         (m (unlock (all-ready (power-on full 0 "" 0)))) (pid2 (pid-of m 2))
+         (c1 (tick (with-fail m (li/OP-OPEN) "pcm" -16) 10 (died m 6 139))) (c2 (idle c1 3 (list 3 4 2))))
+    (check "required audio PCM EBUSY: stays fail-closed with a ready compositor and no missing"
+      (and (= (pid-of c2 2) pid2) (= (rstate c2 2) 2) (= (pid-of c2 6) 0)
+           (not (s/contains (trace c2) "spawn")) (not (s/contains (trace c2) "--missing="))
+           (logged? c2 "[FAIL] start audio: open pcm") (clean? c2)))))
+
+;; ---------------------------------------------------------------------------
+;; Round-trip: exact begin-start argv through role_wire
+;; ---------------------------------------------------------------------------
+
+;; Spawn argv of the first OP-SPAWN for role r in qs (newest first), or nil when none.
+(def- spawn-argv-of ((qs (list li/SysReq)) (r i64)) -> (? (list str))
+  (cond ((null qs) nil)
+        ((and (= (li/sysreq-op (car qs)) (li/OP-SPAWN)) (= (li/sysreq-role (car qs)) r)) (li/sysreq-argv (car qs)))
+        (t (spawn-argv-of (cdr qs) r))))
+
+;; Round-trip over the exact argv that begin-start puts in OP-SPAWN, for normal and degraded starts.
+;; A normal compositor argv has --locked and no --missing; a normal store argv has neither; a degraded
+;; compositor argv has both, in that fixed order. Each captured argv goes straight through
+;; hal.linux.role_wire/role-start-args and must map to its "start <epoch> <ready>" packet.
+(def- test-roundtrip-role-wire () -> i64 !io
+  (let* ((boot (power-on (devs-2keys) 0 "" 0))
+         (bc (spawn-argv-of (fake-reqs (sim-fk boot)) 2))
+         (s0 (started-2keys))
+         (s1 (tick s0 10 (died s0 4 139)))
+         (s2 (idle s1 1 (list 2 3)))
+         (bs (spawn-argv-of (fake-reqs (sim-fk s2)) 4))
+         (m (unlock (started-2keys)))
+         (k1 (tick (with-fail m (li/OP-OPEN) "keys1" -2) 10 (died m 2 139)))
+         (k2 (wait-pid k1 20 (list 3 4)))
+         (ka (spawn-argv-of (fake-reqs (sim-fk k2)) 2))
+         (t1 (tick (with-fail m (li/OP-OPEN) "touch" -19) 10 (died m 2 139)))
+         (t2 (wait-pid t1 20 (list 3 4)))
+         (ta (spawn-argv-of (fake-reqs (sim-fk t2)) 2)))
+    (+ (check "round-trip: normal compositor exact argv with --locked maps to its startup packet"
+         (and (not (null bc)) (equal (car bc) "/system/compositor")
+              (equal (rw/role-start-args bc) (cat "start " (str (li/initstate-epoch (sim-st boot))) " " (str (rver boot 2))))))
+       (check "round-trip: normal store exact argv without --locked maps to its startup packet"
+         (and (not (null bs)) (equal (car bs) "/system/store")
+              (equal (rw/role-start-args bs) (cat "start " (str (li/initstate-epoch (sim-st s2))) " " (str (rver s2 4))))))
+       (check "round-trip: degraded keys1 exact argv with --locked and --missing maps to its startup packet"
+         (and (not (null ka)) (not (null (member "--missing=keys1" ka)))
+              (equal (rw/role-start-args ka) (cat "start " (str (li/initstate-epoch (sim-st k2))) " " (str (rver k2 2))))))
+       (check "round-trip: degraded touch exact argv with --locked and --missing maps to its startup packet"
+         (and (not (null ta)) (not (null (member "--missing=touch" ta)))
+              (equal (rw/role-start-args ta) (cat "start " (str (li/initstate-epoch (sim-st t2))) " " (str (rver t2 2))))))
+       (check "round-trip: begin-start literal degraded without --locked is accepted"
+         (equal (rw/role-start-args (list "/system/store" "--epoch=2" "--ready=5" "--missing=keys1")) "start 2 5"))
+       (check "round-trip: begin-start literal degraded with --locked and multiple missing is accepted"
+         (equal (rw/role-start-args (list "/system/compositor" "--epoch=2" "--ready=5" "--locked" "--missing=touch,keys1")) "start 2 5"))
+       (check "round-trip: malformed --missing is refused fail-closed"
+         (and (equal (rw/role-start-args (list "/system/compositor" "--epoch=2" "--ready=5" "--locked" "--missing=")) "")
+              (equal (rw/role-start-args (list "/system/compositor" "--epoch=2" "--ready=5" "--locked" "--missing=keys0")) "start 2 5")
+              (equal (rw/role-start-args (list "/system/compositor" "--epoch=2" "--ready=5" "--locked" "--missing=card")) "")
+              (equal (rw/role-start-args (list "/system/compositor" "--epoch=2" "--ready=5" "--locked" "--missing=keys8")) "")
+              (equal (rw/role-start-args (list "/system/compositor" "--epoch=2" "--ready=5" "--locked" "--missing=touch,touch")) "")
+              (equal (rw/role-start-args (list "/system/compositor" "--epoch=2" "--ready=5" "--locked" "--missing=,keys1")) "")
+              (equal (rw/role-start-args (list "/system/compositor" "--epoch=2" "--ready=5" "--locked" "--missing=keys1,")) "")
+              (equal (rw/role-start-args (list "/system/compositor" "--epoch=2" "--ready=5" "--locked" "--missing=keys1,,keys2")) "")
+              (equal (rw/role-start-args (list "/system/compositor" "--epoch=2" "--ready=5" "--locked" "--missing=keys1 keys2")) "")
+              (equal (rw/role-start-args (list "/system/compositor" "--epoch=2" "--ready=5" "--locked" "--missing")) "")
+              (equal (rw/role-start-args (list "/system/compositor" "--epoch=2" "--ready=5" "--missing=keys1" "--locked")) "")
+              (equal (rw/role-start-args (list "/system/compositor" "--epoch=2" "--ready=5" "--locked" "--evil")) "")
+              (equal (rw/role-start-args (list "/system/compositor" "--epoch=2" "--ready=5" "--locked" "--missing=keys1" "extra")) "")
+              (equal (rw/role-start-args (list "/system/store" "--epoch=2" "--ready=5" "--missing=keys1" "--missing=keys2")) "")))
+       (check "round-trip: role-start-missing follows the same rules as role-start-args"
+         (and (equal (rw/role-start-missing (list "/system/compositor" "--epoch=0" "--ready=5" "--locked" "--missing=keys1")) nil)
+              (equal (rw/role-start-missing (list "/system/compositor" "--epoch=2" "--ready=5" "--locked" "--evil")) nil)
+              (equal (rw/role-start-missing (list "/system/store" "--epoch=2" "--ready=5" "--missing=keys1" "--missing=keys2")) nil)
+              (equal (rw/role-start-missing (list "/system/compositor" "--epoch=2" "--ready=5" "--missing=keys1" "--locked")) nil)
+              (equal (rw/role-start-missing ka) (list "keys1")))))))
+
+;; Run every suite; exit 0 iff every check passes.
+(def xa-cli-main () -> i64 !io
+  (let ((bad (+ (+ (test-bug1-repro) (test-bug1-touch) (test-bug1-negative) (test-crash-loop))
+                (+ (test-recovery) (test-recovery-touch) (test-errnos) (test-errnos-busy) (test-two-missing) (test-usb-power-keyboard))
+                (+ (test-later-keys) (test-power-bitmap) (test-power-select) (test-power-order))
+                (+ (test-short-outages) (test-long-outage) (test-absent-from-boot) (test-probe-edges) (test-lock-in-wait))
+                (+ (test-others-in-wait) (test-shutdown-in-wait) (test-hang-limit) (test-replug-in-wait))
+                (+ (test-wait-window) (test-stray-probe) (test-exact-limit) (test-flapping-key) (test-volume-key-only) (test-damaged-bitmap))
+                (+ (test-required-authority) (test-required-store) (test-required-audio))
+                (+ (test-cap-cases) (test-cap-determinism) (test-no-masked) (test-cap-exact) (test-roundtrip-role-wire)))))
+    (if (= bad 0) (progn (print "[PASS] test_linux_init_optional_devices_and_cap") 0) 1)))
