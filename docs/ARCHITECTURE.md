@@ -717,6 +717,22 @@ state by name, and the phone stays locked until the owner can supply the real se
 - **App sandbox:** separate mount, PID, IPC and network namespaces set up by PID 1, an unprivileged user id,
   `no_new_privs`, a seccomp allow-list that also blocks new namespaces, and cgroup limits on memory and process count.
   System roles are protected from the out-of-memory killer.
+- **Media decoding:** `hal/linux/media_codec_sandbox_policy.aln` is the unwired, pure Backend B policy for
+  untrusted bitstreams. It admits only a closed list of software codecs into one-shot, zero-network,
+  seccomp-restricted workers with bounded memory, input, output and time, drains them on any lock fence, and
+  quarantines pairs that keep crashing. A broker that wires it must pass the current `AuthorityState` (never
+  a cached copy) on every call and bind each worker to the authority session and focus epochs at spawn, so a
+  pre-lock job can never complete after an unlock; the broker must also derive the worker id, app id, codec
+  and connection identity for every reply from its spawn-bound connection rather than from reply-payload
+  fields. `CLOCK_BOOTTIME` counts suspended time, and only `CLOCK-OK` readings admit or accept work: two
+  healthy readings in the same millisecond are both accepted, while a backwards, wrong-clock, refused or
+  unanchored reading fences every worker with `CODEC-TEARDOWN-BAD-CLOCK` instead of freezing its deadlines.
+  A clock that keeps returning the same valid millisecond forever is still readable by the policy alone, so
+  the broker must run an independent watchdog that fences workers when uptime stops advancing. `cgroup_limits_policy`
+  owns the Linux cgroup writes that carry out those bounds, `alsa_audio_routing_policy` owns audio sink
+  routing for decoded samples, and `media_codec_sandbox_policy` owns the isolated codec worker lifecycle and
+  bitstream admission. No broker calls it yet, so the hosted namespaces, seccomp profile and cgroup teardown
+  remain open work.
 - **App package images:** `dm_verity_rootfs_policy` (planned) protects the read-only system rootfs block device,
   `fs_verity_integrity_policy` (planned) protects individual immutable app and model files via kernel fs-verity digests,
   `pkg_mount_policy` protects sealed read-only SquashFS/EROFS loop mounts for isolated app packages, and

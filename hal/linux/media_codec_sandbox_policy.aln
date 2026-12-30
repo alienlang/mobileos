@@ -1,0 +1,1009 @@
+;; hal/linux/media_codec_sandbox_policy.aln -- Isolated media decoder worker policy for Backend B.
+;; Media parsers take bytes straight from a peer, so a decoder bug is a remote exploit until something fences it.
+;; This module is that fence in pure form: it decides which bitstreams a broker may hand to a decoder, it hands
+;; back the exact bounds of the one-shot worker the broker must build, and it names every worker cgroup the
+;; broker must kill before it does anything else with the step.
+;;
+;; The module is unwired. It is a pure Backend B policy, so it spawns nothing, writes no cgroup file and opens no
+;; socket, and nothing in the tree calls it yet. Ownership stays split this way: cgroup_limits_policy owns the
+;; Linux cgroup writes that carry out the bounds decided here, alsa_audio_routing_policy owns audio sink routing
+;; for decoded samples, and media_codec_sandbox_policy owns the isolated codec worker lifecycle and untrusted
+;; bitstream admission. A caller that wants a different split has to change this note and the one in
+;; docs/ARCHITECTURE.md together.
+;;
+;; Rules the policy holds on its own:
+;; 1. A closed codec list. PNG, JPEG, WEBP, PCM, OPUS, VP9 and AV1 are the software codecs a job may name, and
+;;    every other id fails closed, including hardware and DMA decode paths, which this policy never grants.
+;; 2. Bounded work. At most 4 workers run at once and at most 2 of them belong to one app, a bitstream is at most
+;;    16 MiB, a visual envelope is at most 4096 by 4096, decoded output is at most 64 MiB, and a job that runs
+;;    past 5000 ms loses its whole worker.
+;; 3. One shot per job. Each admission mints a fresh worker generation and job id and binds them to the app id,
+;;    the authority session and focus epochs, the codec and the spawn connection identity. No worker is reused,
+;;    not even for the same app, and a reply that doesn't match the bound app, generation, job id and connection
+;;    is ignored as stale while the real worker keeps running. The broker MUST derive the whole
+;;    (worker-id, app-id, codec, connection-id) tuple from the spawn-bound connection rather than trusting
+;;    reply-payload fields, because a worker reply is untrusted input exactly like the bitstream was.
+;; 4. Nothing decodes while the phone is fenced. Every handler reads auth/lock-fenced? on the AuthorityState it
+;;    is handed, plus the caller's lockdown flag, so locked, before-first-unlock, revocation-pending and
+;;    lockdown states all drain every worker. The rule covers built-in apps too, which is stricter than a
+;;    third-party-only rule and leaves no forged system exemption to argue about.
+;; 5. A poison bitstream can't loop forever. Crashes, out-of-memory kills, seccomp violations, timeouts and
+;;    protocol violations all count against the (app-id, codec) pair: 3 within 60 s bring a 5-minute cooldown,
+;;    and 10 over the boot quarantine the pair until reboot. Quarantine also kills every still-running worker
+;;    of that pair in the same step, so a sibling can't complete after the pair latches quarantine.
+;; 6. Every worker is bound to the authority session and focus epochs and the barrier generation the phone
+;;    had when it was admitted, and the policy requires all three to move only forward. A pre-lock job
+;;    therefore can never complete after an unlock, because the post-unlock authority carries newer epochs
+;;    and its reply is stale, and a stale pre-lock AuthorityState copy can never admit work, because its
+;;    epochs or barrier generations fall behind the highest the policy already saw. A barrier advance
+;;    drains every worker bound to the older barrier, even when the session and focus epochs still match.
+;; 7. A revoked app can't resubmit on the same capability generation. Revocation drains its workers and
+;;    records a floor of (session epoch, focus epoch, barrier generation); submission from that app is refused
+;;    until that same app alone presents a fresh live grant at a strictly newer generation, meaning the
+;;    authority's session, focus or barrier generation has moved past its own floor. A live grant is the
+;;    re-consent: the app asks for any capture that puts a live entry in the authority ledger, and that entry
+;;    only counts while it matches the authority's current epochs, so a grant minted before the revocation
+;;    cannot survive the move that proves it fresh. A session move need not be a lock cycle to count, and a
+;;    barrier advance from a lock, a focus change or another app's revocation never clears another app's
+;;    floor by itself, because the barrier is global and every lock or revocation bumps it. A floor only
+;;    ever moves forward.
+;; 8. A floor that can't be stored is never dropped. When CODEC-MAX-REVOKED floors are already live and one
+;;    more app is revoked, its workers still die and the step returns CODEC-ERR-APP-REVOKED, and a boot-long
+;;    latch stays set. From then on, admission for any unfloored app (one with no live floor, including the
+;;    one just lost) is refused with CODEC-ERR-APP-REVOKED, so the lost revocation can never become a silent
+;;    pass once a different app clears its own floor. A floor frees only like this: a floored app with its
+;;    own fresh grant clears its own floor when its job is admitted, and stays recovered for the rest of
+;;    the boot, so it can keep decoding after the clearing job. Recovered holds only apps that cleared a
+;;    live floor, and at most CODEC-MAX-REVOKED of them; a further clearing still admits its own job but
+;;    keeps its floor and adds no entry, so its next job stays admitted by its own fresh grant rather
+;;    than locking it out. A re-revocation unsets the
+;;    entry and owes a floor anew. Under the latch it owes nothing: the revocation of an unfloored app
+;;    stores nothing, so that app is refused until reboot even with a fresh grant. A transient refusal
+;;    never frees a
+;;    floor: cooldown, quarantine, worker limits, a full pair table, exhausted ids or a full floor table
+;;    all refuse while the floor stays live. Once the latch is set, a revocation of an app with no live
+;;    floor stores nothing, even when a clearing has since freed a slot, so it can never gain a floor to
+;;    clear and decode through. The latch itself never clears except on reboot, where codec-init starts
+;;    it unset. Teardown callers must still kill every teardown the latch step names, and the latch is
+;;    kept even when the overflowing step itself is fenced or sees a bad clock.
+;;
+;; Deadlines come first in every handler. Each one observes CLOCK_BOOTTIME through hal.linux.clock_base, retires
+;; every worker whose deadline has passed, and only then looks at the fence or at its own event. That order
+;; matters, because it means a late reply can't beat a timeout, a worker can't be counted twice as both timed
+;; out and crashed, and a slot freed by a timeout is free for the job arriving in the same step. Uptime comes
+;; from clock_base without any truncation, so the arithmetic is the same past 49.71 days and past 366 days.
+;; CLOCK_BOOTTIME is the clock that counts suspended time: a job that runs while the phone suspends still ages
+;; while it is dead to the world, so a deadline that spans a suspend still expires on wake instead of freezing.
+;;
+;; The deadline fails closed when the clock can't be trusted. Only a CLOCK-OK reading on the anchored
+;; CLOCK_BOOTTIME clock that does not regress below the accepted uptime is usable, so two healthy readings
+;; in the same millisecond (uptime equal to the last accepted uptime) count exactly like an advancing one.
+;; A refused reading, a clamped regression or any other non-CLOCK-OK reading makes the step worse than a bad
+;; reply: every worker is torn down with the bad-clock reason, admission is refused, replies are refused,
+;; and crash accounting doesn't move, because a worker that died of a dead clock didn't crash.
+;; ClockBase keeps the last accepted uptime and stores no part of a refused timestamp, and the timeout pass in
+;; that same step still retires workers that were already due on that last good uptime. Teardown callers must
+;; still kill every teardown the step names even when the code is the bad-clock code. A clock that keeps
+;; returning the same valid millisecond forever is still readable here, so the broker must run an independent
+;; watchdog that fences workers when uptime stops advancing past the same-millisecond discipline rather than
+;; relying on this module alone.
+;;
+;; Clean pairs leave no persistent trace. Admission reserves nothing, so a thousand clean decodes cost the
+;; pair table nothing; a record appears only when a crash, timeout or protocol violation lands, and only
+;; those records can ever fill CODEC-MAX-PAIRS. That keeps zero-crash usage from permanently exhausting the
+;; boot-wide table and starving the pairs that genuinely need accounting.
+;;
+;; The hosted broker owes the rest, and a step from this module isn't safe without it:
+;; - Take the app id from the transport peer credential, never from the request payload, and pass the current
+;;   AuthorityState and lockdown flag on every call rather than a cached copy. The policy refuses a copy
+;;   whose session, focus or barrier generation has regressed below the highest it already saw, so passing
+;;   an older snapshot with the same generation tuples would still be trusted. The copy the broker passes
+;;   must be the authority's current snapshot: the generation check alone doesn't replace that.
+;; - Bind each spawn to the connection identity the broker established for that worker, and on every reply
+;;   derive (worker-id, app-id, codec, connection-id) from that spawn-bound connection. MUST NOT trust
+;;   app, codec or connection fields inside the reply payload; the broker resolves the worker from its own
+;;   spawn table and fills those fields itself.
+;; - Measure input-bytes from the sealed input buffer and output-bytes from the output buffer itself. Both are
+;;   host measurements here, not numbers the app or the worker gets to claim.
+;; - Treat width and height on a submit as the envelope the broker is willing to allocate, not as dimensions
+;;   anybody parsed out of the bitstream. The worker checks each frame against that envelope before it
+;;   allocates, and the policy checks the dimensions the worker reports back against it again.
+;; - Build the worker exactly as the spawn plan in the step describes, all of it before exec: a fresh mount,
+;;   PID and network namespace with no network device, no filesystem it can write to, a seccomp allow-list, no
+;;   device or DMA node, and cgroup bounds on memory and process count. Input arrives as a read-only sealed
+;;   buffer and output leaves through broker-owned shared memory, which is how a 4096 by 4096 RGBA frame fits
+;;   beside a 64 MiB private-memory ceiling on the worker itself.
+;; - Perform every teardown in a step, killing the whole cgroup rather than one process, before spawning the
+;;   worker that step may also carry and before reporting the step as done.
+;;
+;; 100% pure (--caps none): the caller makes the clock, namespace, seccomp and cgroup calls.
+
+(module hal.linux.media_codec_sandbox_policy
+  (export
+    CODEC-PNG CODEC-JPEG CODEC-WEBP CODEC-PCM CODEC-OPUS CODEC-VP9 CODEC-AV1
+    CODEC-MAX-WORKERS CODEC-MAX-WORKERS-PER-APP CODEC-MEMORY-LIMIT-BYTES CODEC-MAX-PROCESSES
+    CODEC-MAX-INPUT-BYTES CODEC-MAX-OUTPUT-BYTES CODEC-MAX-DIMENSION CODEC-JOB-DEADLINE-MS
+    CODEC-CRASH-WINDOW-MS CODEC-CRASH-WINDOW-LIMIT CODEC-COOLDOWN-MS CODEC-BOOT-CRASH-LIMIT CODEC-MAX-PAIRS
+    CODEC-MAX-REVOKED CODEC-ERR-ID-EXHAUSTED
+    CODEC-OK CODEC-ERR-BAD-CLOCK CODEC-ERR-LOCKED CODEC-ERR-LOCKDOWN CODEC-ERR-BAD-APP CODEC-ERR-UNKNOWN-CODEC
+    CODEC-ERR-BAD-INPUT CODEC-ERR-BAD-DIMENSIONS CODEC-ERR-COOLDOWN CODEC-ERR-BOOT-QUARANTINE
+    CODEC-ERR-TOO-MANY-TOTAL CODEC-ERR-TOO-MANY-PER-APP CODEC-ERR-PAIR-TABLE-FULL CODEC-ERR-STALE
+    CODEC-ERR-BAD-OUTPUT CODEC-ERR-BAD-EVENT CODEC-ERR-APP-REVOKED CODEC-ERR-STALE-AUTH
+    CODEC-RESULT-OK CODEC-RESULT-DECODE-ERROR
+    CODEC-FAILURE-CRASH CODEC-FAILURE-OOM CODEC-FAILURE-SECCOMP
+    CODEC-TEARDOWN-COMPLETED CODEC-TEARDOWN-DECODE-ERROR CODEC-TEARDOWN-CANCELLED CODEC-TEARDOWN-TIMEOUT
+    CODEC-TEARDOWN-CRASH CODEC-TEARDOWN-OOM CODEC-TEARDOWN-SECCOMP CODEC-TEARDOWN-BAD-OUTPUT
+    CODEC-TEARDOWN-BAD-EVENT CODEC-TEARDOWN-LOCK CODEC-TEARDOWN-LOCKDOWN CODEC-TEARDOWN-APP-EXIT
+    CODEC-TEARDOWN-APP-REVOKED CODEC-TEARDOWN-BAD-CLOCK CODEC-TEARDOWN-BOOT-QUARANTINE
+    CodecWorker codecworker-p
+    codecworker-worker-gen codecworker-job-id codecworker-app-id codecworker-codec codecworker-input-bytes
+    codecworker-width codecworker-height codecworker-started-ms codecworker-deadline-ms
+    codecworker-session-epoch codecworker-focus-epoch codecworker-barrier-gen codecworker-connection-id
+    codecworker-memory-limit-bytes codecworker-max-processes codecworker-network-allowed
+    codecworker-fs-write-allowed codecworker-seccomp-required codecworker-hardware-dma-allowed
+    CodecTeardown codecteardown-p
+    codecteardown-worker-gen codecteardown-job-id codecteardown-app-id codecteardown-codec codecteardown-reason
+    CodecRecord codecrecord-p
+    codecrecord-app-id codecrecord-codec codecrecord-total-crashes codecrecord-recent-crashes
+    codecrecord-cooldown-until-ms codecrecord-boot-quarantined
+    CodecFloor codecfloor-app-id codecfloor-session-epoch codecfloor-focus-epoch codecfloor-barrier-gen
+    CodecState codecstate-p
+    codecstate-clock codecstate-workers codecstate-records codecstate-revoked
+    codecstate-next-worker-gen codecstate-next-job-id codecstate-recovered
+    codecstate-seen-session codecstate-seen-focus codecstate-seen-barrier codecstate-revoked-overflow
+    CodecStep codecstep-p
+    codecstep-state codecstep-code codecstep-worker-gen codecstep-job-id codecstep-teardowns codecstep-spawn
+    codec-init codec-state-with-ids codec-submit codec-on-result codec-on-worker-failure codec-tick
+    codec-on-app-exit codec-on-app-revoked codec-cancel
+    codec-uptime-ms codec-active-count codec-active-for-app codec-id-exhausted?)
+
+  (import core.amhal :as amhal)
+  (import core.authority :as auth)
+  (import hal.linux.clock_base :as cb)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Codecs and bounds
+  ;; ---------------------------------------------------------------------------
+
+  ;; Codec id: PNG still image, software decode only.
+  (def CODEC-PNG () -> i64 1)
+  ;; Codec id: JPEG still image, software decode only.
+  (def CODEC-JPEG () -> i64 2)
+  ;; Codec id: WEBP still image, software decode only.
+  (def CODEC-WEBP () -> i64 3)
+  ;; Codec id: raw PCM audio, which carries no pixel dimensions.
+  (def CODEC-PCM () -> i64 4)
+  ;; Codec id: OPUS audio, which carries no pixel dimensions.
+  (def CODEC-OPUS () -> i64 5)
+  ;; Codec id: VP9 video, one frame per job.
+  (def CODEC-VP9 () -> i64 6)
+  ;; Codec id: AV1 video, one frame per job.
+  (def CODEC-AV1 () -> i64 7)
+
+  ;; Most decoder workers alive at once across every app.
+  (def CODEC-MAX-WORKERS () -> i64 4)
+  ;; Most decoder workers one app may hold at once, so one app can't starve the rest.
+  (def CODEC-MAX-WORKERS-PER-APP () -> i64 2)
+  ;; Private-memory ceiling for one worker cgroup, 64 MiB.
+  (def CODEC-MEMORY-LIMIT-BYTES () -> i64 67108864)
+  ;; Most processes one worker cgroup may hold. The decoder doesn't need children.
+  (def CODEC-MAX-PROCESSES () -> i64 1)
+  ;; Largest untrusted bitstream a job may carry, 16 MiB.
+  (def CODEC-MAX-INPUT-BYTES () -> i64 16777216)
+  ;; Largest decoded output a worker may return, 64 MiB, which is one tight 4096 by 4096 RGBA frame.
+  (def CODEC-MAX-OUTPUT-BYTES () -> i64 67108864)
+  ;; Largest visual width or height, whether it's the envelope asked for or the frame returned.
+  (def CODEC-MAX-DIMENSION () -> i64 4096)
+  ;; How long one job may run. A reply at exactly this age still counts, and one millisecond more doesn't.
+  (def CODEC-JOB-DEADLINE-MS () -> i64 5000)
+
+  ;; Span over which repeated crashes count as a crash loop.
+  (def CODEC-CRASH-WINDOW-MS () -> i64 60000)
+  ;; Crashes inside CODEC-CRASH-WINDOW-MS that bring on a cooldown.
+  (def CODEC-CRASH-WINDOW-LIMIT () -> i64 3)
+  ;; How long a pair waits after a crash loop before it may decode again.
+  (def CODEC-COOLDOWN-MS () -> i64 300000)
+  ;; Crashes over the whole boot after which a pair is quarantined until reboot.
+  (def CODEC-BOOT-CRASH-LIMIT () -> i64 10)
+  ;; Most (app-id, codec) pairs with crash history tracked this boot. Only crashing pairs take a slot.
+  (def CODEC-MAX-PAIRS () -> i64 1024)
+  ;; Most revoked apps with a live floor. At this many the table stays put, an unstorable revocation latches
+  ;; a boot-long overflow, and unfloored, unrecovered admissions are refused, so a live floor is never
+  ;; evicted to make room.
+  (def CODEC-MAX-REVOKED () -> i64 1024)
+
+  ;; Result code: the event was carried out.
+  (def CODEC-OK () -> i64 0)
+  ;; Result code: the clock reading couldn't be used, so nothing was admitted or accepted and workers died.
+  (def CODEC-ERR-BAD-CLOCK () -> i64 1)
+  ;; Result code: auth/lock-fenced? is true, and every worker was drained.
+  (def CODEC-ERR-LOCKED () -> i64 2)
+  ;; Result code: lockdown is on, and every worker was drained.
+  (def CODEC-ERR-LOCKDOWN () -> i64 3)
+  ;; Result code: the app id isn't one core.authority recognizes.
+  (def CODEC-ERR-BAD-APP () -> i64 4)
+  ;; Result code: the codec id isn't on the closed software list.
+  (def CODEC-ERR-UNKNOWN-CODEC () -> i64 5)
+  ;; Result code: the bitstream is empty or larger than CODEC-MAX-INPUT-BYTES.
+  (def CODEC-ERR-BAD-INPUT () -> i64 6)
+  ;; Result code: the visual envelope is out of range, or an audio job named pixel dimensions.
+  (def CODEC-ERR-BAD-DIMENSIONS () -> i64 7)
+  ;; Result code: this pair is inside its crash-loop cooldown.
+  (def CODEC-ERR-COOLDOWN () -> i64 8)
+  ;; Result code: this pair is quarantined for the rest of the boot.
+  (def CODEC-ERR-BOOT-QUARANTINE () -> i64 9)
+  ;; Result code: CODEC-MAX-WORKERS workers are already running.
+  (def CODEC-ERR-TOO-MANY-TOTAL () -> i64 10)
+  ;; Result code: this app already holds CODEC-MAX-WORKERS-PER-APP workers.
+  (def CODEC-ERR-TOO-MANY-PER-APP () -> i64 11)
+  ;; Result code: the pair table is full and this pair isn't in it.
+  (def CODEC-ERR-PAIR-TABLE-FULL () -> i64 12)
+  ;; Result code: no live worker matches the app, generation, job id and connection named, so it was ignored.
+  (def CODEC-ERR-STALE () -> i64 13)
+  ;; Result code: the worker returned output outside its envelope or inconsistent with itself.
+  (def CODEC-ERR-BAD-OUTPUT () -> i64 14)
+  ;; Result code: the result or failure kind isn't one the policy knows.
+  (def CODEC-ERR-BAD-EVENT () -> i64 15)
+  ;; Result code: generations or job ids would leave the u56 range, so nothing new is minted.
+  (def CODEC-ERR-ID-EXHAUSTED () -> i64 16)
+  ;; Result code: this app lost its access this generation, so it may not submit until a newer one is granted.
+  (def CODEC-ERR-APP-REVOKED () -> i64 17)
+  ;; Result code: the authority epochs went backwards, so the handed state is a stale copy and was refused.
+  (def CODEC-ERR-STALE-AUTH () -> i64 18)
+
+  ;; Worker result kind: the job decoded and the output fields describe what came back.
+  (def CODEC-RESULT-OK () -> i64 0)
+  ;; Worker result kind: the decoder refused the bitstream cleanly, with no output at all.
+  (def CODEC-RESULT-DECODE-ERROR () -> i64 1)
+
+  ;; Worker failure kind: the worker died on a signal or exited without a reply.
+  (def CODEC-FAILURE-CRASH () -> i64 1)
+  ;; Worker failure kind: the cgroup memory ceiling killed the worker.
+  (def CODEC-FAILURE-OOM () -> i64 2)
+  ;; Worker failure kind: seccomp killed the worker for a syscall outside its allow-list.
+  (def CODEC-FAILURE-SECCOMP () -> i64 3)
+
+  ;; Teardown reason: the job decoded, and its one-shot worker is finished anyway.
+  (def CODEC-TEARDOWN-COMPLETED () -> i64 1)
+  ;; Teardown reason: the decoder refused the bitstream cleanly.
+  (def CODEC-TEARDOWN-DECODE-ERROR () -> i64 2)
+  ;; Teardown reason: the owning app cancelled the job.
+  (def CODEC-TEARDOWN-CANCELLED () -> i64 3)
+  ;; Teardown reason: the job ran past its deadline. This counts as a crash.
+  (def CODEC-TEARDOWN-TIMEOUT () -> i64 4)
+  ;; Teardown reason: the worker crashed.
+  (def CODEC-TEARDOWN-CRASH () -> i64 5)
+  ;; Teardown reason: the cgroup memory ceiling killed the worker.
+  (def CODEC-TEARDOWN-OOM () -> i64 6)
+  ;; Teardown reason: seccomp killed the worker.
+  (def CODEC-TEARDOWN-SECCOMP () -> i64 7)
+  ;; Teardown reason: the worker returned output it wasn't allowed to produce.
+  (def CODEC-TEARDOWN-BAD-OUTPUT () -> i64 8)
+  ;; Teardown reason: the broker reported a result or failure kind the policy doesn't know.
+  (def CODEC-TEARDOWN-BAD-EVENT () -> i64 9)
+  ;; Teardown reason: the phone became lock-fenced, or its authority epoch moved past the worker.
+  (def CODEC-TEARDOWN-LOCK () -> i64 10)
+  ;; Teardown reason: lockdown came on.
+  (def CODEC-TEARDOWN-LOCKDOWN () -> i64 11)
+  ;; Teardown reason: the owning app exited.
+  (def CODEC-TEARDOWN-APP-EXIT () -> i64 12)
+  ;; Teardown reason: the owning app lost its access or was removed.
+  (def CODEC-TEARDOWN-APP-REVOKED () -> i64 13)
+  ;; Teardown reason: the clock couldn't be read, so every live worker died with the fence.
+  (def CODEC-TEARDOWN-BAD-CLOCK () -> i64 14)
+  ;; Teardown reason: the pair hit the boot crash limit, so its last workers died with it.
+  (def CODEC-TEARDOWN-BOOT-QUARANTINE () -> i64 15)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. State
+  ;; ---------------------------------------------------------------------------
+
+  ;; One live worker and the whole spawn plan that made it. The profile fields aren't decoration: the
+  ;; broker builds exactly what they say, and a plan that granted network access would say so here. The
+  ;; epoch and connection fields are the spawn binding a reply must match before it is believed.
+  (struct CodecWorker
+    (worker-gen i64)
+    (job-id i64)
+    (app-id str)
+    (codec i64)
+    (input-bytes i64)
+    (width i64)
+    (height i64)
+    (started-ms i64)
+    (deadline-ms i64)
+    (session-epoch i64)
+    (focus-epoch i64)
+    (barrier-gen i64)
+    (connection-id i64)
+    (memory-limit-bytes i64)
+    (max-processes i64)
+    (network-allowed bool)
+    (fs-write-allowed bool)
+    (seccomp-required bool)
+    (hardware-dma-allowed bool))
+
+  ;; One worker cgroup the broker must kill whole, with the reason the policy retired it.
+  (struct CodecTeardown
+    (worker-gen i64)
+    (job-id i64)
+    (app-id str)
+    (codec i64)
+    (reason i64))
+
+  ;; Crash history for one (app-id, codec) pair. Recent crashes keep only the times still inside the
+  ;; window as of the last crash, while the total never goes back down during a boot. A pair with no
+  ;; crashes has no record at all, which is what keeps clean usage from filling the table.
+  (struct CodecRecord
+    (app-id str)
+    (codec i64)
+    (total-crashes i64)
+    (recent-crashes (list i64))
+    (cooldown-until-ms i64)
+    (boot-quarantined bool))
+
+  ;; One revoked app's floor: the capability generation it may not resubmit under. Entry lives until that
+  ;; same app alone presents a fresh live grant at a strictly newer session, focus or barrier generation,
+  ;; and a floor only ever moves forward.
+  (struct CodecFloor
+    (app-id str)
+    (session-epoch i64)
+    (focus-epoch i64)
+    (barrier-gen i64))
+
+  ;; Whole policy state. Workers, records and floors are newest first, and the constructors stay private
+  ;; so a caller can't hand back a state with a worker the policy never admitted. The seen epochs and seen
+  ;; barrier are the newest authority generations this policy has already acted on, so an older copy is
+  ;; refused as stale. The overflow latch is set when a revocation could not be stored, and from then on
+  ;; unfloored admissions are refused until reboot. Recovered holds every app that has cleared its floor
+  ;; below the cap with its own fresh grant, and at the cap the clearing app keeps its floor and keeps
+  ;; decoding by its own fresh grant: it stays there until the app is revoked again, so a recovered app
+  ;; can keep
+  ;; decoding while unfloored, lost and never-revoked apps stay refused under the latch. No more than one
+  ;; entry per valid app can ever live here, since only a floored app can recover and a re-revocation
+  ;; unsets the entry again, and no more than CODEC-MAX-REVOKED entries can ever live here, since the
+  ;; list stops growing at that cap like floors and records.
+  (struct CodecState
+    (clock cb/ClockBase)
+    (workers (list CodecWorker))
+    (records (list CodecRecord))
+    (revoked (list CodecFloor))
+    (next-worker-gen i64)
+    (next-job-id i64)
+    (recovered (list str))
+    (seen-session i64)
+    (seen-focus i64)
+    (seen-barrier i64)
+    (revoked-overflow bool))
+
+  ;; Result of one event: the new state, a code, the ids involved where there are any, every cgroup to
+  ;; kill in order, and the one worker to spawn after those kills, if the step admitted a job.
+  (struct CodecStep
+    (state CodecState)
+    (code i64)
+    (worker-gen i64)
+    (job-id i64)
+    (teardowns (list CodecTeardown))
+    (spawn (? CodecWorker)))
+
+  ;; What the shared opening of every handler leaves behind: the state after the clock reading, the
+  ;; deadline pass and any fence drain, plus whether the clock was usable, which fence fired, and whether
+  ;; the authority copy was stale. The stale flag is separate from the fence so a lockdown drain can never
+  ;; hide a stale copy from a floor mutation.
+  (struct Begin
+    (state CodecState)
+    (usable bool)
+    (fence i64)
+    (teardowns (list CodecTeardown))
+    (stale bool))
+
+  ;; What a deadline pass leaves behind: the workers still running, the crash records it updated, and
+  ;; the timeout teardowns it produced.
+  (struct Expired
+    (workers (list CodecWorker))
+    (records (list CodecRecord))
+    (teardowns (list CodecTeardown)))
+
+  ;; State at boot, before the first CLOCK_BOOTTIME reading fixes the origin. No authority has been
+  ;; seen yet, so the seen epochs start at zero and the first real epoch is never stale.
+  (def codec-init () -> CodecState
+    (make-CodecState (cb/clock-base-init) nil nil nil 1 1 nil 0 0 0 nil))
+
+  ;; One seeded next-id, kept positive: a non-positive seed becomes 1, so it can never mint the 0
+  ;; no-worker sentinel or a negative id. A seed past the u56 top still refuses at submit through
+  ;; codec-id-exhausted?, so no out-of-range id is ever minted either.
+  (def- seed-id ((x i64)) -> i64
+    (if (fx< x 1) 1 x))
+
+  ;; State at boot with its next ids set, for tests that pin the exhaustion boundary without counting.
+  ;; It carries no workers, so it can't hand back a worker the policy never admitted. Each seed is kept
+  ;; through seed-id, so neither counter can come back non-positive.
+  (def codec-state-with-ids ((next-worker-gen i64) (next-job-id i64)) -> CodecState
+    (make-CodecState (cb/clock-base-init) nil nil nil (seed-id next-worker-gen) (seed-id next-job-id)
+                     nil 0 0 0 nil))
+
+  ;; Accepted CLOCK_BOOTTIME uptime in milliseconds as of the last event.
+  (def codec-uptime-ms ((st CodecState)) -> i64
+    (cb/clockbase-uptime-ms (codecstate-clock st)))
+
+  ;; How many workers were live as of the last event. Queries don't judge deadlines, so a caller that
+  ;; needs a current answer runs codec-tick first.
+  (def codec-active-count ((st CodecState)) -> i64
+    (len (codecstate-workers st)))
+
+  ;; True when either counter to be minted next has left the u56 range. Exported so callers and tests can
+  ;; pin the boundary without counting to 2^56: at exactly the limit minting still works, one past it doesn't.
+  (def codec-id-exhausted? ((next-worker-gen i64) (next-job-id i64)) -> bool
+    (or (fx> next-worker-gen (amhal/U56-MAX)) (fx> next-job-id (amhal/U56-MAX))))
+
+  ;; How many of `ws` belong to `app-id`.
+  (def- count-for-app ((ws (list CodecWorker)) (app-id str) (acc i64)) -> i64
+    (if (null ws) acc
+      (count-for-app (cdr ws) app-id
+                     (if (equal (codecworker-app-id (car ws)) app-id) (fx+ acc 1) acc))))
+
+  ;; How many workers `app-id` held as of the last event.
+  (def codec-active-for-app ((st CodecState) (app-id str)) -> i64
+    (count-for-app (codecstate-workers st) app-id 0))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Crash records and revocation floors
+  ;; ---------------------------------------------------------------------------
+
+  ;; The record for one pair, or nil when this boot hasn't crashed for it.
+  (def- find-record ((rs (list CodecRecord)) (app-id str) (codec i64)) -> (? CodecRecord)
+    (cond
+      ((null rs) nil)
+      ((and (equal (codecrecord-app-id (car rs)) app-id) (fx= (codecrecord-codec (car rs)) codec)) (car rs))
+      (t (find-record (cdr rs) app-id codec))))
+
+  ;; Crash times that are still inside the window ending at `now`, newest first. A crash exactly
+  ;; CODEC-CRASH-WINDOW-MS old still counts, since three crashes spanning that span are three in 60 s.
+  (def- in-window ((ts (list i64)) (now i64) (acc (list i64))) -> (list i64)
+    (if (null ts) (reverse acc)
+      (in-window (cdr ts) now
+                 (if (fx>= (car ts) (fx- now (CODEC-CRASH-WINDOW-MS))) (cons (car ts) acc) acc))))
+
+  ;; One record after a crash at `now`. The boot limit wins over a cooldown, and a crash from a worker
+  ;; that was already running when a cooldown began extends that cooldown from its own time.
+  (def- crashed ((r CodecRecord) (now i64)) -> CodecRecord
+    (let* ((total (fx+ (codecrecord-total-crashes r) 1))
+           (recent (cons now (in-window (codecrecord-recent-crashes r) now nil)))
+           (loop? (fx>= (len recent) (CODEC-CRASH-WINDOW-LIMIT))))
+      (make-CodecRecord (codecrecord-app-id r) (codecrecord-codec r) total recent
+                        (if loop? (fx+ now (CODEC-COOLDOWN-MS)) (codecrecord-cooldown-until-ms r))
+                        (fx>= total (CODEC-BOOT-CRASH-LIMIT)))))
+
+  ;; The record list with one pair's crash counted, keeping the list in its original order and length.
+  (def- count-crash ((rs (list CodecRecord)) (app-id str) (codec i64) (now i64) (acc (list CodecRecord)))
+      -> (list CodecRecord)
+    (if (null rs) (reverse acc)
+      (let ((r (car rs)))
+        (count-crash (cdr rs) app-id codec now
+                     (cons (if (and (equal (codecrecord-app-id r) app-id) (fx= (codecrecord-codec r) codec))
+                             (crashed r now) r)
+                           acc)))))
+
+  ;; Count one crash against a pair, creating its record on its first crash. Clean pairs never reach
+  ;; here, which is why they consume no slot: admission creates nothing and this is the only creator.
+  ;; A full table creates nothing, so the length never exceeds CODEC-MAX-PAIRS.
+  (def- apply-crash ((rs (list CodecRecord)) (app-id str) (codec i64) (now i64)) -> (list CodecRecord)
+    (let ((r (find-record rs app-id codec)))
+      (if (null r)
+        (if (fx>= (len rs) (CODEC-MAX-PAIRS)) rs
+          (cons (crashed (make-CodecRecord app-id codec 0 nil 0 nil) now) rs))
+        (count-crash rs app-id codec now nil))))
+
+  ;; True when this pair is quarantined for the rest of the boot.
+  (def- pair-quarantined? ((rs (list CodecRecord)) (app-id str) (codec i64)) -> bool
+    (let ((r (find-record rs app-id codec)))
+      (and (not (null r)) (codecrecord-boot-quarantined r))))
+
+  ;; The live floor for one app, or nil when it may submit.
+  (def- find-floor ((vs (list CodecFloor)) (app-id str)) -> (? CodecFloor)
+    (cond
+      ((null vs) nil)
+      ((equal (codecfloor-app-id (car vs)) app-id) (car vs))
+      (t (find-floor (cdr vs) app-id))))
+
+  ;; The floor list without one app's entry, in order.
+  (def- drop-floor ((vs (list CodecFloor)) (app-id str) (acc (list CodecFloor))) -> (list CodecFloor)
+    (if (null vs) (reverse acc)
+      (drop-floor (cdr vs) app-id
+                  (if (equal (codecfloor-app-id (car vs)) app-id) acc (cons (car vs) acc)))))
+
+  ;; The larger of two epochs, so a floor only ever moves forward.
+  (def- max-epoch ((x i64) (y i64)) -> i64
+    (if (fx> x y) x y))
+
+  ;; True when `app-id` has cleared its last floor by its own fresh grant and hasn't been revoked again.
+  (def- recovered? ((xs (list str)) (app-id str)) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal (car xs) app-id) t)
+      (t (recovered? (cdr xs) app-id))))
+
+  ;; `xs` with `app-id` marked recovered, without a second copy when it already is. The caller bounds
+  ;; the history at CODEC-MAX-REVOKED entries like floors and records: at the cap it keeps the app's
+  ;; floor instead, so its next job stays admitted by its own fresh grant rather than gaining an
+  ;; unbounded entry.
+  (def- mark-recovered ((xs (list str)) (app-id str)) -> (list str)
+    (if (recovered? xs app-id) xs (cons app-id xs)))
+
+  ;; `xs` without `app-id`, in order.
+  (def- unmark-recovered ((xs (list str)) (app-id str) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc)
+      (unmark-recovered (cdr xs) app-id (if (equal (car xs) app-id) acc (cons (car xs) acc)))))
+
+  ;; Record that `app-id` was revoked under the authority generation being presented now. Floors are
+  ;; replaced, not stacked, so one app never holds two, and the stored floor is the component-wise
+  ;; maximum, so a replayed older generation can never weaken a live floor. A full table stores
+  ;; nothing new and keeps every live floor; the caller latches the overflow so the loss is never silent.
+  ;; Once the latch is set, an app with no live floor stores nothing either, even when a clearing has
+  ;; since freed a slot, so revoking a lost app can never give it a floor to clear its way back through.
+  ;; Updating an existing floor never loses it, so it is not an overflow.
+  (def- add-floor ((vs (list CodecFloor)) (app-id str) (s i64) (f i64) (b i64) (ov bool)) -> (list CodecFloor)
+    (let ((old (find-floor vs app-id)))
+      (if (null old)
+        (if (or ov (fx>= (len vs) (CODEC-MAX-REVOKED))) vs
+          (cons (make-CodecFloor app-id s f b) vs))
+        (cons (make-CodecFloor app-id
+                               (max-epoch s (codecfloor-session-epoch old))
+                               (max-epoch f (codecfloor-focus-epoch old))
+                               (max-epoch b (codecfloor-barrier-gen old)))
+              (drop-floor vs app-id nil)))))
+
+  ;; True when storing one more floor for `app-id` would lose it: the app has no live floor and the
+  ;; table is already full, or the latch is already set. Updating an existing floor never loses it.
+  (def- floor-overflow? ((vs (list CodecFloor)) (app-id str) (ov bool)) -> bool
+    (and (null (find-floor vs app-id)) (or ov (fx>= (len vs) (CODEC-MAX-REVOKED)))))
+
+  ;; True when some grant in `gs` is live for `app-id` under `a`. Any capability kind counts, because a
+  ;; decoder needs no capability of its own; lives is what marks a post-revocation re-grant.
+  (def- live-grant-loop ((gs (list auth/CapGrant)) (a auth/AuthorityState) (app-id str)) -> bool
+    (cond
+      ((null gs) nil)
+      ((auth/auth-grant-live? a (car gs) app-id) t)
+      (t (live-grant-loop (cdr gs) a app-id))))
+
+  ;; True when `app-id` alone has earned its floor back: the authority now carries a session, focus or
+  ;; barrier generation strictly newer than its floor, and that same authority holds a live grant for
+  ;; it. A session move need not be a lock cycle, and a barrier advance from a lock or another app's
+  ;; revocation satisfies only the first half, so none of them re-admits a revoked app that holds no
+  ;; fresh grant of its own. Any one move suffices because a live entry only counts at the current
+  ;; epochs: a grant minted before the revocation cannot survive the move that proves it fresh.
+  (def- fresh-grant? ((a auth/AuthorityState) (app-id str) (fl CodecFloor)) -> bool
+    (and (or (fx> (auth/authoritystate-session-epoch a) (codecfloor-session-epoch fl))
+             (fx> (auth/authoritystate-focus-epoch a) (codecfloor-focus-epoch fl))
+             (fx> (auth/authoritystate-barrier-gen a) (codecfloor-barrier-gen fl)))
+         (live-grant-loop (auth/authoritystate-grants a) a app-id)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. The opening every handler shares
+  ;; ---------------------------------------------------------------------------
+
+  ;; The teardown that retires `w` for `reason`.
+  (def- teardown-of ((w CodecWorker) (reason i64)) -> CodecTeardown
+    (make-CodecTeardown (codecworker-worker-gen w) (codecworker-job-id w)
+                        (codecworker-app-id w) (codecworker-codec w) reason))
+
+  ;; Teardowns for every worker in `ws`, in list order, all for one reason.
+  (def- tear-down-all ((ws (list CodecWorker)) (reason i64) (acc (list CodecTeardown))) -> (list CodecTeardown)
+    (if (null ws) (reverse acc)
+      (tear-down-all (cdr ws) reason (cons (teardown-of (car ws) reason) acc))))
+
+  ;; One list of teardowns after another, so deadline kills always precede the event's own.
+  (def- after ((first (list CodecTeardown)) (rest (list CodecTeardown))) -> (list CodecTeardown)
+    (if (null first) rest (cons (car first) (after (cdr first) rest))))
+
+  ;; Retire every worker whose deadline `now` has passed, counting each timeout as a crash. A worker
+  ;; at exactly its deadline survives, because it hasn't run past CODEC-JOB-DEADLINE-MS yet.
+  (def- expire ((ws (list CodecWorker)) (rs (list CodecRecord)) (now i64)) -> Expired
+    (if (null ws) (make-Expired nil rs nil)
+      (let ((w (car ws)))
+        (if (fx> now (codecworker-deadline-ms w))
+          (let ((rest (expire (cdr ws)
+                              (apply-crash rs (codecworker-app-id w) (codecworker-codec w) now) now)))
+            (make-Expired (expired-workers rest) (expired-records rest)
+                          (cons (teardown-of w (CODEC-TEARDOWN-TIMEOUT)) (expired-teardowns rest))))
+          (let ((rest (expire (cdr ws) rs now)))
+            (make-Expired (cons w (expired-workers rest)) (expired-records rest) (expired-teardowns rest)))))))
+
+  ;; Sweep killed the workers of every quarantined pair out of `ws`. Survivors stay in order, and the
+  ;; swept ones come back as teardowns, so a timeout that quarantines a pair retires its siblings too.
+  (def- sweep-quarantine ((ws (list CodecWorker)) (rs (list CodecRecord)) (live (list CodecWorker))
+                          (acc (list CodecTeardown))) -> Expired
+    (if (null ws) (make-Expired (reverse live) rs (reverse acc))
+      (let ((w (car ws)))
+        (if (pair-quarantined? rs (codecworker-app-id w) (codecworker-codec w))
+          (sweep-quarantine (cdr ws) rs live
+                            (cons (teardown-of w (CODEC-TEARDOWN-BOOT-QUARANTINE)) acc))
+          (sweep-quarantine (cdr ws) rs (cons w live) acc)))))
+
+  ;; Sweep out every worker not bound to the presented epochs and barrier. Survivors stay in order.
+  ;; This is what kills a pre-lock job when no handler happened to run while the phone was locked,
+  ;; and a barrier advance drains workers bound to the older barrier even when the epochs still match.
+  (def- sweep-epochs ((ws (list CodecWorker)) (s i64) (f i64) (b i64) (live (list CodecWorker))
+                      (acc (list CodecTeardown))) -> Expired
+    (if (null ws) (make-Expired (reverse live) nil (reverse acc))
+      (let ((w (car ws)))
+        (if (and (fx= (codecworker-session-epoch w) s) (fx= (codecworker-focus-epoch w) f)
+                 (fx= (codecworker-barrier-gen w) b))
+          (sweep-epochs (cdr ws) s f b (cons w live) acc)
+          (sweep-epochs (cdr ws) s f b live
+                        (cons (teardown-of w (CODEC-TEARDOWN-LOCK)) acc))))))
+
+  ;; Observe the clock, run the deadline pass, sweep quarantined pairs and stale epochs, then drain
+  ;; everything if the phone is fenced or the clock is unusable. A refused reading leaves the last
+  ;; accepted uptime in place for the deadline pass, and then fences the workers that remain.
+  ;; A reading equal to the last accepted uptime in the same millisecond is usable, while a clamped or
+  ;; otherwise non-CLOCK-OK reading is not. This opening never clears a revocation floor: only the named
+  ;; app's own fresh grant does that, and a stale authority never raises the seen generations. Authority
+  ;; fences are judged first, so lockdown, stale authority and the lock outrank a bad clock.
+  (def- begin-event ((st CodecState) (a auth/AuthorityState) (lockdown bool) (sec int) (nsec int)) -> Begin
+    (let* ((prev-clock (codecstate-clock st))
+           (step (cb/clock-base-observe prev-clock (cb/CLOCK-BOOTTIME) sec nsec))
+           (clock (cb/clockstep-state step))
+           (now (cb/clockbase-uptime-ms clock))
+           (was-anchored (cb/clock-base-anchored? prev-clock))
+           (usable (and (fx= (cb/clockstep-status step) (cb/CLOCK-OK))
+                        (cb/clock-base-anchored? clock)
+                        (fx= (cb/clockbase-clock-id clock) (cb/CLOCK-BOOTTIME))
+                        (or (not was-anchored) (fx>= now (cb/clockbase-uptime-ms prev-clock)))))
+           (s0 (auth/authoritystate-session-epoch a))
+           (f0 (auth/authoritystate-focus-epoch a))
+           (b0 (auth/authoritystate-barrier-gen a))
+           (stale? (or (fx< s0 (codecstate-seen-session st)) (fx< f0 (codecstate-seen-focus st))
+                       (fx< b0 (codecstate-seen-barrier st))))
+           (ex (expire (codecstate-workers st) (codecstate-records st) now))
+           (q (sweep-quarantine (expired-workers ex) (expired-records ex) nil nil))
+           (fence (cond (lockdown (CODEC-ERR-LOCKDOWN))
+                        (stale? (CODEC-ERR-STALE-AUTH))
+                        ((auth/lock-fenced? a) (CODEC-ERR-LOCKED))
+                        (t 0)))
+           (ws (expired-workers q))
+           (fenced (or (not (fx= fence 0)) (not usable)))
+           (ep (if fenced (make-Expired ws nil nil) (sweep-epochs ws s0 f0 b0 nil nil)))
+           (live (if fenced nil (expired-workers ep)))
+           (fenced-td (if fenced
+                          (tear-down-all (expired-workers ep)
+                                         (if (fx= fence (CODEC-ERR-LOCKDOWN)) (CODEC-TEARDOWN-LOCKDOWN)
+                                           (if (not (fx= fence 0)) (CODEC-TEARDOWN-LOCK)
+                                             (CODEC-TEARDOWN-BAD-CLOCK))) nil)
+                          nil))
+           (vs (codecstate-revoked st)))
+      (make-Begin (make-CodecState clock live (expired-records ex) vs
+                                   (codecstate-next-worker-gen st) (codecstate-next-job-id st)
+                                   (codecstate-recovered st)
+                                   (if (and (not stale?) (fx> s0 (codecstate-seen-session st)))
+                                     s0
+                                     (codecstate-seen-session st))
+                                   (if (and (not stale?) (fx> f0 (codecstate-seen-focus st)))
+                                     f0
+                                     (codecstate-seen-focus st))
+                                   (if (and (not stale?) (fx> b0 (codecstate-seen-barrier st)))
+                                     b0
+                                     (codecstate-seen-barrier st))
+                                   (codecstate-revoked-overflow st))
+                  usable fence
+                  (after (expired-teardowns ex)
+                         (after (expired-teardowns q)
+                                (after (expired-teardowns ep) fenced-td)))
+                  stale?)))
+
+  ;; A step that spawns nothing.
+  (def- plain ((b Begin) (code i64)) -> CodecStep
+    (make-CodecStep (begin-state b) code 0 0 (begin-teardowns b) nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Admission
+  ;; ---------------------------------------------------------------------------
+
+  ;; True for the codecs that produce pixels. Audio codecs must name no dimensions at all.
+  (def- visual? ((codec i64)) -> bool
+    (or (fx= codec (CODEC-PNG)) (fx= codec (CODEC-JPEG)) (fx= codec (CODEC-WEBP))
+        (fx= codec (CODEC-VP9)) (fx= codec (CODEC-AV1))))
+
+  ;; True when the envelope fits the codec: 1 to CODEC-MAX-DIMENSION on both sides for a visual codec,
+  ;; and exactly zero by zero for audio, so a stray dimension can't ride along unchecked.
+  (def- envelope-ok? ((codec i64) (width i64) (height i64)) -> bool
+    (if (visual? codec)
+      (and (fx>= width 1) (fx<= width (CODEC-MAX-DIMENSION))
+           (fx>= height 1) (fx<= height (CODEC-MAX-DIMENSION)))
+      (and (fx= width 0) (fx= height 0))))
+
+  ;; Why this pair may not decode at `now`, or 0 when it may. A cooldown that ends exactly now is over.
+  ;; Quarantine speaks before cooldown, so a pair that earned both still reports the boot-long refusal.
+  (def- pair-refusal ((st CodecState) (r (? CodecRecord)) (now i64)) -> i64
+    (cond
+      ((and (not (null r)) (codecrecord-boot-quarantined r)) (CODEC-ERR-BOOT-QUARANTINE))
+      ((and (not (null r)) (fx< now (codecrecord-cooldown-until-ms r))) (CODEC-ERR-COOLDOWN))
+      ((and (null r) (fx>= (len (codecstate-records st)) (CODEC-MAX-PAIRS))) (CODEC-ERR-PAIR-TABLE-FULL))
+      (t 0)))
+
+  ;; Mint the worker for an admitted job and return the step that carries its spawn plan. A pair this
+  ;; boot hasn't crashed for gets no record: only a crash would create one, so clean jobs cost nothing.
+  (def- admit ((b Begin) (a auth/AuthorityState) (app-id str) (codec i64) (input-bytes i64)
+               (width i64) (height i64) (connection-id i64)) -> CodecStep
+    (let* ((st (begin-state b)) (now (codec-uptime-ms st))
+           (gen (codecstate-next-worker-gen st)) (job (codecstate-next-job-id st))
+           (w (make-CodecWorker gen job app-id codec input-bytes width height now
+                                (fx+ now (CODEC-JOB-DEADLINE-MS))
+                                (auth/authoritystate-session-epoch a) (auth/authoritystate-focus-epoch a)
+                                (auth/authoritystate-barrier-gen a)
+                                connection-id
+                                (CODEC-MEMORY-LIMIT-BYTES) (CODEC-MAX-PROCESSES) nil nil t nil)))
+      (make-CodecStep (make-CodecState (codecstate-clock st) (cons w (codecstate-workers st))
+                                       (codecstate-records st) (codecstate-revoked st)
+                                       (fx+ gen 1) (fx+ job 1) (codecstate-recovered st)
+                                       (codecstate-seen-session st) (codecstate-seen-focus st)
+                                       (codecstate-seen-barrier st) (codecstate-revoked-overflow st))
+                      (CODEC-OK) gen job (begin-teardowns b) w)))
+
+  ;; Ask for one decode job. The checks run from the fence inward, so a locked phone says so rather
+  ;; than arguing about a codec, and the per-app limit speaks before the global one it can also trip.
+  ;; A floor is lifted only on admission, by that app's own fresh grant, so an unrelated barrier advance
+  ;; never re-admits a revoked app and a transient refusal never spends the recovery. An app that has
+  ;; recovered stays admitted without another fresh grant, and at the recovery cap the floor is kept so
+  ;; the same fresh grant keeps admitting the app; a lost or never-revoked app does not. The connection
+  ;; id is the broker's spawn-bound identity for the worker, never a payload field.
+  (def codec-submit ((st CodecState) (a auth/AuthorityState) (lockdown bool) (sec int) (nsec int)
+                     (app-id str) (codec i64) (input-bytes i64) (width i64) (height i64)
+                     (connection-id i64)) -> CodecStep
+    (let* ((b (begin-event st a lockdown sec nsec)) (s1 (begin-state b))
+           (fl (find-floor (codecstate-revoked s1) app-id))
+           (cleared (and (not (null fl)) (fresh-grant? a app-id fl)))
+           (rec? (recovered? (codecstate-recovered s1) app-id))
+           (room? (fx< (len (codecstate-recovered s1)) (CODEC-MAX-REVOKED)))
+           (s2 (if (and cleared (or rec? room?))
+                 (make-CodecState (codecstate-clock s1) (codecstate-workers s1)
+                                  (codecstate-records s1) (drop-floor (codecstate-revoked s1) app-id nil)
+                                  (codecstate-next-worker-gen s1) (codecstate-next-job-id s1)
+                                  (mark-recovered (codecstate-recovered s1) app-id)
+                                  (codecstate-seen-session s1) (codecstate-seen-focus s1)
+                                  (codecstate-seen-barrier s1) (codecstate-revoked-overflow s1))
+                 s1))
+           (b2 (make-Begin s2 (begin-usable b) (begin-fence b) (begin-teardowns b) (begin-stale b)))
+           (r (find-record (codecstate-records s2) app-id codec))
+           (pair (pair-refusal s2 r (codec-uptime-ms s2))))
+      (cond
+        ((not (fx= (begin-fence b) 0)) (plain b (begin-fence b)))
+        ((not (begin-usable b)) (plain b (CODEC-ERR-BAD-CLOCK)))
+        ((not (auth/auth-valid-focus-app? app-id)) (plain b (CODEC-ERR-BAD-APP)))
+        ((or (fx< codec (CODEC-PNG)) (fx> codec (CODEC-AV1))) (plain b (CODEC-ERR-UNKNOWN-CODEC)))
+        ((or (fx< input-bytes 1) (fx> input-bytes (CODEC-MAX-INPUT-BYTES))) (plain b (CODEC-ERR-BAD-INPUT)))
+        ((not (envelope-ok? codec width height)) (plain b (CODEC-ERR-BAD-DIMENSIONS)))
+        ((and (not (null fl)) (not cleared)) (plain b (CODEC-ERR-APP-REVOKED)))
+        ((and (codecstate-revoked-overflow s2) (not cleared) (not rec?)) (plain b (CODEC-ERR-APP-REVOKED)))
+        ((and (fx>= (len (codecstate-revoked s2)) (CODEC-MAX-REVOKED)) (not cleared) (not rec?))
+         (plain b (CODEC-ERR-APP-REVOKED)))
+        ((not (fx= pair 0)) (plain b pair))
+        ((fx>= (count-for-app (codecstate-workers s2) app-id 0) (CODEC-MAX-WORKERS-PER-APP))
+         (plain b (CODEC-ERR-TOO-MANY-PER-APP)))
+        ((fx>= (len (codecstate-workers s2)) (CODEC-MAX-WORKERS)) (plain b (CODEC-ERR-TOO-MANY-TOTAL)))
+        ((codec-id-exhausted? (codecstate-next-worker-gen s2) (codecstate-next-job-id s2))
+         (plain b (CODEC-ERR-ID-EXHAUSTED)))
+        (t (admit b2 a app-id codec input-bytes width height connection-id)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Replies and worker failures
+  ;; ---------------------------------------------------------------------------
+
+  ;; The live worker with this generation and job id, or nil. Both ids must match the same worker.
+  (def- find-worker ((ws (list CodecWorker)) (gen i64) (job i64)) -> (? CodecWorker)
+    (cond
+      ((null ws) nil)
+      ((and (fx= (codecworker-worker-gen (car ws)) gen) (fx= (codecworker-job-id (car ws)) job)) (car ws))
+      (t (find-worker (cdr ws) gen job))))
+
+  ;; The worker list without one generation, in its original order.
+  (def- without ((ws (list CodecWorker)) (gen i64) (acc (list CodecWorker))) -> (list CodecWorker)
+    (if (null ws) (reverse acc)
+      (without (cdr ws) gen
+               (if (fx= (codecworker-worker-gen (car ws)) gen) acc (cons (car ws) acc)))))
+
+  ;; The worker list without one (app, codec) pair, in its original order.
+  (def- without-pair ((ws (list CodecWorker)) (app-id str) (codec i64) (acc (list CodecWorker)))
+      -> (list CodecWorker)
+    (if (null ws) (reverse acc)
+      (without-pair (cdr ws) app-id codec
+                    (if (and (equal (codecworker-app-id (car ws)) app-id)
+                             (fx= (codecworker-codec (car ws)) codec))
+                      acc
+                      (cons (car ws) acc)))))
+
+  ;; Teardowns for every worker of one pair in `ws`, in list order, skipping one generation.
+  (def- pair-teardowns ((ws (list CodecWorker)) (app-id str) (codec i64) (skip i64) (reason i64)
+                        (acc (list CodecTeardown))) -> (list CodecTeardown)
+    (if (null ws) (reverse acc)
+      (pair-teardowns (cdr ws) app-id codec skip reason
+                      (if (and (not (fx= (codecworker-worker-gen (car ws)) skip))
+                               (equal (codecworker-app-id (car ws)) app-id)
+                               (fx= (codecworker-codec (car ws)) codec))
+                        (cons (teardown-of (car ws) reason) acc)
+                        acc))))
+
+  ;; Retire one live worker, counting a crash against its pair when `crash?` is true. A crash that
+  ;; quarantines its pair also retires every still-running sibling of that pair in the same step.
+  (def- retire ((b Begin) (w CodecWorker) (code i64) (reason i64) (crash? bool)) -> CodecStep
+    (let* ((st (begin-state b))
+           (rs (if crash?
+                 (apply-crash (codecstate-records st) (codecworker-app-id w) (codecworker-codec w)
+                              (codec-uptime-ms st))
+                 (codecstate-records st)))
+           (quarantined (pair-quarantined? rs (codecworker-app-id w) (codecworker-codec w)))
+           (ws (if quarantined
+                 (without-pair (codecstate-workers st) (codecworker-app-id w) (codecworker-codec w) nil)
+                 (without (codecstate-workers st) (codecworker-worker-gen w) nil)))
+           (extra (if quarantined
+                      (pair-teardowns (codecstate-workers st) (codecworker-app-id w)
+                                      (codecworker-codec w) (codecworker-worker-gen w)
+                                      (CODEC-TEARDOWN-BOOT-QUARANTINE) nil)
+                      nil))
+           (tds (after (after (begin-teardowns b) (list (teardown-of w reason))) extra)))
+      (make-CodecStep (make-CodecState (codecstate-clock st) ws rs (codecstate-revoked st)
+                                       (codecstate-next-worker-gen st) (codecstate-next-job-id st)
+                                       (codecstate-recovered st)
+                                       (codecstate-seen-session st) (codecstate-seen-focus st)
+                                       (codecstate-seen-barrier st) (codecstate-revoked-overflow st))
+                      code (codecworker-worker-gen w) (codecworker-job-id w) tds nil)))
+
+  ;; True when decoded output is exactly what this worker was allowed to produce. Visual output is a
+  ;; tight RGBA frame inside the envelope, audio names no pixels, and a clean refusal carries nothing.
+  (def- output-ok? ((w CodecWorker) (kind i64) (output-bytes i64) (width i64) (height i64)) -> bool
+    (cond
+      ((fx= kind (CODEC-RESULT-DECODE-ERROR))
+       (and (fx= output-bytes 0) (fx= width 0) (fx= height 0)))
+      ((visual? (codecworker-codec w))
+       (and (fx>= width 1) (fx<= width (codecworker-width w))
+            (fx>= height 1) (fx<= height (codecworker-height w))
+            (fx= output-bytes (fx* (fx* width height) 4))))
+      (t (and (fx= width 0) (fx= height 0)
+              (fx>= output-bytes 1) (fx<= output-bytes (CODEC-MAX-OUTPUT-BYTES))))))
+
+  ;; Take a worker's reply. A reply that doesn't name a live worker of this app on this connection is
+  ;; stale and changes nothing, while output outside the envelope is a protocol violation and counts
+  ;; as a crash. The broker MUST resolve app and connection from the spawn-bound connection, never
+  ;; from reply-payload fields, before it calls this.
+  (def codec-on-result ((st CodecState) (a auth/AuthorityState) (lockdown bool) (sec int) (nsec int)
+                        (app-id str) (gen i64) (job i64) (connection-id i64) (kind i64) (output-bytes i64)
+                        (width i64) (height i64)) -> CodecStep
+    (let* ((b (begin-event st a lockdown sec nsec))
+           (w (find-worker (codecstate-workers (begin-state b)) gen job)))
+      (cond
+        ((not (fx= (begin-fence b) 0)) (plain b (begin-fence b)))
+        ((not (begin-usable b)) (plain b (CODEC-ERR-BAD-CLOCK)))
+        ((or (null w) (not (equal (codecworker-app-id w) app-id))
+             (not (fx= (codecworker-connection-id w) connection-id)))
+         (plain b (CODEC-ERR-STALE)))
+        ((not (or (fx= kind (CODEC-RESULT-OK)) (fx= kind (CODEC-RESULT-DECODE-ERROR))))
+         (retire b w (CODEC-ERR-BAD-EVENT) (CODEC-TEARDOWN-BAD-EVENT) t))
+        ((not (output-ok? w kind output-bytes width height))
+         (retire b w (CODEC-ERR-BAD-OUTPUT) (CODEC-TEARDOWN-BAD-OUTPUT) t))
+        (t (retire b w (CODEC-OK)
+                   (if (fx= kind (CODEC-RESULT-OK)) (CODEC-TEARDOWN-COMPLETED) (CODEC-TEARDOWN-DECODE-ERROR))
+                   nil)))))
+
+  ;; Take the supervisor's report that a worker died. The report names ids rather than an app or a
+  ;; connection, because the supervisor owns the cgroup and is not the worker, and a dead clock still
+  ;; fences the workers it already fenced instead of counting a crash for them here.
+  (def codec-on-worker-failure ((st CodecState) (a auth/AuthorityState) (lockdown bool) (sec int) (nsec int)
+                                (gen i64) (job i64) (kind i64)) -> CodecStep
+    (let* ((b (begin-event st a lockdown sec nsec))
+           (w (find-worker (codecstate-workers (begin-state b)) gen job)))
+      (cond
+        ((not (fx= (begin-fence b) 0)) (plain b (begin-fence b)))
+        ((not (begin-usable b)) (plain b (CODEC-ERR-BAD-CLOCK)))
+        ((null w) (plain b (CODEC-ERR-STALE)))
+        ((fx= kind (CODEC-FAILURE-CRASH)) (retire b w (CODEC-OK) (CODEC-TEARDOWN-CRASH) t))
+        ((fx= kind (CODEC-FAILURE-OOM)) (retire b w (CODEC-OK) (CODEC-TEARDOWN-OOM) t))
+        ((fx= kind (CODEC-FAILURE-SECCOMP)) (retire b w (CODEC-OK) (CODEC-TEARDOWN-SECCOMP) t))
+        (t (retire b w (CODEC-ERR-BAD-EVENT) (CODEC-TEARDOWN-BAD-EVENT) t)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Ticks and teardown events
+  ;; ---------------------------------------------------------------------------
+
+  ;; Run the clock, the deadline pass and the fence check with no other event attached. This is what the
+  ;; broker calls on its timer and the moment it learns the phone locked.
+  (def codec-tick ((st CodecState) (a auth/AuthorityState) (lockdown bool) (sec int) (nsec int)) -> CodecStep
+    (let ((b (begin-event st a lockdown sec nsec)))
+      (cond
+        ((not (fx= (begin-fence b) 0)) (plain b (begin-fence b)))
+        ((not (begin-usable b)) (plain b (CODEC-ERR-BAD-CLOCK)))
+        (t (plain b (CODEC-OK))))))
+
+  ;; The workers in `ws` that belong to one app when `mine?` is true, and the others when it isn't.
+  (def- keep-app ((ws (list CodecWorker)) (app-id str) (mine? bool) (acc (list CodecWorker)))
+      -> (list CodecWorker)
+    (if (null ws) (reverse acc)
+      (keep-app (cdr ws) app-id mine?
+                (if (equal (equal (codecworker-app-id (car ws)) app-id) mine?) (cons (car ws) acc) acc))))
+
+  ;; Kill every worker one app holds, for `reason`, and leave the other apps running. Losing a worker
+  ;; this way isn't a crash, so the pair's history doesn't move.
+  (def- drain-app ((b Begin) (app-id str) (reason i64)) -> CodecStep
+    (let ((st (begin-state b)))
+      (make-CodecStep (make-CodecState (codecstate-clock st)
+                                       (keep-app (codecstate-workers st) app-id nil nil)
+                                       (codecstate-records st) (codecstate-revoked st)
+                                       (codecstate-next-worker-gen st) (codecstate-next-job-id st)
+                                       (codecstate-recovered st)
+                                       (codecstate-seen-session st) (codecstate-seen-focus st)
+                                       (codecstate-seen-barrier st) (codecstate-revoked-overflow st))
+                      (CODEC-OK) 0 0
+                      (after (begin-teardowns b)
+                             (tear-down-all (keep-app (codecstate-workers st) app-id t nil) reason nil))
+                      nil)))
+
+  ;; An app exit or revocation, which differ only in the reason the broker sees. The fence speaks
+  ;; before a bad app here exactly as in codec-submit, so a fenced step says so rather than arguing
+  ;; about an unknown id, and a dead clock does the same. A stale authority is still refused before
+  ;; any floor is recorded, so rejected input can never weaken a live floor, even under lockdown
+  ;; where the drain reason would otherwise hide the stale copy. A non-stale revocation of a known
+  ;; app still records its floor under a fence or a bad clock, because the app must stay shut out
+  ;; after the phone unlocks too. A revocation that could not be stored returns CODEC-ERR-APP-REVOKED
+  ;; and latches the overflow, yet still drains its workers; only a fence or a bad clock speaks before
+  ;; that code, and the latch is set all the same. The floor only ever moves forward.
+  (def- app-gone ((st CodecState) (a auth/AuthorityState) (lockdown bool) (sec int) (nsec int)
+                  (app-id str) (reason i64) (revoke? bool)) -> CodecStep
+    (let* ((b (begin-event st a lockdown sec nsec))
+           (bs (begin-state b)))
+      (cond
+        ((begin-stale b) (plain b (CODEC-ERR-STALE-AUTH)))
+        (t
+         (let* ((valid? (auth/auth-valid-focus-app? app-id))
+                (lost? (and revoke? valid?
+                            (floor-overflow? (codecstate-revoked bs) app-id (codecstate-revoked-overflow bs))))
+                (st1 (if (and revoke? valid?)
+                         (make-CodecState (codecstate-clock bs) (codecstate-workers bs)
+                                          (codecstate-records bs)
+                                          (add-floor (codecstate-revoked bs) app-id
+                                                     (auth/authoritystate-session-epoch a)
+                                                     (auth/authoritystate-focus-epoch a)
+                                                     (auth/authoritystate-barrier-gen a)
+                                                     (codecstate-revoked-overflow bs))
+                                          (codecstate-next-worker-gen bs) (codecstate-next-job-id bs)
+                                          (unmark-recovered (codecstate-recovered bs) app-id nil)
+                                          (codecstate-seen-session bs) (codecstate-seen-focus bs)
+                                          (codecstate-seen-barrier bs)
+                                          (or (codecstate-revoked-overflow bs) lost?))
+                         bs))
+                (b1 (make-Begin st1 (begin-usable b) (begin-fence b) (begin-teardowns b) (begin-stale b))))
+           (cond
+             ((not (fx= (begin-fence b1) 0)) (plain b1 (begin-fence b1)))
+             ((not (begin-usable b1)) (plain b1 (CODEC-ERR-BAD-CLOCK)))
+             ((not valid?) (plain b1 (CODEC-ERR-BAD-APP)))
+             (lost? (let ((d (drain-app b1 app-id reason)))
+                      (make-CodecStep (codecstep-state d) (CODEC-ERR-APP-REVOKED) 0 0
+                                      (codecstep-teardowns d) nil)))
+             (t (drain-app b1 app-id reason))))))))
+
+  ;; The app exited, so its workers die with it even if the clock reading was unusable.
+  (def codec-on-app-exit ((st CodecState) (a auth/AuthorityState) (lockdown bool) (sec int) (nsec int)
+                          (app-id str)) -> CodecStep
+    (app-gone st a lockdown sec nsec app-id (CODEC-TEARDOWN-APP-EXIT) nil))
+
+  ;; The app lost its access or was removed, so its workers die the same way and it can't resubmit
+  ;; until that same app presents its own fresh live grant at a strictly newer generation. When the
+  ;; floor could not be stored, or the latch is already set for an unfloored app, there is no fresh
+  ;; grant that re-admits it this boot. When the floor could not be stored, the step returns
+  ;; CODEC-ERR-APP-REVOKED instead of OK, unless a fence or a bad clock speaks first; the overflow
+  ;; latch is set in those paths too.
+  (def codec-on-app-revoked ((st CodecState) (a auth/AuthorityState) (lockdown bool) (sec int) (nsec int)
+                             (app-id str)) -> CodecStep
+    (app-gone st a lockdown sec nsec app-id (CODEC-TEARDOWN-APP-REVOKED) t))
+
+  ;; The owning app gave up on one job. Only that app on that connection can cancel it, and
+  ;; cancelling isn't a crash. A dead clock has already fenced the worker by now.
+  (def codec-cancel ((st CodecState) (a auth/AuthorityState) (lockdown bool) (sec int) (nsec int)
+                     (app-id str) (gen i64) (job i64) (connection-id i64)) -> CodecStep
+    (let* ((b (begin-event st a lockdown sec nsec))
+           (w (find-worker (codecstate-workers (begin-state b)) gen job)))
+      (cond
+        ((not (fx= (begin-fence b) 0)) (plain b (begin-fence b)))
+        ((not (begin-usable b)) (plain b (CODEC-ERR-BAD-CLOCK)))
+        ((or (null w) (not (equal (codecworker-app-id w) app-id))
+             (not (fx= (codecworker-connection-id w) connection-id)))
+         (plain b (CODEC-ERR-STALE)))
+        (t (retire b w (CODEC-OK) (CODEC-TEARDOWN-CANCELLED) nil)))))
+)
