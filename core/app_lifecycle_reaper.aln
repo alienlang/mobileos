@@ -1,0 +1,1255 @@
+;;; core/app_lifecycle_reaper.aln -- App worker lifecycle and low-memory reaper policy.
+;;;
+;;; Decides which isolated app worker runs, which one is suspended, and which one the host must terminate when memory is short. It
+;;; performs nothing itself: every call returns the next state, a result code and the list of workers that the host
+;;; must terminate. The host must carry out that list before it starts or resumes any worker.
+;;;
+;;; Lifecycle. An app without a worker is COLD.
+;;;
+;;;   COLD -> STARTING -> FOREGROUND <-> BACKGROUND <-> SUSPENDED
+;;;      |          |             |              |              |
+;;;      +----------+-------------+--------------+--------------+-> TEARING_DOWN -> REAPED -> COLD
+;;;
+;;;   - Any live worker can move to TEARING_DOWN: by reaping, by worker exit, or by crash. A worker that was launched
+;;;     but is no longer the user's latest choice goes from STARTING to BACKGROUND, so a slow start cannot take the
+;;;     screen from another app.
+;;;   - The screen lock suspends every live worker, STARTING ones included. A worker suspended before it was ready
+;;;     returns to STARTING when it resumes.
+;;;   - A TEARING_DOWN record keeps its slot and its pages until the host acknowledges the teardown with
+;;;     alr-teardown-ack. Only then does it become REAPED with no memory, and a REAPED record only keeps a slot until
+;;;     another app needs it. The app is then COLD again.
+;;;   - A worker in TEARING_DOWN cannot be launched again, and its pages and slot still count toward MAX-WORKERS and
+;;;     MAX-TOTAL-PAGES, so a crashed or slow-to-exit worker can neither leak capacity nor allow over-commitment.
+;;;     Launch and growth that cannot fit while teardowns are pending return ERR-TEARDOWN-PENDING.
+;;;   - After a restart, restore the persisted TEARING_DOWN records with alr-reconcile-after-restart, which returns
+;;;     the REAP_WORKER actions again for host re-execution.
+;;;
+;;; Identity and teardown tokens. A worker is named forever by (app-id, gen, pid, transport-id). gen is the launch
+;;; generation from gen-counter. pid is the host process instance handle from pid-counter. transport-id is the
+;;; trusted endpoint bound at launch. None of them ever changes while the record exists, across launch, ready,
+;;; switch, suspend, resume, exit, crash, reap and restart reconciliation. Teardown issues a separate ack-token
+;;; from ack-counter. The token is stored on the record at teardown, carried in REAP_WORKER, and required again
+;;; on alr-teardown-ack together with the launch gen. It is never conflated with the exit state and never cleared
+;;; before the ack is confirmed. A REAPED record keeps the same identity and token.
+;;;   - The caller must persist gen-counter, pid-counter, ack-counter, lock epoch, authority epochs and clock
+;;;     BEFORE publishing the returned REAP_WORKER actions to the host, so a crash after publication can never
+;;;     replay an older generation, pid or token. A launch returns no actions, so the caller must durably commit
+;;;     the new gen/pid counters and the new record BEFORE creating the worker: a shell crash in that window
+;;;     must never leave a live worker absent from the restart snapshot with its identity available for reuse.
+;;;     After a restart pass the persisted counters to alr-reconcile-after-restart; they must never go back.
+;;;     Launch reserves one teardown token for each live worker, and every teardown mint is bounded by MAX-GEN,
+;;;     so a token never overflows to 2^32.
+;;;   - A worker receipt must present the live gen of its own worker and the auth transport-id of that worker. Any
+;;;     other gen, token or transport is refused fail-closed with ERR-STALE-GEN or ERR-BAD-AUTHORITY. Page reports
+;;;     are worker receipts, so they use the worker endpoint with strict epoch checks. Unlock, memory pressure,
+;;;     teardown acknowledgments, exits and crashes are supervisor receipts: they must present a trusted supervisor
+;;;     transport distinct from every live worker endpoint, because the worker endpoint is closed once teardown
+;;;     starts. The first authenticated supervisor receipt pins that transport as the supervisor transport; later
+;;;     supervisor receipts must present the pinned transport, and a launch on the pinned transport is refused with
+;;;     ERR-BAD-AUTHORITY. The pin is trust on first use: the host must select the supervisor transport distinct
+;;;     from every live worker endpoint before the first supervisor receipt, since a wrong first receipt shuts out
+;;;     the real supervisor until a shell restart clears the pin. A TEARING_DOWN or REAPED endpoint is closed and
+;;;     never blocks the supervisor channel, so a restored worker can never collide with it. The host must present
+;;;     supervisor receipts only on its trusted supervisor channel and must never forward a worker-channel message
+;;;     as a supervisor receipt, nor present a supervisor-channel message as a page report.
+;;;
+;;; Restart fence. After a restart the state is locked and fenced. While fenced, no new admission is allowed:
+;;; launch, promotion to foreground or background, resume, switch, home and prompt open are refused with
+;;; ERR-FENCED; unlock is also refused while fenced and returns ERR-FENCED regardless of the view.
+;;; alr-reconcile-after-restart restores EVERY persisted record with identity and token intact, converts any live
+;;; record (STARTING, FOREGROUND, BACKGROUND, SUSPENDED) to TEARING_DOWN with a fresh bounded token, and
+;;; re-publishes REAP_WORKER for host re-execution. The fence lifts only when the last teardown acknowledgment
+;;; lands and no TEARING_DOWN record remains. While fenced but not refused, pressure, page reports, exit and crash
+;;; notifications and teardown acknowledgments themselves remain allowed so reconciliation can progress. A
+;;; malformed, duplicate, mis-budgeted or over-cap restore is refused with ERR-BAD-ARG, never silently dropped,
+;;; and holds the fence with no admission.
+;;;   - A refused restore holds the raw unvalidated input rows. Every non-reconcile entrypoint then returns
+;;;     ERR-FENCED with the input state unchanged, including pressure, page reports, exit, crash, acks, unlock,
+;;;     lock, launch, home, prompt and worker steps; no floors move, no rows mutate and no REAP_WORKER order is
+;;;     emitted. Recovery is to correct the rows and run alr-reconcile-after-restart again; it is always available
+;;;     and is the only path out. Repeating the restart with the refused rows is refused again, which is safe
+;;;     because the rows were preserved.
+;;;   - alr-init-from is first boot only and keeps no fence. alr-reconcile-after-restart is the only restart path
+;;;     and the caller must use it after every restart before any admission. The persisted list must carry every
+;;;     record the old shell held, not only TEARING_DOWN rows.
+;;;
+;;; Authority and clock. Every timed or untimed event takes a current AuthorityView built from core.authority on
+;;; each call. Call core.authority first, then the reaper, so the view is fresh. Authority checks run before clock
+;;; checks on every event:
+;;;   - transport-id must be positive and, for a worker receipt, equal to that worker transport-id. Supervisor
+;;;     receipts require a positive supervisor transport-id distinct from every live worker endpoint and matching
+;;;     the pinned supervisor transport once one is pinned.
+;;;   - session-epoch, focus-epoch and mode-epoch must be non-negative and never regress below the high-water marks
+;;;     in ReaperState, or the event is refused with ERR-STALE-EPOCH, except that supervisor receipts issued while
+;;;     the restart fence is held re-anchor the floors to the fresh view so the fence can drain after a verified
+;;;     authority reinit that restarts the epochs at 1. A normal screen lock never re-anchors: page reports always
+;;;     use strict epochs, and unlock, pressure, ack, exit and crash use strict epochs whenever the fence is not
+;;;     held, so a replayed pre-lock view can never wipe the floors. Refused events never advance floors, clock,
+;;;     generation, pid, token or lock epoch. An over-cap page report is an accepted receipt: it advances. An empty
+;;;     refused launch or pressure (ERR-TEARDOWN-PENDING with no actions and no admission) never advances.
+;;;   - locked and revocation-pending mirror core.authority lock-fenced?. Any active fence (state locked, auth
+;;;     locked, revocation pending, or the restart fence above) blocks promotion and blocks alr-unlock. A quarantined
+;;;     service does not count as a device lock fence: core.authority checks quarantine per capability, so the reaper
+;;;     ignores it for admission and for prompt protection. Supervisor-lock refusals are returned before any clock
+;;;     read. Worker steps validate the clock before their fence, except that a suspended ready is noted during a
+;;;     lock. While the restart fence is held, launch, home and prompt open return ERR-FENCED even when the view also
+;;;     shows locked; for steps that name a worker, an unknown app, a stale generation, a bad transport or a bad
+;;;     clock still takes precedence over ERR-FENCED.
+;;;   - clock-id must be CLOCK-BOOTTIME (7) and clock-status must be CLOCK-OK (0), matching
+;;;     hal/linux/clock_base.aln. CLOCK_MONOTONIC, CLOCK-CLAMPED, negative and regressing times are refused with
+;;;     ERR-BAD-CLOCK. Only alr-lock-now still locks fail-closed with a bad clock or bad view, without moving the
+;;;     clock and without moving authority floors from a malformed view.
+;;;   - On restart, CLOCK_BOOTTIME and the authority epochs start over: clock_base re-anchors to 0 and
+;;;     core.authority re-initializes its session and focus epochs to 1. alr-reconcile-after-restart therefore
+;;;     resets the clock to 0, never restores an old boot floor, and re-anchors the epoch floors to the live
+;;;     authority epochs passed in, so the fence can drain after a verified authority reinit. The caller must
+;;;     pass the freshly built AuthorityState epochs, not stale persisted floors.
+;;;   - The host maps AuthorityState to AuthorityView fresh on each call: locked=lock-fenced?, revocation-pending
+;;;     and quarantined from the authority lists, session-epoch and focus-epoch from AuthorityState, mode-epoch
+;;;     from the mode event sequence, foreground-app resolved to an app id or 0, prompt-gen from the authority
+;;;     active prompt (0 for none), transport-id from the trusted transport, clock-id and clock-status from the
+;;;     clock_base ClockStep. At most six workers exist; core.authority admits more built-in ids overall and the
+;;;     host resolves those ids to numeric app ids. foreground-app is advisory: reaper decisions use stored
+;;;     worker statuses, and the caller must pass a consistent value.
+;;;
+;;; Prompt protection is live. Victim choice uses the effective prompt: the live prompt-gen in the current
+;;; AuthorityView when the device is unlocked, and 0 while locked or fenced, because core.authority closes the
+;;; prompt on lock. The cached value is refreshed to that effective value on each successful event, including
+;;; unlock where the refresh happens after the lock clears, so a prompt closed or opened in core.authority takes
+;;; effect on the very next reap decision, and a stale cache left by an independent authority close never blocks
+;;; the next open. Prompt open accepts a live prompt that already names the same worker (the authority-first call
+;;; order) and refuses only a different live prompt.
+;;;   - The foreground worker and the worker named by the effective prompt are protected.
+;;;
+;;; Reap order. SUSPENDED first, then BACKGROUND, then STARTING, each by oldest last activity and then smallest app id.
+;;;   - Only critical pressure may reap the protected workers, and only when no other worker is left. The prompt
+;;;     owner goes before the foreground worker, so the foreground worker is never reaped while a background worker
+;;;     exists.
+;;;   - A worker above its own page cap is reaped at once, protected or not. Its measured over-cap charge is kept
+;;;     on the TEARING_DOWN record and counted in the budget until the ack lands; it is never forgiven on the
+;;;     kill. Charges saturate at MAX-CHARGED-PAGES so a corrupt or hostile count cannot overflow the budget sum.
+;;;
+;;; Budget. After every call the accounted workers (live plus TEARING_DOWN) hold at most MAX-TOTAL-PAGES, except
+;;; for a reported growth or pressure that returns ERR-TEARDOWN-PENDING while acks are still owed, and except
+;;; for a saturated over-cap charge owed in TEARING_DOWN. At most two workers are protected, and together with a
+;;; new worker they need at most 3 x MAX-WORKER-PAGES, which equals MAX-TOTAL-PAGES, so with no fence and no
+;;; teardown pending a launch always finds a free slot. Recheck this before changing a limit.
+;;;
+;;; Requirements on the caller. This module cannot check them:
+;;;   - Measure pages and pid in the host. A worker must not report its own memory or pid.
+;;;   - Call core.authority first, then the reaper, for prompt open and close. Both allow one prompt at a time.
+;;;   - Persist every counter and EVERY record (app-id, gen, pid, transport-id, ack-token, pages, status) across
+;;;     a shell restart, BEFORE publishing actions, and pass them to alr-reconcile-after-restart. Never use
+;;;     alr-init-from after a restart. Pass the live authority epochs and a fresh clock; both start over. A
+;;;     REAPED record is valid persisted input and needs no further teardown. A failed restore returns its input
+;;;     rows with the fence held so a second restart never forgets live workers.
+;;;   - Present unlock, pressure, exit, crash and teardown-ack receipts only on the trusted supervisor channel,
+;;;     never by forwarding a worker-channel message. The module refuses any live worker endpoint transport for
+;;;     those receipts. Present page reports on the worker endpoint of the reported worker, never on the supervisor
+;;;     channel. Select the supervisor transport distinct from every live worker endpoint before the first
+;;;     supervisor receipt pins it, and never launch a worker on the pinned supervisor transport or on any live
+;;;     worker endpoint.
+;;;   - After a shell restart, the fresh epochs re-anchor through alr-reconcile-after-restart, which sets the floors
+;;;     to the live authority epochs passed in, and through supervisor receipts while the fence is held: an ack with
+;;;     the fresh view drains the fence and re-anchors instead of returning ERR-STALE-EPOCH. Core.authority
+;;;     re-initialization without a shell restart has no re-anchor path: the caller must reconcile through a
+;;;     restart.
+;;;
+;;; 100% pure (--caps none). Compiles to native code, to zero-import Wasm32 and to aarch64-alienos.
+
+(module core.app_lifecycle_reaper
+  (export
+    MAX-WORKERS MAX-WORKER-PAGES MAX-TOTAL-PAGES MAX-CHARGED-PAGES MODERATE-TARGET-PAGES CRITICAL-TARGET-PAGES
+    MAX-APP-ID MAX-GEN MAX-EPOCH MAX-CLOCK-MS
+    CLOCK-BOOTTIME CLOCK-OK
+    COLD STARTING FOREGROUND BACKGROUND SUSPENDED REAPED TEARING_DOWN
+    MEM-PRESSURE-MODERATE MEM-PRESSURE-CRITICAL REAP-FOR-LAUNCH REAP-FOR-GROWTH
+    REAP-FOR-CRASH REAP-FOR-EXIT REAP-FOR-RECONCILE
+    ALR-OK ERR-BAD-ARG ERR-BAD-CLOCK ERR-UNKNOWN-APP ERR-STALE-GEN ERR-BAD-TRANSITION ERR-LOCKED
+    ERR-ALREADY-LIVE ERR-PROMPT-OPEN ERR-STALE-EPOCH ERR-EXHAUSTED ERR-MEM-CAP-EXCEEDED
+    ERR-TEARDOWN-PENDING ERR-BAD-AUTHORITY ERR-FENCED
+    Worker make-Worker worker-p worker-app-id worker-gen worker-status worker-pages worker-last-active-ms
+    worker-started worker-pid worker-ack-token worker-transport-id
+    AuthorityView make-AuthorityView authorityview-p authorityview-locked authorityview-revocation-pending authorityview-quarantined
+    authorityview-session-epoch authorityview-focus-epoch authorityview-mode-epoch authorityview-foreground-app
+    authorityview-prompt-gen authorityview-transport-id authorityview-clock-id authorityview-clock-status
+    ReaperState make-ReaperState reaperstate-p reaperstate-workers reaperstate-gen-counter reaperstate-front-gen
+    reaperstate-prompt-gen reaperstate-locked reaperstate-lock-epoch reaperstate-clock-ms
+    reaperstate-auth-session-epoch reaperstate-auth-focus-epoch reaperstate-auth-mode-epoch
+    reaperstate-pid-counter reaperstate-ack-counter reaperstate-fenced reaperstate-refused reaperstate-sup-tid
+    ReapAction reapaction-p reapaction-app-id reapaction-gen reapaction-pid reapaction-ack-token reapaction-reason
+    ReaperResult reaperresult-p reaperresult-state reaperresult-code reaperresult-actions
+    alr-init alr-init-from alr-reconcile-after-restart alr-find alr-status alr-gen alr-pid alr-ack-token
+    alr-total-pages alr-live-count
+    alr-accounted-count alr-teardown-count alr-check-message
+    alr-launch alr-ready alr-switch alr-home alr-suspend alr-resume
+    alr-open-prompt alr-close-prompt alr-report-pages alr-pressure alr-lock-now alr-unlock
+    alr-teardown-ack alr-worker-exited alr-worker-crashed
+    alr-actions-text)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Limits
+  ;; ---------------------------------------------------------------------------
+
+  ;; Most workers alive at once, and most records kept.
+  (def MAX-WORKERS () -> i64 6)
+
+  ;; Most 64 KiB Wasm pages in one worker (32 MiB).
+  (def MAX-WORKER-PAGES () -> i64 512)
+
+  ;; Most Wasm pages in all accounted workers together (96 MiB).
+  (def MAX-TOTAL-PAGES () -> i64 1536)
+
+  ;; Largest measured over-cap charge kept on one TEARING_DOWN record. Larger reports saturate here so the
+  ;; budget sum cannot overflow while the charge still counts until the ack lands.
+  (def MAX-CHARGED-PAGES () -> i64 4096)
+
+  ;; Suggested target for moderate pressure (64 MiB).
+  (def MODERATE-TARGET-PAGES () -> i64 1024)
+
+  ;; Suggested target for critical pressure (32 MiB), which one worker at its cap still meets.
+  (def CRITICAL-TARGET-PAGES () -> i64 512)
+
+  ;; Largest app id; ids start at 1.
+  (def MAX-APP-ID () -> i64 2147483647)
+
+  ;; Largest generation, as in the 32-bit field of an app surface message.
+  (def MAX-GEN () -> i64 4294967295)
+
+  ;; Largest lock epoch. A device that reaches it stays locked until it restarts with a new epoch.
+  (def MAX-EPOCH () -> i64 4294967295)
+
+  ;; Largest accepted time (2^50 - 1), as in the other core modules.
+  (def MAX-CLOCK-MS () -> i64 1125899906842623)
+
+  ;; Linux clock id: time since boot with suspended time. Matches hal/linux/clock_base.aln CLOCK-BOOTTIME.
+  (def CLOCK-BOOTTIME () -> i64 7)
+
+  ;; Clock status: accepted. Matches hal/linux/clock_base.aln CLOCK-OK.
+  (def CLOCK-OK () -> i64 0)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Worker status, reap reasons and result codes
+  ;; ---------------------------------------------------------------------------
+
+  ;; Status 0: the app has no worker and no record.
+  (def COLD () -> i64 0)
+  ;; Status 1: launched, but not ready to draw yet.
+  (def STARTING () -> i64 1)
+  ;; Status 2: on screen and running. At most one worker.
+  (def FOREGROUND () -> i64 2)
+  ;; Status 3: running off screen.
+  (def BACKGROUND () -> i64 3)
+  ;; Status 4: keeps its memory but must not execute.
+  (def SUSPENDED () -> i64 4)
+  ;; Status 5: terminated and acknowledged; holds no memory.
+  (def REAPED () -> i64 5)
+  ;; Status 6: termination ordered or worker gone, but host teardown not yet acknowledged. Keeps its pages and slot.
+  (def TEARING_DOWN () -> i64 6)
+
+  ;; Pressure level and reap reason 1: memory runs low.
+  (def MEM-PRESSURE-MODERATE () -> i64 1)
+  ;; Pressure level and reap reason 2: the system is about to run out of memory.
+  (def MEM-PRESSURE-CRITICAL () -> i64 2)
+  ;; Reap reason 3: a new worker needed the slot or the memory.
+  (def REAP-FOR-LAUNCH () -> i64 3)
+  ;; Reap reason 4: a worker grew and all workers together passed MAX-TOTAL-PAGES.
+  (def REAP-FOR-GROWTH () -> i64 4)
+  ;; Reap reason 5: the host must execute a crash teardown.
+  (def REAP-FOR-CRASH () -> i64 5)
+  ;; Reap reason 6: the host must execute an exit teardown.
+  (def REAP-FOR-EXIT () -> i64 6)
+  ;; Reap reason 7: a persisted teardown re-published after a restart.
+  (def REAP-FOR-RECONCILE () -> i64 7)
+
+  ;; Code 0: done.
+  (def ALR-OK () -> i64 0)
+  ;; Code 10: app id, pressure level or target out of range.
+  (def ERR-BAD-ARG () -> i64 10)
+  ;; Code 11: time is negative, too large or earlier than the last accepted time, or the clock provenance is not
+  ;; CLOCK-BOOTTIME with CLOCK-OK.
+  (def ERR-BAD-CLOCK () -> i64 11)
+  ;; Code 12: no record for this app.
+  (def ERR-UNKNOWN-APP () -> i64 12)
+  ;; Code 13: the generation is not the one of the live worker.
+  (def ERR-STALE-GEN () -> i64 13)
+  ;; Code 14: the lifecycle has no such step from the current status.
+  (def ERR-BAD-TRANSITION () -> i64 14)
+  ;; Code 15: refused because the screen is locked.
+  (def ERR-LOCKED () -> i64 15)
+  ;; Code 16: the app already has a live worker; switch to that one.
+  (def ERR-ALREADY-LIVE () -> i64 16)
+  ;; Code 17: a consent prompt is open and does not allow this.
+  (def ERR-PROMPT-OPEN () -> i64 17)
+  ;; Code 18: the unlock or authority epoch belongs to an earlier lock or session.
+  (def ERR-STALE-EPOCH () -> i64 18)
+  ;; Code 19: no generation or lock epoch is left, so nothing new may start.
+  (def ERR-EXHAUSTED () -> i64 19)
+  ;; Code and reap reason 20: a worker is above MAX-WORKER-PAGES, or its page count is negative.
+  (def ERR-MEM-CAP-EXCEEDED () -> i64 20)
+  ;; Code 21: accounted pages or slots include TEARING_DOWN workers that still need host teardown acknowledgment.
+  (def ERR-TEARDOWN-PENDING () -> i64 21)
+  ;; Code 22: the AuthorityView is malformed: transport identity, epochs, foreground app or prompt generation out of
+  ;; range, or the transport does not belong to the named worker.
+  (def ERR-BAD-AUTHORITY () -> i64 22)
+  ;; Code 23: refused while the restart fence is held, until the restored teardowns are acknowledged.
+  (def ERR-FENCED () -> i64 23)
+
+  ;; ---------------------------------------------------------------------------
+  ;; State
+  ;; ---------------------------------------------------------------------------
+
+  ;; One worker, or the record of a reaped one. last-active-ms is the last time it was launched, resumed or on screen.
+  ;; started is nil until the worker has said that it is ready. gen is the launch generation and never changes.
+  ;; pid is the host instance handle and transport-id the launch endpoint; both never change. ack-token is 0 while
+  ;; live, then the explicit teardown token until the record is dropped.
+  (struct Worker
+    (app-id i64)
+    (gen i64)
+    (status i64)
+    (pages i64)
+    (last-active-ms i64)
+    (started bool)
+    (pid i64)
+    (ack-token i64)
+    (transport-id i64))
+
+  ;; Current authority snapshot for one event. Field meanings are in the header. prompt-gen is the generation of the
+  ;; authority active prompt owner, or 0 for none. transport-id is the trusted transport identity. clock-id and
+  ;; clock-status come from the clock_base ClockStep.
+  (struct AuthorityView
+    (locked bool)
+    (revocation-pending bool)
+    (quarantined bool)
+    (session-epoch i64)
+    (focus-epoch i64)
+    (mode-epoch i64)
+    (foreground-app i64)
+    (prompt-gen i64)
+    (transport-id i64)
+    (clock-id i64)
+    (clock-status i64))
+
+  ;; All records in order of app id. front-gen names the worker the user asked for last, and prompt-gen the owner
+  ;; of the open consent prompt; both are 0 for none. The auth epochs are the high-water marks of authority epochs
+  ;; seen. pid-counter and ack-counter are the high-water marks for instance handles and teardown tokens. fenced
+  ;; holds new admissions after a restart until restored teardowns are acknowledged.
+  (struct ReaperState
+    (workers (list Worker))
+    (gen-counter i64)
+    (front-gen i64)
+    (prompt-gen i64)
+    (locked bool)
+    (lock-epoch i64)
+    (clock-ms i64)
+    (auth-session-epoch i64)
+    (auth-focus-epoch i64)
+    (auth-mode-epoch i64)
+    (pid-counter i64)
+    (ack-counter i64)
+    (fenced bool)
+    (refused bool)
+    (sup-tid i64))
+
+  ;; Order to the host: terminate the worker of app-id with this launch gen, pid and ack token.
+  (struct ReapAction
+    (app-id i64)
+    (gen i64)
+    (reason i64)
+    (pid i64)
+    (ack-token i64))
+
+  ;; Next state, result code, and the workers to terminate in this order.
+  (struct ReaperResult
+    (state ReaperState)
+    (code i64)
+    (actions (list ReapAction)))
+
+  ;; Result without anything to terminate.
+  (def- result ((st ReaperState) (code i64)) -> ReaperResult
+    (make-ReaperResult st code nil))
+
+  ;; v when it lies in 0..top, else top, which refuses all later launches, unlocks or times.
+  (def- or-top ((v i64) (top i64)) -> i64
+    (if (and (fx>= v 0) (fx<= v top)) v top))
+
+  ;; Lock epoch after one more lock.
+  (def- next-epoch ((epoch i64)) -> i64
+    (if (fx< epoch (MAX-EPOCH)) (fx+ epoch 1) (MAX-EPOCH)))
+
+  ;; First-boot state: locked, with lock epoch 1 and no fence, because no worker exists yet. A restart must use
+  ;; alr-reconcile-after-restart instead; alr-init-from exists only to continue persistence on first boot.
+  (def alr-init-from ((gen-counter i64) (lock-epoch i64) (clock-ms i64)
+                      (session-epoch i64) (focus-epoch i64) (mode-epoch i64)
+                      (pid-counter i64) (ack-counter i64)) -> ReaperState
+    (make-ReaperState nil (or-top gen-counter (MAX-GEN)) 0 0 t (next-epoch (or-top lock-epoch (MAX-EPOCH)))
+                      (or-top clock-ms (MAX-CLOCK-MS)) (or-top session-epoch (MAX-EPOCH))
+                      (or-top focus-epoch (MAX-EPOCH)) (or-top mode-epoch (MAX-EPOCH))
+                      (or-top pid-counter (MAX-GEN)) (or-top ack-counter (MAX-GEN)) nil nil 0))
+
+  ;; State at first boot: locked, with lock epoch 1.
+  (def alr-init () -> ReaperState
+    (alr-init-from 0 0 0 0 0 0 0 0))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Queries
+  ;; ---------------------------------------------------------------------------
+
+  ;; Record of app-id in ws, or nil.
+  (def- find-worker ((ws (list Worker)) (app-id i64)) -> (? Worker)
+    (cond
+      ((null ws) nil)
+      ((fx= (worker-app-id (car ws)) app-id) (car ws))
+      (t (find-worker (cdr ws) app-id))))
+
+  ;; Record of app-id, or nil for a COLD app.
+  (def alr-find ((st ReaperState) (app-id i64)) -> (? Worker)
+    (find-worker (reaperstate-workers st) app-id))
+
+  ;; Status of app-id.
+  (def alr-status ((st ReaperState) (app-id i64)) -> i64
+    (let ((w (alr-find st app-id)))
+      (if (null w) (COLD) (worker-status w))))
+
+  ;; Generation to use for messages to and from the worker of app-id, or 0 when it has no live worker.
+  (def alr-gen ((st ReaperState) (app-id i64)) -> i64
+    (let ((w (alr-find st app-id)))
+      (if (or (null w) (not (live? w))) 0 (worker-gen w))))
+
+  ;; Instance handle of app-id, or 0 when it has no record. The handle never changes for a record.
+  (def alr-pid ((st ReaperState) (app-id i64)) -> i64
+    (let ((w (alr-find st app-id)))
+      (if (null w) 0 (worker-pid w))))
+
+  ;; Teardown token of app-id, or 0 when it has no record or no teardown was issued. Preserved until dropped.
+  (def alr-ack-token ((st ReaperState) (app-id i64)) -> i64
+    (let ((w (alr-find st app-id)))
+      (if (null w) 0 (worker-ack-token w))))
+
+  ;; True for a worker that has not been reaped and is not tearing down.
+  (def- live? ((w Worker)) -> bool
+    (let ((s (worker-status w)))
+      (or (fx= s (STARTING)) (fx= s (FOREGROUND)) (fx= s (BACKGROUND)) (fx= s (SUSPENDED)))))
+
+  ;; True for a worker whose teardown is owed.
+  (def- tearing? ((w Worker)) -> bool
+    (fx= (worker-status w) (TEARING_DOWN)))
+
+  ;; Add up the pages of ws. REAPED records hold none.
+  (def- sum-pages ((ws (list Worker)) (acc i64)) -> i64
+    (if (null ws) acc (sum-pages (cdr ws) (fx+ acc (worker-pages (car ws))))))
+
+  ;; Pages in all accounted workers, live plus TEARING_DOWN.
+  (def alr-total-pages ((st ReaperState)) -> i64
+    (sum-pages (reaperstate-workers st) 0))
+
+  ;; Count the live workers of ws.
+  (def- count-live ((ws (list Worker)) (acc i64)) -> i64
+    (if (null ws) acc (count-live (cdr ws) (if (live? (car ws)) (fx+ acc 1) acc))))
+
+  ;; Number of live workers.
+  (def alr-live-count ((st ReaperState)) -> i64
+    (count-live (reaperstate-workers st) 0))
+
+  ;; Count the accounted workers of ws: live plus TEARING_DOWN.
+  (def- count-accounted ((ws (list Worker)) (acc i64)) -> i64
+    (if (null ws)
+      acc
+      (count-accounted (cdr ws)
+        (if (or (live? (car ws)) (tearing? (car ws))) (fx+ acc 1) acc))))
+
+  ;; Number of workers counted against the slot cap: live plus TEARING_DOWN.
+  (def alr-accounted-count ((st ReaperState)) -> i64
+    (count-accounted (reaperstate-workers st) 0))
+
+  ;; Count the TEARING_DOWN workers of ws.
+  (def- count-teardown ((ws (list Worker)) (acc i64)) -> i64
+    (if (null ws) acc (count-teardown (cdr ws) (if (tearing? (car ws)) (fx+ acc 1) acc))))
+
+  ;; Number of workers waiting for teardown acknowledgment.
+  (def alr-teardown-count ((st ReaperState)) -> i64
+    (count-teardown (reaperstate-workers st) 0))
+
+  ;; Say whether a message that claims app-id and gen comes from the live worker: ALR-OK or the refusal code.
+  (def alr-check-message ((st ReaperState) (app-id i64) (gen i64)) -> i64
+    (let ((w (alr-find st app-id)))
+      (cond
+        ((null w) (ERR-UNKNOWN-APP))
+        ((or (not (live? w)) (not (fx= (worker-gen w) gen))) (ERR-STALE-GEN))
+        (t (ALR-OK)))))
+
+  ;; True when now-ms is in range and not before the last accepted time.
+  (def- clock-ok? ((st ReaperState) (now-ms i64)) -> bool
+    (and (fx>= now-ms (reaperstate-clock-ms st)) (fx<= now-ms (MAX-CLOCK-MS))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Authority and clock validation
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when the AuthorityView carries the right provenance for a timestamp: CLOCK-BOOTTIME with CLOCK-OK.
+  (def- provenance-ok? ((auth AuthorityView)) -> bool
+    (and (fx= (authorityview-clock-id auth) (CLOCK-BOOTTIME))
+         (fx= (authorityview-clock-status auth) (CLOCK-OK))))
+
+  ;; First authority failure for one event, or ALR-OK. The order is the security order: malformed view first, then
+  ;; regressed epochs, then the lock fence. Clock provenance and range are checked by the caller afterwards, so a
+  ;; locked device is refused before any clock value is trusted. A quarantined service is not a lock fence.
+  (def- auth-code ((st ReaperState) (auth AuthorityView) (need-unlocked bool)) -> i64
+    (cond
+      ((fx<= (authorityview-transport-id auth) 0) (ERR-BAD-AUTHORITY))
+      ((or (fx< (authorityview-session-epoch auth) 0) (fx> (authorityview-session-epoch auth) (MAX-EPOCH))) (ERR-BAD-AUTHORITY))
+      ((or (fx< (authorityview-focus-epoch auth) 0) (fx> (authorityview-focus-epoch auth) (MAX-EPOCH))) (ERR-BAD-AUTHORITY))
+      ((or (fx< (authorityview-mode-epoch auth) 0) (fx> (authorityview-mode-epoch auth) (MAX-EPOCH))) (ERR-BAD-AUTHORITY))
+      ((or (fx< (authorityview-foreground-app auth) 0) (fx> (authorityview-foreground-app auth) (MAX-APP-ID))) (ERR-BAD-AUTHORITY))
+      ((or (fx< (authorityview-prompt-gen auth) 0) (fx> (authorityview-prompt-gen auth) (MAX-GEN))) (ERR-BAD-AUTHORITY))
+      ((fx< (authorityview-session-epoch auth) (reaperstate-auth-session-epoch st)) (ERR-STALE-EPOCH))
+      ((fx< (authorityview-focus-epoch auth) (reaperstate-auth-focus-epoch st)) (ERR-STALE-EPOCH))
+      ((fx< (authorityview-mode-epoch auth) (reaperstate-auth-mode-epoch st)) (ERR-STALE-EPOCH))
+      ((and need-unlocked
+            (or (authorityview-locked auth) (authorityview-revocation-pending auth)))
+       (ERR-LOCKED))
+      (t (ALR-OK))))
+
+  ;; Supervisor-view failure without the regressed-epoch check, for the drain while locked or fenced.
+  (def- auth-code-fresh ((st ReaperState) (auth AuthorityView) (need-unlocked bool)) -> i64
+    (cond
+      ((fx<= (authorityview-transport-id auth) 0) (ERR-BAD-AUTHORITY))
+      ((or (fx< (authorityview-session-epoch auth) 0) (fx> (authorityview-session-epoch auth) (MAX-EPOCH))) (ERR-BAD-AUTHORITY))
+      ((or (fx< (authorityview-focus-epoch auth) 0) (fx> (authorityview-focus-epoch auth) (MAX-EPOCH))) (ERR-BAD-AUTHORITY))
+      ((or (fx< (authorityview-mode-epoch auth) 0) (fx> (authorityview-mode-epoch auth) (MAX-EPOCH))) (ERR-BAD-AUTHORITY))
+      ((or (fx< (authorityview-foreground-app auth) 0) (fx> (authorityview-foreground-app auth) (MAX-APP-ID))) (ERR-BAD-AUTHORITY))
+      ((or (fx< (authorityview-prompt-gen auth) 0) (fx> (authorityview-prompt-gen auth) (MAX-GEN))) (ERR-BAD-AUTHORITY))
+      ((and need-unlocked
+            (or (authorityview-locked auth) (authorityview-revocation-pending auth)))
+       (ERR-LOCKED))
+      (t (ALR-OK))))
+
+  ;; State with the authority high-water marks raised to the view. Call only when auth-code passed or the event still
+  ;; records them fail-closed.
+  (def- auth-advance ((st ReaperState) (auth AuthorityView)) -> ReaperState
+    (reaperstate-with-auth-mode-epoch
+      (reaperstate-with-auth-focus-epoch
+        (reaperstate-with-auth-session-epoch st (authorityview-session-epoch auth))
+        (authorityview-focus-epoch auth))
+      (authorityview-mode-epoch auth)))
+
+  ;; True when any authority fence is active for this event: auth lock, revocation, or state lock. Quarantine is
+  ;; checked per capability in core.authority and is not a device fence.
+  (def- auth-fenced? ((st ReaperState) (auth AuthorityView)) -> bool
+    (or (reaperstate-locked st) (authorityview-locked auth) (authorityview-revocation-pending auth)))
+
+  ;; Refusal code while a fence is active: ERR-FENCED for the restart fence, else ERR-LOCKED, else ALR-OK.
+  (def- fence-code ((st ReaperState) (auth AuthorityView)) -> i64
+    (cond
+      ((or (reaperstate-fenced st) (reaperstate-refused st)) (ERR-FENCED))
+      ((auth-fenced? st auth) (ERR-LOCKED))
+      (t (ALR-OK))))
+
+  ;; True when auth presents the transport bound to w at launch. Forged or cross-worker transports fail.
+  (def- transport-ok? ((w Worker) (auth AuthorityView)) -> bool
+    (fx= (authorityview-transport-id auth) (worker-transport-id w)))
+
+  ;; True when tid is no live-or-tearing-down worker endpoint in ws. A REAPED endpoint may be bound again.
+  (def- tid-live-free? ((ws (list Worker)) (tid i64)) -> bool
+    (cond
+      ((null ws) t)
+      ((and (not (fx= (worker-status (car ws)) (REAPED))) (fx= (worker-transport-id (car ws)) tid)) nil)
+      (t (tid-live-free? (cdr ws) tid))))
+
+  ;; True when tid is no live worker endpoint in ws. A TEARING_DOWN or REAPED endpoint is closed and never
+  ;; blocks the supervisor channel, so a restored worker can never collide with it.
+  (def- tid-free? ((ws (list Worker)) (tid i64)) -> bool
+    (cond
+      ((null ws) t)
+      ((and (live? (car ws)) (fx= (worker-transport-id (car ws)) tid)) nil)
+      (t (tid-free? (cdr ws) tid))))
+
+  ;; True when auth presents the trusted supervisor channel: positive, distinct from every live worker
+  ;; endpoint, and matching the pinned supervisor transport once one is pinned.
+  (def- supervisor-ok? ((st ReaperState) (auth AuthorityView)) -> bool
+    (and (fx> (authorityview-transport-id auth) 0)
+         (tid-free? (reaperstate-workers st) (authorityview-transport-id auth))
+         (or (fx= (reaperstate-sup-tid st) 0) (fx= (reaperstate-sup-tid st) (authorityview-transport-id auth)))))
+
+  ;; Supervisor-view code. Only while the restart fence is held do the epoch floors re-anchor instead of
+  ;; refusing a regressed epoch: a shell restart re-initializes core.authority so the epochs restart at 1, and
+  ;; the fenced drain is the one authentic path that may lower the floors. A normal screen lock never
+  ;; re-anchors, so a replayed pre-lock view is still refused with ERR-STALE-EPOCH.
+  (def- supervisor-code ((st ReaperState) (auth AuthorityView) (need-unlocked bool)) -> i64
+    (if (reaperstate-fenced st)
+      (auth-code-fresh st auth need-unlocked)
+      (auth-code st auth need-unlocked)))
+
+  ;; Prompt owner of the live authority view. The effective prompt is this value only while unlocked and unfenced.
+  (def- live-prompt ((auth AuthorityView)) -> i64
+    (authorityview-prompt-gen auth))
+
+  ;; Prompt that actually protects while this event is handled. A locked or fenced device has no prompt. Quarantine
+  ;; does not clear it.
+  (def- effective-prompt ((st ReaperState) (auth AuthorityView)) -> i64
+    (if (or (reaperstate-locked st) (reaperstate-fenced st) (authorityview-locked auth)
+            (authorityview-revocation-pending auth))
+      0
+      (live-prompt auth)))
+
+  ;; Refresh the cached prompt to the effective value after a successful event.
+  (def- sync-prompt ((st ReaperState) (auth AuthorityView)) -> ReaperState
+    (reaperstate-with-prompt-gen st (effective-prompt st auth)))
+
+  ;; True when the view is well formed for a fail-closed lock: positive transport and every range-checked field
+  ;; in range. Lock fences and quarantine flags do not matter because locking is always allowed.
+  (def- lock-view-ok? ((auth AuthorityView)) -> bool
+    (and (fx> (authorityview-transport-id auth) 0)
+         (fx>= (authorityview-session-epoch auth) 0) (fx<= (authorityview-session-epoch auth) (MAX-EPOCH))
+         (fx>= (authorityview-focus-epoch auth) 0) (fx<= (authorityview-focus-epoch auth) (MAX-EPOCH))
+         (fx>= (authorityview-mode-epoch auth) 0) (fx<= (authorityview-mode-epoch auth) (MAX-EPOCH))
+         (fx>= (authorityview-foreground-app auth) 0) (fx<= (authorityview-foreground-app auth) (MAX-APP-ID))
+         (fx>= (authorityview-prompt-gen auth) 0) (fx<= (authorityview-prompt-gen auth) (MAX-GEN))))
+
+  ;; True when one more teardown token can be minted without passing MAX-GEN.
+  (def- ack-headroom? ((st ReaperState)) -> bool
+    (fx< (reaperstate-ack-counter st) (MAX-GEN)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Record updates
+  ;; ---------------------------------------------------------------------------
+
+  ;; Put w in its place by app id, replacing an earlier record of the same app.
+  (def- put-worker ((ws (list Worker)) (w Worker)) -> (list Worker)
+    (cond
+      ((null ws) (list w))
+      ((fx= (worker-app-id (car ws)) (worker-app-id w)) (cons w (cdr ws)))
+      ((fx> (worker-app-id (car ws)) (worker-app-id w)) (cons w ws))
+      (t (cons (car ws) (put-worker (cdr ws) w)))))
+
+  ;; Store w in st.
+  (def- store ((st ReaperState) (w Worker)) -> ReaperState
+    (reaperstate-with-workers st (put-worker (reaperstate-workers st) w)))
+
+  ;; Move the clock.
+  (def- at-time ((st ReaperState) (now-ms i64)) -> ReaperState
+    (reaperstate-with-clock-ms st now-ms))
+
+  ;; w with another status, active at now-ms.
+  (def- active-as ((w Worker) (status i64) (now-ms i64)) -> Worker
+    (worker-with-last-active-ms (worker-with-status w status) now-ms))
+
+  ;; Move the worker on screen, if any, to the background, where its idle time starts at now-ms.
+  (def- demote-front ((ws (list Worker)) (now-ms i64)) -> (list Worker)
+    (if (null ws)
+      nil
+      (cons (if (fx= (worker-status (car ws)) (FOREGROUND)) (active-as (car ws) (BACKGROUND) now-ms) (car ws))
+            (demote-front (cdr ws) now-ms))))
+
+  ;; Put w on screen in place of the current foreground worker.
+  (def- bring-to-front ((st ReaperState) (w Worker) (now-ms i64)) -> ReaperState
+    (store (reaperstate-with-workers st (demote-front (reaperstate-workers st) now-ms))
+           (active-as w (FOREGROUND) now-ms)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Reaper
+  ;; ---------------------------------------------------------------------------
+
+  ;; Last rank that moderate pressure, a launch or growth may reap.
+  (def- RANK-UNPROTECTED () -> i64 2)
+
+  ;; Last rank that critical pressure may reap.
+  (def- RANK-FRONT () -> i64 4)
+
+  ;; Place of w in the reap order. Ranks 3 and 4 are protected, and 5 is already gone or tearing down.
+  (def- reap-rank ((w Worker) (prompt-gen i64)) -> i64
+    (let ((s (worker-status w)))
+      (cond
+        ((fx= s (REAPED)) 5)
+        ((fx= s (TEARING_DOWN)) 5)
+        ((fx= s (FOREGROUND)) (RANK-FRONT))
+        ((fx= (worker-gen w) prompt-gen) 3)
+        ((fx= s (SUSPENDED)) 0)
+        ((fx= s (BACKGROUND)) 1)
+        (t (RANK-UNPROTECTED)))))
+
+  ;; True when a must be reaped before b. Equal workers keep their order, which is by app id.
+  (def- before? ((a Worker) (b Worker) (prompt-gen i64)) -> bool
+    (let ((ra (reap-rank a prompt-gen)) (rb (reap-rank b prompt-gen)))
+      (or (fx< ra rb)
+          (and (fx= ra rb) (fx< (worker-last-active-ms a) (worker-last-active-ms b))))))
+
+  ;; First worker to reap up to rank limit, or nil.
+  (def- pick-victim ((ws (list Worker)) (prompt-gen i64) (limit i64) (best (? Worker))) -> (? Worker)
+    (if (null ws)
+      best
+      (let ((w (car ws)))
+        (pick-victim (cdr ws) prompt-gen limit
+          (if (and (fx<= (reap-rank w prompt-gen) limit) (or (null best) (before? w best prompt-gen))) w best)))))
+
+  ;; Turn w into a TEARING_DOWN record with a fresh ack token, keeping launch gen, pid and transport intact, and
+  ;; forget it as front choice and prompt owner. charge is the measured pages that stay counted until the host
+  ;; acknowledges the teardown.
+  (def- reap-one ((st ReaperState) (w Worker) (charge i64) (prompt i64)) -> ReaperState
+    (let* ((tok (fx+ (reaperstate-ack-counter st) 1)) (old (worker-gen w)))
+      (make-ReaperState
+        (put-worker (reaperstate-workers st)
+                    (make-Worker (worker-app-id w) old (TEARING_DOWN) charge (worker-last-active-ms w) nil
+                                 (worker-pid w) tok (worker-transport-id w)))
+        (reaperstate-gen-counter st)
+        (if (fx= (reaperstate-front-gen st) old) 0 (reaperstate-front-gen st))
+        (if (or (fx= (reaperstate-prompt-gen st) old) (fx= prompt old)) 0 (reaperstate-prompt-gen st))
+        (reaperstate-locked st) (reaperstate-lock-epoch st) (reaperstate-clock-ms st)
+        (reaperstate-auth-session-epoch st) (reaperstate-auth-focus-epoch st) (reaperstate-auth-mode-epoch st)
+        (reaperstate-pid-counter st) tok (reaperstate-fenced st) (reaperstate-refused st) (reaperstate-sup-tid st))))
+
+  ;; Pages in live workers only, excluding TEARING_DOWN. Reaping stops on this live total so one pressure does not
+  ;; over-reap when teardowns are still owed.
+  (def- live-pages-of ((ws (list Worker)) (acc i64)) -> i64
+    (if (null ws) acc (live-pages-of (cdr ws) (if (live? (car ws)) (fx+ acc (worker-pages (car ws))) acc))))
+
+  ;; True when live workers meet the targets, regardless of TEARING_DOWN pages.
+  (def- live-meets? ((st ReaperState) (target i64) (max-live i64)) -> bool
+    (and (fx<= (live-pages-of (reaperstate-workers st) 0) target) (fx<= (alr-live-count st) max-live)))
+
+  ;; True when accounted workers meet the targets, TEARING_DOWN included.
+  (def- total-meets? ((st ReaperState) (target i64) (max-acct i64)) -> bool
+    (and (fx<= (alr-total-pages st) target) (fx<= (alr-accounted-count st) max-acct)))
+
+  ;; Reap up to rank limit until live workers meet the targets, or no victim is. prompt is the effective prompt
+  ;; owner for victim protection. When accounted workers miss the target while teardowns are owed, the result is
+  ;; ERR-TEARDOWN-PENDING even if a protected worker still blocks the live target after reaps were issued.
+  (def- reap-until ((st ReaperState) (target i64) (max-live i64) (limit i64) (reason i64)
+                    (acts (list ReapAction)) (prompt i64)) -> ReaperResult
+    (let ((v (if (live-meets? st target max-live)
+               nil
+               (pick-victim (reaperstate-workers st) prompt limit nil))))
+      (cond
+        ((null v)
+         (make-ReaperResult (reaperstate-with-prompt-gen st prompt)
+           (cond
+             ((total-meets? st target (MAX-WORKERS)) (ALR-OK))
+             ((fx> (alr-teardown-count st) 0) (ERR-TEARDOWN-PENDING))
+             (t (ALR-OK)))
+           (reverse acts)))
+        ((not (ack-headroom? st))
+         (make-ReaperResult (reaperstate-with-prompt-gen st prompt) (ERR-EXHAUSTED) (reverse acts)))
+        (t
+         (let* ((tok (fx+ (reaperstate-ack-counter st) 1))
+                (s1 (reap-one st v (worker-pages v) prompt)))
+           (reap-until s1 target max-live limit reason
+                       (cons (make-ReapAction (worker-app-id v) (worker-gen v) reason
+                                              (worker-pid v) tok) acts)
+                       (if (fx= prompt (worker-gen v)) 0 prompt)))))))
+
+  ;; Handle memory pressure: reap until at most target pages are left. Only the critical level may reach the protected
+  ;; workers. A supervisor receipt: it must present the trusted supervisor channel and pins that transport, so only
+  ;; the critical level may reap protected workers and only from the supervisor. The call needs no time, so a broken
+  ;; clock cannot hold it up, but the authority view is still checked. Protection follows the effective prompt.
+  ;; When teardown acknowledgments are owed it returns ERR-TEARDOWN-PENDING with the reaps started. An empty pending
+  ;; refusal never advances floors.
+  (def alr-pressure ((st ReaperState) (auth AuthorityView) (level i64) (target i64)) -> ReaperResult
+    (cond
+      ((reaperstate-refused st) (result st (ERR-FENCED)))
+      ((or (fx< level (MEM-PRESSURE-MODERATE)) (fx> level (MEM-PRESSURE-CRITICAL))
+           (fx< target 0) (fx> target (MAX-TOTAL-PAGES))) (result st (ERR-BAD-ARG)))
+      ((not (fx= (supervisor-code st auth nil) (ALR-OK))) (result st (supervisor-code st auth nil)))
+      ((not (supervisor-ok? st auth)) (result st (ERR-BAD-AUTHORITY)))
+      (t (let ((r (reap-until (auth-advance st auth) target (MAX-WORKERS)
+                              (if (fx= level (MEM-PRESSURE-CRITICAL)) (RANK-FRONT) (RANK-UNPROTECTED)) level nil
+                              (effective-prompt st auth))))
+           (if (and (fx= (reaperresult-code r) (ERR-TEARDOWN-PENDING)) (null (reaperresult-actions r))
+                    (fx= (alr-teardown-count (reaperresult-state r)) (alr-teardown-count st)))
+             (make-ReaperResult st (ERR-TEARDOWN-PENDING) nil)
+             (make-ReaperResult (reaperstate-with-sup-tid (reaperresult-state r) (authorityview-transport-id auth))
+                                (reaperresult-code r) (reaperresult-actions r)))))))
+
+  ;; Record the memory of a worker as measured by the host, on the worker's own endpoint with strict epoch
+  ;; checks. A bad count reaps that worker at once, whatever its status, and the measured over-cap charge stays on
+  ;; the TEARING_DOWN record until the ack lands; it is never forgiven. Charges above MAX-CHARGED-PAGES saturate.
+  ;; An over-cap reap is an accepted receipt and advances. The call needs no time either. When growth cannot fit
+  ;; while teardowns are owed it returns ERR-TEARDOWN-PENDING with the growth recorded and reaps started.
+  (def alr-report-pages ((st ReaperState) (auth AuthorityView) (app-id i64) (gen i64) (pages i64)) -> ReaperResult
+    (let ((w (alr-find st app-id))
+          (code (alr-check-message st app-id gen)))
+      (cond
+        ((reaperstate-refused st) (result st (ERR-FENCED)))
+        ((or (null w) (not (fx= code (ALR-OK)))) (result st code))
+        ((not (fx= (auth-code st auth nil) (ALR-OK))) (result st (auth-code st auth nil)))
+        ((not (transport-ok? w auth)) (result st (ERR-BAD-AUTHORITY)))
+        ((or (fx< pages 0) (fx> pages (MAX-WORKER-PAGES)))
+         (if (not (ack-headroom? st))
+           (result st (ERR-EXHAUSTED))
+           (let* ((charge
+                    (cond
+                      ((fx< pages 0) (worker-pages w))
+                      ((fx> pages (MAX-CHARGED-PAGES)) (MAX-CHARGED-PAGES))
+                      (t pages)))
+                  (prompt (effective-prompt st auth))
+                  (tok (fx+ (reaperstate-ack-counter st) 1))
+                  (s1 (reap-one (auth-advance st auth) w charge prompt))
+                  (final-prompt (if (fx= prompt gen) 0 prompt))
+                  (s2 (reaperstate-with-prompt-gen s1 final-prompt)))
+             (make-ReaperResult s2 (ERR-MEM-CAP-EXCEEDED)
+                                (list (make-ReapAction app-id gen (ERR-MEM-CAP-EXCEEDED) (worker-pid w) tok))))))
+        (t (reap-until (sync-prompt (store (auth-advance st auth) (worker-with-pages w pages)) auth)
+                       (MAX-TOTAL-PAGES) (MAX-WORKERS) (RANK-UNPROTECTED) (REAP-FOR-GROWTH) nil (effective-prompt st auth))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Teardown acknowledgment, worker exit and crash
+  ;; ---------------------------------------------------------------------------
+
+  ;; Acknowledge the host teardown of app-id. A supervisor receipt: the host presents the launch gen and the ack
+  ;; token issued at teardown on the trusted supervisor transport, distinct from every worker endpoint. The record
+  ;; becomes REAPED and frees its pages only then. When the last teardown lands the restart fence lifts. While the
+  ;; state is locked or fenced the epoch floors re-anchor to the fresh view so the fence drains after an authority
+  ;; reinit. The call needs no time, but the authority view is still checked.
+  (def alr-teardown-ack ((st ReaperState) (auth AuthorityView) (app-id i64) (gen i64) (ack-token i64)) -> ReaperResult
+    (let ((w (alr-find st app-id)))
+      (cond
+        ((reaperstate-refused st) (result st (ERR-FENCED)))
+        ((null w) (result st (ERR-UNKNOWN-APP)))
+        ((not (fx= (supervisor-code st auth nil) (ALR-OK))) (result st (supervisor-code st auth nil)))
+        ((not (supervisor-ok? st auth)) (result st (ERR-BAD-AUTHORITY)))
+        ((not (tearing? w)) (result st (ERR-BAD-TRANSITION)))
+        ((not (fx= (worker-gen w) gen)) (result st (ERR-STALE-GEN)))
+        ((not (fx= (worker-ack-token w) ack-token)) (result st (ERR-STALE-GEN)))
+        (t (let* ((s1 (reaperstate-with-sup-tid (store (sync-prompt (auth-advance st auth) auth)
+                             (worker-with-pages (worker-with-status w (REAPED)) 0)) (authorityview-transport-id auth)))
+                (s2 (if (fx= (count-teardown (reaperstate-workers s1) 0) 0)
+                      (reaperstate-with-fenced s1 nil)
+                      s1)))
+             (result s2 (ALR-OK)))))))
+
+  ;; The worker of app-id exited, reported by the supervisor on the trusted supervisor transport. It moves to
+  ;; TEARING_DOWN with its pages still counted until the host acknowledges, and publishes REAP_FOR_EXIT with the
+  ;; fresh token for re-execution.
+  (def alr-worker-exited ((st ReaperState) (auth AuthorityView) (app-id i64) (gen i64)) -> ReaperResult
+    (let ((w (alr-find st app-id)) (code (alr-check-message st app-id gen)))
+      (cond
+        ((reaperstate-refused st) (result st (ERR-FENCED)))
+        ((or (null w) (not (fx= code (ALR-OK)))) (result st code))
+        ((not (fx= (supervisor-code st auth nil) (ALR-OK))) (result st (supervisor-code st auth nil)))
+        ((not (supervisor-ok? st auth)) (result st (ERR-BAD-AUTHORITY)))
+        ((not (ack-headroom? st)) (result st (ERR-EXHAUSTED)))
+        (t (let* ((prompt (effective-prompt st auth)) (tok (fx+ (reaperstate-ack-counter st) 1))
+                  (s1 (reap-one (auth-advance st auth) w (worker-pages w) prompt))
+                  (final-prompt (if (fx= prompt gen) 0 prompt))
+                  (s2 (reaperstate-with-prompt-gen (reaperstate-with-sup-tid s1 (authorityview-transport-id auth)) final-prompt)))
+             (make-ReaperResult s2 (ALR-OK)
+                                (list (make-ReapAction app-id gen (REAP-FOR-EXIT) (worker-pid w) tok))))))))
+
+  ;; The worker of app-id crashed, reported by the supervisor on the trusted supervisor transport. Like an exit it
+  ;; moves to TEARING_DOWN and publishes REAP_FOR_CRASH with the fresh token.
+  (def alr-worker-crashed ((st ReaperState) (auth AuthorityView) (app-id i64) (gen i64)) -> ReaperResult
+    (let ((w (alr-find st app-id)) (code (alr-check-message st app-id gen)))
+      (cond
+        ((reaperstate-refused st) (result st (ERR-FENCED)))
+        ((or (null w) (not (fx= code (ALR-OK)))) (result st code))
+        ((not (fx= (supervisor-code st auth nil) (ALR-OK))) (result st (supervisor-code st auth nil)))
+        ((not (supervisor-ok? st auth)) (result st (ERR-BAD-AUTHORITY)))
+        ((not (ack-headroom? st)) (result st (ERR-EXHAUSTED)))
+        (t (let* ((prompt (effective-prompt st auth)) (tok (fx+ (reaperstate-ack-counter st) 1))
+                  (s1 (reap-one (auth-advance st auth) w (worker-pages w) prompt))
+                  (final-prompt (if (fx= prompt gen) 0 prompt))
+                  (s2 (reaperstate-with-prompt-gen (reaperstate-with-sup-tid s1 (authorityview-transport-id auth)) final-prompt)))
+             (make-ReaperResult s2 (ALR-OK)
+                                (list (make-ReapAction app-id gen (REAP-FOR-CRASH) (worker-pid w) tok))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Launch
+  ;; ---------------------------------------------------------------------------
+
+  ;; Oldest REAPED record, which has the smallest ack token, or nil. TEARING_DOWN records are never dropped.
+  (def- oldest-reaped ((ws (list Worker)) (best (? Worker))) -> (? Worker)
+    (if (null ws)
+      best
+      (oldest-reaped (cdr ws)
+        (if (and (fx= (worker-status (car ws)) (REAPED)) (or (null best) (fx< (worker-ack-token (car ws)) (worker-ack-token best))))
+          (car ws)
+          best))))
+
+  ;; ws without the record of app-id.
+  (def- drop-worker ((ws (list Worker)) (app-id i64)) -> (list Worker)
+    (cond
+      ((null ws) nil)
+      ((fx= (worker-app-id (car ws)) app-id) (cdr ws))
+      (t (cons (car ws) (drop-worker (cdr ws) app-id)))))
+
+  ;; Make room for a record of app-id: a full table without one loses its oldest REAPED record.
+  (def- free-slot ((ws (list Worker)) (app-id i64)) -> (list Worker)
+    (let ((old (oldest-reaped ws nil)))
+      (if (or (null old) (fx< (len ws) (MAX-WORKERS)) (not (null (find-worker ws app-id))))
+        ws
+        (drop-worker ws (worker-app-id old)))))
+
+  ;; True when a new worker of pages cannot fit until teardowns are acknowledged.
+  (def- blocked-by-teardown? ((st ReaperState) (pages i64)) -> bool
+    (or (fx> (fx+ (alr-total-pages st) pages) (MAX-TOTAL-PAGES))
+        (fx> (fx+ (alr-accounted-count st) 1) (MAX-WORKERS))))
+
+  ;; Reap for one worker of the given size, then add it as STARTING with a fresh gen, pid and launch transport.
+  ;; Every live worker keeps one generation in reserve, so that it can always be reaped. When teardowns block the
+  ;; launch it returns ERR-TEARDOWN-PENDING.
+  (def- start-worker ((st ReaperState) (app-id i64) (pages i64) (now-ms i64) (transport i64) (prompt i64)) -> ReaperResult
+    (let* ((r (reap-until st (fx- (MAX-TOTAL-PAGES) pages) (fx- (MAX-WORKERS) 1) (RANK-UNPROTECTED)
+                          (REAP-FOR-LAUNCH) nil prompt))
+           (st1 (reaperresult-state r))
+           (acts (reaperresult-actions r)))
+      (if (or (blocked-by-teardown? st1 pages)
+              (and (fx>= (len (reaperstate-workers st1)) (MAX-WORKERS))
+                   (null (find-worker (reaperstate-workers st1) app-id))
+                   (null (oldest-reaped (reaperstate-workers st1) nil))))
+        (make-ReaperResult st1 (ERR-TEARDOWN-PENDING) acts)
+        (let* ((gen (fx+ (reaperstate-gen-counter st1) 1))
+               (pid (fx+ (reaperstate-pid-counter st1) 1))
+               (ws (put-worker (free-slot (reaperstate-workers st1) app-id)
+                               (make-Worker app-id gen (STARTING) pages now-ms nil pid 0 transport))))
+          (make-ReaperResult
+            (make-ReaperState ws gen gen prompt nil (reaperstate-lock-epoch st1) now-ms
+                              (reaperstate-auth-session-epoch st1) (reaperstate-auth-focus-epoch st1)
+                              (reaperstate-auth-mode-epoch st1) pid (reaperstate-ack-counter st1) nil nil
+                              (reaperstate-sup-tid st1))
+            (ALR-OK) acts)))))
+
+  ;; Launch app-id with its initial memory at the user's request. The current app stays on screen until the new
+  ;; worker is ready. The new generation and pid are alr-gen and alr-pid of the returned state. While the restart
+  ;; fence is held, or the screen is locked, no admission is allowed. While fenced the code is ERR-FENCED even
+  ;; when the view also shows locked. Launch reserves one teardown token for each live worker including the new
+  ;; one, so no later teardown can overflow MAX-GEN.
+  (def alr-launch ((st ReaperState) (auth AuthorityView) (app-id i64) (pages i64) (now-ms i64)) -> ReaperResult
+    (cond
+      ((reaperstate-refused st) (result st (ERR-FENCED)))
+      ((or (fx< app-id 1) (fx> app-id (MAX-APP-ID))) (result st (ERR-BAD-ARG)))
+      ((or (fx< pages 0) (fx> pages (MAX-WORKER-PAGES))) (result st (ERR-MEM-CAP-EXCEEDED)))
+      ((not (fx= (auth-code st auth nil) (ALR-OK))) (result st (auth-code st auth nil)))
+      ((not (fx= (fence-code st auth) (ALR-OK))) (result st (fence-code st auth)))
+      ((not (provenance-ok? auth)) (result st (ERR-BAD-CLOCK)))
+      ((not (clock-ok? st now-ms)) (result st (ERR-BAD-CLOCK)))
+      ((fx= (alr-status st app-id) (TEARING_DOWN)) (result st (ERR-TEARDOWN-PENDING)))
+      ((fx> (alr-gen st app-id) 0) (result st (ERR-ALREADY-LIVE)))
+      ((not (tid-live-free? (reaperstate-workers st) (authorityview-transport-id auth))) (result st (ERR-BAD-AUTHORITY)))
+      ((and (fx> (reaperstate-sup-tid st) 0) (fx= (authorityview-transport-id auth) (reaperstate-sup-tid st))) (result st (ERR-BAD-AUTHORITY)))
+      ((fx> (fx+ (fx+ (reaperstate-gen-counter st) (alr-live-count st)) 2) (MAX-GEN)) (result st (ERR-EXHAUSTED)))
+      ((fx>= (reaperstate-pid-counter st) (MAX-GEN)) (result st (ERR-EXHAUSTED)))
+      ((fx> (fx+ (reaperstate-ack-counter st) (fx+ (alr-live-count st) 1)) (MAX-GEN)) (result st (ERR-EXHAUSTED)))
+      (t (let ((r (start-worker (auth-advance st auth) app-id pages now-ms (authorityview-transport-id auth)
+                                (effective-prompt st auth))))
+           (if (and (fx= (reaperresult-code r) (ERR-TEARDOWN-PENDING)) (null (reaperresult-actions r)))
+             (result st (ERR-TEARDOWN-PENDING))
+             r)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Lifecycle steps
+  ;; ---------------------------------------------------------------------------
+
+  ;; Run step on the live worker of app-id and gen at now-ms, or refuse a stale sender, a wrong transport, a
+  ;; locked authority or a bad clock. A ready step passes nil for need-unlocked, an unlocked step passes t.
+  (def- with-worker ((st ReaperState) (auth AuthorityView) (app-id i64) (gen i64) (now-ms i64)
+                     (need-unlocked bool) (step (fn (ReaperState Worker) ReaperResult))) -> ReaperResult
+    (let ((w (alr-find st app-id)) (code (alr-check-message st app-id gen)))
+      (cond
+        ((reaperstate-refused st) (result st (ERR-FENCED)))
+        ((or (null w) (not (fx= code (ALR-OK)))) (result st code))
+        ((not (fx= (auth-code st auth need-unlocked) (ALR-OK))) (result st (auth-code st auth need-unlocked)))
+        ((not (transport-ok? w auth)) (result st (ERR-BAD-AUTHORITY)))
+        ((not (provenance-ok? auth)) (result st (ERR-BAD-CLOCK)))
+        ((not (clock-ok? st now-ms)) (result st (ERR-BAD-CLOCK)))
+        (t (funcall step (at-time (sync-prompt (auth-advance st auth) auth) now-ms) w)))))
+
+  ;; The worker says that it can draw. It takes the screen only if the user has not chosen anything else since.
+  ;; Recording readiness for a suspended worker is not promotion and is allowed during a lock; any promotion to
+  ;; foreground or background is refused while a fence is active. A message that was on its way when the screen
+  ;; locked is noted, and the worker stays suspended.
+  (def alr-ready ((st ReaperState) (auth AuthorityView) (app-id i64) (gen i64) (now-ms i64)) -> ReaperResult
+    (with-worker st auth app-id gen now-ms nil
+      (lambda ((s ReaperState) (w Worker)) -> ReaperResult
+        (let ((w1 (worker-with-started w t)))
+          (cond
+            ((worker-started w) (result st (ERR-BAD-TRANSITION)))
+            ((fx= (worker-status w) (SUSPENDED)) (result (store s w1) (ALR-OK)))
+            ((not (fx= (fence-code st auth) (ALR-OK))) (result st (fence-code st auth)))
+            ((fx= (reaperstate-front-gen s) gen) (result (bring-to-front s w1 now-ms) (ALR-OK)))
+            (t (result (store s (active-as w1 (BACKGROUND) now-ms)) (ALR-OK))))))))
+
+  ;; Bring a worker to the front at the user's request. Never while a fence is active. A STARTING worker takes the
+  ;; screen once it is ready, and a SUSPENDED one must be resumed first.
+  (def alr-switch ((st ReaperState) (auth AuthorityView) (app-id i64) (gen i64) (now-ms i64)) -> ReaperResult
+    (with-worker st auth app-id gen now-ms t
+      (lambda ((s ReaperState) (w Worker)) -> ReaperResult
+        (let ((chosen (reaperstate-with-front-gen s gen)))
+          (cond
+            ((not (fx= (fence-code st auth) (ALR-OK))) (result st (fence-code st auth)))
+            ((fx= (worker-status w) (SUSPENDED)) (result st (ERR-BAD-TRANSITION)))
+            ((fx= (worker-status w) (STARTING)) (result (store chosen (active-as w (STARTING) now-ms)) (ALR-OK)))
+            (t (result (bring-to-front chosen w now-ms) (ALR-OK))))))))
+
+  ;; Return to the launcher: the app on screen goes to the background, and no starting worker may take the screen.
+  ;; Never while a fence is active. While fenced the code is ERR-FENCED even when the view also shows locked.
+  (def alr-home ((st ReaperState) (auth AuthorityView) (now-ms i64)) -> ReaperResult
+    (cond
+      ((reaperstate-refused st) (result st (ERR-FENCED)))
+      ((not (fx= (auth-code st auth nil) (ALR-OK))) (result st (auth-code st auth nil)))
+      ((not (fx= (fence-code st auth) (ALR-OK))) (result st (fence-code st auth)))
+      ((not (provenance-ok? auth)) (result st (ERR-BAD-CLOCK)))
+      ((not (clock-ok? st now-ms)) (result st (ERR-BAD-CLOCK)))
+      (t (result (reaperstate-with-front-gen
+                   (reaperstate-with-workers (at-time (sync-prompt (auth-advance st auth) auth) now-ms)
+                                             (demote-front (reaperstate-workers st) now-ms)) 0)
+                 (ALR-OK)))))
+
+  ;; Suspend a BACKGROUND worker. Its idle time keeps counting. The owner of the live prompt must keep running.
+  (def alr-suspend ((st ReaperState) (auth AuthorityView) (app-id i64) (gen i64) (now-ms i64)) -> ReaperResult
+    (with-worker st auth app-id gen now-ms t
+      (lambda ((s ReaperState) (w Worker)) -> ReaperResult
+        (cond
+          ((not (fx= (fence-code st auth) (ALR-OK))) (result st (fence-code st auth)))
+          ((not (fx= (worker-status w) (BACKGROUND))) (result st (ERR-BAD-TRANSITION)))
+          ((fx= (effective-prompt st auth) gen) (result st (ERR-PROMPT-OPEN)))
+          (t (result (store s (worker-with-status w (SUSPENDED))) (ALR-OK)))))))
+
+  ;; Let a SUSPENDED worker run again: in the background, or in STARTING when it never got ready. Never while a
+  ;; fence is active.
+  (def alr-resume ((st ReaperState) (auth AuthorityView) (app-id i64) (gen i64) (now-ms i64)) -> ReaperResult
+    (with-worker st auth app-id gen now-ms t
+      (lambda ((s ReaperState) (w Worker)) -> ReaperResult
+        (cond
+          ((not (fx= (fence-code st auth) (ALR-OK))) (result st (fence-code st auth)))
+          ((not (fx= (worker-status w) (SUSPENDED))) (result st (ERR-BAD-TRANSITION)))
+          (t (result (store s (active-as w (if (worker-started w) (BACKGROUND) (STARTING)) now-ms)) (ALR-OK)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Consent prompt and screen lock
+  ;; ---------------------------------------------------------------------------
+
+  ;; Protect a running worker while its consent prompt is open. The effective authority prompt must show no other
+  ;; open prompt; a live prompt that already names this worker (the authority-first call order) is accepted and the
+  ;; cache is set to it. A stale cache left by an independent authority close never blocks here: live 0 wins and the
+  ;; cache is overwritten with the new gen. Never while a fence is active. While fenced the code is ERR-FENCED.
+  (def alr-open-prompt ((st ReaperState) (auth AuthorityView) (app-id i64) (gen i64)) -> ReaperResult
+    (let* ((code (alr-check-message st app-id gen)) (s (alr-status st app-id)) (w (alr-find st app-id)))
+      (cond
+        ((reaperstate-refused st) (result st (ERR-FENCED)))
+        ((not (fx= (auth-code st auth nil) (ALR-OK))) (result st (auth-code st auth nil)))
+        ((not (fx= (fence-code st auth) (ALR-OK))) (result st (fence-code st auth)))
+        ((not (fx= code (ALR-OK))) (result st code))
+        ((null w) (result st (ERR-UNKNOWN-APP)))
+        ((not (transport-ok? w auth)) (result st (ERR-BAD-AUTHORITY)))
+        ((and (fx> (effective-prompt st auth) 0) (not (fx= (effective-prompt st auth) gen))) (result st (ERR-PROMPT-OPEN)))
+        ((not (or (fx= s (FOREGROUND)) (fx= s (BACKGROUND)))) (result st (ERR-BAD-TRANSITION)))
+        (t (result (reaperstate-with-prompt-gen (auth-advance st auth) gen) (ALR-OK))))))
+
+  ;; End that protection. The cached gen must name this worker; a live 0 after an independent authority close
+  ;; still clears the stale cache.
+  (def alr-close-prompt ((st ReaperState) (auth AuthorityView) (app-id i64) (gen i64)) -> ReaperResult
+    (let* ((code (alr-check-message st app-id gen)) (w (alr-find st app-id)))
+      (cond
+        ((reaperstate-refused st) (result st (ERR-FENCED)))
+        ((not (fx= code (ALR-OK))) (result st code))
+        ((not (fx= (auth-code st auth nil) (ALR-OK))) (result st (auth-code st auth nil)))
+        ((null w) (result st (ERR-UNKNOWN-APP)))
+        ((not (transport-ok? w auth)) (result st (ERR-BAD-AUTHORITY)))
+        ((not (fx= (reaperstate-prompt-gen st) gen)) (result st (ERR-BAD-TRANSITION)))
+        ((not (or (fx= (live-prompt auth) gen) (fx= (live-prompt auth) 0))) (result st (ERR-BAD-TRANSITION)))
+        (t (result (reaperstate-with-prompt-gen (auth-advance st auth) 0) (ALR-OK))))))
+
+  ;; Suspend every live worker of ws. The idle time of the one on screen starts at now-ms.
+  (def- suspend-all ((ws (list Worker)) (now-ms i64)) -> (list Worker)
+    (if (null ws)
+      nil
+      (let* ((w (car ws))
+             (w1 (cond
+                   ((not (live? w)) w)
+                   ((fx= (worker-status w) (FOREGROUND)) (active-as w (SUSPENDED) now-ms))
+                   (t (worker-with-status w (SUSPENDED))))))
+        (cons w1 (suspend-all (cdr ws) now-ms)))))
+
+  ;; Lock the screen: suspend every worker, close the prompt as core.authority does, and start a new lock epoch, also
+  ;; when already locked. The only refusal is a refused restore, which returns ERR-FENCED with the state unchanged;
+  ;; otherwise this is never refused, even with a bad view or a bad clock. With a bad view, a regressed epoch or a
+  ;; bad time it uses the last good clock, without moving the clock or floors from the bad view. The lock still
+  ;; takes effect.
+  (def alr-lock-now ((st ReaperState) (auth AuthorityView) (now-ms i64)) -> ReaperResult
+    (if (reaperstate-refused st)
+      (result st (ERR-FENCED))
+      (let* ((shape-ok (lock-view-ok? auth))
+           (fresh-ok (and shape-ok
+                          (fx>= (authorityview-session-epoch auth) (reaperstate-auth-session-epoch st))
+                          (fx>= (authorityview-focus-epoch auth) (reaperstate-auth-focus-epoch st))
+                          (fx>= (authorityview-mode-epoch auth) (reaperstate-auth-mode-epoch st))))
+           (now (if (and fresh-ok (provenance-ok? auth) (clock-ok? st now-ms)) now-ms (reaperstate-clock-ms st)))
+           (st1 (if fresh-ok (auth-advance st auth) st)))
+      (result (make-ReaperState (suspend-all (reaperstate-workers st1) now) (reaperstate-gen-counter st1) 0 0 t
+                                (next-epoch (reaperstate-lock-epoch st1)) now
+                                (reaperstate-auth-session-epoch st1) (reaperstate-auth-focus-epoch st1)
+                                (reaperstate-auth-mode-epoch st1) (reaperstate-pid-counter st1) (reaperstate-ack-counter st1)
+                                (reaperstate-fenced st1) (reaperstate-refused st1) (reaperstate-sup-tid st1))
+              (ALR-OK)))))
+
+  ;; Unlock the lock with this epoch. A supervisor receipt on the trusted supervisor channel: it must present the
+  ;; pinned supervisor transport once one is pinned and pins it on the first authenticated call. Never while any
+  ;; fence is active: while fenced the code is ERR-FENCED regardless of the view, and the live authority must show
+  ;; unlocked once the fence has drained. The floors re-anchor only while fenced, so a normal screen lock still
+  ;; enforces epoch monotonicity. Workers stay suspended until each one is resumed. The cached prompt is refreshed
+  ;; after the lock clears to the live prompt.
+  (def alr-unlock ((st ReaperState) (auth AuthorityView) (epoch i64) (now-ms i64)) -> ReaperResult
+    (cond
+      ((reaperstate-refused st) (result st (ERR-FENCED)))
+      ((reaperstate-fenced st) (result st (ERR-FENCED)))
+      ((not (fx= (supervisor-code st auth t) (ALR-OK))) (result st (supervisor-code st auth t)))
+      ((not (supervisor-ok? st auth)) (result st (ERR-BAD-AUTHORITY)))
+      ((not (reaperstate-locked st)) (result st (ERR-BAD-TRANSITION)))
+      ((fx= (reaperstate-lock-epoch st) (MAX-EPOCH)) (result st (ERR-EXHAUSTED)))
+      ((not (fx= (reaperstate-lock-epoch st) epoch)) (result st (ERR-STALE-EPOCH)))
+      ((not (provenance-ok? auth)) (result st (ERR-BAD-CLOCK)))
+      ((not (clock-ok? st now-ms)) (result st (ERR-BAD-CLOCK)))
+      (t (let ((unlocked (reaperstate-with-locked (at-time (auth-advance st auth) now-ms) nil)))
+           (result (sync-prompt (reaperstate-with-sup-tid unlocked (authorityview-transport-id auth)) auth) (ALR-OK))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Restart reconciliation
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when one persisted record is well formed for restore: live, tearing down or reaped, with identity, pages
+  ;; and token in range. A live record carries token 0 and at most MAX-WORKER-PAGES; a tearing record carries
+  ;; 1..MAX-GEN and at most MAX-CHARGED-PAGES; a reaped record carries no pages and 1..MAX-GEN. A restart passes
+  ;; every record the old shell held, so a REAPED row is valid input and needs no teardown.
+  (def- persisted-ok? ((w Worker)) -> bool
+    (and (fx>= (worker-app-id w) 1) (fx<= (worker-app-id w) (MAX-APP-ID))
+         (fx> (worker-gen w) 0) (fx<= (worker-gen w) (MAX-GEN))
+         (fx> (worker-pid w) 0) (fx<= (worker-pid w) (MAX-GEN))
+         (fx> (worker-transport-id w) 0)
+         (fx>= (worker-last-active-ms w) 0) (fx<= (worker-last-active-ms w) (MAX-CLOCK-MS))
+         (cond
+           ((tearing? w) (and (fx>= (worker-pages w) 0) (fx<= (worker-pages w) (MAX-CHARGED-PAGES))
+                               (fx> (worker-ack-token w) 0) (fx<= (worker-ack-token w) (MAX-GEN))))
+           ((fx= (worker-status w) (REAPED)) (and (fx= (worker-pages w) 0)
+                                                 (fx> (worker-ack-token w) 0) (fx<= (worker-ack-token w) (MAX-GEN))))
+           ((live? w) (and (fx>= (worker-pages w) 0) (fx<= (worker-pages w) (MAX-WORKER-PAGES))
+                            (fx= (worker-ack-token w) 0)))
+           (t nil))))
+
+  ;; True when w reuses the app id, gen, pid or nonzero ack token of a row of rest.
+  (def- dup-in? ((rest (list Worker)) (w Worker)) -> bool
+    (cond
+      ((null rest) nil)
+      ((or (fx= (worker-app-id (car rest)) (worker-app-id w))
+           (fx= (worker-gen (car rest)) (worker-gen w))
+           (fx= (worker-pid (car rest)) (worker-pid w))
+           (and (fx> (worker-ack-token w) 0) (fx= (worker-ack-token (car rest)) (worker-ack-token w))))
+       t)
+      (t (dup-in? (cdr rest) w))))
+
+  ;; True when td carries no duplicate app id, gen, pid or token and no malformed row, and fits the slot cap.
+  ;; Distinct app ids that share a gen, pid or token are refused, so restored workers keep unique identities.
+  ;; The count cap is checked first: oversized input is refused without the quadratic duplicate scan.
+  (def- persisted-clean? ((ws (list Worker)) (td (list Worker))) -> bool
+    (cond
+      ((fx> (fx+ (len ws) (len td)) (MAX-WORKERS)) nil)
+      ((null td) t)
+      (t
+       (let ((w (car td)))
+         (and (persisted-ok? w) (not (dup-in? (append ws (cdr td)) w))
+              (persisted-clean? (put-worker ws w) (cdr td)))))))
+
+  ;; Fold one persisted record into ws. A live record is restored as TEARING_DOWN with its pages kept, so a
+  ;; worker that outlived the shell is never silently dropped or zeroed. Its token is minted later. A reaped
+  ;; record stays reaped.
+  (def- fold-teardown ((ws (list Worker)) (w Worker)) -> (list Worker)
+    (cond
+      ((tearing? w) (put-worker ws w))
+      ((fx= (worker-status w) (REAPED)) (put-worker ws w))
+      (t (put-worker ws (make-Worker (worker-app-id w) (worker-gen w) (TEARING_DOWN) (worker-pages w)
+                                  (worker-last-active-ms w) nil (worker-pid w) 0 (worker-transport-id w))))))
+
+  ;; Fold every persisted record into an ordered worker list.
+  (def- fold-teardowns ((ws (list Worker)) (td (list Worker))) -> (list Worker)
+    (if (null td) ws (fold-teardowns (fold-teardown ws (car td)) (cdr td))))
+
+  ;; Reap actions for every restored TEARING_DOWN record, in worker order, with identity and token intact. A
+  ;; reaped record needs no further teardown and publishes nothing.
+  (def- reconcile-acts ((ws (list Worker)) (acts (list ReapAction))) -> (list ReapAction)
+    (if (null ws)
+      (reverse acts)
+      (reconcile-acts (cdr ws)
+                      (if (tearing? (car ws))
+                        (cons (make-ReapAction (worker-app-id (car ws)) (worker-gen (car ws)) (REAP-FOR-RECONCILE)
+                                               (worker-pid (car ws)) (worker-ack-token (car ws))) acts)
+                        acts))))
+
+  ;; Largest field sel over ws, starting from base.
+  (def- max-field ((ws (list Worker)) (sel (fn (Worker) i64)) (base i64)) -> i64
+    (if (null ws)
+      base
+      (max-field (cdr ws) sel (if (fx> (funcall sel (car ws)) base) (funcall sel (car ws)) base))))
+
+  ;; ws with fresh tokens for every restored row that had none, in worker order, strictly above the persisted
+  ;; high-water next. An existing token never drags the next mint below next.
+  (def- mint-restored ((ws (list Worker)) (next i64)) -> (list Worker)
+    (if (null ws)
+      nil
+      (let* ((w (car ws))
+             (need (fx= (worker-ack-token w) 0))
+             (tok (if need (fx+ next 1) (worker-ack-token w)))
+             (w1 (if need (worker-with-ack-token w tok) w))
+             (next1 (if need tok next)))
+        (cons w1 (mint-restored (cdr ws) next1)))))
+
+  ;; Rebuild state after a restart with EVERY persisted record. The caller must have persisted every counter
+  ;; before publishing the returned actions, so a crash here cannot replay an older generation, pid or token.
+  ;; Counters are raised past any restored identity. The clock resets to 0 for the new boot and the epoch floors
+  ;; re-anchor to the live authority epochs passed in. The persisted clock-ms from the old boot is range-checked
+  ;; but intentionally not restored. A malformed, duplicate or over-cap restore is refused fail-closed with
+  ;; ERR-BAD-ARG and the fence held, returning the input rows unchanged so a second restart never forgets them.
+  ;; Token exhaustion returns ERR-EXHAUSTED the same way. A REAPED row needs no teardown and the fence clears
+  ;; when no TEARING_DOWN record remains.
+  (def alr-reconcile-after-restart ((gen-counter i64) (lock-epoch i64) (clock-ms i64)
+                                    (session-epoch i64) (focus-epoch i64) (mode-epoch i64)
+                                    (pid-counter i64) (ack-counter i64)
+                                    (teardown (list Worker))) -> ReaperResult
+    (let* ((le (or-top lock-epoch (MAX-EPOCH)))
+           (fence-state (make-ReaperState teardown (or-top gen-counter (MAX-GEN)) 0 0 t (next-epoch le) 0 (or-top session-epoch (MAX-EPOCH)) (or-top focus-epoch (MAX-EPOCH)) (or-top mode-epoch (MAX-EPOCH))
+                                         (or-top pid-counter (MAX-GEN)) (or-top ack-counter (MAX-GEN)) t t 0)))
+      (if (or (fx< session-epoch 0) (fx> session-epoch (MAX-EPOCH))
+              (fx< focus-epoch 0) (fx> focus-epoch (MAX-EPOCH))
+              (fx< mode-epoch 0) (fx> mode-epoch (MAX-EPOCH))
+              (fx< clock-ms 0) (fx> clock-ms (MAX-CLOCK-MS))
+              (fx< gen-counter 0) (fx> gen-counter (MAX-GEN))
+              (fx< lock-epoch 0) (fx> lock-epoch (MAX-EPOCH))
+              (fx< pid-counter 0) (fx> pid-counter (MAX-GEN))
+              (fx< ack-counter 0) (fx> ack-counter (MAX-GEN))
+              (fx> (live-pages-of teardown 0) (MAX-TOTAL-PAGES))
+              (not (persisted-clean? nil teardown)))
+        (make-ReaperResult fence-state (ERR-BAD-ARG) nil)
+        (let* ((raw (fold-teardowns nil teardown))
+               (gc (max-field raw (lambda ((w Worker)) -> i64 (worker-gen w)) (or-top gen-counter (MAX-GEN))))
+               (pc (max-field raw (lambda ((w Worker)) -> i64 (worker-pid w)) (or-top pid-counter (MAX-GEN))))
+               (ac0 (max-field raw (lambda ((w Worker)) -> i64 (worker-ack-token w)) (or-top ack-counter (MAX-GEN))))
+               (tokened (mint-restored raw ac0))
+               (ac (max-field tokened (lambda ((w Worker)) -> i64 (worker-ack-token w)) ac0)))
+          (if (fx> ac (MAX-GEN))
+            (make-ReaperResult fence-state (ERR-EXHAUSTED) nil)
+            (make-ReaperResult (make-ReaperState tokened gc 0 0 t (next-epoch le) 0 session-epoch focus-epoch mode-epoch pc ac
+                                                 (fx> (count-teardown tokened 0) 0) nil 0)
+                               (ALR-OK) (reconcile-acts tokened nil)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Text form
+  ;; ---------------------------------------------------------------------------
+
+  ;; Name of a reap reason.
+  (def- reason-name ((reason i64)) -> str
+    (cond
+      ((fx= reason (MEM-PRESSURE-MODERATE)) "MEM_PRESSURE_MODERATE")
+      ((fx= reason (MEM-PRESSURE-CRITICAL)) "MEM_PRESSURE_CRITICAL")
+      ((fx= reason (REAP-FOR-LAUNCH)) "REAP_FOR_LAUNCH")
+      ((fx= reason (REAP-FOR-GROWTH)) "REAP_FOR_GROWTH")
+      ((fx= reason (REAP-FOR-CRASH)) "REAP_FOR_CRASH")
+      ((fx= reason (REAP-FOR-EXIT)) "REAP_FOR_EXIT")
+      ((fx= reason (REAP-FOR-RECONCILE)) "REAP_FOR_RECONCILE")
+      (t "ERR_MEM_CAP_EXCEEDED")))
+
+  ;; Write actions as "(REAP_WORKER app-id gen pid ack-token reason)" one after another, for host logs and tests.
+  ;; App and gen are the preserved worker identity; pid and token bind the teardown to that worker.
+  (def alr-actions-text ((acts (list ReapAction))) -> str
+    (if (null acts)
+      ""
+      (let ((a (car acts)))
+        (cat "(REAP_WORKER " (str (reapaction-app-id a)) " " (str (reapaction-gen a)) " "
+             (str (reapaction-pid a)) " " (str (reapaction-ack-token a)) " "
+             (reason-name (reapaction-reason a)) ")" (alr-actions-text (cdr acts)))))))

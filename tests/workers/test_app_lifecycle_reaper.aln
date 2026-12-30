@@ -1,0 +1,1843 @@
+#!/usr/bin/env alien-run
+;;; tests/workers/test_app_lifecycle_reaper.aln -- Lifecycle, reap order and memory budget of app workers.
+;;; Run from the repository root with alien-run and ALIEN_HOME set to the pinned toolchain checkout.
+;;;
+;;;   - Directed cases compare the result code, the exact reap orders and every worker's status with values written by
+;;;     hand from the policy in the header of core/app_lifecycle_reaper.aln.
+;;;   - A 2,000-step random walk compares the complete state after every step with a second model in this file. That
+;;;     model shares no code or constant with the module: it keeps a table by app id and sorts all victims at once,
+;;;     where the module looks for one victim at a time. The walk must also reach every operation and refusal in WANTED.
+;;;   - Fixed SHA-256 digests cover both. The same digests must come from zero-import Wasm32 and, where qemu-aarch64 is
+;;;     installed, from AArch64. Without qemu-aarch64 that part prints [SKIP].
+;;; Everything above the NATIVE-ONLY line is pure and is compiled again for the other two targets.
+
+(import core.amhal :as amhal)
+(import core.app_lifecycle_reaper :as alr)
+(import str :as s)
+
+;; ---------------------------------------------------------------------------
+;; Second model
+;; ---------------------------------------------------------------------------
+
+;; rows[app] is [status gen pages last-active started pid ack-token transport] for apps 1..8, with status 0 for no
+;; record and 6 for TEARING_DOWN. g is [counter front prompt locked epoch clock session focus mode pidc ackc
+;; fenced refused sup-tid].
+(struct Ref
+  (rows (vec (vec i64)))
+  (g (vec i64)))
+
+;; Model state after a step, with the result code and the reap orders as text.
+(struct RefOut
+  (ref Ref)
+  (code i64)
+  (acts str))
+
+;; One operation: kind, app id, generation, two arguments, a time, and the AuthorityView fields. Kinds: 0 launch,
+;; 1 ready, 2 switch, 3 home, 4 suspend, 5 resume, 6 pages, 7 open prompt, 8 close prompt, 9 pressure, 10 lock,
+;; 11 unlock, 12 teardown ack, 13 worker exit, 14 worker crash.
+(struct Op
+  (kind i64)
+  (app i64)
+  (gen i64)
+  (a i64)
+  (b i64)
+  (now i64)
+  (a-locked bool)
+  (a-revocation bool)
+  (a-quarantined bool)
+  (a-session i64)
+  (a-focus i64)
+  (a-mode i64)
+  (a-fg i64)
+  (a-prompt i64)
+  (a-transport i64)
+  (a-clock-id i64)
+  (a-clock-status i64))
+
+;; Empty row.
+(def- no-row () -> (vec i64) (vec 0 0 0 0 0 0 0 0))
+
+;; Locked model without workers.
+(def- ref-init ((counter i64) (epoch i64) (clock i64) (session i64) (focus i64) (mode i64) (pidc i64) (ackc i64)) -> Ref
+  (make-Ref (vec (no-row) (no-row) (no-row) (no-row) (no-row) (no-row) (no-row) (no-row) (no-row))
+            (vec counter 0 0 1 epoch clock session focus mode pidc ackc 0 0 0)))
+
+;; Read global i.
+(def- g-at ((r Ref) (i i64)) -> i64 (at (ref-g r) i))
+
+;; Write global i.
+(def- g-put ((r Ref) (i i64) (v i64)) -> Ref (ref-with-g r (put (ref-g r) i v)))
+
+;; Row of app, empty for an id outside the table.
+(def- row-of ((r Ref) (app i64)) -> (vec i64)
+  (if (and (fx>= app 1) (fx<= app 8)) (at (ref-rows r) app) (no-row)))
+
+;; Write the row of app.
+(def- row-put ((r Ref) (app i64) (row (vec i64))) -> Ref
+  (ref-with-rows r (put (ref-rows r) app row)))
+
+;; True for the status of a live worker.
+(def- alive? ((row (vec i64))) -> bool
+  (and (fx>= (at row 0) 1) (fx<= (at row 0) 4)))
+
+;; Sum over all rows: pages for what = 0, live workers for 1, records for 2, accounted for 3, tearing down for 4.
+(def- tally ((r Ref) (what i64) (app i64) (acc i64)) -> i64
+  (if (fx> app 8)
+    acc
+    (let ((row (row-of r app)))
+      (tally r what (fx+ app 1)
+             (fx+ acc (cond ((fx= what 0) (at row 2)) ((fx= what 1) (if (alive? row) 1 0))
+                            ((fx= what 3) (if (or (alive? row) (fx= (at row 0) 6)) 1 0))
+                            ((fx= what 4) (if (fx= (at row 0) 6) 1 0))
+                            (t (if (fx= (at row 0) 0) 0 1))))))))
+
+;; Sort key of every worker that may be reaped: order class, last activity, app id. Class 3 is the effective prompt
+;; owner off screen and class 4 the worker on screen; only critical pressure may take these. prompt is effective.
+(def- victim-keys ((r Ref) (critical bool) (prompt i64) (app i64)) -> (list i64)
+  (if (fx> app 8)
+    nil
+    (let* ((row (row-of r app)) (st (at row 0)) (rest (victim-keys r critical prompt (fx+ app 1)))
+           (order (cond ((fx= st 2) 4) ((fx= (at row 1) prompt) 3) (t (at #(9 2 9 1 0 9 9) st)))))
+      (if (or (not (alive? row)) (and (fx> order 2) (not critical)))
+        rest
+        (cons (fx+ (fxshl order 56) (fx+ (fxshl (at row 3) 4) app)) rest)))))
+
+;; Start teardown of one app: keep launch gen, pid and transport, mint an ack token, keep charge until ack.
+(def- ref-kill ((r Ref) (app i64) (charge i64)) -> Ref
+  (let* ((row (row-of r app)) (gen (at row 1)) (ackc (fx+ (g-at r 10) 1))
+         (r1 (row-put r app (vec 6 gen charge (at row 3) 0 (at row 5) ackc (at row 7))))
+         (r2 (g-put r1 10 ackc))
+         (r3 (if (fx= (g-at r 1) gen) (g-put r2 1 0) r2)))
+    (if (fx= (g-at r 2) gen) (g-put r3 2 0) r3)))
+
+;; Acknowledge teardown of app in the model: REAPED with no memory, identity and token kept.
+(def- ref-ack ((r Ref) (app i64)) -> Ref
+  (let ((r1 (row-put r app (put (put (row-of r app) 0 5) 2 0))))
+    (if (fx= (tally r1 4 1 0) 0) (g-put r1 11 0) r1)))
+
+;; One reap order as the host sees it.
+(def- order-text ((app i64) (gen i64) (pid i64) (ack i64) (why str)) -> str
+  (cat "(REAP_WORKER " (str app) " " (str gen) " " (str pid) " " (str ack) " " why ")"))
+
+;; Pages of live workers only.
+(def- live-total ((r Ref) (app i64) (acc i64)) -> i64
+  (if (fx> app 8)
+    acc
+    (let ((row (row-of r app))) (live-total r (fx+ app 1) (if (alive? row) (fx+ acc (at row 2)) acc)))))
+
+;; Start teardown of the apps of sorted keys until live workers meet the targets. With teardowns owed the result is 21.
+(def- ref-reap ((r Ref) (keys (list i64)) (target i64) (most i64) (why str) (acts str)) -> RefOut
+  (cond
+    ((and (fx<= (live-total r 1 0) target) (fx<= (tally r 1 1 0) most))
+     (make-RefOut r (if (and (fx<= (tally r 0 1 0) target) (fx<= (tally r 3 1 0) 6)) 0 21) acts))
+    ((null keys)
+     (make-RefOut r (if (fx> (tally r 4 1 0) 0) 21 0) acts))
+    (t
+     (let* ((app (fxand (car keys) 15)) (row (row-of r app)) (ack (fx+ (g-at r 10) 1)))
+       (ref-reap (ref-kill r app (at row 2)) (cdr keys) target most why
+                 (cat acts (order-text app (at row 1) (at row 5) ack why)))))))
+
+;; Change the status and last activity of app.
+(def- ref-set ((r Ref) (app i64) (status i64) (last i64)) -> Ref
+  (row-put r app (put (put (row-of r app) 0 status) 3 last)))
+
+;; Move whatever is on screen to status, idle since now.
+(def- ref-leave ((r Ref) (status i64) (now i64) (app i64)) -> Ref
+  (if (fx> app 8)
+    r
+    (ref-leave (if (fx= (at (row-of r app) 0) 2) (ref-set r app status now) r) status now (fx+ app 1))))
+
+;; Suspend all that still runs.
+(def- ref-freeze ((r Ref) (app i64)) -> Ref
+  (if (fx> app 8)
+    r
+    (ref-freeze (if (alive? (row-of r app)) (row-put r app (put (row-of r app) 0 4)) r) (fx+ app 1))))
+
+;; App with the oldest record of a terminated worker.
+(def- oldest-dead ((r Ref) (app i64) (best i64)) -> i64
+  (if (fx> app 8)
+    best
+    (let ((row (row-of r app)))
+      (oldest-dead r (fx+ app 1)
+        (if (and (fx= (at row 0) 5) (or (fx= best 0) (fx< (at row 6) (at (row-of r best) 6)))) app best)))))
+
+;; First authority failure in the model for op, or 0. Order mirrors the module: malformed, regressed, lock.
+;; A quarantined service is not a lock fence.
+(def- m-auth-code ((r Ref) (op Op) (need-unlocked bool)) -> i64
+  (cond
+    ((fx<= (op-a-transport op) 0) 22)
+    ((or (fx< (op-a-session op) 0) (fx> (op-a-session op) 4294967295)) 22)
+    ((or (fx< (op-a-focus op) 0) (fx> (op-a-focus op) 4294967295)) 22)
+    ((or (fx< (op-a-mode op) 0) (fx> (op-a-mode op) 4294967295)) 22)
+    ((or (fx< (op-a-fg op) 0) (fx> (op-a-fg op) 2147483647)) 22)
+    ((or (fx< (op-a-prompt op) 0) (fx> (op-a-prompt op) 4294967295)) 22)
+    ((fx< (op-a-session op) (g-at r 6)) 18)
+    ((fx< (op-a-focus op) (g-at r 7)) 18)
+    ((fx< (op-a-mode op) (g-at r 8)) 18)
+    ((and need-unlocked (or (op-a-locked op) (op-a-revocation op))) 15)
+    (t 0)))
+
+;; Supervisor-view failure without the regressed-epoch check, for the drain while the restart fence is held. A
+;; normal screen lock never re-anchors, so a refused state is unreachable here through the refused guard.
+(def- m-supervisor-code ((r Ref) (op Op) (need-unlocked bool)) -> i64
+  (if (fx= (g-at r 11) 1)
+    (cond
+      ((fx<= (op-a-transport op) 0) 22)
+      ((or (fx< (op-a-session op) 0) (fx> (op-a-session op) 4294967295)) 22)
+      ((or (fx< (op-a-focus op) 0) (fx> (op-a-focus op) 4294967295)) 22)
+      ((or (fx< (op-a-mode op) 0) (fx> (op-a-mode op) 4294967295)) 22)
+      ((or (fx< (op-a-fg op) 0) (fx> (op-a-fg op) 2147483647)) 22)
+      ((or (fx< (op-a-prompt op) 0) (fx> (op-a-prompt op) 4294967295)) 22)
+      ((and need-unlocked (or (op-a-locked op) (op-a-revocation op))) 15)
+      (t 0))
+    (m-auth-code r op need-unlocked)))
+
+;; Scan app 1..8 for a colliding live-or-tearing endpoint. True when tid is such an endpoint in r and not the
+;; launching app's own REAPED record.
+(def- m-tid-bound? ((r Ref) (tid i64) (self i64) (app i64)) -> bool
+  (cond ((fx> app 8) nil)
+        ((and (not (fx= app self)) (not (fx= (at (row-of r app) 0) 5))
+              (fx= (at (row-of r app) 7) tid))
+         t)
+        (t (m-tid-bound? r tid self (fx+ app 1)))))
+
+;; True when tid is no live worker endpoint in r. A tearing-down or reaped endpoint is closed and never blocks.
+(def- m-tid-free? ((r Ref) (tid i64) (app i64)) -> bool
+  (cond
+    ((fx> app 8) t)
+    ((and (alive? (row-of r app)) (fx= (at (row-of r app) 7) tid)) nil)
+    (t (m-tid-free? r tid (fx+ app 1)))))
+
+;; True when op presents the trusted supervisor channel distinct from every worker endpoint and matching the
+;; pinned supervisor transport once one is pinned.
+(def- m-supervisor-ok? ((r Ref) (op Op)) -> bool
+  (and (fx> (op-a-transport op) 0) (m-tid-free? r (op-a-transport op) 1)
+       (or (fx= (g-at r 13) 0) (fx= (op-a-transport op) (g-at r 13)))))
+
+;; True when the op clock provenance is CLOCK-BOOTTIME with CLOCK-OK.
+(def- m-provenance-ok? ((op Op)) -> bool
+  (and (fx= (op-a-clock-id op) 7) (fx= (op-a-clock-status op) 0)))
+
+;; Raise the authority high-water marks to the op epochs.
+(def- m-advance ((r Ref) (op Op)) -> Ref
+  (g-put (g-put (g-put r 6 (op-a-session op)) 7 (op-a-focus op)) 8 (op-a-mode op)))
+
+;; True when the op time is in range and not before the last accepted time.
+(def- m-late? ((r Ref) (op Op)) -> bool
+  (and (fx>= (op-now op) (g-at r 5)) (fx<= (op-now op) 1125899906842623)))
+
+;; Effective prompt of op in r: the live prompt only while unlocked and unfenced. Quarantine does not clear it.
+(def- m-effective ((r Ref) (op Op)) -> i64
+  (if (or (fx= (g-at r 3) 1) (fx= (g-at r 11) 1) (fx= (g-at r 12) 1) (op-a-locked op) (op-a-revocation op))
+    0
+    (op-a-prompt op)))
+
+;; Launch in the model. While fenced the code is ERR-FENCED even when locked.
+(def- ref-launch ((r Ref) (op Op)) -> RefOut
+  (let* ((app (op-app op)) (pages (op-a op)) (now (op-now op)) (ac (m-auth-code r op nil)))
+    (cond
+      ((or (fx< app 1) (fx> app 2147483647)) (make-RefOut r 10 ""))
+      ((or (fx< pages 0) (fx> pages 512)) (make-RefOut r 20 ""))
+      ((not (fx= ac 0)) (make-RefOut r ac ""))
+      ((fx= (g-at r 11) 1) (make-RefOut r 23 ""))
+      ((fx= (g-at r 3) 1) (make-RefOut r 15 ""))
+      ((or (op-a-locked op) (op-a-revocation op)) (make-RefOut r 15 ""))
+      ((not (m-provenance-ok? op)) (make-RefOut r 11 ""))
+      ((not (m-late? r op)) (make-RefOut r 11 ""))
+      ((fx= (at (row-of r app) 0) 6) (make-RefOut r 21 ""))
+      ((alive? (row-of r app)) (make-RefOut r 16 ""))
+      ((m-tid-bound? r (op-a-transport op) app 1) (make-RefOut r 22 ""))
+      ((and (fx> (g-at r 13) 0) (fx= (op-a-transport op) (g-at r 13))) (make-RefOut r 22 ""))
+      ((fx> (fx+ (g-at r 0) (tally r 1 1 0)) 4294967293) (make-RefOut r 19 ""))
+      ((fx>= (g-at r 9) 4294967295) (make-RefOut r 19 ""))
+      ((fx> (fx+ (g-at r 10) (fx+ (tally r 1 1 0) 1)) 4294967295) (make-RefOut r 19 ""))
+      (t (let* ((eff (m-effective r op))
+                (r0 (g-put (m-advance r op) 2 eff))
+                (o (ref-reap r0 (s/sort-i64s (victim-keys r0 nil eff 1)) (fx- 1536 pages) 5 "REAP_FOR_LAUNCH" ""))
+                (r1 (refout-ref o)) (o-code (refout-code o)))
+           (if (or (fx= o-code 21) (fx> (fx+ (tally r1 0 1 0) pages) 1536) (fx> (fx+ (tally r1 3 1 0) 1) 6))
+             (if (equal (refout-acts o) "")
+               (make-RefOut r 21 "")
+               (make-RefOut r1 21 (refout-acts o)))
+             (let* ((gen (fx+ (g-at r1 0) 1)) (pid (fx+ (g-at r1 9) 1))
+                    (r2 (if (and (fx= (at (row-of r1 app) 0) 0) (fx= (tally r1 2 1 0) 6))
+                          (row-put r1 (oldest-dead r1 1 0) (no-row))
+                          r1)))
+               (make-RefOut (g-put (g-put (g-put (g-put (row-put r2 app (vec 1 gen pages now 0 pid 0 (op-a-transport op))) 0 gen) 1 gen) 9 pid) 5 now)
+                            0 (refout-acts o)))))))))
+
+;; Steps of a known worker at a good time: ready, switch, suspend, resume.
+(def- ref-move ((r0 Ref) (op Op)) -> RefOut
+  (let* ((kind (op-kind op)) (app (op-app op)) (now (op-now op)) (eff (m-effective r0 op))
+         (r (g-put (g-put (m-advance r0 op) 2 eff) 5 now)) (row (row-of r app)) (st (at row 0)) (gen (at row 1))
+         (locked (fx= (g-at r 3) 1))
+         (fenced (fx= (g-at r0 11) 1))
+         (auth-fenced (or (op-a-locked op) (op-a-revocation op) locked))
+         (no (lambda ((code i64)) -> RefOut (make-RefOut r0 code "")))
+         (yes (lambda ((x Ref)) -> RefOut (make-RefOut x 0 ""))))
+    (cond
+      ((fx= kind 1)
+       (let ((r1 (row-put r app (put row 4 1))))
+         (cond
+           ((fx= (at row 4) 1) (funcall no 14))
+           ((fx= st 4) (funcall yes r1))
+           (fenced (funcall no 23))
+           (auth-fenced (funcall no 15))
+           ((fx= (g-at r 1) gen) (funcall yes (ref-set (ref-leave r1 3 now 1) app 2 now)))
+           (t (funcall yes (ref-set r1 app 3 now))))))
+      ((fx= kind 2)
+       (cond
+         (fenced (funcall no 23))
+         (locked (funcall no 15))
+         ((fx= st 4) (funcall no 14))
+         ((fx= st 1) (funcall yes (g-put (ref-set r app 1 now) 1 gen)))
+         (t (funcall yes (g-put (ref-set (ref-leave r 3 now 1) app 2 now) 1 gen)))))
+      ((fx= kind 4)
+       (cond
+         (fenced (funcall no 23))
+         (locked (funcall no 15))
+         ((not (fx= st 3)) (funcall no 14))
+         ((fx= eff gen) (funcall no 17))
+         (t (funcall yes (row-put r app (put row 0 4))))))
+      (t
+       (cond
+         (fenced (funcall no 23))
+         (locked (funcall no 15))
+         ((not (fx= st 4)) (funcall no 14))
+         (t (funcall yes (ref-set r app (if (fx= (at row 4) 1) 3 1) now))))))))
+
+;; Steps that name a worker. The sender is checked before anything else. Supervisor receipts must present the
+;; trusted supervisor transport distinct from every worker endpoint and re-anchor while locked or fenced.
+(def- ref-sent ((r Ref) (op Op)) -> RefOut
+  (let* ((app (op-app op))
+         (row (row-of r app))
+         (st (at row 0))
+         (gen (op-gen op))
+         (kind (op-kind op))
+         (now (op-now op))
+         (need-unlocked (or (fx= kind 2) (fx= kind 4) (fx= kind 5) (fx= kind 7)))
+         (ac (m-auth-code r op need-unlocked))
+         (sac (m-supervisor-code r op nil)))
+    (cond
+      ((and (fx= kind 7) (not (fx= (m-auth-code r op nil) 0))) (make-RefOut r (m-auth-code r op nil) ""))
+      ((and (fx= kind 7) (fx= (g-at r 11) 1)) (make-RefOut r 23 ""))
+      ((and (fx= kind 7) (fx= (g-at r 3) 1)) (make-RefOut r 15 ""))
+      ((and (fx= kind 7) (or (op-a-locked op) (op-a-revocation op))) (make-RefOut r 15 ""))
+      ((and (fx= kind 12) (not (fx= st 0)) (fx= st 6) (fx= gen (at row 1)) (fx= (op-a op) (at row 6))
+            (fx= sac 0) (m-supervisor-ok? r op) (fx= (g-at r 12) 0))
+       (make-RefOut (g-put (g-put (m-advance (ref-ack r app) op) 2 (m-effective r op))
+                          13 (if (fx= (g-at r 13) 0) (op-a-transport op) (g-at r 13)))
+                    0 ""))
+      ((fx= kind 12)
+       (cond
+         ((fx= st 0) (make-RefOut r 12 ""))
+         ((not (fx= sac 0)) (make-RefOut r sac ""))
+         ((not (m-supervisor-ok? r op)) (make-RefOut r 22 ""))
+         ((fx= (g-at r 12) 1) (make-RefOut r 23 ""))
+         ((not (fx= st 6)) (make-RefOut r 14 ""))
+         ((not (fx= gen (at row 1))) (make-RefOut r 13 ""))
+         ((not (fx= (op-a op) (at row 6))) (make-RefOut r 13 ""))
+         (t (make-RefOut r 13 ""))))
+      ((or (fx= kind 13) (fx= kind 14))
+       (cond
+         ((fx= st 0) (make-RefOut r 12 ""))
+         ((or (not (alive? row)) (not (fx= gen (at row 1)))) (make-RefOut r 13 ""))
+         ((not (fx= sac 0)) (make-RefOut r sac ""))
+         ((not (m-supervisor-ok? r op)) (make-RefOut r 22 ""))
+         ((fx>= (g-at r 10) 4294967295) (make-RefOut r 19 ""))
+         (t (let* ((eff (m-effective r op)) (ack (fx+ (g-at r 10) 1))
+                   (why (if (fx= kind 13) "REAP_FOR_EXIT" "REAP_FOR_CRASH"))
+                   (r1 (ref-kill r app (at row 2)))
+                   (final-prompt (if (fx= eff gen) 0 eff))
+                   (r2 (g-put (g-put (g-put (m-advance r1 op) 2 final-prompt)
+                                      2 (if (fx= (m-effective r op) gen) 0 (m-effective r op)))
+                              13 (if (fx= (g-at r 13) 0) (op-a-transport op) (g-at r 13)))))
+              (make-RefOut r2 0 (order-text app gen (at row 5) ack why))))))
+      ((fx= st 0) (make-RefOut r 12 ""))
+      ((or (fx= st 5) (fx= st 6) (not (fx= gen (at row 1)))) (make-RefOut r 13 ""))
+      ((not (fx= ac 0)) (make-RefOut r ac ""))
+      ((not (fx= (op-a-transport op) (at row 7))) (make-RefOut r 22 ""))
+      ((fx= kind 6)
+       (if (or (fx< (op-a op) 0) (fx> (op-a op) 512))
+         (if (fx>= (g-at r 10) 4294967295)
+           (make-RefOut r 19 "")
+           (let* ((charge
+                    (cond
+                      ((fx< (op-a op) 0) (at row 2))
+                      ((fx> (op-a op) 4096) 4096)
+                      (t (op-a op))))
+                  (eff (m-effective r op)) (ack (fx+ (g-at r 10) 1))
+                  (final-prompt (if (fx= eff gen) 0 eff))
+                  (r1 (ref-kill r app charge))
+                  (r2 (g-put (m-advance r1 op) 2 final-prompt)))
+             (make-RefOut r2 20 (order-text app gen (at row 5) ack "ERR_MEM_CAP_EXCEEDED"))))
+         (let* ((eff (m-effective r op))
+                (r0 (g-put (m-advance r op) 2 eff)) (r1 (row-put r0 app (put row 2 (op-a op)))))
+           (ref-reap r1 (s/sort-i64s (victim-keys r1 nil eff 1)) 1536 6 "REAP_FOR_GROWTH" ""))))
+      ((fx= kind 7)
+       (cond
+         ((not (fx= (m-auth-code r op nil) 0)) (make-RefOut r (m-auth-code r op nil) ""))
+         ((fx= (g-at r 11) 1) (make-RefOut r 23 ""))
+         ((fx= (g-at r 3) 1) (make-RefOut r 15 ""))
+         ((or (op-a-locked op) (op-a-revocation op)) (make-RefOut r 15 ""))
+         ((and (fx> (m-effective r op) 0) (not (fx= (m-effective r op) gen))) (make-RefOut r 17 ""))
+         ((or (fx= st 1) (fx= st 4)) (make-RefOut r 14 ""))
+         (t (make-RefOut (m-advance (g-put r 2 gen) op) 0 ""))))
+      ((fx= kind 8)
+       (if (and (fx= (g-at r 2) gen) (or (fx= (op-a-prompt op) gen) (fx= (op-a-prompt op) 0)))
+         (make-RefOut (m-advance (g-put r 2 0) op) 0 "")
+         (make-RefOut r 14 "")))
+      ((not (m-provenance-ok? op)) (make-RefOut r 11 ""))
+      ((not (m-late? r op)) (make-RefOut r 11 ""))
+      (t (ref-move r op)))))
+
+;; True when any record of r is malformed for restore.
+(def- m-all-ok? ((r Ref) (app i64)) -> bool
+  (cond ((fx> app 8) t)
+        ((fx= (at (row-of r app) 0) 0) (m-all-ok? r (fx+ app 1)))
+        ((m-persisted-ok? (row-of r app)) (m-all-ok? r (fx+ app 1)))
+        (t nil)))
+
+;; True when record app shares its generation, pid or nonzero token with a later record b.
+(def- m-dup-with? ((r Ref) (app i64) (b i64)) -> bool
+  (if (fx> b 8)
+    nil
+    (let ((row (row-of r app))
+          (o (row-of r b)))
+      (cond
+        ((fx= (at o 0) 0) (m-dup-with? r app (fx+ b 1)))
+        ((or (fx= (at o 1) (at row 1))
+             (fx= (at o 5) (at row 5))
+             (and (fx> (at row 6) 0) (fx= (at o 6) (at row 6))))
+         t)
+        (t (m-dup-with? r app (fx+ b 1)))))))
+
+;; True when two records share an app id, generation, pid or nonzero token.
+(def- m-dup-any? ((r Ref) (app i64)) -> bool
+  (cond
+    ((fx> app 8) nil)
+    ((fx= (at (row-of r app) 0) 0) (m-dup-any? r (fx+ app 1)))
+    (t (or (m-dup-with? r app (fx+ app 1)) (m-dup-any? r (fx+ app 1))))))
+
+;; Rows of r with every live record turned into a teardown with its pages kept.
+(def- m-tear-down ((r Ref) (app i64)) -> Ref
+  (if (fx> app 8)
+    r
+    (let ((row (row-of r app)))
+      (if (fx= (at row 0) 0)
+        (m-tear-down r (fx+ app 1))
+        (m-tear-down (if (alive? row) (row-put r app (vec 6 (at row 1) (at row 2) (at row 3) 0 (at row 5) (at row 6) (at row 7))) r) (fx+ app 1))))))
+
+;; Largest value of field f over the records of r, from base.
+(def- m-field ((r Ref) (f i64) (app i64) (base i64)) -> i64
+  (if (fx> app 8)
+    base
+    (let ((row (row-of r app)))
+      (m-field r f (fx+ app 1) (if (fx> (at row f) base) (at row f) base)))))
+
+;; Largest generation over the records of r, from base.
+(def- m-max-gen ((r Ref) (app i64) (base i64)) -> i64 (m-field r 1 app base))
+
+;; Largest pid over the records of r, from base.
+(def- m-max-pid ((r Ref) (app i64) (base i64)) -> i64 (m-field r 5 app base))
+
+;; Largest ack token over the records of r, from base.
+(def- m-max-tok ((r Ref) (app i64) (base i64)) -> i64 (m-field r 6 app base))
+
+;; Mint fresh tokens above next for every teardown row that had none.
+(def- m-mint ((r Ref) (app i64) (next i64)) -> Ref
+  (if (fx> app 8)
+    r
+    (let* ((row (row-of r app)) (need (and (fx= (at row 0) 6) (fx= (at row 6) 0)))
+           (tok (if need (fx+ next 1) (at row 6))))
+      (m-mint (if (fx= (at row 0) 0) r (row-put r app (vec (at row 0) (at row 1) (at row 2) (at row 3) (at row 4) (at row 5) tok (at row 7)))) (fx+ app 1) (if need tok next)))))
+
+;; Reap orders of every teardown record of r in app order.
+(def- m-acts ((r Ref) (app i64)) -> str
+  (if (fx> app 8)
+    ""
+    (let ((row (row-of r app)))
+      (cat (if (fx= (at row 0) 6) (order-text app (at row 1) (at row 5) (at row 6) "REAP_FOR_RECONCILE") "")
+           (m-acts r (fx+ app 1))))))
+
+;; One persisted record is well formed for restore in the model.
+(def- m-persisted-ok? ((row (vec i64))) -> bool
+  (and (fx> (at row 1) 0) (fx<= (at row 1) 4294967295)
+       (fx> (at row 5) 0) (fx<= (at row 5) 4294967295)
+       (fx> (at row 7) 0)
+       (fx>= (at row 3) 0) (fx<= (at row 3) 1125899906842623)
+       (cond ((fx= (at row 0) 6) (and (fx>= (at row 2) 0) (fx<= (at row 2) 4096)
+                                      (fx> (at row 6) 0) (fx<= (at row 6) 4294967295)))
+             ((fx= (at row 0) 5) (and (fx= (at row 2) 0)
+                                      (fx> (at row 6) 0) (fx<= (at row 6) 4294967295)))
+             ((alive? row) (and (fx>= (at row 2) 0) (fx<= (at row 2) 512)
+                                 (fx= (at row 6) 0)))
+             (t nil))))
+
+;; Restart reconcile in the model: the current rows are the persisted snapshot.
+(def- ref-reconcile ((r Ref) (op Op)) -> RefOut
+  (let* ((n (tally r 2 1 0))
+         (live-pages (live-total r 1 0))
+         (bad (or (fx> n 6) (fx> live-pages 1536)
+                  (fx< (op-a-session op) 0) (fx> (op-a-session op) 4294967295)
+                  (fx< (op-a-focus op) 0) (fx> (op-a-focus op) 4294967295)
+                  (fx< (op-a-mode op) 0) (fx> (op-a-mode op) 4294967295)))
+         (dup? (m-dup-any? r 1)))
+    (if (or bad dup? (not (m-all-ok? r 1)))
+      (make-RefOut (ref-with-g r (vec (g-at r 0) 0 0 1 (g-at r 4) 0 (op-a-session op) (op-a-focus op) (op-a-mode op) (g-at r 9) (g-at r 10) 1 1 0)) 10 "")
+      (let* ((torn (m-tear-down r 1))
+             (minted (m-mint torn 1 (m-max-tok r 1 (g-at r 10))))
+             (ac (m-max-tok minted 1 (m-max-tok r 1 (g-at r 10))))
+             (gc (m-max-gen r 1 (g-at r 0)))
+             (pc (m-max-pid r 1 (g-at r 9))))
+        (if (fx> ac 4294967295)
+          (make-RefOut (ref-with-g r (vec (g-at r 0) 0 0 1 (g-at r 4) 0 (op-a-session op) (op-a-focus op) (op-a-mode op) (g-at r 9) (g-at r 10) 1 1 0)) 19 "")
+          (make-RefOut (ref-with-g minted (vec gc 0 0 1 (g-at r 4) 0 (op-a-session op) (op-a-focus op) (op-a-mode op) pc ac (if (fx> (tally minted 4 1 0) 0) 1 0) 0 0)) 0 (m-acts minted 1)))))))
+
+;; Any step in the model.
+(def- ref-step ((r Ref) (op Op)) -> RefOut
+  (let* ((kind (op-kind op)) (now (op-now op)) (locked (fx= (g-at r 3) 1)) (a (op-a op)) (b (op-b op))
+         (late (m-late? r op)) (ac (m-auth-code r op nil)))
+    (cond
+      ((and (not (fx= kind 15)) (fx= (g-at r 12) 1)) (make-RefOut r 23 ""))
+      ((fx= kind 0) (ref-launch r op))
+      ((fx= kind 16) (ref-launch r op))
+      ((fx= kind 15) (ref-reconcile r op))
+      ((fx= kind 3)
+       (cond
+         ((not (fx= ac 0)) (make-RefOut r ac ""))
+         ((fx= (g-at r 11) 1) (make-RefOut r 23 ""))
+         (locked (make-RefOut r 15 ""))
+         ((or (op-a-locked op) (op-a-revocation op)) (make-RefOut r 15 ""))
+         ((not (m-provenance-ok? op)) (make-RefOut r 11 ""))
+         ((not late) (make-RefOut r 11 ""))
+         (t (make-RefOut (m-advance (g-put (g-put (g-put (ref-leave r 3 now 1) 1 0) 2 (m-effective r op)) 5 now) op) 0 ""))))
+      ((fx= kind 9)
+       (cond
+         ((or (not (or (fx= a 1) (fx= a 2))) (fx< b 0) (fx> b 1536)) (make-RefOut r 10 ""))
+         ((not (fx= (m-supervisor-code r op nil) 0)) (make-RefOut r (m-supervisor-code r op nil) ""))
+         ((not (m-supervisor-ok? r op)) (make-RefOut r 22 ""))
+         (t (let* ((eff (m-effective r op))
+                   (o (ref-reap (g-put (m-advance r op) 2 eff) (s/sort-i64s (victim-keys r (fx= a 2) eff 1)) b 6
+                                (if (fx= a 2) "MEM_PRESSURE_CRITICAL" "MEM_PRESSURE_MODERATE") "")))
+              (if (and (fx= (refout-code o) 21) (equal (refout-acts o) ""))
+                (make-RefOut r 21 "")
+                (make-RefOut (g-put (refout-ref o) 13 (op-a-transport op)) (refout-code o) (refout-acts o)))))))
+      ((fx= kind 10)
+       (let* ((shape-ok (and (fx> (op-a-transport op) 0)
+                             (fx>= (op-a-session op) 0) (fx<= (op-a-session op) 4294967295)
+                             (fx>= (op-a-focus op) 0) (fx<= (op-a-focus op) 4294967295)
+                             (fx>= (op-a-mode op) 0) (fx<= (op-a-mode op) 4294967295)
+                             (fx>= (op-a-fg op) 0) (fx<= (op-a-fg op) 2147483647)
+                             (fx>= (op-a-prompt op) 0) (fx<= (op-a-prompt op) 4294967295)))
+              (fresh-ok (and shape-ok (fx>= (op-a-session op) (g-at r 6)) (fx>= (op-a-focus op) (g-at r 7))
+                           (fx>= (op-a-mode op) (g-at r 8))))
+              (at-ms (if (and fresh-ok late (m-provenance-ok? op)) now (g-at r 5)))
+              (hi (if fresh-ok (m-advance r op) r))
+              (r1 (ref-freeze (ref-leave hi 4 at-ms 1) 1)) (e (g-at r 4)))
+         (make-RefOut (ref-with-g r1 (vec (g-at r 0) 0 0 1 (if (fx= e 4294967295) e (fx+ e 1)) at-ms (g-at hi 6) (g-at hi 7) (g-at hi 8) (g-at r 9) (g-at r 10) (g-at r 11) (g-at r 12) (g-at r 13))) 0 "")))
+      ((fx= kind 11)
+       (cond
+         ((fx= (g-at r 11) 1) (make-RefOut r 23 ""))
+         ((not (fx= (m-supervisor-code r op t) 0)) (make-RefOut r (m-supervisor-code r op t) ""))
+         ((not (m-supervisor-ok? r op)) (make-RefOut r 22 ""))
+         ((not locked) (make-RefOut r 14 ""))
+         ((fx= (g-at r 4) 4294967295) (make-RefOut r 19 ""))
+         ((not (fx= a (g-at r 4))) (make-RefOut r 18 ""))
+         ((not (m-provenance-ok? op)) (make-RefOut r 11 ""))
+         ((not late) (make-RefOut r 11 ""))
+         (t (make-RefOut (m-advance (g-put (g-put (g-put (g-put r 3 0) 13 (op-a-transport op)) 2 (op-a-prompt op)) 5 now) op) 0 ""))))
+      (t (ref-sent r op)))))
+
+;; ---------------------------------------------------------------------------
+;; Module and model side by side
+;; ---------------------------------------------------------------------------
+
+;; Give the module the same operation.
+(def- real-step ((st alr/ReaperState) (op Op)) -> alr/ReaperResult
+  (let* ((app (op-app op)) (gen (op-gen op)) (a (op-a op)) (b (op-b op)) (now (op-now op))
+         (auth (alr/make-AuthorityView (op-a-locked op) (op-a-revocation op) (op-a-quarantined op) (op-a-session op)
+                                       (op-a-focus op) (op-a-mode op) (op-a-fg op) (op-a-prompt op) (op-a-transport op)
+                                       (op-a-clock-id op) (op-a-clock-status op))))
+    (case (op-kind op)
+      (0 (alr/alr-launch st auth app a now))
+      (1 (alr/alr-ready st auth app gen now))
+      (2 (alr/alr-switch st auth app gen now))
+      (3 (alr/alr-home st auth now))
+      (4 (alr/alr-suspend st auth app gen now))
+      (5 (alr/alr-resume st auth app gen now))
+      (6 (alr/alr-report-pages st auth app gen a))
+      (7 (alr/alr-open-prompt st auth app gen))
+      (8 (alr/alr-close-prompt st auth app gen))
+      (9 (alr/alr-pressure st auth a b))
+      (10 (alr/alr-lock-now st auth now))
+      (11 (alr/alr-unlock st auth a now))
+      (12 (alr/alr-teardown-ack st auth app gen a))
+      (13 (alr/alr-worker-exited st auth app gen))
+      (14 (alr/alr-worker-crashed st auth app gen))
+      (15 (alr/alr-reconcile-after-restart (alr/reaperstate-gen-counter st)
+                                           (fx- (alr/reaperstate-lock-epoch st) 1) 0
+                                           (op-a-session op) (op-a-focus op) (op-a-mode op)
+                                           (alr/reaperstate-pid-counter st) (alr/reaperstate-ack-counter st)
+                                           (alr/reaperstate-workers st)))
+      (16 (alr/alr-launch st auth app a now))
+      (else (alr/alr-worker-crashed st auth app gen)))))
+
+;; Join integers with dots.
+(def- dots ((xs (list i64))) -> str
+  (if (null xs) "" (cat (str (car xs)) (if (null (cdr xs)) "" ".") (dots (cdr xs)))))
+
+;; Every field of every record of the module.
+(def- workers-text ((ws (list alr/Worker))) -> str
+  (if (null ws)
+    ""
+    (let ((w (car ws)))
+      (cat " " (dots (list (alr/worker-app-id w) (alr/worker-status w) (alr/worker-gen w) (alr/worker-pages w)
+                           (alr/worker-last-active-ms w) (if (alr/worker-started w) 1 0) (alr/worker-pid w)
+                           (alr/worker-ack-token w) (alr/worker-transport-id w)))
+           (workers-text (cdr ws))))))
+
+;; Every field of the module state.
+(def- real-text ((st alr/ReaperState)) -> str
+  (cat (dots (list (alr/reaperstate-gen-counter st) (alr/reaperstate-front-gen st) (alr/reaperstate-prompt-gen st)
+                   (if (alr/reaperstate-locked st) 1 0) (alr/reaperstate-lock-epoch st) (alr/reaperstate-clock-ms st)
+                   (alr/reaperstate-auth-session-epoch st) (alr/reaperstate-auth-focus-epoch st)
+                   (alr/reaperstate-auth-mode-epoch st) (alr/reaperstate-pid-counter st)
+                   (alr/reaperstate-ack-counter st) (if (alr/reaperstate-fenced st) 1 0)
+                   (if (alr/reaperstate-refused st) 1 0) (alr/reaperstate-sup-tid st)))
+       (workers-text (alr/reaperstate-workers st))))
+
+;; Every record of the model from app on, in the same form.
+(def- rows-text ((r Ref) (app i64)) -> str
+  (if (fx> app 8)
+    ""
+    (let ((row (row-of r app)))
+      (cat (if (fx= (at row 0) 0) "" (cat " " (dots (list app (at row 0) (at row 1) (at row 2) (at row 3) (at row 4) (at row 5) (at row 6) (at row 7)))))
+           (rows-text r (fx+ app 1))))))
+
+;; Every field of the model state, in the same form.
+(def- ref-text ((r Ref)) -> str
+  (cat (dots (list (g-at r 0) (g-at r 1) (g-at r 2) (g-at r 3) (g-at r 4) (g-at r 5) (g-at r 6) (g-at r 7) (g-at r 8) (g-at r 9) (g-at r 10) (g-at r 11) (g-at r 12) (g-at r 13)))
+       (rows-text r 1)))
+
+;; Module and model after the same steps: last code and reap orders, the number of steps on which they differ, and the
+;; first such step.
+(struct Sim
+  (st alr/ReaperState)
+  (ref Ref)
+  (code i64)
+  (acts str)
+  (diffs i64)
+  (first str))
+
+;; Take one step on both sides and compare code, reap orders and complete state.
+(def- step ((op Op) (m Sim)) -> Sim
+  (let* ((x (real-step (sim-st m) op)) (y (ref-step (sim-ref m) op))
+         (acts (alr/alr-actions-text (alr/reaperresult-actions x))) (code (alr/reaperresult-code x))
+         (got (cat (str code) " " acts " " (real-text (alr/reaperresult-state x))))
+         (want (cat (str (refout-code y)) " " (refout-acts y) " " (ref-text (refout-ref y))))
+         (same (equal got want)))
+    (make-Sim (alr/reaperresult-state x) (refout-ref y) code acts (fx+ (sim-diffs m) (if same 0 1))
+              (if (or same (fx> (sim-diffs m) 0))
+                (sim-first m)
+                (cat "op " (dots (list (op-kind op) (op-app op) (op-gen op) (op-a op) (op-b op) (op-now op)))
+                     "\n    module " got "\n    model  " want)))))
+
+;; Start both sides after a restart with these counters.
+(def- restart ((counter i64) (epoch i64) (clock i64) (session i64) (focus i64) (mode i64)) -> Sim
+  (make-Sim (alr/alr-init-from counter epoch clock session focus mode 0 0)
+            (ref-init counter (if (fx= epoch 4294967295) epoch (fx+ epoch 1)) clock session focus mode 0 0) 0 "" 0 ""))
+
+;; Restart with zero authority epochs, for the original cases.
+(def- restart3 ((counter i64) (epoch i64) (clock i64)) -> Sim (restart counter epoch clock 0 0 0))
+
+;; ---------------------------------------------------------------------------
+;; Directed cases
+;; ---------------------------------------------------------------------------
+
+;; One case: label, text seen, text wanted.
+(struct Row
+  (label str)
+  (got str)
+  (want str))
+
+;; Generation of the live worker of app.
+(def- cur ((m Sim) (app i64)) -> i64 (alr/alr-gen (sim-st m) app))
+
+;; Operation with the good AuthorityView: unlocked, the app's own endpoint, CLOCK-BOOTTIME with CLOCK-OK, epochs 0.
+(def- good-op ((kind i64) (app i64) (gen i64) (a i64) (b i64) (now i64)) -> Op
+  (make-Op kind app gen a b now nil nil nil 0 0 0 0 0 (fx+ 10 app) 7 0))
+
+;; Good op that presents the live prompt of m.
+(def- live-op ((kind i64) (app i64) (gen i64) (a i64) (b i64) (now i64) (m Sim)) -> Op
+  (make-Op kind app gen a b now nil nil nil 0 0 0 0 (alr/reaperstate-prompt-gen (sim-st m)) (fx+ 10 app) 7 0))
+
+;; Good supervisor op on the trusted supervisor transport, distinct from every worker endpoint.
+(def- sup-op ((kind i64) (app i64) (gen i64) (a i64) (b i64) (now i64)) -> Op
+  (make-Op kind app gen a b now nil nil nil 0 0 0 0 0 99 7 0))
+
+;; Good supervisor op that presents the live prompt of m.
+(def- sup-live-op ((kind i64) (app i64) (gen i64) (a i64) (b i64) (now i64) (m Sim)) -> Op
+  (make-Op kind app gen a b now nil nil nil 0 0 0 0 (alr/reaperstate-prompt-gen (sim-st m)) 99 7 0))
+
+;; Launch app with pages at time now.
+(def- launch ((app i64) (pages i64) (now i64) (m Sim)) -> Sim (step (live-op 0 app 0 pages 0 now m) m))
+;; App is ready.
+(def- ready ((app i64) (now i64) (m Sim)) -> Sim (step (live-op 1 app (cur m app) 0 0 now m) m))
+;; Bring app to the front.
+(def- front ((app i64) (now i64) (m Sim)) -> Sim (step (live-op 2 app (cur m app) 0 0 now m) m))
+;; Go to the launcher.
+(def- home ((now i64) (m Sim)) -> Sim (step (live-op 3 0 0 0 0 now m) m))
+;; Suspend app.
+(def- pause ((app i64) (now i64) (m Sim)) -> Sim (step (live-op 4 app (cur m app) 0 0 now m) m))
+;; Resume app.
+(def- resume ((app i64) (now i64) (m Sim)) -> Sim (step (live-op 5 app (cur m app) 0 0 now m) m))
+;; Report the memory of app.
+(def- pages ((app i64) (n i64) (m Sim)) -> Sim (step (live-op 6 app (cur m app) n 0 0 m) m))
+;; Open the prompt of app.
+(def- ask ((app i64) (m Sim)) -> Sim (step (good-op 7 app (cur m app) 0 0 0) m))
+;; Close the prompt of app.
+(def- answer ((app i64) (m Sim)) -> Sim (step (make-Op 8 app (cur m app) 0 0 0
+                                                        nil nil nil 0 0 0 0 (cur m app) (fx+ 10 app) 7 0) m))
+;; Memory pressure of level down to target, on the trusted supervisor transport.
+(def- press ((level i64) (target i64) (m Sim)) -> Sim (step (make-Op 9 0 0 level target 0
+                                                        nil nil nil 0 0 0 0 (alr/reaperstate-prompt-gen (sim-st m)) 99 7 0) m))
+;; Lock the screen.
+(def- lock ((now i64) (m Sim)) -> Sim (step (live-op 10 0 0 0 0 now m) m))
+;; Unlock the current lock, on the trusted supervisor transport.
+(def- unlock ((now i64) (m Sim)) -> Sim (step (sup-op 11 0 0 (alr/reaperstate-lock-epoch (sim-st m)) 0 now) m))
+;; Acknowledge the teardown of app with its launch gen and ack token.
+(def- ack ((app i64) (gen i64) (tok i64) (m Sim)) -> Sim (step (sup-op 12 app gen tok 0 0) m))
+;; Acknowledge any teardown of app, with its current launch generation and token.
+(def- ack-app ((app i64) (m Sim)) -> Sim
+  (let ((w (alr/alr-find (sim-st m) app)))
+    (step (sup-live-op 12 app (if (null w) 0 (alr/worker-gen w)) (if (null w) 0 (alr/worker-ack-token w)) 0 0 m) m)))
+;; The worker of app exited.
+(def- exited ((app i64) (gen i64) (m Sim)) -> Sim (step (sup-live-op 13 app gen 0 0 0 m) m))
+;; The worker of app crashed.
+(def- crashed ((app i64) (gen i64) (m Sim)) -> Sim (step (sup-live-op 14 app gen 0 0 0 m) m))
+;; Launch app and bring it on screen at once.
+(def- open ((app i64) (n i64) (now i64) (m Sim)) -> Sim (ready app now (launch app n now m)))
+;; Unlocked device without workers.
+(def- on () -> Sim (unlock 0 (restart3 0 0 0)))
+
+;; Letter for each status: cold, sTarting, Foreground, Background, Suspended, Reaped, tearing Down.
+(def- letters ((ws (list alr/Worker))) -> str
+  (if (null ws)
+    ""
+    (let ((k (alr/worker-status (car ws))))
+      (cat " " (str (alr/worker-app-id (car ws))) (sub "CTFBSRD" k (fx+ k 1)) (letters (cdr ws))))))
+
+;; Code of the last step, its reap orders, and the status of every record. A difference from the model shows too.
+(def- seen ((m Sim)) -> str
+  (cat (str (sim-code m)) (if (equal (sim-acts m) "") "" " ") (sim-acts m)
+       (letters (alr/reaperstate-workers (sim-st m)))
+       (if (fx= (sim-diffs m) 0) "" (cat " BUT MODEL DIFFERS AT " (sim-first m)))))
+
+;; Case that compares what is seen.
+(def- shows ((label str) (m Sim) (want str)) -> Row (make-Row label (seen m) want))
+
+;; Case that compares a number.
+(def- counts ((label str) (got i64) (want i64)) -> Row (make-Row label (str got) (str want)))
+
+;; Status steps without memory pressure.
+(def- rows-lifecycle () -> (list Row)
+  (let* ((one (open 1 100 10 (on)))
+         (two (open 2 100 20 one))
+         (susp (pause 1 30 two))
+         (racing (launch 3 10 40 (launch 2 10 30 one))))
+    (list
+      (shows "boot is locked" (launch 1 100 0 (restart3 0 0 0)) "15")
+      (shows "launch starts" (launch 1 100 10 (on)) "0 1T")
+      (shows "ready takes the screen" one "0 1F")
+      (shows "old app stays while the next one starts" (launch 2 100 20 one) "0 1F 2T")
+      (shows "next app takes the screen" two "0 1B 2F")
+      (shows "switch back" (front 1 30 two) "0 1F 2B")
+      (shows "switch to the front app" (front 2 30 two) "0 1B 2F")
+      (shows "home" (home 30 two) "0 1B 2B")
+      (shows "suspend" susp "0 1S 2F")
+      (shows "resume" (resume 1 40 susp) "0 1B 2F")
+      (shows "resume and switch" (front 1 50 (resume 1 40 susp)) "0 1F 2B")
+      (shows "suspend needs background" (pause 2 40 two) "14 1B 2F")
+      (shows "suspend twice" (pause 1 40 susp) "14 1S 2F")
+      (shows "switch needs a resume first" (front 1 40 susp) "14 1S 2F")
+      (shows "resume needs suspended" (resume 1 40 two) "14 1B 2F")
+      (shows "ready twice" (ready 1 40 two) "14 1B 2F")
+      (shows "launch of a live app" (launch 1 100 40 susp) "16 1S 2F")
+      (shows "late start does not take the screen" (ready 2 60 (ready 3 50 racing)) "0 1B 2B 3F")
+      (shows "early start waits behind the later choice" (ready 2 50 racing) "0 1F 2B 3T")
+      (shows "switch away cancels a start" (ready 3 60 (front 1 50 racing)) "0 1F 2T 3B")
+      (shows "switch to a starting app" (ready 2 60 (front 2 50 racing)) "0 1B 2F 3T")
+      (shows "home cancels a start" (ready 3 60 (home 50 racing)) "0 1B 2T 3B")
+      (counts "generation after two launches" (alr/reaperstate-gen-counter (sim-st two)) 2)
+      (counts "generation of a cold app" (cur two 7) 0)
+      (counts "status of a cold app" (alr/alr-status (sim-st two) 7) 0))))
+
+;; Reap orders of moderate pressure, written out. pid equals the launch gen here and acks run from 1.
+(def- moderate ((pairs (list i64))) -> str
+  (moderate-from pairs 1))
+
+;; Moderate reaps from ack token onward.
+(def- moderate-from ((pairs (list i64)) (ack i64)) -> str
+  (if (null pairs)
+    ""
+    (cat (order-text (car pairs) (car (cdr pairs)) (car (cdr pairs)) ack "MEM_PRESSURE_MODERATE")
+         (moderate-from (cdr (cdr pairs)) (fx+ ack 1)))))
+
+;; Five apps of 200 pages, opened in order of app id; 2 and 3 are suspended, 3 first. App 5 is on screen.
+(def- fleet () -> Sim
+  (->> (on) (open 1 200 10) (open 2 200 20) (open 3 200 30) (open 4 200 40) (open 5 200 50) (pause 3 60) (pause 2 70)))
+
+;; Reap order and stopping point.
+(def- rows-order () -> (list Row)
+  (let* ((f (fleet))
+         (tied (->> (on) (open 3 10 10) (open 1 10 10) (open 2 10 10) (open 4 10 10)))
+         (tied-s (->> tied (pause 2 11) (pause 1 12) (pause 3 13)))
+         (slow (->> (on) (launch 2 10 10) (open 1 10 20) (open 3 10 30) (open 4 10 40))))
+    (list
+      (shows "suspended by age, then background by age" (press 1 0 f) (cat "21 " (moderate '(2 2 3 3 1 1 4 4)) " 1D 2D 3D 4D 5F"))
+      (shows "at the target nothing happens" (press 1 1000 f) "0 1B 2S 3S 4B 5F")
+      (shows "one page above the target" (press 1 999 f) (cat "21 " (moderate '(2 2)) " 1B 2D 3S 4B 5F"))
+      (shows "stops exactly at the target" (press 1 800 f) (cat "21 " (moderate '(2 2)) " 1B 2D 3S 4B 5F"))
+      (shows "one page below needs one more" (press 1 799 f) (cat "21 " (moderate '(2 2 3 3)) " 1B 2D 3D 4B 5F"))
+      (shows "older background app after newer suspended one" (press 1 599 f)
+             (cat "21 " (moderate '(2 2 3 3 1 1)) " 1D 2D 3D 4B 5F"))
+      (shows "resuming makes an app young again" (press 1 800 (pause 2 90 (resume 2 80 f)))
+             (cat "21 " (moderate '(3 3)) " 1B 2S 3D 4B 5F"))
+      (shows "time on screen counts to its end" (press 1 800 (pause 1 90 (home 85 (front 1 80 f))))
+             (cat "21 " (moderate '(2 2)) " 1S 2D 3S 4B 5B"))
+      (shows "background tie goes to the smallest app id" (press 1 0 tied)
+             (cat "21 " (moderate '(1 2 2 3 3 1)) " 1D 2D 3D 4F"))
+      (shows "suspended tie goes to the smallest app id" (press 1 30 tied-s)
+             (cat "21 " (moderate '(1 2)) " 1D 2S 3S 4F"))
+      (shows "starting goes last, even when oldest" (press 1 10 slow)
+             (cat "21 " (moderate '(1 2 3 3 2 1)) " 1D 2D 3D 4F"))
+      (counts "pages after reaping with teardown owed" (alr/alr-total-pages (sim-st (press 1 599 f))) 1000)
+      (counts "live workers after reaping" (alr/alr-live-count (sim-st (press 1 599 f))) 2)
+      (counts "teardowns owed after reaping" (alr/alr-teardown-count (sim-st (press 1 599 f))) 3)
+      (counts "launch generations survive reaps" (alr/reaperstate-gen-counter (sim-st (press 1 599 f))) 5)
+      (counts "teardown tokens mint per reap" (alr/reaperstate-ack-counter (sim-st (press 1 599 f))) 3))))
+
+;; Protected workers under both levels.
+(def- rows-protected () -> (list Row)
+  (let* ((why "MEM_PRESSURE_CRITICAL")
+         (one (open 1 512 10 (on)))
+         (asked (open 2 300 20 (ask 1 one)))
+         (both (pause 3 50 (front 2 40 (open 3 100 30 asked)))))
+    (list
+      (shows "moderate spares the only app" (press 1 0 one) "0 1F")
+      (shows "critical default spares one app at its cap" (press 2 (alr/CRITICAL-TARGET-PAGES) one) "0 1F")
+      (shows "critical takes the last app" (press 2 511 one) (cat "21 " (order-text 1 1 1 1 why) " 1D"))
+      (shows "critical takes an app with its prompt" (press 2 0 (ask 1 one)) (cat "21 " (order-text 1 1 1 1 why) " 1D"))
+      (shows "its prompt is gone" (ask 2 (open 2 10 20 (press 2 0 (ask 1 one)))) "0 1D 2F")
+      (shows "moderate spares the prompt owner" (press 1 0 asked) "0 1B 2F")
+      (shows "moderate takes only the third app" (press 1 0 both)
+             (cat "21 " (order-text 3 3 3 1 "MEM_PRESSURE_MODERATE") " 1B 2F 3D"))
+      (shows "critical starts with the third app" (press 2 812 both) (cat "21 " (order-text 3 3 3 1 why) " 1B 2F 3D"))
+      (shows "then takes the prompt owner" (press 2 811 both)
+             (cat "21 " (order-text 3 3 3 1 why) (order-text 1 1 1 2 why) " 1D 2F 3D"))
+      (shows "and the screen last" (press 2 299 both)
+             (cat "21 " (order-text 3 3 3 1 why) (order-text 1 1 1 2 why) (order-text 2 2 2 3 why) " 1D 2D 3D"))
+      (shows "critical takes a starting app before the screen" (press 2 512 (launch 2 10 20 one))
+             (cat "21 " (order-text 2 2 2 1 why) " 1F 2D"))
+      (shows "stale cache does not block the next prompt" (ask 2 asked) "0 1B 2F")
+      (shows "prompt owner cannot be suspended" (pause 1 30 asked) "17 1B 2F")
+      (shows "answer ends the protection" (press 1 0 (answer 1 asked))
+             (cat "21 " (order-text 1 1 1 1 "MEM_PRESSURE_MODERATE") " 1D 2F"))
+      (shows "answer without a prompt" (answer 2 asked) "14 1B 2F")
+      (shows "prompt of a starting app" (ask 1 (launch 1 10 10 (on))) "14 1T")
+      (shows "prompt of a suspended app" (ask 1 (pause 1 30 (open 2 1 20 one))) "14 1S 2F"))))
+
+;; Page cap of one worker and budget of all.
+(def- rows-memory () -> (list Row)
+  (let* ((cap "ERR_MEM_CAP_EXCEEDED")
+         (one (open 1 100 10 (on)))
+         (four (->> (on) (open 1 300 10) (open 2 300 20) (open 3 300 30) (open 4 300 40)))
+         (full (->> (on) (open 1 512 10) (open 2 512 20) (open 3 512 30)))
+         (six (->> (on) (open 1 1 10) (open 2 1 20) (open 3 1 30) (open 4 1 40) (open 5 1 50) (open 6 1 60)))
+         (seven (launch 7 1 70 six))
+         (seven-acked (ack-app 1 seven))
+         (seven-again (launch 7 1 80 seven-acked))
+         (dead-all (press 2 0 (pages 2 -1 (pages 4 -1 six))))
+         (dead-ack (ack-app 6 (ack-app 5 (ack-app 4 (ack-app 3 (ack-app 2 (ack-app 1 dead-all)))))))
+         (held (->> (on) (open 1 512 10) (ask 1) (open 2 512 20) (open 3 512 30))))
+    (list
+      (shows "512 pages are fine" (pages 1 512 one) "0 1F")
+      (shows "513 pages kill the app on screen" (pages 1 513 one) (cat "20 " (order-text 1 1 1 1 cap) " 1D"))
+      (shows "also with a prompt" (pages 1 513 (ask 1 one)) (cat "20 " (order-text 1 1 1 1 cap) " 1D"))
+      (shows "negative pages kill it" (pages 1 -1 one) (cat "20 " (order-text 1 1 1 1 cap) " 1D"))
+      (shows "largest count" (pages 1 1152921504606846975 one) (cat "20 " (order-text 1 1 1 1 cap) " 1D"))
+      (shows "smallest count" (pages 1 -1152921504606846976 one) (cat "20 " (order-text 1 1 1 1 cap) " 1D"))
+      (shows "513 pages kill a starting app" (pages 1 513 (launch 1 1 10 (on))) (cat "20 " (order-text 1 1 1 1 cap) " 1D"))
+      (shows "513 pages kill a suspended app while locked" (pages 1 513 (lock 20 one)) (cat "20 " (order-text 1 1 1 1 cap) " 1D"))
+      (shows "launch above the cap" (launch 2 513 20 one) "20 1F")
+      (shows "launch with negative pages" (launch 2 -1 20 one) "20 1F")
+      (shows "growth inside the budget" (pages 4 512 four) "0 1B 2B 3B 4F")
+      (shows "growth to exactly 1536" (pages 3 424 (pages 4 512 four)) "0 1B 2B 3B 4F")
+      (shows "growth to 1537" (pages 3 425 (pages 4 512 four)) (cat "21 " (order-text 1 1 1 1 "REAP_FOR_GROWTH") " 1D 2B 3B 4F"))
+      (shows "the app that grows can be the victim" (pages 1 425 (pages 3 512 four))
+             (cat "21 " (order-text 1 1 1 1 "REAP_FOR_GROWTH") " 1D 2B 3B 4F"))
+      (shows "launch into a full budget" (launch 4 1 40 full) (cat "21 " (order-text 1 1 1 1 "REAP_FOR_LAUNCH") " 1D 2B 3F"))
+      (shows "launch without memory" (launch 4 0 40 full) "0 1B 2B 3F 4T")
+      (shows "largest launch beside two protected apps" (launch 4 512 40 held)
+             (cat "21 " (order-text 2 2 2 1 "REAP_FOR_LAUNCH") " 1B 2D 3F"))
+      (shows "six workers fit" six "0 1B 2B 3B 4B 5B 6F")
+      (shows "a seventh waits for teardown" seven (cat "21 " (order-text 1 1 1 1 "REAP_FOR_LAUNCH") " 1D 2B 3B 4B 5B 6F"))
+      (shows "oldest record goes first" (launch 7 1 85 dead-ack) "0 1R 2R 3R 5R 6R 7T")
+      (counts "message of a forgotten worker" (alr/alr-check-message (sim-st seven-again) 1 1) 12)
+      (counts "generation after a forgotten worker" (cur (launch 1 1 90 (ack-app 2 (launch 1 1 85 seven-again))) 1) 8))))
+
+;; Screen lock.
+(def- rows-lock () -> (list Row)
+  (let* ((mix (->> (on) (open 1 100 10) (open 2 100 20) (open 3 100 30) (open 4 100 40) (pause 1 50) (launch 5 100 60)))
+         (dark (lock 70 (ask 4 mix)))
+         (st (sim-st dark))
+         (lit (unlock 80 dark)))
+    (list
+      (shows "before the lock" mix "0 1S 2B 3B 4F 5T")
+      (shows "lock suspends every worker" dark "0 1S 2S 3S 4S 5S")
+      (counts "first unlock had epoch 1" (alr/reaperstate-lock-epoch (sim-st mix)) 1)
+      (counts "lock starts epoch 2" (alr/reaperstate-lock-epoch st) 2)
+      (counts "lock again starts epoch 3" (alr/reaperstate-lock-epoch (sim-st (lock 71 dark))) 3)
+      (counts "lock closes the prompt" (alr/reaperstate-prompt-gen st) 0)
+      (shows "lock without workers" (lock 5 (on)) "0")
+      (shows "lock with a negative time" (lock -5 mix) "0 1S 2S 3S 4S 5S")
+      (shows "lock with an earlier time" (lock 59 mix) "0 1S 2S 3S 4S 5S")
+      (counts "a bad time does not move the clock" (alr/reaperstate-clock-ms (sim-st (lock 59 mix))) 60)
+      (shows "locked: launch" (launch 6 1 80 dark) "15 1S 2S 3S 4S 5S")
+      (shows "locked: resume" (resume 2 80 dark) "15 1S 2S 3S 4S 5S")
+      (shows "locked: switch" (front 2 80 dark) "15 1S 2S 3S 4S 5S")
+      (shows "locked: home" (home 80 dark) "15 1S 2S 3S 4S 5S")
+      (shows "locked: prompt" (ask 2 dark) "15 1S 2S 3S 4S 5S")
+      (shows "locked: pressure reaps by age" (press 1 0 dark)
+             (cat "21 " (moderate '(1 1 2 2 3 3 5 5 4 4)) " 1D 2D 3D 4D 5D"))
+      (shows "unlock leaves all suspended" lit "0 1S 2S 3S 4S 5S")
+      (shows "unlock twice" (unlock 90 lit) "14 1S 2S 3S 4S 5S")
+      (shows "unlock of an earlier lock" (step (sup-op 11 0 0 1 0 80) dark) "18 1S 2S 3S 4S 5S")
+      (shows "unlock of a later lock" (step (sup-op 11 0 0 3 0 80) dark) "18 1S 2S 3S 4S 5S")
+      (shows "app returns after unlock" (front 4 90 (resume 4 90 lit)) "0 1S 2S 3S 4F 5S")
+      (shows "unfinished start resumes as starting" (resume 5 90 lit) "0 1S 2S 3S 4S 5T")
+      (shows "and does not take the screen" (ready 5 95 (resume 5 90 lit)) "0 1S 2S 3S 4S 5B")
+      (shows "ready message during the lock is kept" (ready 5 75 dark) "0 1S 2S 3S 4S 5S")
+      (shows "and counts after unlock" (resume 5 90 (unlock 80 (ready 5 75 dark))) "0 1S 2S 3S 4S 5B"))))
+
+;; Message op of kind for app 1 with generation gen, carrying a page count that would be fatal for a live worker.
+(def- sent ((kind i64) (gen i64) (m Sim)) -> Sim (step (good-op kind 1 gen 513 0 90) m))
+
+;; Generation checks, before and after a new launch of the same app.
+(def- rows-stale () -> (list Row)
+  (let* ((dead (pages 1 513 (open 1 100 10 (on)))) (gone (ack-app 1 dead)) (back (open 1 100 20 gone)) (two (open 2 1 30 back)))
+    (list
+      (counts "a reap keeps launch generation" (alr/reaperstate-gen-counter (sim-st dead)) 1)
+      (counts "a new launch takes generation 2" (cur back 1) 2)
+      (counts "message of the live worker" (alr/alr-check-message (sim-st back) 1 2) 0)
+      (counts "message of the reaped worker" (alr/alr-check-message (sim-st back) 1 1) 13)
+      (counts "message with the generation of the reap" (alr/alr-check-message (sim-st dead) 1 2) 13)
+      (counts "message with a later generation" (alr/alr-check-message (sim-st back) 1 4) 13)
+      (counts "message of an unknown app" (alr/alr-check-message (sim-st back) 2 3) 12)
+      (counts "message with another app's generation" (alr/alr-check-message (sim-st two) 1 4) 13)
+      (shows "old ready" (sent 1 1 back) "13 1F")
+      (shows "old switch" (sent 2 1 back) "13 1F")
+      (shows "old suspend" (sent 4 1 two) "13 1B 2F")
+      (shows "old resume" (sent 5 1 back) "13 1F")
+      (shows "old page report cannot kill the new worker" (sent 6 1 back) "13 1F")
+      (shows "old prompt" (sent 7 1 back) "13 1F")
+      (shows "old answer" (sent 8 1 (ask 1 back)) "13 1F")
+      (shows "ready of a reaped worker" (sent 1 1 dead) "13 1D")
+      (shows "page report of a reaped worker" (sent 6 2 dead) "13 1D")
+      (shows "negative generation" (sent 6 -1 back) "13 1F"))))
+
+;; Times, ids, levels and counters at and beyond their limits.
+(def- rows-limits () -> (list Row)
+  (let* ((two (open 2 10 20 (open 1 10 10 (on)))) (top 1125899906842623) (st (sim-st (on)))
+         (code (lambda ((r alr/ReaperResult)) -> i64 (alr/reaperresult-code r)))
+         (last-gen (open 1 10 10 (unlock 0 (restart3 4294967293 0 0)))) (spoiled (alr/alr-init-from -1 -1 -1 -1 -1 -1 -1 -1)))
+    (list
+      (shows "launch in the past" (launch 3 1 19 two) "11 1B 2F")
+      (shows "launch at a negative time" (launch 3 1 -1 two) "11 1B 2F")
+      (shows "launch at the same time" (launch 3 1 20 two) "0 1B 2F 3T")
+      (shows "ready in the past" (ready 3 19 (launch 3 1 20 two)) "11 1B 2F 3T")
+      (shows "switch in the past" (front 1 19 two) "11 1B 2F")
+      (shows "suspend in the past" (pause 1 19 two) "11 1B 2F")
+      (shows "resume in the past" (resume 1 20 (pause 1 21 two)) "11 1S 2F")
+      (shows "home in the past" (home 19 two) "11 1B 2F")
+      (shows "unlock in the past" (unlock 20 (lock 21 two)) "11 1S 2S")
+      (shows "latest time" (front 1 top two) "0 1F 2B")
+      (shows "time past the latest" (front 1 (fx+ top 1) two) "11 1B 2F")
+      (counts "a refused time does not move the clock" (alr/reaperstate-clock-ms (sim-st (front 1 (fx+ top 1) two))) 20)
+      (shows "app id 0" (launch 0 1 30 two) "10 1B 2F")
+      (shows "app id -1" (launch -1 1 30 two) "10 1B 2F")
+      (shows "app id past the largest" (launch 2147483648 1 30 two) "10 1B 2F")
+      (counts "largest app id" (funcall code (alr/alr-launch st (alr/make-AuthorityView nil nil nil 0 0 0 0 0 1 7 0) 2147483647 1 30)) 0)
+      (shows "pressure level 0" (press 0 0 two) "10 1B 2F")
+      (shows "pressure level 3" (press 3 0 two) "10 1B 2F")
+      (shows "pressure level -1" (press -1 0 two) "10 1B 2F")
+      (shows "negative target" (press 2 -1 two) "10 1B 2F")
+      (shows "target past the budget" (press 2 1537 two) "10 1B 2F")
+      (shows "target at the budget" (press 2 1536 two) "0 1B 2F")
+      (shows "launch with the last generations" last-gen "0 1F")
+      (shows "no generation left for a launch" (launch 2 1 20 last-gen) "19 1F")
+      (shows "but one to reap with" (pages 1 513 last-gen) "20 (REAP_WORKER 1 4294967294 1 1 ERR_MEM_CAP_EXCEEDED) 1D")
+      (counts "which is the largest" (alr/reaperstate-gen-counter (sim-st (pages 1 513 last-gen))) 4294967294)
+      (shows "last epoch that unlocks" (unlock 0 (restart3 0 4294967293 0)) "0")
+      (shows "largest epoch stays locked" (unlock 0 (restart3 0 4294967294 0)) "19")
+      (counts "and does not wrap" (alr/reaperstate-lock-epoch (sim-st (lock 0 (restart3 0 4294967294 0)))) 4294967295)
+      (counts "restart continues the clock" (alr/reaperstate-clock-ms (alr/alr-init-from 5 6 7 8 9 10 11 12)) 7)
+      (counts "spoiled counters refuse unlock" (funcall code (alr/alr-unlock spoiled (alr/make-AuthorityView nil nil nil 4294967295 4294967295 4294967295 0 0 1 7 0) 4294967295 top)) 19)
+      (counts "first boot has epoch 1" (alr/reaperstate-lock-epoch (alr/alr-init)) 1)
+      (counts "worker cap" (alr/MAX-WORKER-PAGES) 512)
+      (counts "total budget" (alr/MAX-TOTAL-PAGES) 1536)
+      (counts "workers" (alr/MAX-WORKERS) 6)
+      (counts "moderate default" (alr/MODERATE-TARGET-PAGES) 1024))))
+
+;; Teardown, authority and clock provenance for the second issue.
+(def- rows-r2 () -> (list Row)
+  (let* ((f (fleet))
+         (pressed (press 1 599 f))
+         (acked (ack-app 3 (ack-app 2 (ack-app 1 pressed))))
+         (two (open 2 100 20 (open 1 100 10 (on))))
+         (good (alr/make-AuthorityView nil nil nil 0 0 0 0 0 1 7 0))
+         (recon (alr/alr-reconcile-after-restart 5 1 60 0 0 0 11 22
+                  (list (alr/make-Worker 1 9 (alr/TEARING_DOWN) 100 10 nil 9 21 1)
+                        (alr/make-Worker 2 10 (alr/TEARING_DOWN) 50 20 nil 10 22 1)))))
+    (list
+      (counts "teardown pages counted" (alr/alr-total-pages (sim-st pressed)) 1000)
+      (counts "teardown slots counted" (alr/alr-accounted-count (sim-st pressed)) 5)
+      (counts "teardown owed" (alr/alr-teardown-count (sim-st pressed)) 3)
+      (counts "ack frees pages" (alr/alr-total-pages (sim-st acked)) 400)
+      (counts "ack clears owed" (alr/alr-teardown-count (sim-st acked)) 0)
+      (shows "launch blocked while teardown owed" (launch 4 1 40 (press 1 1024 (->> (on) (open 1 512 10) (open 2 512 20) (open 3 512 30)))) "21 1D 2B 3F")
+      (shows "ack of a live worker" (step (sup-op 12 4 (cur pressed 4) 0 0 0) pressed) "14 1D 2D 3D 4B 5F")
+      (shows "ack with a stale generation" (step (sup-op 12 1 99 1 0 0) pressed) "13 1D 2D 3D 4B 5F")
+      (shows "exit moves to teardown" (exited 1 (cur two 1) two) (cat "0 " (order-text 1 1 1 1 "REAP_FOR_EXIT") " 1D 2F"))
+      (shows "crash moves to teardown" (crashed 1 (cur two 1) two) (cat "0 " (order-text 1 1 1 1 "REAP_FOR_CRASH") " 1D 2F"))
+      (shows "exit with a stale generation" (step (good-op 13 1 2 0 0 0) two) "13 1B 2F")
+      (shows "launch of a tearing worker" (launch 1 1 30 (exited 1 (cur two 1) two)) "21 1D 2F")
+      (counts "reconcile restores workers" (len (alr/reaperstate-workers (alr/reaperresult-state recon))) 2)
+      (counts "reconcile keeps teardowns" (alr/alr-teardown-count (alr/reaperresult-state recon)) 2)
+      (counts "reconcile keeps the counter" (alr/reaperstate-gen-counter (alr/reaperresult-state recon)) 10)
+      (shows "transport identity is required"
+             (step (make-Op 0 3 0 1 0 30 nil nil nil 0 0 0 0 0 0 7 0) two) "22 1B 2F")
+      (shows "regressed session epoch is refused"
+             (step (make-Op 2 1 (cur two 1) 0 0 30 nil nil nil 0 0 0 0 0 11 7 0)
+                   (step (make-Op 2 1 (cur two 1) 0 0 25 nil nil nil 1 0 0 0 0 11 7 0) two)) "18 1F 2B")
+      (shows "locked view is refused before the clock"
+             (step (make-Op 0 3 0 1 0 30 t nil nil 0 0 0 0 0 1 1 0) two) "15 1B 2F")
+      (shows "revocation is refused"
+             (step (make-Op 0 3 0 1 0 30 nil t nil 0 0 0 0 0 1 7 0) two) "15 1B 2F")
+      (shows "quarantine is not a device fence"
+             (step (make-Op 0 3 0 1 0 30 nil nil t 0 0 0 0 0 1 7 0) two) "0 1B 2F 3T")
+      (shows "monotonic clock is refused"
+             (step (make-Op 0 3 0 1 0 30 nil nil nil 0 0 0 0 0 1 1 0) two) "11 1B 2F")
+      (shows "clamped clock is refused"
+             (step (make-Op 0 3 0 1 0 30 nil nil nil 0 0 0 0 0 1 7 1) two) "11 1B 2F")
+      (shows "lock with a bad clock still locks"
+             (step (make-Op 10 0 0 0 0 30 nil nil nil 0 0 0 0 0 1 1 1) two) "0 1S 2S"))))
+
+;; Identity, fence, over-cap, receipts, floors and live prompt for R3.
+(def- rows-r3 () -> (list Row)
+  (let* ((two (open 2 100 20 (open 1 100 10 (on))))
+         (ex (exited 1 (cur two 1) two))
+         (crashed (crashed 1 (cur two 1) two))
+         (over (pages 1 600 (open 1 100 10 (on))))
+         (over-big (pages 1 5000 (open 1 100 10 (on))))
+         (recon (alr/alr-reconcile-after-restart 11 1 60 0 0 0 11 22
+                   (list (alr/make-Worker 1 9 (alr/TEARING_DOWN) 600 10 nil 9 21 1)
+                         (alr/make-Worker 2 10 (alr/TEARING_DOWN) 50 20 nil 10 22 1))))
+         (rst (alr/reaperresult-state recon))
+         (code (lambda ((r alr/ReaperResult)) -> i64 (alr/reaperresult-code r)))
+         (unlocked (lambda ((s alr/ReaperState)) -> i64 (alr/reaperresult-code (alr/alr-unlock s (alr/make-AuthorityView nil nil nil 0 0 0 0 0 99 7 0) (alr/reaperstate-lock-epoch s) 70))))
+         (base (funcall unlocked rst))
+         (after1 (alr/reaperresult-state (alr/alr-teardown-ack rst (alr/make-AuthorityView nil nil nil 0 0 0 0 0 99 7 0) 1 9 21)))
+         (after2 (alr/reaperresult-state (alr/alr-teardown-ack after1 (alr/make-AuthorityView nil nil nil 0 0 0 0 0 99 7 0) 2 10 22)))
+         (launch-fenced (funcall code (alr/alr-launch rst (alr/make-AuthorityView nil nil nil 0 0 0 0 0 1 7 0) 3 10 70)))
+         (unlock-fenced (funcall unlocked rst))
+         (asked (open 2 300 20 (ask 1 (open 1 512 10 (on)))))
+         (live-closed (step (make-Op 9 0 0 1 0 0 nil nil nil 0 0 0 0 0 99 7 0) asked))
+         (adv (step (make-Op 2 1 (cur two 1) 0 0 25 nil nil nil 1 0 0 0 0 11 7 0) two))
+         (stale-auth (step (make-Op 6 1 (cur adv 1) 50 0 0 nil nil nil 0 0 0 0 0 11 7 0) adv))
+         (cross (step (make-Op 6 1 (cur two 1) 50 0 0 nil nil nil 0 0 0 0 0 2 7 0) two)))
+    (list
+      (counts "launch pid" (alr/alr-pid (sim-st two) 1) 1)
+      (counts "second pid" (alr/alr-pid (sim-st two) 2) 2)
+      (counts "exit keeps pid" (alr/alr-pid (sim-st ex) 1) 1)
+      (counts "exit mints token" (alr/alr-ack-token (sim-st ex) 1) 1)
+      (counts "crash keeps pid" (alr/alr-pid (sim-st crashed) 1) 1)
+      (counts "crash mints token" (alr/alr-ack-token (sim-st crashed) 1) 1)
+      (counts "exit keeps launch gen" (let ((w (alr/alr-find (sim-st ex) 1))) (if (null w) -1 (alr/worker-gen w))) 1)
+      (counts "ack token is separate" (alr/alr-ack-token rst 1) 21)
+      (shows "identity through exit" ex (cat "0 " (order-text 1 1 1 1 "REAP_FOR_EXIT") " 1D 2F"))
+      (shows "over-cap keeps measuring" over "20 (REAP_WORKER 1 1 1 1 ERR_MEM_CAP_EXCEEDED) 1D")
+      (counts "over-cap charge counted" (alr/alr-total-pages (sim-st over)) 600)
+      (counts "over-cap saturates" (alr/alr-total-pages (sim-st over-big)) 4096)
+      (counts "ack clears over-cap charge" (alr/alr-total-pages (sim-st (ack-app 1 over))) 0)
+      (counts "reconcile keeps over-cap charge" (alr/alr-total-pages rst) 650)
+      (counts "reconcile keeps pid" (alr/alr-pid rst 1) 9)
+      (counts "reconcile keeps token" (alr/alr-ack-token rst 1) 21)
+      (counts "reconcile fences admission" launch-fenced 23)
+      (counts "reconcile fences unlock" unlock-fenced 23)
+      (counts "fence holds after the first ack" (funcall unlocked after1) 23)
+      (counts "launch after drain proceeds" (funcall code (alr/alr-launch (alr/reaperresult-state (alr/alr-unlock after2 (alr/make-AuthorityView nil nil nil 0 0 0 0 0 99 7 0) (alr/reaperstate-lock-epoch after2) 75)) (alr/make-AuthorityView nil nil nil 0 0 0 0 0 1 7 0) 3 10 80)) 0)
+      (shows "live closed prompt reaps owner" live-closed "21 (REAP_WORKER 1 1 1 1 MEM_PRESSURE_MODERATE) 1D 2F")
+      (shows "stale authority refused" stale-auth "18 1F 2B")
+      (shows "cross worker refused" cross "22 1B 2F")
+      (shows "promotion blocked while locked view"
+             (step (make-Op 1 3 (cur (launch 3 10 30 two) 3) 0 0 35 t nil nil 0 0 0 0 0 13 7 0) (launch 3 10 30 two)) "15 1B 2F 3T")
+      (shows "unlock blocked while locked view"
+             (step (make-Op 11 0 0 (alr/reaperstate-lock-epoch (sim-st (lock 30 two))) 0 40 t nil nil 0 0 0 0 0 1 7 0) (lock 30 two)) "15 1S 2S")
+      (counts "bad transport keeps gen counter" (alr/reaperstate-gen-counter (sim-st (step (make-Op 0 3 0 1 0 30 nil nil nil 0 0 0 0 0 0 7 0) two))) 2)
+      (counts "bad transport keeps clock" (alr/reaperstate-clock-ms (sim-st (step (make-Op 0 3 0 1 0 30 nil nil nil 0 0 0 0 0 0 7 0) two))) 20)
+      (counts "stale epoch keeps floors" (alr/reaperstate-auth-session-epoch (sim-st stale-auth)) 1)
+      (counts "cross keeps session floor" (alr/reaperstate-auth-session-epoch (sim-st cross)) 0)
+      (counts "lock bad view keeps floors" (alr/reaperstate-auth-session-epoch (sim-st (step (make-Op 10 0 0 0 0 30 nil nil nil 4294967295 4294967295 4294967295 0 0 0 7 0) two))) 0))))
+
+;; Restart fence, clock reset, epoch re-anchor, token reserve and supervisor receipts for R4.
+(def- rows-r4 () -> (list Row)
+  (let* ((code (lambda ((r alr/ReaperResult)) -> i64 (alr/reaperresult-code r)))
+         (good (alr/make-AuthorityView nil nil nil 0 0 0 0 0 1 7 0))
+         (good1 (alr/make-AuthorityView nil nil nil 1 1 1 0 0 1 7 0))
+         (sup (alr/make-AuthorityView nil nil nil 1 1 1 0 0 99 7 0))
+         (sup0 (alr/make-AuthorityView nil nil nil 0 0 0 0 0 99 7 0))
+         (live-res (alr/alr-reconcile-after-restart 1 1 864000000 0 0 0 1 0
+                      (list (alr/make-Worker 1 1 (alr/FOREGROUND) 100 10 t 1 0 1))))
+         (live-st (alr/reaperresult-state live-res))
+         (empty-res (alr/alr-reconcile-after-restart 0 1 864000000 1 1 1 0 0 nil))
+         (empty-st (alr/reaperresult-state empty-res))
+         (old-floors (alr/alr-reconcile-after-restart 11 1 60 1 1 1 11 22
+                       (list (alr/make-Worker 1 9 (alr/TEARING_DOWN) 100 10 nil 9 21 1))))
+         (old-st (alr/reaperresult-state old-floors))
+         (drained (alr/reaperresult-state (alr/alr-teardown-ack old-st sup 1 9 21)))
+         (bad-transport (alr/alr-reconcile-after-restart 1 1 60 0 0 0 1 0
+                       (list (alr/make-Worker 1 1 (alr/TEARING_DOWN) 100 10 nil 1 1 0))))
+         (bad-pages (alr/alr-reconcile-after-restart 1 1 60 0 0 0 1 0
+                       (list (alr/make-Worker 1 1 (alr/TEARING_DOWN) 5000 10 nil 1 1 1))))
+         (dup (alr/alr-reconcile-after-restart 11 1 60 0 0 0 11 22
+                       (list (alr/make-Worker 1 9 (alr/TEARING_DOWN) 100 10 nil 9 21 1)
+                             (alr/make-Worker 1 10 (alr/TEARING_DOWN) 50 20 nil 10 22 1))))
+         (seven (alr/alr-reconcile-after-restart 7 1 60 0 0 0 7 7
+                       (list (alr/make-Worker 1 1 (alr/TEARING_DOWN) 10 10 nil 1 1 1)
+                             (alr/make-Worker 2 2 (alr/TEARING_DOWN) 10 10 nil 2 2 1)
+                             (alr/make-Worker 3 3 (alr/TEARING_DOWN) 10 10 nil 3 3 1)
+                             (alr/make-Worker 4 4 (alr/TEARING_DOWN) 10 10 nil 4 4 1)
+                             (alr/make-Worker 5 5 (alr/TEARING_DOWN) 10 10 nil 5 5 1)
+                             (alr/make-Worker 6 6 (alr/TEARING_DOWN) 10 10 nil 6 6 1)
+                             (alr/make-Worker 7 7 (alr/TEARING_DOWN) 10 10 nil 7 7 1))))
+         (big-app (alr/alr-reconcile-after-restart 1 1 60 0 0 0 1 1
+                       (list (alr/make-Worker 2147483648 1 (alr/TEARING_DOWN) 10 10 nil 1 1 1))))
+         (tok-overflow (alr/alr-reconcile-after-restart 1 1 60 0 0 0 1 0
+                       (list (alr/make-Worker 1 1 (alr/TEARING_DOWN) 100 10 nil 1 4294967296 1))))
+         (low-st (alr/alr-init-from 0 0 0 0 0 0 0 4294967294))
+         (low-unlocked (alr/reaperresult-state (alr/alr-unlock low-st (alr/make-AuthorityView nil nil nil 0 0 0 0 0 99 7 0) (alr/reaperstate-lock-epoch low-st) 0)))
+         (low-launched (alr/alr-launch low-unlocked good 1 100 10))
+         (crashed (alr/alr-worker-crashed (alr/reaperresult-state low-launched) sup0 1 1))
+         (full-st (alr/alr-init-from 0 0 0 0 0 0 0 4294967295))
+         (full-unlocked (alr/reaperresult-state (alr/alr-unlock full-st (alr/make-AuthorityView nil nil nil 0 0 0 0 0 99 7 0) (alr/reaperstate-lock-epoch full-st) 0)))
+         (pid-st (alr/alr-init-from 0 0 0 0 0 0 4294967295 0))
+         (pid-unlocked (alr/reaperresult-state (alr/alr-unlock pid-st (alr/make-AuthorityView nil nil nil 0 0 0 0 0 99 7 0) (alr/reaperstate-lock-epoch pid-st) 0)))
+         (two (open 2 100 20 (open 1 100 10 (on))))
+         (cross-ready (step (make-Op 1 1 (cur two 1) 0 0 25 nil nil nil 0 0 0 0 0 2 7 0) two))
+         (over-adv (step (make-Op 6 1 (cur two 1) 600 0 0 nil nil nil 5 5 5 0 0 11 7 0) two))
+         (lock-view (step (make-Op 10 0 0 0 0 30 nil nil nil 4294967295 4294967295 4294967295 0 0 0 7 0) two))
+         (locked-teardown (alr/alr-reconcile-after-restart 11 1 60 0 0 0 11 22
+                       (list (alr/make-Worker 1 9 (alr/TEARING_DOWN) 100 10 nil 9 21 1))))
+         (locked-st (alr/reaperresult-state (alr/alr-lock-now (alr/reaperresult-state locked-teardown) good 70))))
+    (list
+      (counts "live restore keeps pages" (alr/alr-total-pages live-st) 100)
+      (counts "live restore is fenced" (if (alr/reaperstate-fenced live-st) 1 0) 1)
+      (counts "live restore mints a token" (alr/alr-ack-token live-st 1) 1)
+      (counts "live restore republishes teardown" (len (alr/reaperresult-actions live-res)) 1)
+      (counts "restore resets the boot clock" (alr/reaperstate-clock-ms live-st) 0)
+      (counts "fresh clock unlocks" (funcall code (alr/alr-unlock empty-st (alr/make-AuthorityView nil nil nil 1 1 1 0 0 1 7 0) (alr/reaperstate-lock-epoch empty-st) 5000)) 0)
+      (counts "re-anchor drops old floors" (alr/reaperstate-auth-session-epoch old-st) 1)
+      (counts "drain uses live epochs" (funcall code (alr/alr-teardown-ack old-st sup 1 9 21)) 0)
+      (counts "drain clears the fence" (if (alr/reaperstate-fenced drained) 1 0) 0)
+      (counts "bad restore is refused" (funcall code bad-transport) 10)
+      (counts "bad restore holds the fence" (if (alr/reaperstate-fenced (alr/reaperresult-state bad-transport)) 1 0) 1)
+      (counts "over-page restore is refused" (funcall code bad-pages) 10)
+      (counts "duplicate restore is refused" (funcall code dup) 10)
+      (counts "seven restores are refused" (funcall code seven) 10)
+      (counts "large app id is refused" (funcall code big-app) 10)
+      (counts "overflow token is refused" (funcall code tok-overflow) 10)
+      (counts "launch near the token top" (funcall code low-launched) 0)
+      (counts "crash mints the largest token" (alr/alr-ack-token (alr/reaperresult-state crashed) 1) 4294967295)
+      (counts "launch at the token top is refused" (funcall code (alr/alr-launch full-unlocked good 1 100 10)) 19)
+      (counts "supervisor ack on another transport" (funcall code (alr/alr-teardown-ack old-st sup 1 9 21)) 0)
+      (shows "worker receipt needs its transport" cross-ready "22 1B 2F")
+      (counts "focus regression is refused" (sim-code (step (make-Op 6 1 (cur two 1) 50 0 0 nil nil nil 1 0 0 0 0 11 7 0) (step (make-Op 2 1 (cur two 1) 0 0 24 nil nil nil 1 1 0 0 0 11 7 0) two))) 18)
+      (counts "mode regression is refused" (sim-code (step (make-Op 6 1 (cur two 1) 50 0 0 nil nil nil 1 0 0 0 0 11 7 0) (step (make-Op 2 1 (cur two 1) 0 0 24 nil nil nil 1 0 1 0 0 11 7 0) two))) 18)
+      (counts "over-cap advances floors" (alr/reaperstate-auth-session-epoch (sim-st over-adv)) 5)
+      (counts "bad lock keeps the clock" (alr/reaperstate-clock-ms (sim-st lock-view)) 20)
+      (counts "lock keeps the fence" (if (alr/reaperstate-fenced locked-st) 1 0) 1)
+      (counts "pid top refuses launch" (funcall code (alr/alr-launch pid-unlocked good 1 1 10)) 19)
+      (counts "live prompt blocks open" (funcall code (alr/alr-open-prompt (sim-st two) (alr/make-AuthorityView nil nil nil 0 0 0 0 1 12 7 0) 2 2)) 17)
+      (counts "empty pending keeps floors" (alr/reaperstate-auth-session-epoch (sim-st (step (make-Op 0 4 0 1 0 30 nil nil nil 9 9 9 0 0 1 7 0) (press 1 1024 (->> (on) (open 1 512 10) (open 2 512 20) (open 3 512 30)))))) 0))))
+
+;; Restart, supervisor, prompt, lock, quarantine and token guards for R5.
+(def- rows-r5 () -> (list Row)
+  (let* ((code (lambda ((r alr/ReaperResult)) -> i64 (alr/reaperresult-code r)))
+         (good (alr/make-AuthorityView nil nil nil 0 0 0 0 0 1 7 0))
+         (sup (alr/make-AuthorityView nil nil nil 0 0 0 0 0 99 7 0))
+         (w1 (alr/make-Worker 1 1 (alr/FOREGROUND) 100 10 t 1 0 11))
+         (w2 (alr/make-Worker 2 2 (alr/FOREGROUND) 100 20 t 2 0 12))
+         (w3 (alr/make-Worker 3 3 (alr/BACKGROUND) 100 30 t 3 0 13))
+         (reaped (alr/make-Worker 1 1 (alr/REAPED) 0 10 nil 1 1 11))
+         (r-rest (alr/alr-reconcile-after-restart 3 1 60 0 0 0 3 1
+                  (list reaped w2 w3)))
+         (r-rest-st (alr/reaperresult-state r-rest))
+         (r-reaped-only (alr/alr-reconcile-after-restart 3 1 60 0 0 0 3 1 (list reaped)))
+         (r-reaped-only-st (alr/reaperresult-state r-reaped-only))
+         (r-mixed (alr/alr-reconcile-after-restart 3 1 60 0 0 0 3 2
+                  (list (alr/make-Worker 1 1 (alr/FOREGROUND) 10 10 t 1 0 1)
+                        (alr/make-Worker 2 2 (alr/TEARING_DOWN) 10 20 nil 2 1 1)
+                        (alr/make-Worker 3 3 (alr/FOREGROUND) 10 30 t 3 0 1))))
+         (r-mixed-st (alr/reaperresult-state r-mixed))
+         (r-high (alr/alr-reconcile-after-restart 3 1 60 0 0 0 3 100
+                  (list (alr/make-Worker 1 1 (alr/TEARING_DOWN) 10 10 nil 1 5 1)
+                        (alr/make-Worker 2 2 (alr/FOREGROUND) 10 20 t 2 0 1)
+                        (alr/make-Worker 3 3 (alr/TEARING_DOWN) 10 30 nil 3 6 1))))
+         (r-high-st (alr/reaperresult-state r-high))
+         (r-exh (alr/alr-reconcile-after-restart 2 1 60 0 0 0 2 4294967295
+                  (list (alr/make-Worker 1 1 (alr/TEARING_DOWN) 10 10 nil 1 1 1)
+                        (alr/make-Worker 2 2 (alr/FOREGROUND) 10 20 t 2 0 1))))
+         (r-two-live (alr/alr-reconcile-after-restart 2 1 60 0 0 0 2 0
+                  (list (alr/make-Worker 1 1 (alr/FOREGROUND) 10 10 t 1 0 1)
+                        (alr/make-Worker 2 2 (alr/FOREGROUND) 10 20 t 2 0 1))))
+         (r-two-live-st (alr/reaperresult-state r-two-live))
+         (sup-state (alr/reaperresult-state (alr/alr-reconcile-after-restart 3 1 60 0 0 0 3 0 (list w1 w2 w3))))
+         (live-sup (alr/make-ReaperState (list w1 w2 w3) 3 3 0 nil 1 30 0 0 0 3 0 nil nil 0))
+         (bad-live-pages (alr/alr-reconcile-after-restart 1 1 60 0 0 0 1 0
+                  (list (alr/make-Worker 1 1 (alr/FOREGROUND) 513 10 t 1 0 1))))
+         (dup-gen (alr/alr-reconcile-after-restart 2 1 60 0 0 0 2 0
+                  (list (alr/make-Worker 1 1 (alr/FOREGROUND) 10 10 t 1 0 1)
+                        (alr/make-Worker 2 1 (alr/FOREGROUND) 10 20 t 2 0 1))))
+         (dup-pid (alr/alr-reconcile-after-restart 2 1 60 0 0 0 2 0
+                  (list (alr/make-Worker 1 1 (alr/FOREGROUND) 10 10 t 1 0 1)
+                        (alr/make-Worker 2 2 (alr/FOREGROUND) 10 20 t 1 0 1))))
+         (dup-tok (alr/alr-reconcile-after-restart 2 1 60 0 0 0 2 5
+                  (list (alr/make-Worker 1 1 (alr/TEARING_DOWN) 10 10 nil 1 5 1)
+                        (alr/make-Worker 2 2 (alr/TEARING_DOWN) 10 20 nil 2 5 1))))
+         (bad-epoch (alr/alr-reconcile-after-restart 1 1 60 -1 0 0 1 0
+                  (list (alr/make-Worker 1 1 (alr/TEARING_DOWN) 10 10 nil 1 1 1))))
+         (bad-epoch2 (alr/alr-reconcile-after-restart 1 1 60 0 4294967296 0 1 0
+                  (list (alr/make-Worker 1 1 (alr/TEARING_DOWN) 10 10 nil 1 1 1))))
+         (bad-live-tok (alr/alr-reconcile-after-restart 1 1 60 0 0 0 1 5
+                  (list (alr/make-Worker 1 1 (alr/FOREGROUND) 10 10 t 1 5 1))))
+         (bad-gen0 (alr/alr-reconcile-after-restart 1 1 60 0 0 0 1 0
+                  (list (alr/make-Worker 1 0 (alr/TEARING_DOWN) 10 10 nil 1 1 1))))
+         (bad-pid0 (alr/alr-reconcile-after-restart 1 1 60 0 0 0 1 0
+                  (list (alr/make-Worker 1 1 (alr/TEARING_DOWN) 10 10 nil 0 1 1))))
+         (bad-reaped-pages (alr/alr-reconcile-after-restart 1 1 60 0 0 0 1 1
+                  (list (alr/make-Worker 1 1 (alr/REAPED) 1 10 nil 1 1 1))))
+         (bad-tear-tok0 (alr/alr-reconcile-after-restart 1 1 60 0 0 0 1 0
+                  (list (alr/make-Worker 1 1 (alr/TEARING_DOWN) 10 10 nil 1 0 1))))
+         (bad-last (alr/alr-reconcile-after-restart 1 1 60 0 0 0 1 0
+                  (list (alr/make-Worker 1 1 (alr/TEARING_DOWN) 10 -1 nil 1 1 1))))
+         (bad-clock (alr/alr-reconcile-after-restart 1 1 -1 0 0 0 1 0
+                  (list (alr/make-Worker 1 1 (alr/TEARING_DOWN) 10 10 nil 1 1 1))))
+         (two (open 2 100 20 (open 1 100 10 (on))))
+         (asked (ask 1 (open 1 512 10 (on))))
+         (lock-base (step (make-Op 2 1 (cur two 1) 0 0 25 nil nil nil 2 2 2 0 0 11 7 0) two))
+         (reg-lock (step (make-Op 10 0 0 0 0 1125899906842623 nil nil nil 1 1 1 0 0 1 7 0) lock-base))
+         (re-base (alr/alr-reconcile-after-restart 1 1 60 20 20 20 1 1
+                  (list (alr/make-Worker 1 9 (alr/TEARING_DOWN) 100 10 nil 9 1 11))))
+         (re-st (alr/reaperresult-state re-base))
+         (fresh1 (alr/make-AuthorityView nil nil nil 1 1 1 0 0 99 7 0))
+         (fresh1-w (alr/make-AuthorityView nil nil nil 1 1 1 0 0 1 7 0))
+         (pid-top-st (alr/alr-init-from 0 0 0 0 0 0 0 4294967294))
+         (pid-top-unlocked (alr/reaperresult-state (alr/alr-unlock pid-top-st (alr/make-AuthorityView nil nil nil 0 0 0 0 0 99 7 0) (alr/reaperstate-lock-epoch pid-top-st) 0)))
+         (one-live (alr/reaperresult-state (alr/alr-launch pid-top-unlocked good 1 100 10)))
+         (counter-res (alr/alr-reconcile-after-restart 1 5 60 3 5 7 1 0
+                  (list (alr/make-Worker 1 9 (alr/TEARING_DOWN) 10 10 nil 9 21 1)
+                        (alr/make-Worker 2 10 (alr/TEARING_DOWN) 10 20 nil 10 22 1))))
+         (counter-st (alr/reaperresult-state counter-res)))
+    (list
+      (counts "reaped restart succeeds" (funcall code r-rest) 0)
+      (counts "reaped restart stays fenced" (if (alr/reaperstate-fenced r-rest-st) 1 0) 1)
+      (counts "reaped restart keeps live teardowns" (alr/alr-teardown-count r-rest-st) 2)
+      (counts "reaped restart republishes live only" (len (alr/reaperresult-actions r-rest)) 2)
+      (counts "reaped only clears the fence" (if (alr/reaperstate-fenced r-reaped-only-st) 1 0) 0)
+      (counts "reaped only publishes nothing" (len (alr/reaperresult-actions r-reaped-only)) 0)
+      (counts "mixed tokens are monotonic" (alr/alr-ack-token r-mixed-st 1) 3)
+      (counts "mixed keeps issued token" (alr/alr-ack-token r-mixed-st 2) 1)
+      (counts "mixed mints distinct token" (alr/alr-ack-token r-mixed-st 3) 4)
+      (counts "mixed reaches the high water" (alr/reaperstate-ack-counter r-mixed-st) 4)
+      (counts "high water mints above the counter" (alr/alr-ack-token r-high-st 2) 101)
+      (counts "high water final counter" (alr/reaperstate-ack-counter r-high-st) 101)
+      (counts "mixed exhaustion is refused" (funcall code r-exh) 19)
+      (counts "exhaustion holds the fence" (if (alr/reaperstate-fenced (alr/reaperresult-state r-exh)) 1 0) 1)
+      (counts "two live rows mint distinct tokens" (alr/alr-ack-token r-two-live-st 2) 2)
+      (counts "live pages past the cap are refused" (funcall code bad-live-pages) 10)
+      (counts "live pages at the cap but under budget succeed" (funcall code (alr/alr-reconcile-after-restart 6 1 60 0 0 0 6 0 (list (alr/make-Worker 1 1 (alr/FOREGROUND) 512 10 t 1 0 1) (alr/make-Worker 2 2 (alr/FOREGROUND) 512 20 t 2 0 1) (alr/make-Worker 3 3 (alr/FOREGROUND) 512 30 t 3 0 1)))) 0)
+      (counts "duplicate generation is refused" (funcall code dup-gen) 10)
+      (counts "duplicate pid is refused" (funcall code dup-pid) 10)
+      (counts "duplicate token is refused" (funcall code dup-tok) 10)
+      (counts "negative session epoch is refused" (funcall code bad-epoch) 10)
+      (counts "large focus epoch is refused" (funcall code bad-epoch2) 10)
+      (counts "live row with a token is refused" (funcall code bad-live-tok) 10)
+      (counts "zero generation is refused" (funcall code bad-gen0) 10)
+      (counts "zero pid is refused" (funcall code bad-pid0) 10)
+      (counts "reaped pages are refused" (funcall code bad-reaped-pages) 10)
+      (counts "tearing zero token is refused" (funcall code bad-tear-tok0) 10)
+      (counts "negative last active is refused" (funcall code bad-last) 10)
+      (counts "bad persisted clock is refused" (funcall code bad-clock) 10)
+      (counts "fail-open check keeps fence" (if (alr/reaperstate-fenced (alr/reaperresult-state (alr/alr-reconcile-after-restart 3 1 60 0 0 0 3 1 (alr/reaperstate-workers r-rest-st)))) 1 0) 1)
+      (counts "crash on the worker endpoint is refused" (funcall code (alr/alr-worker-crashed live-sup (alr/make-AuthorityView nil nil nil 0 0 0 0 0 11 7 0) 1 1)) 22)
+      (counts "cross worker crash is refused" (funcall code (alr/alr-worker-crashed live-sup (alr/make-AuthorityView nil nil nil 0 0 0 0 0 12 7 0) 1 1)) 22)
+      (counts "supervisor crash succeeds" (funcall code (alr/alr-worker-crashed live-sup sup 1 1)) 0)
+      (counts "ack on a closed worker endpoint succeeds" (funcall code (alr/alr-teardown-ack r-rest-st (alr/make-AuthorityView nil nil nil 0 0 0 0 0 12 7 0) 2 2 (alr/alr-ack-token r-rest-st 2))) 0)
+      (counts "ack on the supervisor channel succeeds" (funcall code (alr/alr-teardown-ack r-rest-st sup 2 2 (alr/alr-ack-token r-rest-st 2))) 0)
+      (counts "authority first prompt open succeeds" (funcall code (alr/alr-open-prompt (sim-st two) (alr/make-AuthorityView nil nil nil 0 0 0 0 1 11 7 0) 1 1)) 0)
+      (counts "authority first prompt close succeeds" (funcall code (alr/alr-close-prompt (alr/reaperresult-state (alr/alr-open-prompt (sim-st two) (alr/make-AuthorityView nil nil nil 0 0 0 0 1 11 7 0) 1 1)) (alr/make-AuthorityView nil nil nil 0 0 0 0 1 11 7 0) 1 1)) 0)
+      (counts "other live prompt still blocks open" (funcall code (alr/alr-open-prompt (sim-st two) (alr/make-AuthorityView nil nil nil 0 0 0 0 1 12 7 0) 2 2)) 17)
+      (counts "regressed lock keeps the clock" (alr/reaperstate-clock-ms (sim-st reg-lock)) 25)
+      (counts "regressed lock still locks" (if (alr/reaperstate-locked (sim-st reg-lock)) 1 0) 1)
+      (counts "unlock after regressed lock succeeds" (funcall code (alr/alr-unlock (sim-st reg-lock) (alr/make-AuthorityView nil nil nil 2 2 2 0 0 99 7 0) (alr/reaperstate-lock-epoch (sim-st reg-lock)) 30)) 0)
+      (counts "reinit ack re-anchors" (funcall code (alr/alr-teardown-ack re-st fresh1 1 9 1)) 0)
+      (counts "reinit floors drop" (alr/reaperstate-auth-session-epoch (alr/reaperresult-state (alr/alr-teardown-ack re-st fresh1 1 9 1))) 1)
+      (counts "unlock while fenced is fenced" (funcall code (alr/alr-unlock re-st fresh1 (alr/reaperstate-lock-epoch re-st) 70)) 23)
+      (counts "unlock after drain succeeds" (funcall code (alr/alr-unlock (alr/reaperresult-state (alr/alr-teardown-ack re-st fresh1 1 9 1)) (alr/make-AuthorityView nil nil nil 1 1 1 0 0 99 7 0) (alr/reaperstate-lock-epoch (alr/reaperresult-state (alr/alr-teardown-ack re-st fresh1 1 9 1))) 70)) 0)
+      (counts "unlock caches the live prompt" (alr/reaperstate-prompt-gen (alr/reaperresult-state (alr/alr-unlock (sim-st (lock 30 two)) (alr/make-AuthorityView nil nil nil 0 0 0 0 1 99 7 0) (alr/reaperstate-lock-epoch (sim-st (lock 30 two))) 40))) 1)
+      (counts "quarantine spares the prompt owner" (funcall code (alr/alr-pressure (sim-st asked) (alr/make-AuthorityView nil nil t 0 0 0 0 1 99 7 0) 1 0)) 0)
+      (counts "pid counter is raised on restore" (alr/reaperstate-pid-counter counter-st) 10)
+      (counts "ack counter is raised on restore" (alr/reaperstate-ack-counter counter-st) 22)
+      (counts "lock epoch advances on restore" (alr/reaperstate-lock-epoch counter-st) 6)
+      (counts "focus floor re-anchors" (alr/reaperstate-auth-focus-epoch counter-st) 5)
+      (counts "mode floor re-anchors" (alr/reaperstate-auth-mode-epoch counter-st) 7)
+      (counts "gen counter is raised on restore" (alr/reaperstate-gen-counter counter-st) 10)
+      (counts "token reserve counts live workers" (funcall code (alr/alr-launch one-live (alr/make-AuthorityView nil nil nil 0 0 0 0 0 2 7 0) 2 10 20)) 19)
+      (counts "exit at the token top is refused" (funcall code (alr/alr-worker-exited (alr/make-ReaperState (list (alr/make-Worker 1 1 (alr/FOREGROUND) 100 10 t 1 0 11)) 1 1 0 nil 1 10 0 0 0 1 4294967295 nil nil 0) sup 1 1)) 19)
+      (counts "home while fenced is fenced" (funcall code (alr/alr-home r-rest-st good 70)) 23)
+      (counts "home while fenced and locked is fenced" (funcall code (alr/alr-home (alr/reaperresult-state (alr/alr-lock-now r-rest-st good 70)) (alr/make-AuthorityView t nil nil 0 0 0 0 0 1 7 0) 80)) 23)
+      (counts "launch while fenced and locked is fenced" (funcall code (alr/alr-launch (alr/reaperresult-state (alr/alr-lock-now r-rest-st good 70)) (alr/make-AuthorityView t nil nil 0 0 0 0 0 1 7 0) 3 10 80)) 23)
+      (counts "prompt open while fenced and locked is fenced" (funcall code (alr/alr-open-prompt (alr/reaperresult-state (alr/alr-lock-now r-rest-st good 70)) (alr/make-AuthorityView t nil nil 0 0 0 0 0 1 7 0) 2 2)) 23))))
+
+;; Refused-restore fail-closed, supervisor binding, unlock receipt, locked re-anchor, and restore validation for R6.
+(def- rows-r6 () -> (list Row)
+  (let* ((code (lambda ((r alr/ReaperResult)) -> i64 (alr/reaperresult-code r)))
+         (good (alr/make-AuthorityView nil nil nil 0 0 0 0 0 1 7 0))
+         (sup (alr/make-AuthorityView nil nil nil 0 0 0 0 0 99 7 0))
+         (refused (alr/alr-reconcile-after-restart 1 1 60 0 0 0 1 5
+                   (list (alr/make-Worker 1 1 (alr/TEARING_DOWN) 100 10 nil 1 5 99)
+                         (alr/make-Worker 2 1 (alr/FOREGROUND) 100 20 t 2 0 2))))
+         (refused-st (alr/reaperresult-state refused))
+         (ack-after-refused (alr/alr-teardown-ack refused-st (alr/make-AuthorityView nil nil nil 0 0 0 0 0 55 7 0) 1 1 5))
+         (bad-budget (alr/alr-reconcile-after-restart 4 1 60 0 0 0 4 0
+                        (list (alr/make-Worker 1 1 (alr/FOREGROUND) 512 10 t 1 0 1)
+                              (alr/make-Worker 2 2 (alr/FOREGROUND) 512 20 t 2 0 1)
+                              (alr/make-Worker 3 3 (alr/FOREGROUND) 512 30 t 3 0 1)
+                              (alr/make-Worker 4 4 (alr/FOREGROUND) 512 40 t 4 0 1))))
+         (bad-neg-epoch (alr/alr-reconcile-after-restart 1 -1 60 0 0 0 1 0
+                           (list (alr/make-Worker 1 1 (alr/FOREGROUND) 10 10 t 1 0 1))))
+         (many-rows (alr/alr-reconcile-after-restart 7 1 60 0 0 0 7 7
+                     (list (alr/make-Worker 1 1 (alr/TEARING_DOWN) 10 10 nil 1 1 1)
+                           (alr/make-Worker 2 2 (alr/TEARING_DOWN) 10 10 nil 2 2 1)
+                           (alr/make-Worker 3 3 (alr/TEARING_DOWN) 10 10 nil 3 3 1)
+                           (alr/make-Worker 4 4 (alr/TEARING_DOWN) 10 10 nil 4 4 1)
+                           (alr/make-Worker 5 5 (alr/TEARING_DOWN) 10 10 nil 5 5 1)
+                           (alr/make-Worker 6 6 (alr/TEARING_DOWN) 10 10 nil 6 6 1)
+                           (alr/make-Worker 7 7 (alr/TEARING_DOWN) 10 10 nil 7 7 1))))
+         (gen-overflow (alr/alr-reconcile-after-restart 1 1 60 0 0 0 1 0
+                          (list (alr/make-Worker 1 4294967296 (alr/FOREGROUND) 10 10 t 1 0 1))))
+         (pid-overflow (alr/alr-reconcile-after-restart 1 1 60 0 0 0 1 0
+                          (list (alr/make-Worker 1 1 (alr/FOREGROUND) 10 10 t 4294967296 0 1))))
+         (clock-overflow (alr/alr-reconcile-after-restart 1 1 1125899906842624 0 0 0 1 0
+                            (list (alr/make-Worker 1 1 (alr/TEARING_DOWN) 10 10 nil 1 1 1))))
+         (reaped-tok0 (alr/alr-reconcile-after-restart 1 1 60 0 0 0 1 0
+                       (list (alr/make-Worker 1 1 (alr/REAPED) 0 10 nil 1 0 1))))
+         (mode-overflow (alr/alr-reconcile-after-restart 1 1 60 0 0 4294967296 1 0
+                           (list (alr/make-Worker 1 1 (alr/TEARING_DOWN) 10 10 nil 1 1 1))))
+         (live-sup (alr/make-ReaperState (list (alr/make-Worker 1 1 (alr/FOREGROUND) 100 10 t 1 0 11)
+                                               (alr/make-Worker 2 2 (alr/FOREGROUND) 100 20 t 2 0 12))
+                                     2 2 0 nil 1 20 0 0 0 2 0 nil nil 0))
+         (unlock-worker-transport (alr/alr-unlock (alr/reaperresult-state (alr/alr-lock-now live-sup good 30))
+                                                  (alr/make-AuthorityView nil nil nil 0 0 0 0 0 11 7 0)
+                                                  (alr/reaperstate-lock-epoch (alr/reaperresult-state (alr/alr-lock-now live-sup good 30))) 40))
+         (unlock-sup (alr/alr-unlock (alr/reaperresult-state (alr/alr-lock-now live-sup good 30))
+                                     sup
+                                     (alr/reaperstate-lock-epoch (alr/reaperresult-state (alr/alr-lock-now live-sup good 30))) 40))
+         (exited-worker-transport (alr/alr-worker-exited live-sup (alr/make-AuthorityView nil nil nil 0 0 0 0 0 11 7 0) 1 1))
+         (pinned (alr/reaperresult-state (alr/alr-worker-crashed live-sup sup 1 1)))
+         (wrong-sup-after-pin (alr/alr-worker-crashed pinned (alr/make-AuthorityView nil nil nil 0 0 0 0 0 77 7 0) 2 2))
+         (dup-tid-launch (alr/alr-launch live-sup (alr/make-AuthorityView nil nil nil 0 0 0 0 0 11 7 0) 3 10 30)))
+    (list
+      (counts "refused restore keeps its live rows" (alr/alr-total-pages refused-st) 200)
+      (counts "refused restore sets refused" (if (alr/reaperstate-refused refused-st) 1 0) 1)
+      (counts "ack after refused restore is fenced" (funcall code ack-after-refused) 23)
+      (counts "fence still held after the refused ack" (if (alr/reaperstate-fenced (alr/reaperresult-state ack-after-refused)) 1 0) 1)
+      (counts "live row still live after the refused ack" (alr/alr-status (alr/reaperresult-state ack-after-refused) 2) 2)
+      (counts "second reconcile after refused succeeds" (funcall code (alr/alr-reconcile-after-restart 2 2 60 0 0 0 2 5
+                                                                                                                    (list (alr/make-Worker 1 1 (alr/TEARING_DOWN) 100 10 nil 1 5 99)
+                                                                                                                          (alr/make-Worker 2 2 (alr/TEARING_DOWN) 100 20 nil 2 6 2)))) 0)
+      (counts "over-budget live restore is refused" (funcall code bad-budget) 10)
+      (counts "negative lock epoch is refused" (funcall code bad-neg-epoch) 10)
+      (counts "seven-row restore is refused" (funcall code many-rows) 10)
+      (counts "gen overflow is refused" (funcall code gen-overflow) 10)
+      (counts "pid overflow is refused" (funcall code pid-overflow) 10)
+      (counts "clock overflow is refused" (funcall code clock-overflow) 10)
+      (counts "reaped zero token is refused" (funcall code reaped-tok0) 10)
+      (counts "mode epoch overflow is refused" (funcall code mode-overflow) 10)
+      (counts "unlock on a worker endpoint is refused" (funcall code unlock-worker-transport) 22)
+      (counts "unlock on the supervisor channel succeeds" (funcall code unlock-sup) 0)
+      (counts "exit on a worker endpoint is refused" (funcall code exited-worker-transport) 22)
+      (counts "second supervisor after pin is refused" (funcall code wrong-sup-after-pin) 22)
+      (counts "launch colliding with a live endpoint is refused" (funcall code dup-tid-launch) 22))))
+
+;; Epoch monotonicity on a normal lock, pinned supervisor transport, and reconciled supervisor collisions for R7.
+(def- rows-r7 () -> (list Row)
+  (let* ((code (lambda ((r alr/ReaperResult)) -> i64 (alr/reaperresult-code r)))
+         (w1 (alr/make-Worker 1 1 (alr/SUSPENDED) 100 10 t 1 0 11))
+         (w2 (alr/make-Worker 2 2 (alr/SUSPENDED) 100 20 t 2 0 12))
+         (w3 (alr/make-Worker 3 3 (alr/TEARING_DOWN) 50 5 nil 3 7 13))
+         (st (alr/make-ReaperState (list w1 w2 w3) 3 0 0 t 2 30 50 50 50 3 0 nil nil 99))
+         (v0-99 (alr/make-AuthorityView nil nil nil 0 0 0 0 0 99 7 0))
+         (v50-99 (alr/make-AuthorityView nil nil nil 50 50 50 0 0 99 7 0))
+         (v0-11 (alr/make-AuthorityView nil nil nil 0 0 0 0 0 11 7 0))
+         (v50-11 (alr/make-AuthorityView nil nil nil 50 50 50 0 0 11 7 0))
+         (u-st (alr/make-ReaperState (list w1 w2 w3) 3 0 0 nil 1 30 50 50 50 3 0 nil nil 99))
+         (boot (alr/alr-init))
+         (unlocked (alr/reaperresult-state (alr/alr-unlock boot v0-99 (alr/reaperstate-lock-epoch boot) 0)))
+         (launched (alr/reaperresult-state (alr/alr-launch unlocked (alr/make-AuthorityView nil nil nil 0 0 0 0 0 11 7 0) 1 100 10)))
+         (two-live (alr/make-ReaperState (list (alr/make-Worker 1 1 (alr/FOREGROUND) 100 10 t 1 0 11) (alr/make-Worker 2 2 (alr/FOREGROUND) 100 20 t 2 0 12)) 2 2 0 nil 1 20 0 0 0 2 0 nil nil 99))
+         (two-unpinned (alr/make-ReaperState (list (alr/make-Worker 1 1 (alr/FOREGROUND) 100 10 t 1 0 11) (alr/make-Worker 2 2 (alr/FOREGROUND) 100 20 t 2 0 12)) 2 2 0 nil 1 20 0 0 0 2 0 nil nil 0))
+         (res99 (alr/alr-reconcile-after-restart 2 1 60 0 0 0 2 0 (list (alr/make-Worker 1 1 (alr/TEARING_DOWN) 100 10 nil 1 1 11) (alr/make-Worker 2 2 (alr/TEARING_DOWN) 100 20 nil 2 2 99))))
+         (res99-st (alr/reaperresult-state res99))
+         (fst-r (alr/make-ReaperState (list (alr/make-Worker 1 1 (alr/FOREGROUND) 100 10 t 1 0 11)) 1 1 0 t 1 10 50 50 50 1 0 t nil 0)))
+    (list
+      (counts "unlock with replayed epochs while locked is refused" (funcall code (alr/alr-unlock st v0-99 (alr/reaperstate-lock-epoch st) 40)) 18)
+      (counts "refused unlock keeps the floors" (alr/reaperstate-auth-session-epoch (alr/reaperresult-state (alr/alr-unlock st v0-99 (alr/reaperstate-lock-epoch st) 40))) 50)
+      (counts "unlock with current epochs while locked succeeds" (funcall code (alr/alr-unlock st v50-99 (alr/reaperstate-lock-epoch st) 40)) 0)
+      (counts "crash with replayed epochs while locked is refused" (funcall code (alr/alr-worker-crashed st v0-99 1 1)) 18)
+      (counts "ack with replayed epochs while locked is refused" (funcall code (alr/alr-teardown-ack st v0-99 3 3 7)) 18)
+      (counts "page report with replayed epochs while locked is refused" (funcall code (alr/alr-report-pages st v0-11 1 1 50)) 18)
+      (counts "page report keeps the floors" (alr/reaperstate-auth-session-epoch (alr/reaperresult-state (alr/alr-report-pages st v0-11 1 1 50))) 50)
+      (counts "pressure with replayed epochs while locked is refused" (funcall code (alr/alr-pressure st v0-99 1 0)) 18)
+      (counts "pressure keeps the floors" (alr/reaperstate-auth-session-epoch (alr/reaperresult-state (alr/alr-pressure st v0-99 1 0))) 50)
+      (counts "critical pressure on a worker endpoint is refused" (funcall code (alr/alr-pressure u-st v50-11 2 0)) 22)
+      (counts "refused pressure reaps nothing" (len (alr/reaperresult-actions (alr/alr-pressure u-st v50-11 2 0))) 0)
+      (counts "unlock pins the supervisor transport" (alr/reaperstate-sup-tid unlocked) 99)
+      (counts "crash on an unrelated transport after pin is refused" (funcall code (alr/alr-worker-crashed launched (alr/make-AuthorityView nil nil nil 0 0 0 0 0 13 7 0) 1 1)) 22)
+      (counts "launch on the pinned supervisor transport is refused" (funcall code (alr/alr-launch two-live v0-99 3 10 30)) 22)
+      (counts "crash on the pinned transport still succeeds" (funcall code (alr/alr-worker-crashed two-live v0-99 1 1)) 0)
+      (counts "pressure pins the supervisor transport" (alr/reaperstate-sup-tid (alr/reaperresult-state (alr/alr-pressure two-unpinned v0-99 1 1536))) 99)
+      (counts "restore with a worker on the supervisor tid succeeds" (funcall code res99) 0)
+      (counts "ack of another worker on that tid succeeds" (funcall code (alr/alr-teardown-ack res99-st v0-99 1 1 1)) 0)
+      (counts "ack of that worker on its own closed tid succeeds" (funcall code (alr/alr-teardown-ack (alr/reaperresult-state (alr/alr-teardown-ack res99-st v0-99 1 1 1)) v0-99 2 2 2)) 0)
+      (counts "page report while fenced with replayed epochs is refused" (funcall code (alr/alr-report-pages fst-r (alr/make-AuthorityView nil nil nil 0 0 0 0 0 11 7 0) 1 1 50)) 18)
+      (counts "unlock while fenced and locked is fenced" (funcall code (alr/alr-unlock res99-st (alr/make-AuthorityView t nil nil 0 0 0 0 0 99 7 0) (alr/reaperstate-lock-epoch res99-st) 70)) 23))))
+
+;; Refused-restore guards on every entrypoint, counter ranges and token high-water for R7.
+(def- rows-r8 () -> (list Row)
+  (let* ((code (lambda ((r alr/ReaperResult)) -> i64 (alr/reaperresult-code r)))
+         (good (alr/make-AuthorityView nil nil nil 0 0 0 0 0 1 7 0))
+         (v12 (alr/make-AuthorityView nil nil nil 0 0 0 0 0 12 7 0))
+         (v99 (alr/make-AuthorityView nil nil nil 0 0 0 0 0 99 7 0))
+         (refused (alr/alr-reconcile-after-restart 2 1 60 0 0 0 2 5
+                    (list (alr/make-Worker 1 1 (alr/FOREGROUND) 513 10 t 1 0 11)
+                          (alr/make-Worker 2 2 (alr/FOREGROUND) 100 20 t 2 0 12))))
+         (rs (alr/reaperresult-state refused))
+         (corrupt (alr/alr-reconcile-after-restart 2 1 60 0 0 0 2 0
+                    (list (alr/make-Worker 1 -5 (alr/FOREGROUND) 513 10 t -1 0 11)
+                          (alr/make-Worker 2 2 (alr/SUSPENDED) 100 20 nil 2 0 12))))
+         (cs (alr/reaperresult-state corrupt))
+         (w (alr/make-Worker 1 1 (alr/TEARING_DOWN) 10 10 nil 1 1 1))
+         (tok (alr/alr-reconcile-after-restart 2 1 60 0 0 0 2 5
+                (list (alr/make-Worker 1 1 (alr/TEARING_DOWN) 10 10 nil 1 100 1)
+                      (alr/make-Worker 2 2 (alr/FOREGROUND) 10 20 t 2 0 2))))
+         (exh (alr/alr-reconcile-after-restart 2 1 60 0 0 0 2 4294967295
+                (list (alr/make-Worker 1 1 (alr/TEARING_DOWN) 10 10 nil 1 1 1)
+                      (alr/make-Worker 2 2 (alr/FOREGROUND) 10 20 t 2 0 2))))
+         (exh-st (alr/reaperresult-state exh))
+         (fst (alr/make-ReaperState (list (alr/make-Worker 1 1 (alr/FOREGROUND) 100 10 t 1 0 11)) 1 1 0 t 1 10 20 20 20 1 0 t nil 0)))
+    (list
+      (counts "refused restore is refused" (funcall code refused) 10)
+      (counts "refused crash is fenced" (funcall code (alr/alr-worker-crashed rs v99 2 2)) 23)
+      (counts "refused crash emits no order" (len (alr/reaperresult-actions (alr/alr-worker-crashed rs v99 2 2))) 0)
+      (counts "refused page report is fenced" (funcall code (alr/alr-report-pages rs v12 2 2 50)) 23)
+      (counts "refused pressure is fenced" (funcall code (alr/alr-pressure rs v99 2 0)) 23)
+      (counts "refused launch is fenced" (funcall code (alr/alr-launch rs good 3 10 30)) 23)
+      (counts "refused launch precedes a bad view" (funcall code (alr/alr-launch rs (alr/make-AuthorityView nil nil nil 0 0 0 0 0 0 7 0) 3 10 30)) 23)
+      (counts "refused ready is fenced" (funcall code (alr/alr-ready rs v12 2 2 30)) 23)
+      (counts "refused switch is fenced" (funcall code (alr/alr-switch rs v12 2 2 30)) 23)
+      (counts "refused home is fenced" (funcall code (alr/alr-home rs good 30)) 23)
+      (counts "refused suspend is fenced" (funcall code (alr/alr-suspend rs v12 2 2 30)) 23)
+      (counts "refused resume is fenced" (funcall code (alr/alr-resume rs v12 2 2 30)) 23)
+      (counts "refused prompt open is fenced" (funcall code (alr/alr-open-prompt rs v12 2 2)) 23)
+      (counts "refused prompt close is fenced" (funcall code (alr/alr-close-prompt rs v12 2 2)) 23)
+      (counts "refused lock is fenced" (funcall code (alr/alr-lock-now rs good 30)) 23)
+      (counts "refused unlock is fenced" (funcall code (alr/alr-unlock rs v99 (alr/reaperstate-lock-epoch rs) 30)) 23)
+      (counts "refused ack is fenced" (funcall code (alr/alr-teardown-ack rs v99 1 1 5)) 23)
+      (counts "refused exit is fenced" (funcall code (alr/alr-worker-exited rs v99 2 2)) 23)
+      (counts "refused rows are unchanged" (alr/alr-total-pages rs) 613)
+      (counts "refused floors are unchanged" (alr/reaperstate-auth-session-epoch rs) 0)
+      (counts "corrupt pressure is fenced" (funcall code (alr/alr-pressure cs (alr/make-AuthorityView nil nil nil 0 0 0 0 0 11 7 0) 2 0)) 23)
+      (counts "corrupt pressure emits no order" (len (alr/reaperresult-actions (alr/alr-pressure cs (alr/make-AuthorityView nil nil nil 0 0 0 0 0 11 7 0) 2 0))) 0)
+      (counts "corrupt ready is fenced" (funcall code (alr/alr-ready cs v12 2 2 30)) 23)
+      (counts "negative gen counter is refused" (funcall code (alr/alr-reconcile-after-restart -1 1 60 0 0 0 1 0 (list w))) 10)
+      (counts "large gen counter is refused" (funcall code (alr/alr-reconcile-after-restart 4294967296 1 60 0 0 0 1 0 (list w))) 10)
+      (counts "negative pid counter is refused" (funcall code (alr/alr-reconcile-after-restart 1 1 60 0 0 0 -1 0 (list w))) 10)
+      (counts "large pid counter is refused" (funcall code (alr/alr-reconcile-after-restart 1 1 60 0 0 0 4294967296 0 (list w))) 10)
+      (counts "negative ack counter is refused" (funcall code (alr/alr-reconcile-after-restart 1 1 60 0 0 0 1 -1 (list w))) 10)
+      (counts "large ack counter is refused" (funcall code (alr/alr-reconcile-after-restart 1 1 60 0 0 0 1 4294967296 (list w))) 10)
+      (counts "negative mode epoch is refused" (funcall code (alr/alr-reconcile-after-restart 1 1 60 0 0 -1 1 0 (list w))) 10)
+      (counts "mint goes above the largest restored token" (alr/alr-ack-token (alr/reaperresult-state tok) 2) 101)
+      (counts "final token counter covers the minted token" (alr/reaperstate-ack-counter (alr/reaperresult-state tok)) 101)
+      (counts "exhausted restore holds refused" (if (alr/reaperstate-refused exh-st) 1 0) 1)
+      (counts "ack after exhausted restore is fenced" (funcall code (alr/alr-teardown-ack exh-st v99 1 1 1)) 23)
+      (counts "unlock after exhausted restore is fenced" (funcall code (alr/alr-unlock exh-st v99 (alr/reaperstate-lock-epoch exh-st) 30)) 23)
+      (counts "switch after exhausted restore is fenced" (funcall code (alr/alr-switch exh-st v99 2 2 30)) 23)
+      (counts "exit while fenced with fresh epochs succeeds" (funcall code (alr/alr-worker-exited fst (alr/make-AuthorityView nil nil nil 1 1 1 0 0 99 7 0) 1 1)) 0))))
+
+;; All directed cases.
+(def- directed-rows () -> (list Row)
+  (append (rows-lifecycle) (rows-order) (rows-protected) (rows-memory) (rows-lock) (rows-stale) (rows-limits) (rows-r2) (rows-r3) (rows-r4) (rows-r5) (rows-r6) (rows-r7) (rows-r8)))
+
+;; Digest over the label and text of every case.
+(def- rows-digest ((rows (list Row)) (h str)) -> str
+  (if (null rows)
+    (amhal/bytes-hex-str h)
+    (rows-digest (cdr rows) (sha256 (cat h (row-label (car rows)) "=" (row-got (car rows)))))))
+
+;; ---------------------------------------------------------------------------
+;; Random walk
+;; ---------------------------------------------------------------------------
+
+;; Seed of the walk.
+(def- SEED () -> i64 318)
+
+;; Number of steps.
+(def- STEPS () -> i64 2000)
+
+;; Random bytes for step i and seed.
+(def- noise ((i i64) (seed i64)) -> str
+  (sha256 (cat "app-lifecycle-reaper " (str seed) " " (str i))))
+
+;; Draw k of random bytes x in 0..n-1. Draws with different k are independent.
+(def- draw ((x str) (k i64) (n i64)) -> i64
+  (mod (fx+ (fx* 256 (byte x (fx* 2 k))) (byte x (fx+ (fx* 2 k) 1))) n))
+
+;; Kind of the next operation. While locked, every fourth one is an unlock. Kind 15 is a restart reconcile
+;; with the current state as the persisted snapshot (rare, so fences drain between restarts); kind 16
+;; launches on a live worker's endpoint, also rare.
+(def- pick-kind ((x str) (locked bool)) -> i64
+  (cond
+    ((and locked (fx= (draw x 7 4) 0)) 11)
+    ((fx= (draw x 11 200) 0) 15)
+    ((fx= (draw x 12 200) 1) 16)
+    (t
+     (at #(11 0 0 0 0 0 1 1 1 1 1 1 8 2 2 2 2 3 4 4 4 4 4 8 5 5 6 6 6 6 6 7 7 7 8 8 8 9 9 10 12 12 12 12 13 14) (draw x 0 46)))))
+
+;; App of record i of ws.
+(def- nth-app ((ws (list alr/Worker)) (i i64)) -> i64
+  (if (fx= i 0) (alr/worker-app-id (car ws)) (nth-app (cdr ws) (fx- i 1))))
+
+;; App of the worker with generation gen, or 1.
+(def- owner-of ((ws (list alr/Worker)) (gen i64)) -> i64
+  (cond ((null ws) 1) ((fx= (alr/worker-gen (car ws)) gen) (alr/worker-app-id (car ws))) (t (owner-of (cdr ws) gen))))
+
+;; Number of records in ws with status s.
+(def- stat-count ((ws (list alr/Worker)) (s i64) (acc i64)) -> i64
+  (if (null ws)
+    acc
+    (stat-count (cdr ws) s (if (fx= (alr/worker-status (car ws)) s) (fx+ acc 1) acc))))
+
+;; App of the i-th record of ws with status s, or 1.
+(def- stat-app ((ws (list alr/Worker)) (s i64) (i i64)) -> i64
+  (cond ((null ws) 1)
+        ((fx= (alr/worker-status (car ws)) s) (if (fx= i 0) (alr/worker-app-id (car ws)) (stat-app (cdr ws) s (fx- i 1))))
+        (t (stat-app (cdr ws) s i))))
+
+;; Number of TEARING_DOWN records in ws.
+(def- td-count ((ws (list alr/Worker)) (acc i64)) -> i64 (stat-count ws 6 acc))
+
+;; App of the i-th TEARING_DOWN record of ws, or 1.
+(def- td-app ((ws (list alr/Worker)) (i i64)) -> i64 (stat-app ws 6 i))
+
+;; App of the next operation. A launch takes any of 1..8, now and then a bad id. Other steps mostly take a recorded app,
+;; with a second try when that one is reaped, and half of the answers go to the open prompt. Teardown acks prefer a
+;; tearing-down worker half the time so fences drain.
+(def- pick-app ((x str) (kind i64) (st alr/ReaperState)) -> i64
+  (let ((ws (alr/reaperstate-workers st)))
+    (cond
+      ((fx= (draw x 1 40) 0) (at #(0 -1 2147483648) (draw x 2 3)))
+      ((and (fx= kind 12) (fx> (td-count ws 0) 0) (fx= (draw x 13 2) 0)) (td-app ws (draw x 2 (td-count ws 0))))
+      ((and (fx= kind 4) (fx> (alr/reaperstate-prompt-gen st) 0)
+            (fx= (alr/alr-status st (owner-of ws (alr/reaperstate-prompt-gen st))) (alr/BACKGROUND))) (owner-of ws (alr/reaperstate-prompt-gen st)))
+      ((and (fx= kind 7) (fx> (stat-count ws 3 0) 0) (fx= (draw x 13 2) 0)) (stat-app ws 3 (draw x 2 (stat-count ws 3 0))))
+      ((and (fx= kind 4) (fx> (stat-count ws 3 0) 0) (fx= (draw x 13 2) 0)) (stat-app ws 3 (draw x 2 (stat-count ws 3 0))))
+      ((and (fx= kind 5) (fx> (stat-count ws 4 0) 0) (fx= (draw x 14 2) 0)) (stat-app ws 4 (draw x 2 (stat-count ws 4 0))))
+      ((or (fx= kind 0) (null ws) (fx= (draw x 7 16) 0)) (fx+ (draw x 2 8) 1))
+      ((and (fx= kind 8) (fx> (alr/reaperstate-prompt-gen st) 0)) (owner-of ws (alr/reaperstate-prompt-gen st)))
+      ((and (fx= kind 8) (fx= (draw x 2 2) 0)) (owner-of ws (alr/reaperstate-prompt-gen st)))
+      (t (let ((app (nth-app ws (draw x 2 (len ws)))))
+           (if (fx= (alr/alr-gen st app) 0) (nth-app ws (draw x 8 (len ws))) app))))))
+
+;; Generation for app: mostly the recorded one, else the one before, one never given out, or -1. The prompt
+;; owner always presents its live generation so prompt paths stay reachable in the walk.
+(def- pick-gen ((x str) (st alr/ReaperState) (app i64)) -> i64
+  (let* ((w (alr/alr-find st app)) (gen (if (null w) 0 (alr/worker-gen w))) (k (draw x 3 20)))
+    (cond ((and (fx> (alr/reaperstate-prompt-gen st) 0) (fx= gen (alr/reaperstate-prompt-gen st))) gen)
+          ((fx= k 0) (fx- gen 1)) ((fx= k 1) (fx+ (alr/reaperstate-gen-counter st) 1)) ((fx= k 2) -1) (t gen))))
+
+;; Time of the next operation: often the same, else a little later, now and then a bad one.
+(def- pick-now ((x str) (clock i64)) -> i64
+  (let ((k (draw x 4 40)))
+    (cond ((fx= k 0) (fx- clock 1)) ((fx= k 1) (at #(-1 1125899906842624) (draw x 5 2)))
+          ((fx< k 20) clock) (t (fx+ clock (draw x 5 9))))))
+
+;; Page count: any allowed one, half of the time a large one, now and then a bad one.
+(def- pick-pages ((x str)) -> i64
+  (let ((k (draw x 5 24)))
+    (cond ((fx< k 3) (at #(513 -1 1099511627776 -1099511627776) (draw x 6 4)))
+          ((fx< k 6) (fx+ 400 (draw x 6 113)))
+          ((fx< k 16) (fx+ 256 (draw x 6 257)))
+          (t (draw x 6 513)))))
+
+;; Authority view for the next operation: mostly current, sometimes a bad transport, epoch, clock or fence,
+;; sometimes a live prompt that diverges from the cached one so the live check cannot hide. Supervisor receipts
+;; use the trusted supervisor transport unless the draw is a bad one.
+(def- pick-auth ((x str) (st alr/ReaperState) (kind i64) (app i64)) -> (vec any)
+  (let* ((k (draw x 9 40)) (locked (if (fx= kind 11) nil (alr/reaperstate-locked st)))
+         (sess (alr/reaperstate-auth-session-epoch st)) (foc (alr/reaperstate-auth-focus-epoch st))
+         (mod (alr/reaperstate-auth-mode-epoch st)) (cached (alr/reaperstate-prompt-gen st))
+         (sup (or (fx= kind 12) (fx= kind 13) (fx= kind 14) (fx= kind 11) (fx= kind 9))) (sup-t (if sup 99 1))
+         (ws (alr/reaperstate-workers st))
+         (collide (cond ((fx= kind 16) (if (null ws) 99 (alr/worker-transport-id (car ws))))
+                        (sup 99)
+                        ((or (fx= kind 9) (fx= kind 10) (fx= kind 15)) 1)
+                        (t (fx+ 10 app)))))
+    (cond
+      ((and (fx= kind 8) (fx> cached 0) (fx= (alr/alr-gen st app) cached))
+       (vec nil nil nil sess foc mod 0 cached (fx+ 10 app) 7 0))
+      ((fx= k 0) (vec locked nil nil sess foc mod 0 cached 0 7 0))
+      ((or (fx= k 1) (fx= k 6)) (vec locked nil nil (fx- sess 1) foc mod 0 cached sup-t 7 0))
+      ((fx= k 2) (vec locked nil nil sess foc mod 0 cached sup-t 1 0))
+      ((fx= k 3) (vec locked nil nil sess foc mod 0 cached sup-t 7 1))
+      ((fx= k 4) (vec t nil nil sess foc mod 0 cached sup-t 7 0))
+      ((fx= k 5) (vec locked t nil sess foc mod 0 cached sup-t 7 0))
+      ((fx= k 7) (vec locked nil nil sess foc mod 0 cached (if (null (alr/reaperstate-workers st)) (fx+ 10 app) (alr/worker-transport-id (car (alr/reaperstate-workers st)))) 7 0))
+      ((fx= k 8) (vec locked nil nil sess foc mod 0 (if (fx> cached 0) 0 1) sup-t 7 0))
+      ((fx= k 11) (vec locked nil nil sess foc mod 0 (fx+ cached 1) sup-t 7 0))
+      ((fx= k 12) (vec locked nil t sess foc mod 0 cached sup-t 7 0))
+      ((fx< k 15) (vec locked nil nil (fx+ sess 1) (fx+ foc 1) (fx+ mod 1) 0 cached sup-t 7 0))
+      (t (vec locked nil nil sess foc mod 0 cached collide 7 0)))))
+
+;; Ack token for app: mostly the recorded one, else neighbor, zero or -1.
+(def- pick-ack ((x str) (st alr/ReaperState) (app i64)) -> i64
+  (let* ((w (alr/alr-find st app)) (tok (if (null w) 0 (alr/worker-ack-token w))) (k (draw x 10 20)))
+    (cond ((fx= k 0) (fx- tok 1)) ((fx= k 1) (fx+ tok 1)) ((fx= k 2) -1) (t tok))))
+
+;; Next operation from random bytes x and the state reached so far.
+(def- pick-op ((x str) (st alr/ReaperState)) -> Op
+  (let* ((kind (pick-kind x (alr/reaperstate-locked st))) (app (pick-app x kind st)) (k (draw x 3 16))
+         (a (cond ((fx= kind 9) (if (fx= k 0) (at #(0 3) (draw x 4 2)) (fx+ 1 (draw x 4 2))))
+                  ((fx= kind 11) (if (fx= k 0) 1 (alr/reaperstate-lock-epoch st)))
+                  ((fx= kind 12) (pick-ack x st app))
+                  ((fx= kind 16) (fx+ 1 (draw x 5 100)))
+                  (t (pick-pages x))))
+         (b (cond ((fx= k 1) (at #(-1 1537) (draw x 5 2))) ((fx< k 4) 0) (t (draw x 6 1537))))
+         (au (pick-auth x st kind app)))
+    (make-Op kind app (pick-gen x st app) a b (pick-now x (alr/reaperstate-clock-ms st))
+             (at au 0) (at au 1) (at au 2) (at au 3) (at au 4) (at au 5) (at au 6) (at au 7) (at au 8) (at au 9)
+             (at au 10))))
+
+;; Count the workers of ws with this status.
+(def- with-status ((ws (list alr/Worker)) (status i64) (acc i64)) -> i64
+  (if (null ws) acc (with-status (cdr ws) status (if (fx= (alr/worker-status (car ws)) status) (fx+ acc 1) acc))))
+
+;; Rules that hold in every reachable state, checked without the model. Pages may exceed the budget only while
+;; teardowns are owed.
+(def- state-ok? ((st alr/ReaperState)) -> bool
+  (let* ((ws (alr/reaperstate-workers st)) (fg (with-status ws 2 0)) (running (fx+ fg (fx+ (with-status ws 1 0) (with-status ws 3 0)))))
+    (and (or (fx<= (alr/alr-total-pages st) 1536) (fx> (alr/alr-teardown-count st) 0)) (fx<= (len ws) 6)
+         (fx<= (alr/alr-accounted-count st) 6) (fx<= fg 1)
+         (or (not (alr/reaperstate-locked st)) (and (fx= running 0) (fx= (alr/reaperstate-prompt-gen st) 0))))))
+
+;; True when app was on screen or owned the prompt in st.
+(def- protected? ((st alr/ReaperState) (app i64)) -> bool
+  (or (fx= (alr/alr-status st app) 2)
+      (and (fx> (alr/alr-gen st app) 0) (fx= (alr/alr-gen st app) (alr/reaperstate-prompt-gen st)))))
+
+;; Coverage slot of a reap: 450 on, by reason and by whether the victim was protected. The base sits past every
+;; kind and code slot (25 x kind + code tops at 423), so reaps never alias walk outcomes.
+(def- reap-slot ((st alr/ReaperState) (a alr/ReapAction)) -> i64
+  (let ((why (alr/reapaction-reason a)))
+    (fx+ 450 (fx+ (fx* (if (fx= why 20) 6 why) 2) (if (protected? st (alr/reapaction-app-id a)) 1 0)))))
+
+;; Count the reaps of one step from state st.
+(def- cover-reaps ((cov (vec i64)) (st alr/ReaperState) (acts (list alr/ReapAction))) -> (vec i64)
+  (if (null acts)
+    cov
+    (let ((i (reap-slot st (car acts))))
+      (cover-reaps (put cov i (fx+ (at cov i) 1)) st (cdr acts)))))
+
+;; Walk so far: both sides, chained digest, digests taken every 500 steps, steps that broke a rule, and coverage by
+;; 25 x kind + code and by reap-slot.
+(struct Walk
+  (sim Sim)
+  (h str)
+  (marks str)
+  (broken i64)
+  (cov (vec i64)))
+
+;; Walk on from step i and seed.
+(def- walk ((i i64) (seed i64) (w Walk)) -> Walk
+  (if (fx>= i (STEPS))
+    w
+    (let* ((m (walk-sim w)) (st (sim-st m)) (op (pick-op (noise i seed) st)) (m1 (step op m)) (st1 (sim-st m1))
+           (acts (alr/reaperresult-actions (real-step st op)))
+           (line (cat (dots (list i (op-kind op) (op-app op) (op-gen op) (op-a op) (op-b op) (op-now op))) " "
+                      (str (sim-code m1)) " " (sim-acts m1) " " (real-text st1) "\n"))
+           (h (sha256 (cat (walk-h w) line))) (n (fx+ i 1)) (slot (fx+ (fx* 25 (op-kind op)) (sim-code m1)))
+           (cov (put (walk-cov w) slot (fx+ (at (walk-cov w) slot) 1))))
+      (walk n seed
+            (make-Walk m1 h
+                       (if (fx= (mod n 500) 0) (cat (walk-marks w) "walk " (str n) " " (amhal/bytes-hex-str h) "\n") (walk-marks w))
+                       (fx+ (walk-broken w) (if (state-ok? st1) 0 1))
+                       (cover-reaps cov st acts))))))
+
+;; The complete walk for the recorded seed.
+(def- full-walk () -> Walk
+  (walk 0 (SEED) (make-Walk (restart3 0 0 0) "" "" 0 (vec-make 500 0))))
+
+;; The digests that every target must reproduce.
+(def- digests ((rows (list Row)) (w Walk)) -> str
+  (cat "directed " (rows-digest rows "") "\n" (walk-marks w)))
+
+;; NATIVE-ONLY
+(import sh :as shcmd)
+
+;; Digests recorded from native x86-64. Change them only together with an intended change of the policy or the cases.
+(def- GOLDEN () -> str
+  (cat "directed 400d9879cf2f6aaaeba747db60aea7cd82b7b086cd84b80d192f5da146ef035e\n"
+       "walk 500 91597f47121383e75778d9a923d987613837813be3bf839a75648a90bb1fc152\n"
+       "walk 1000 2c31c1ace431403341d79f4f14c8947c163085748b8514629cb96f1d8fdfa045\n"
+       "walk 1500 86913274054e3857510131a712516e219ae601b996a6f496fca413574002298c\n"
+       "walk 2000 d71ae5afff31917979a21812b6e1ff86ee334ad47f9f5bb14f50f01af3fae5b7\n"))
+
+;; What the walk must reach: kind, code and least number of times.
+(def- WANTED () -> (list i64)
+  '(0 0 25 0 10 3 0 11 3 0 15 3 0 16 10 0 20 3 0 21 3 0 22 1 0 18 1
+    1 0 12 1 11 1 1 12 1 1 13 10 1 14 5 1 22 1 1 18 1
+    2 0 10 2 11 1 2 13 10 2 14 3 2 15 1 2 22 1
+    3 0 10 3 11 1 3 15 1
+    4 0 1 4 11 1 4 13 10 4 14 10 4 17 1
+    5 0 3 5 11 1 5 13 10 5 14 5 5 15 1
+    6 0 12 6 12 1 6 13 20 6 20 1 6 21 1
+    7 0 2 7 13 3 7 14 3
+    8 13 1 8 14 9 8 22 1
+    9 0 8 9 10 5 9 21 3 9 22 1
+    10 0 20
+   11 0 20 11 11 0 11 14 5 11 18 1 11 22 1
+   12 0 5 12 14 1 12 13 1 12 22 1
+   13 0 4 13 13 1
+   14 0 5 14 13 1
+   15 0 5
+   16 22 1))
+
+;; Print each wrong case and return how many there are.
+(def- bad-rows ((rows (list Row)) (bad i64)) -> i64 !io
+  (cond
+    ((null rows) bad)
+    ((equal (row-got (car rows)) (row-want (car rows))) (bad-rows (cdr rows) bad))
+    (t (print (cat "  " (row-label (car rows)) ": got " (row-got (car rows)) ", want " (row-want (car rows))))
+       (bad-rows (cdr rows) (fx+ bad 1)))))
+
+;; Print each kind and code of xs that the walk reached too rarely, and return how many there are.
+(def- bad-cover ((cov (vec i64)) (xs (list i64)) (bad i64)) -> i64 !io
+  (if (null xs)
+    bad
+    (let* ((kind (car xs)) (code (car (cdr xs))) (least (car (cdr (cdr xs)))) (n (at cov (fx+ (fx* 25 kind) code))))
+      (if (fx>= n least)
+        nil
+        (print (cat "  kind " (str kind) " code " (str code) ": reached " (str n) " times, want " (str least))))
+      (bad-cover cov (cdr (cdr (cdr xs))) (if (fx>= n least) bad (fx+ bad 1))))))
+
+;; Print one verdict and return 0 or 1.
+(def- verdict ((ok bool) (what str)) -> i64 !io
+  (progn (print (cat (if ok "[PASS] " "[FAIL] ") what)) (if ok 0 1)))
+
+;; Run the full walk on each seed of seeds and return how many diverged or broke a rule.
+(def- check-seeds ((seeds (list i64)) (bad i64)) -> i64 !io
+  (if (null seeds)
+    bad
+    (let* ((seed (car seeds)) (w (walk 0 seed (make-Walk (restart3 0 0 0) "" "" 0 (vec-make 500 0))))
+           (ok (and (fx= (sim-diffs (walk-sim w)) 0) (fx= (walk-broken w) 0))))
+      (if ok nil (print (cat "  seed " (str seed) ": first difference: " (sim-first (walk-sim w)))))
+      (check-seeds (cdr seeds) (fx+ bad (if ok 0 1))))))
+
+;; Compare the walk with the model, the rules and the wanted coverage.
+(def- check-walk ((w Walk)) -> i64 !io
+  (let* ((m (walk-sim w)) (cov (walk-cov w)) (diffs (sim-diffs m)) (n (lambda ((i i64)) -> i64 (at cov (fx+ 450 i)))))
+    (if (fx= diffs 0) nil (print (cat "  first difference: " (sim-first m))))
+    (let* ((a (verdict (fx= diffs 0) (cat (str (STEPS)) "-step walk, seed " (str (SEED)) ": module equals the second model")))
+           (b (verdict (fx= (walk-broken w) 0) "budget, one app on screen, and nothing running while locked hold at every step"))
+           (c (verdict (fx= (bad-cover cov (WANTED) 0) 0) "walk reaches every wanted operation and refusal"))
+           (d (verdict (and (fx= (funcall n 3) 0) (fx= (funcall n 7) 0) (fx= (funcall n 9) 0))
+                       "moderate pressure, launch and growth never reap a protected worker"))
+           (e (verdict (and (fx> (funcall n 2) 0) (fx> (funcall n 4) 0) (fx> (funcall n 12) 0) (fx> (funcall n 10) 0))
+                       (cat "walk reaps for moderate " (str (funcall n 2)) ", critical " (str (funcall n 4))
+                            " and page cap " (str (funcall n 12)) " with launch " (str (funcall n 6))
+                            ", growth " (str (funcall n 8)) " and protected reaps " (str (funcall n 5))
+                            ", " (str (funcall n 11)) ", " (str (funcall n 6)) " pinned by directed cases"))))
+      (fx+ a (fx+ b (fx+ c (fx+ d e)))))))
+
+;; Wasm32 entry: write the digests to a buffer of the caller and return their length.
+(def- wasm-entry () -> str
+  (cat "(def- write-digests ((out i64)) -> i64 !ffi\n"
+       "  (let* ((s (digests (directed-rows) (full-walk))) (n (len s)))\n"
+       "    (progn (ffi-write-bytes out 4096 (u8-vec-copy-str (u8-vec-make n 0) 0 s)) n)))\n"
+       "(export-c \"write_digests\" write-digests ((out i32)) -> i32)\n"))
+
+;; AArch64 entry: print the digests.
+(def- a64-entry () -> str
+  "(def xa-cli-main () -> i64 !io (progn (write-stdout (digests (directed-rows) (full-walk))) 0))\n")
+
+;; Runner for the Wasm32 module. It refuses any import.
+(def- node-script () -> str
+  (cat "const mod = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));\n"
+       "if (WebAssembly.Module.imports(mod).length !== 0) throw new Error('expected zero Wasm32 imports');\n"
+       "const w = new WebAssembly.Instance(mod, {}).exports, p = w.alien_wasm_alloc(4096), n = w.write_digests(p);\n"
+       "process.stdout.write(Buffer.from(w.memory.buffer, p, n));\n"))
+
+;; Compile source text for a target and run the result; return the exit code, output and errors of the last command.
+(def- build-run ((dir str) (name str) (source str) (flags (list str)) (runner (list str))) -> (vec any) (!exec !fs)
+  (let* ((env (shcmd/getenv "ALIEN_HOME")) (ah (if (or (null env) (equal env "")) "../alien" env))
+         (src (cat dir "/" name ".aln")) (out (cat dir "/" name ".out"))
+         (_ (write-file src source))
+         (comp (shcmd/exec-cmd (append (list (cat ah "/build/alien")) flags
+                                       (list "--lib-dir" (cat ah "/lib") "--lib-dir" "." "--file" src
+                                             (if (equal name "wasm") "--out-obj" "--bin") out)) nil)))
+    (if (fx= (at comp 0) 0) (shcmd/exec-cmd (append runner (list out)) nil) comp)))
+
+;; Run the pure half on one target and compare its digests with the recorded ones.
+(def- check-target ((label str) (res (vec any))) -> i64 !io
+  (let ((ok (and (equal (at res 0) 0) (equal (at res 1) (GOLDEN)))))
+    (if ok nil (print (cat "  exit " (str (at res 0)) "\n" (str (at res 1)) (str (at res 2)))))
+    (verdict ok (cat label " gives the recorded digests"))))
+
+;; Repeat the pure half as zero-import Wasm32 and, when qemu-aarch64 is there, as AArch64.
+(def- check-targets () -> i64 (!io !exec !fs !fs-ro !try)
+  (let* ((self (read-file "tests/workers/test_app_lifecycle_reaper.aln")) (cut (s/index-of self ";; NATIVE-ONLY\n"))
+         (pure (sub self 0 (if (fx< cut 0) 0 cut))) (qemu (shcmd/which "qemu-aarch64")))
+    (shcmd/with-temp-dir "app-lifecycle-reaper"
+      (lambda ((dir str))
+        (fx+ (check-target "zero-import Wasm32"
+               (build-run dir "wasm" (cat pure (wasm-entry))
+                          (list "--caps" "ffi" "--target" "wasm32-unknown-unknown" "--lib" "-O2" "--wasm-no-eh"
+                                "--wasm-no-tail-call" "--wasm-strip" "--wasm-min-pages" "64")
+                          (list "node" "-e" (node-script) "--")))
+             (if (null qemu)
+               (progn (print "[SKIP] qemu-aarch64 is not installed: AArch64 digests not checked") 0)
+               (check-target "AArch64 under qemu-aarch64"
+                 (build-run dir "a64" (cat pure (a64-entry)) (list "--target" "aarch64-linux" "-O2") (list qemu)))))))))
+
+;; Run all checks; exit code 1 when any fails.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let* ((rows (directed-rows)) (w (full-walk)) (seen-now (digests rows w))
+         (a (verdict (fx= (bad-rows rows 0) 0) (cat (str (len rows)) " directed cases")))
+         (b (check-walk w))
+         (same (equal seen-now (GOLDEN))))
+    (write-stdout seen-now)
+    (let* ((c (verdict same "native run gives the recorded digests")) (d (check-targets))
+           (e (verdict (fx= (check-seeds '(1 2 3 4 5 7 10 12 13 318) 0) 0) "walks on seeds 1, 2, 3, 4, 5, 7, 10, 12, 13 and 318 all agree")))
+      (if (fx= (fx+ a (fx+ b (fx+ c (fx+ d e)))) 0) 0 1))))

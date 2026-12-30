@@ -307,6 +307,16 @@ are planned.
   `authority` role creates service channels. Apps never receive a raw device, network, or service-owned file descriptor.
 - An app crash returns to the launcher. A compositor crash restarts it in the locked state.
 
+`core/app_lifecycle_reaper.aln` is the pure policy for at most six isolated app workers (the reaper caps its
+table at six; `core/authority.aln` admits more built-in ids overall). Each worker keeps a launch generation, a
+host pid, a launch transport and a separate teardown token across exit, crash, reap and restart reconciliation.
+The restart fence blocks new launches and foreground promotions until the restored teardowns are acknowledged.
+Over-cap page charges stay counted until the ack lands, worker receipts bind to their worker transport, supervisor
+receipts bind to a trusted supervisor transport distinct from every worker endpoint, live authority epochs never
+regress except that supervisor receipts drain and re-anchor while locked or fenced after an authority reinit, and
+prompt protection follows the effective prompt. A quarantined service does not count as a device lock fence.
+Restart restores every persisted record, including REAPED rows. Nothing calls it yet.
+
 Backend W runs its bundled apps as reducers in the shell's Wasm instance. The per-app process model above is planned.
 
 `core/app_broker.aln` is the host-side policy for it, tested on its own and not used by the shell yet. Its rules:
