@@ -1,0 +1,456 @@
+;;; core/apk_resources.aln -- Pure-Alien minimal Android resources.arsc parser
+;;; (--caps none, Wasm32 imports=0).
+;;;
+;;; Real aapt2 output replaces widget names and @string text in a layout with
+;;; numeric references such as @0x7f010000, so the layout parser needs the ID
+;;; table before it can name a widget or show its text. This module reads one
+;;; default-configuration package holding id, layout and string entries only,
+;;; under the string-pool caps and owning-chunk bounds checks that binary XML
+;;; already uses. Themes, drawables, densities, locales, styled strings,
+;;; complex values and every other resource type stay refused, and nothing
+;;; here grants a capability or touches storage.
+
+(module core.apk_resources
+  (import result :as r)
+  (import binfmt_wire :as bw)
+
+  (export ApkResEntry make-ApkResEntry apkresentry-id apkresentry-type-name
+          apkresentry-key apkresentry-value
+          ApkResTable make-ApkResTable apkrestable-package-id apkrestable-package-name
+          apkrestable-entries
+          ResResult ResOk ResErr
+          apk-res-parse apk-res-find apk-res-layout-id apk-res-type-counts
+          apk-res-supported-type?)
+
+  ;; String-pool caps, identical to the binary XML parser in core.apk_dex.
+  (def- MAX-STRINGS () -> i64 4096)
+  ;; Longest single resource string, in bytes.
+  (def- MAX-STR-LEN () -> i64 256)
+  ;; Aggregate decoded bytes allowed in one string pool.
+  (def- MAX-POOL-BYTES () -> i64 65536)
+  ;; Entries allowed in one resource type.
+  (def- MAX-TYPE-ENTRIES () -> i64 512)
+  ;; Entries allowed across the whole table.
+  (def- MAX-RES-ENTRIES () -> i64 1024)
+
+  ;; One resolved resource: a numeric ID, its type and key, and the string
+  ;; value for layout and string entries (empty for id entries).
+  (struct ApkResEntry (id i64) (type-name str) (key str) (value str))
+  ;; A verified single-package resource table.
+  (struct ApkResTable (package-id i64) (package-name str) (entries (vec ApkResEntry)))
+  ;; Tagged result for resource parsing, so callers map failures to their own codes.
+  (data (ResResult a) (ResOk a) (ResErr str))
+  ;; The shared prologue of a table: pools and package bounds, read once for
+  ;; both the strict parser and the compatibility scan.
+  (struct ResOpen
+    (global (vec str))
+    (pkg-off i64)
+    (pkg-end i64)
+    (pkg-id i64)
+    (pkg-name str)
+    (types (vec str))
+    (keys (vec str))
+    (children i64))
+
+  ;; True when a resource type is one this subset resolves.
+  (def apk-res-supported-type? ((t str)) -> bool
+    (or (equal t "id") (equal t "layout") (equal t "string")))
+
+  ;; Read a little-endian u16 inside s[0..lim), or -1 outside it.
+  (def- rd-u16 ((s str) (off i64) (lim i64)) -> i64
+    (if (or (fx< off 0) (fx> (fx+ off 2) lim) (fx> lim (len s)))
+      -1
+      (fxor (byte s off) (fxshl (byte s (fx+ off 1)) 8))))
+
+  ;; Read a little-endian u32 inside s[0..lim), or -1 outside it.
+  (def- rd-u32 ((s str) (off i64) (lim i64)) -> i64
+    (if (or (fx< off 0) (fx> (fx+ off 4) lim) (fx> lim (len s)))
+      -1
+      (fxor (byte s off)
+            (fxor (fxshl (byte s (fx+ off 1)) 8)
+                  (fxor (fxshl (byte s (fx+ off 2)) 16)
+                        (fxshl (byte s (fx+ off 3)) 24))))))
+
+  ;; True when every byte of s[i..n) is zero, which default configurations require.
+  (def- zero-range? ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (byte s i) 0)) nil)
+      (t (zero-range? s (fx+ i 1) n))))
+
+  ;; True when txt[i..n) is printable ASCII, matching the rest of the APK parsers.
+  (def- printable-loop? ((txt str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte txt i)))
+        (and (fx>= b 32) (fx<= b 126) (printable-loop? txt (fx+ i 1) n)))))
+
+  ;; True when txt is printable ASCII throughout.
+  (def- printable? ((txt str)) -> bool (printable-loop? txt 0 (len txt)))
+
+  ;; Read one variable-length pool count at pos as (cons value next), or (-1 . pos).
+  (def- pool-count8 ((s str) (pos i64) (limit i64)) -> (pair i64 i64)
+    (if (fx>= pos limit)
+      (cons -1 pos)
+      (let ((b (byte s pos)))
+        (cond
+          ((fx< b 128) (cons b (fx+ pos 1)))
+          ((fx>= (fx+ pos 1) limit) (cons -1 pos))
+          (t
+           (cons (fxor (fxshl (fxand b 127) 8) (byte s (fx+ pos 1))) (fx+ pos 2)))))))
+
+  ;; Read a UTF-8 pool string, requiring the character and byte counts to agree
+  ;; because this subset accepts printable ASCII only.
+  (def- read-utf8 ((s str) (pos i64) (limit i64)) -> (ResResult str)
+    (let* ((c (pool-count8 s pos limit))
+           (b (pool-count8 s (cdr c) limit))
+           (dend (fx+ (cdr b) (car b))))
+      (cond
+        ((or (fx< (car b) 0) (not (fx= (car c) (car b))) (fx> (car b) (MAX-STR-LEN)))
+         (ResErr "resources.arsc UTF-8 string length invalid or exceeds cap"))
+        ((or (fx>= dend limit) (not (fx= (byte s dend) 0)))
+         (ResErr "resources.arsc UTF-8 string truncated or missing NUL"))
+        (t
+         (let ((out (sub s (cdr b) dend)))
+           (if (printable? out)
+             (ResOk out)
+             (ResErr "resources.arsc UTF-8 string contains non-ASCII or control byte")))))))
+
+  ;; Copy rem UTF-16LE code units into sb, refusing anything outside printable ASCII.
+  (def- utf16-loop ((s str) (off i64) (rem i64) (sb !strbuf)) -> (ResResult str)
+    (if (fx<= rem 0)
+      (ResOk (strbuf-to-str sb))
+      (let ((cu (rd-u16 s off (len s))))
+        (if (or (fx< cu 32) (fx> cu 126))
+          (ResErr "resources.arsc UTF-16LE string contains non-ASCII or control char")
+          (utf16-loop s (fx+ off 2) (fx- rem 1) (strbuf-push-byte! sb cu))))))
+
+  ;; Read a UTF-16LE pool string inside its owning chunk.
+  (def- read-utf16 ((s str) (pos i64) (limit i64)) -> (ResResult str)
+    (if (fx> (fx+ pos 2) limit)
+      (ResErr "resources.arsc UTF-16 string out of bounds")
+      (let* ((u0 (rd-u16 s pos limit))
+             (long? (not (fx= (fxand u0 32768) 0)))
+             (slen (if long?
+                     (if (fx> (fx+ pos 4) limit)
+                       -1
+                       (fxor (fxshl (fxand u0 32767) 16) (rd-u16 s (fx+ pos 2) limit)))
+                     u0))
+             (dstart (if long? (fx+ pos 4) (fx+ pos 2)))
+             (dend (fx+ dstart (fx* slen 2))))
+        (cond
+          ((or (fx< slen 0) (fx> slen (MAX-STR-LEN)))
+           (ResErr "resources.arsc UTF-16 string length invalid or exceeds cap"))
+          ((or (fx> (fx+ dend 2) limit) (not (fx= (rd-u16 s dend limit) 0)))
+           (ResErr "resources.arsc UTF-16 string truncated or missing NUL"))
+          (t (utf16-loop s dstart slen (strbuf-new slen)))))))
+
+  ;; Decode pool strings in order while charging the aggregate pool byte cap.
+  (def- pool-loop ((s str) (idx-base i64) (data-base i64) (limit i64) (utf8? bool)
+                   (i i64) (cnt i64) (acc (list str)) (tot i64)) -> (ResResult (vec str))
+    (if (fx>= i cnt)
+      (ResOk (bw/list-to-vec (reverse acc)))
+      (let ((rel (rd-u32 s (fx+ idx-base (fx* i 4)) data-base)))
+        (if (or (fx< rel 0) (fx>= (fx+ data-base rel) limit))
+          (ResErr "resources.arsc string offset out of bounds")
+          (match (if utf8?
+                   (read-utf8 s (fx+ data-base rel) limit)
+                   (read-utf16 s (fx+ data-base rel) limit))
+            ((ResErr m) (ResErr m))
+            ((ResOk st)
+             (let ((ntot (fx+ tot (len st))))
+               (if (fx> ntot (MAX-POOL-BYTES))
+                 (ResErr "resources.arsc string pool total byte cap exceeded")
+                 (pool-loop s idx-base data-base limit utf8? (fx+ i 1) cnt
+                            (cons st acc) ntot)))))))))
+
+  ;; Parse one unstyled string pool at off, returning its strings and chunk end.
+  (def- parse-pool ((s str) (off i64) (end i64)) -> (ResResult (pair (vec str) i64))
+    (if (fx> (fx+ off 28) end)
+      (ResErr "resources.arsc string pool truncated")
+      (let* ((hdr (rd-u16 s (fx+ off 2) end))
+             (sz (rd-u32 s (fx+ off 4) end))
+             (pool-end (fx+ off sz))
+             (cnt (rd-u32 s (fx+ off 8) end))
+             (styles (rd-u32 s (fx+ off 12) end))
+             (flags (rd-u32 s (fx+ off 16) end))
+             (start (rd-u32 s (fx+ off 20) end))
+             (style-start (rd-u32 s (fx+ off 24) end)))
+        (cond
+          ((or (not (fx= (rd-u16 s off end) 1)) (not (fx= hdr 28))
+               (fx< sz hdr) (fx> pool-end end) (not (fx= (fxand sz 3) 0)))
+           (ResErr "resources.arsc malformed string pool chunk"))
+          ((or (fx< cnt 0) (fx> cnt (MAX-STRINGS)))
+           (ResErr "resources.arsc string count exceeds cap"))
+          ((or (not (fx= styles 0)) (not (fx= style-start 0))
+               (not (fx= (fxand flags -258) 0)))
+           (ResErr "resources.arsc styled strings or unknown pool flags refused"))
+          ((or (fx< start (fx+ hdr (fx* cnt 4))) (fx> start sz))
+           (ResErr "resources.arsc string pool table overlaps data or exceeds chunk"))
+          (t
+           (match (pool-loop s (fx+ off hdr) (fx+ off start) pool-end
+                             (not (fx= (fxand flags 256) 0)) 0 cnt nil 0)
+             ((ResErr m) (ResErr m))
+             ((ResOk xs) (ResOk (cons xs pool-end)))))))))
+
+  ;; Read the fixed 128-unit UTF-16LE package name, requiring zero padding after the NUL.
+  (def- pkg-name-loop ((s str) (i i64) (done bool) (sb !strbuf)) -> (ResResult str)
+    (if (fx>= i 128)
+      (if done (ResOk (strbuf-to-str sb)) (ResErr "resources.arsc package name missing NUL"))
+      (let ((cu (rd-u16 s (fx* i 2) (len s))))
+        (cond
+          (done
+           (if (fx= cu 0)
+             (pkg-name-loop s (fx+ i 1) t sb)
+             (ResErr "resources.arsc package name has bytes after its NUL")))
+          ((fx= cu 0) (pkg-name-loop s (fx+ i 1) t sb))
+          ((or (fx< cu 32) (fx> cu 126))
+           (ResErr "resources.arsc package name contains non-ASCII or control char"))
+          (t (pkg-name-loop s (fx+ i 1) nil (strbuf-push-byte! sb cu)))))))
+
+  ;; Parse the table and package prologue, including all three string pools.
+  ;; The package must be the only child after the global pool and its type and
+  ;; key pools must sit exactly where its header says they do.
+  (def- res-open ((s str)) -> (ResResult ResOpen)
+    (let ((n (len s)))
+      (cond
+        ((fx< n 12) (ResErr "resources.arsc too small"))
+        ((or (not (fx= (rd-u16 s 0 n) 2)) (not (fx= (rd-u16 s 2 n) 12))
+             (not (fx= (rd-u32 s 4 n) n)) (not (fx= (fxand n 3) 0)))
+         (ResErr "resources.arsc invalid table header"))
+        ((not (fx= (rd-u32 s 8 n) 1))
+         (ResErr "resources.arsc must contain exactly one package"))
+        (t
+         (match (parse-pool s 12 n)
+           ((ResErr m) (ResErr m))
+           ((ResOk gp)
+            (let* ((off (cdr gp))
+                   (hdr (rd-u16 s (fx+ off 2) n))
+                   (sz (rd-u32 s (fx+ off 4) n))
+                   (type-off (rd-u32 s (fx+ off 268) n))
+                   (key-off (rd-u32 s (fx+ off 276) n)))
+              (cond
+                ((or (fx> (fx+ off 284) n) (not (fx= (rd-u16 s off n) 512))
+                     (not (or (fx= hdr 284) (fx= hdr 288)))
+                     (not (fx= (fx+ off sz) n)) (fx< sz hdr)
+                     (and (fx= hdr 288) (not (fx= (rd-u32 s (fx+ off 284) n) 0))))
+                 (ResErr "resources.arsc malformed package chunk"))
+                ((or (fx< (rd-u32 s (fx+ off 8) n) 2) (fx> (rd-u32 s (fx+ off 8) n) 127))
+                 (ResErr "resources.arsc package ID outside the application range"))
+                ((not (fx= type-off hdr))
+                 (ResErr "resources.arsc type pool does not follow the package header"))
+                (t
+                 (match (pkg-name-loop (sub s (fx+ off 12) (fx+ off 268)) 0 nil (strbuf-new 32))
+                   ((ResErr m) (ResErr m))
+                   ((ResOk name)
+                    (match (parse-pool s (fx+ off type-off) n)
+                      ((ResErr m) (ResErr m))
+                      ((ResOk tp)
+                       (if (not (fx= (fx+ off key-off) (cdr tp)))
+                         (ResErr "resources.arsc key pool does not follow the type pool")
+                         (match (parse-pool s (cdr tp) n)
+                           ((ResErr m) (ResErr m))
+                           ((ResOk kp)
+                            (ResOk (make-ResOpen (car gp) off n (rd-u32 s (fx+ off 8) n)
+                                                 name (car tp) (car kp) (cdr kp)))))))))))))))))))
+
+  ;; True when a resource key is a short aapt2 style name.
+  (def- key-loop? ((k str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      (fx> n 0)
+      (let ((b (byte k i)))
+        (and (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90))
+                 (and (fx>= b 97) (fx<= b 122)) (fx= b 95) (fx= b 46))
+             (key-loop? k (fx+ i 1) n)))))
+
+  ;; True when k appears among the keys already collected for one type.
+  (def- seen-key? ((ks (list str)) (k str)) -> bool
+    (cond
+      ((null ks) nil)
+      ((equal (car ks) k) t)
+      (t (seen-key? (cdr ks) k))))
+
+  ;; Decode entries of one type chunk in index order. Present entries must
+  ;; advance without overlapping, which is what stops a lying offset table
+  ;; from aliasing two resources onto the same bytes.
+  (def- entries-loop ((s str) (o ResOpen) (type-off i64) (type-end i64) (tid i64)
+                      (tname str) (cnt i64) (entries-start i64) (i i64) (prev-end i64)
+                      (seen (list str)) (acc (list ApkResEntry))) -> (ResResult (list ApkResEntry))
+    (if (fx>= i cnt)
+      (ResOk acc)
+      (let ((rel (rd-u32 s (fx+ (fx+ type-off (rd-u16 s (fx+ type-off 2) type-end)) (fx* i 4))
+                         entries-start)))
+        (if (fx= rel 4294967295)
+          (entries-loop s o type-off type-end tid tname cnt entries-start
+                        (fx+ i 1) prev-end seen acc)
+          (let* ((eoff (fx+ entries-start rel))
+                 (eend (fx+ eoff 16)))
+            (cond
+              ((or (fx< rel 0) (fx< eoff prev-end) (fx> eend type-end)
+                   (not (fx= (fxand rel 3) 0)))
+               (ResErr "resources.arsc entry offset overlaps or leaves its type chunk"))
+              ((or (not (fx= (rd-u16 s eoff type-end) 8))
+                   (not (fx= (fxand (rd-u16 s (fx+ eoff 2) type-end) -7) 0))
+                   (not (fx= (rd-u16 s (fx+ eoff 8) type-end) 8))
+                   (not (fx= (byte s (fx+ eoff 10)) 0)))
+               (ResErr "resources.arsc complex or malformed entry refused"))
+              (t
+               (let* ((ki (rd-u32 s (fx+ eoff 4) type-end))
+                      (vtype (byte s (fx+ eoff 11)))
+                      (data (rd-u32 s (fx+ eoff 12) type-end))
+                      (global (resopen-global o))
+                      (keys (resopen-keys o)))
+                 (cond
+                   ((or (fx< ki 0) (fx>= ki (len keys)))
+                    (ResErr "resources.arsc entry key index out of bounds"))
+                   ((or (fx> (len (at keys ki)) 64) (not (key-loop? (at keys ki) 0 (len (at keys ki))))
+                        (seen-key? seen (at keys ki)))
+                    (ResErr "resources.arsc entry key is invalid or duplicated in its type"))
+                   ((and (equal tname "id") (or (not (fx= vtype 18)) (not (fx= data 0))))
+                    (ResErr "resources.arsc id entry must carry the boolean false aapt2 writes"))
+                   ((and (not (equal tname "id"))
+                         (or (not (fx= vtype 3)) (fx< data 0) (fx>= data (len global))))
+                    (ResErr "resources.arsc layout or string entry does not name a pool string"))
+                   (t
+                    (entries-loop s o type-off type-end tid tname cnt entries-start
+                                  (fx+ i 1) eend (cons (at keys ki) seen)
+                                  (cons (make-ApkResEntry
+                                          (fxor (fxshl (resopen-pkg-id o) 24)
+                                                (fxor (fxshl tid 16) i))
+                                          tname (at keys ki)
+                                          (if (equal tname "id") "" (at global data)))
+                                        acc))))))))))))
+
+  ;; Parse spec and type chunk pairs until the package ends. Each type may
+  ;; appear once, in the default configuration only, so a density or locale
+  ;; variant cannot change what a reference means.
+  (def- types-loop ((s str) (o ResOpen) (off i64) (seen (list str))
+                    (acc (list ApkResEntry)) (total i64)) -> (ResResult (list ApkResEntry))
+    (let ((end (resopen-pkg-end o)))
+      (cond
+        ((fx= off end) (ResOk acc))
+        ((fx> (fx+ off 16) end) (ResErr "resources.arsc truncated type specification"))
+        (t
+         (let* ((spec-sz (rd-u32 s (fx+ off 4) end))
+                (tid (byte s (fx+ off 8)))
+                (cnt (rd-u32 s (fx+ off 12) end))
+                (types (resopen-types o))
+                (tname (if (and (fx>= tid 1) (fx<= tid (len types))) (at types (fx- tid 1)) ""))
+                (toff (fx+ off spec-sz)))
+           (cond
+             ((or (not (fx= (rd-u16 s off end) 514)) (not (fx= (rd-u16 s (fx+ off 2) end) 16))
+                  (fx< cnt 0) (fx> cnt (MAX-TYPE-ENTRIES))
+                  (not (fx= spec-sz (fx+ 16 (fx* cnt 4)))) (fx> toff end)
+                  (not (fx= (rd-u16 s (fx+ off 10) end) 0))
+                  (not (fx= (byte s (fx+ off 9)) 0)))
+              (ResErr "resources.arsc malformed type specification"))
+             ((equal tname "") (ResErr "resources.arsc type ID has no name in the type pool"))
+             ((not (apk-res-supported-type? tname))
+              (ResErr (cat "resources.arsc resource type refused: " tname)))
+             ((seen-key? seen tname)
+              (ResErr "resources.arsc type appears more than once (configurations refused)"))
+             ((not (zero-range? s (fx+ off 16) toff))
+              (ResErr "resources.arsc configuration-specific entries refused"))
+             ((fx> (fx+ total cnt) (MAX-RES-ENTRIES))
+              (ResErr "resources.arsc entry cap exceeded"))
+             ((fx> (fx+ toff 20) end) (ResErr "resources.arsc truncated type chunk"))
+             (t
+              (let* ((hdr (rd-u16 s (fx+ toff 2) end))
+                     (sz (rd-u32 s (fx+ toff 4) end))
+                     (tend (fx+ toff sz))
+                     (config-sz (rd-u32 s (fx+ toff 20) end))
+                     (entries-start (fx+ toff (rd-u32 s (fx+ toff 16) end))))
+                (cond
+                  ((or (not (fx= (rd-u16 s toff end) 513))
+                       (fx< config-sz 28) (fx> config-sz 64)
+                       (not (fx= hdr (fx+ 20 config-sz)))
+                       (fx< sz hdr) (fx> tend end) (not (fx= (fxand sz 3) 0))
+                       (not (fx= (byte s (fx+ toff 8)) tid))
+                       (not (fx= (byte s (fx+ toff 9)) 0))
+                       (not (fx= (rd-u16 s (fx+ toff 10) end) 0))
+                       (not (fx= (rd-u32 s (fx+ toff 12) end) cnt))
+                       (not (fx= entries-start (fx+ (fx+ toff hdr) (fx* cnt 4))))
+                       (fx> entries-start tend))
+                   (ResErr "resources.arsc malformed or sparse type chunk"))
+                  ((not (zero-range? s (fx+ toff 24) (fx+ toff hdr)))
+                   (ResErr "resources.arsc non-default density, locale or configuration refused"))
+                  (t
+                   (match (entries-loop s o toff tend tid tname cnt entries-start
+                                        0 entries-start nil acc)
+                     ((ResErr m) (ResErr m))
+                     ((ResOk acc1)
+                      (types-loop s o tend (cons tname seen) acc1 (fx+ total cnt))))))))))))))
+
+  ;; Parse a whole resources.arsc into a verified single-package table.
+  (def apk-res-parse ((s str)) -> (ResResult ApkResTable)
+    (match (res-open s)
+      ((ResErr m) (ResErr m))
+      ((ResOk o)
+       (match (types-loop s o (resopen-children o) nil nil 0)
+         ((ResErr m) (ResErr m))
+         ((ResOk entries)
+          (ResOk (make-ApkResTable (resopen-pkg-id o) (resopen-pkg-name o)
+                                   (bw/list-to-vec (reverse entries)))))))))
+
+  ;; Find an entry by numeric ID, or nil when the table does not hold it.
+  (def apk-res-find ((t ApkResTable) (id i64)) -> (? ApkResEntry)
+    (res-find-loop (apkrestable-entries t) id 0))
+
+  ;; Scan entries for one numeric ID.
+  (def- res-find-loop ((es (vec ApkResEntry)) (id i64) (i i64)) -> (? ApkResEntry)
+    (cond
+      ((fx>= i (len es)) nil)
+      ((fx= (apkresentry-id (at es i)) id) (at es i))
+      (t (res-find-loop es id (fx+ i 1)))))
+
+  ;; Return the ID of the layout entry naming path, -1 when none does, and -2
+  ;; when two do, because an ambiguous layout must not be guessed at.
+  (def apk-res-layout-id ((t ApkResTable) (path str)) -> i64
+    (layout-id-loop (apkrestable-entries t) path 0 -1))
+
+  ;; Scan layout entries for a path while remembering ambiguity.
+  (def- layout-id-loop ((es (vec ApkResEntry)) (path str) (i i64) (found i64)) -> i64
+    (if (fx>= i (len es))
+      found
+      (let ((e (at es i)))
+        (layout-id-loop es path (fx+ i 1)
+                        (if (and (equal (apkresentry-type-name e) "layout")
+                                 (equal (apkresentry-value e) path))
+                          (if (fx>= found 0) -2 (apkresentry-id e))
+                          found)))))
+
+  ;; Count type chunks by name for the compatibility reporter, including types
+  ;; the strict parser refuses. A malformed chunk ends the scan with what was
+  ;; read so far, and the strict refusal stays the authority on the file.
+  (def apk-res-type-counts ((s str)) -> (list (pair str i64))
+    (match (res-open s)
+      ((ResErr _) nil)
+      ((ResOk o) (type-counts-loop s o (resopen-children o) nil 0))))
+
+  ;; Bump one name in a small association list.
+  (def- bump-count ((xs (list (pair str i64))) (k str)) -> (list (pair str i64))
+    (cond
+      ((null xs) (list (cons k 1)))
+      ((equal (car (car xs)) k) (cons (cons k (fx+ (cdr (car xs)) 1)) (cdr xs)))
+      (t (cons (car xs) (bump-count (cdr xs) k)))))
+
+  ;; Walk package chunks with bounds checks, counting type chunks only.
+  (def- type-counts-loop ((s str) (o ResOpen) (off i64) (acc (list (pair str i64)))
+                          (steps i64)) -> (list (pair str i64))
+    (let ((end (resopen-pkg-end o)))
+      (if (or (fx>= off end) (fx> steps 512) (fx> (fx+ off 8) end))
+        acc
+        (let* ((ctype (rd-u16 s off end))
+               (sz (rd-u32 s (fx+ off 4) end))
+               (types (resopen-types o)))
+          (if (or (fx< sz 8) (fx> (fx+ off sz) end) (not (fx= (fxand sz 3) 0)))
+            acc
+            (type-counts-loop s o (fx+ off sz)
+                              (if (and (fx= ctype 513) (fx>= sz 16))
+                                (let ((tid (byte s (fx+ off 8))))
+                                  (bump-count acc
+                                              (if (and (fx>= tid 1) (fx<= tid (len types)))
+                                                (at types (fx- tid 1))
+                                                (cat "type-id-" (str tid)))))
+                                acc)
+                              (fx+ steps 1))))))))

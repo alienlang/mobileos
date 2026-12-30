@@ -122,6 +122,56 @@ without ART, Zygote, Binder, SurfaceFlinger, Skia, or a Linux compatibility cont
      (single-instance state threading) so consumed `LIFE-ONCE` grants and drained queues are never replayed from stale
      snapshots.
 
+## Real Android Toolchain Output (Step 4, Format First)
+
+Step 4 starts from evidence rather than from a guess about what `d8` emits. Its fixture is one offline counter and notes
+app written in ordinary Java with zero `org.alien` imports, built with OpenJDK 1.8.0_514 `javac` and `keytool`, Android
+build-tools r30.0.3 (`aapt2` 2.19-6966805, `d8` 2.1.7-r1, `apksigner` 0.9, `zipalign`) and the platform-30_r03
+`android.jar` (API 30, minSdk 21). The downloads were `build-tools_r30.0.3-linux.zip` (sha256
+`24593500aa95d2f99fb4f10658aae7e65cb519be6cd33fa164f15f27f3c4a2d6`) and `platform-30_r03.zip` (sha256
+`f3f5b75744dbf6ee6ed3e8174a71e513bfee502d0bc3463ea97e517bff68d84e`). The build ran `aapt2 compile`, `aapt2 link` against
+`android.jar`, `javac -source 8 -target 8`, `d8 --min-api 21`, `zipalign -f 4`, and `apksigner` with an RSA-2048 key so
+the APK carries v1, v2 and v3 signatures. The result hashes to
+`99c04d51675affb4196922a3ab50c8ad083c243cfffbc253cb4addd9ebb17fad`, its signer certificate to
+`7236c260efb29b1faf5d06e8fb497a3be327e61ce9eac7b441682f5b67dfb970`, and its `classes.dex` to
+`81e5969e64e39add96f21f32991c55c070656e876baaeee97e0c0fdd15075e7d`. `tests/apk/test_apk_real.aln` carries those bytes as
+hex, so the gates stay Pure Alien with no JDK anywhere near CI.
+
+Two limits of real toolchain output are worth stating before the format work:
+
+- **EC certificates from `keytool` do not verify.** Java writes NULL AlgorithmIdentifier parameters where RFC 5758 says to
+  omit them, and the upstream X.509 parser refuses that encoding. Cryptography belongs upstream, so MobileOS does not
+  patch it here, and the fixture is RSA-2048 like most signed APKs.
+- **`aapt2` alignment padding is not valid ZIP.** Both r30 and r34 write a whole local extra field of a few zero bytes to
+  align a stored `resources.arsc`, and upstream `zip_checked` rightly refuses it as malformed TLV. `apksigner` also leaves
+  an all-zero gap of under 4 KiB before the signing block it aligns, which stripping alone would keep. Every real APK with
+  resources hits at least the first of these.
+
+The fix sits in the signing-block stripper, because that code runs after every signer has verified and before anything hands
+bytes to `zip_checked`. It rebuilds an archive only when the local entries tile their span exactly in central-directory
+order, when each local header agrees with its directory record on flags, method, CRC, sizes and name, and when the only
+padding present is a 1 to 3 byte all-zero local extra field or that bounded zero gap. Entry data and every other header byte
+stay exact, and only extra lengths and offsets move. Anything else comes back untouched, including a gap between entries,
+an overlapping offset, a data descriptor or a ZIP64 sentinel, because accepting or refusing an archive stays with
+`zip_checked`, which always validates the result in full. Unsigned APKs get no canonicalization, since the rewrite is only
+allowed on bytes a signature has already covered.
+
+On top of that container, `core/apk_resources.aln` reads the minimal `resources.arsc` a layout needs: one package in the
+default configuration, the global, type and key string pools, and `id`, `layout` and `string` entries under the same caps
+and owning-chunk checks as binary XML. Numeric view IDs such as `@0x7f010000` and `@string` text or hints now resolve
+through that table, whose package must match the manifest and whose one layout entry must name the layout being drawn.
+Themes and styles, drawables, densities, locales, styled strings and complex values stay refused, and a layout tag the
+renderer does not draw is now a refusal rather than a widget that quietly disappears.
+
+`hal/linux/apk_transpile.aln --report-compat <input.apk>` is the read-only reporter that bounds the rest of the step. It
+verifies a signing block before scanning anything, then counts every unsupported opcode, method, field and resource type in
+a well-formed DEX instead of stopping at the first refusal, asking `core/apk_dex.aln` what the verified subset supports.
+An APK that fails much earlier gets an honest stage line rather than an invented inventory, and the report always ends with
+the full verified parse, which remains the only verdict that matters. On the fixture, the report named four opcodes
+(`check-cast`, `const/high16`, `invoke-interface`, `invoke-super`), 22 methods, no unsupported fields, a five-register
+synthetic listener constructor, and `new-instance` of `StringBuilder`. The runtime work that answers it follows separately,
+so this part of Step 4 does not yet claim the app runs.
+
 ## Security Boundaries and Scope
 
 - **Signed vs unsigned entry points:** `apk-parse-signed-bundle` verifies APK Signature Scheme v2/v3 cryptographic

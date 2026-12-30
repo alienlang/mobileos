@@ -1,0 +1,814 @@
+;;; core/apk_compat.aln -- Pure-Alien read-only APK compatibility reporter
+;;; (--caps none, Wasm32 imports=0).
+;;;
+;;; The verifier stops at its first refusal, which is the right behaviour for
+;;; installing an app and the wrong one for learning what an app needs. This
+;;; module walks a well-formed DEX completely and counts every unsupported
+;;; opcode, framework method, field and resource type in it, asking
+;;; core.apk_dex what the verified subset supports so the report cannot drift
+;;; from what runs. It never authorizes anything: a signature, container or
+;;; table failure is reported as the stage that stopped the scan, and the full
+;;; verified parse at the end stays the only verdict that matters.
+
+(module core.apk_compat
+  (import result :as r)
+  (import binfmt_wire :as bw)
+  (import core.apk_dex :as apk)
+  (import core.apk_signature :as asig)
+  (import core.apk_resources :as res)
+
+  (export apk-compat-report)
+
+  ;; Diagnostic table caps. They sit above the verifier's caps on purpose, so a
+  ;; report can describe an app that is merely too large, while the 1 MiB
+  ;; uncompressed container cap still bounds the work.
+  (def- MAX-SCAN-STRINGS () -> i64 16384)
+  ;; Classes the scanner will walk.
+  (def- MAX-SCAN-CLASSES () -> i64 1024)
+  ;; Encoded fields or methods in one class_data_item.
+  (def- MAX-SCAN-ENCODED () -> i64 4096)
+
+  ;; A field or method reference: owning class, name, and type or prototype.
+  (struct Ref (cls str) (name str) (desc str))
+  ;; A defined class with the hierarchy facts call classification needs.
+  (struct ClassScan (name str) (super str) (ifaces (list str)))
+  ;; A method the APK defines, with its code offset (0 when it has no body).
+  (struct DefMethod
+    (cls str)
+    (name str)
+    (proto str)
+    (is-static bool)
+    (is-direct bool)
+    (code-off i64))
+  ;; Everything instruction scanning resolves references against.
+  (struct Ctx
+    (types (vec str))
+    (fields (vec Ref))
+    (mids (vec Ref))
+    (classes (list ClassScan))
+    (defs (list DefMethod))
+    (inst-fields (list i64)))
+  ;; Counted findings, kept apart so the report can bound work by kind.
+  (struct Out
+    (ops (list (pair str i64)))
+    (meths (list (pair str i64)))
+    (fields (list (pair str i64)))
+    (other (list (pair str i64)))
+    (scanned i64)
+    (insns i64))
+
+  ;; Read a little-endian u16 inside s[0..lim), or -1 outside it.
+  (def- rd-u16 ((s str) (off i64) (lim i64)) -> i64
+    (if (or (fx< off 0) (fx> (fx+ off 2) lim) (fx> lim (len s)))
+      -1
+      (fxor (byte s off) (fxshl (byte s (fx+ off 1)) 8))))
+
+  ;; Read a little-endian u32 inside s[0..lim), or -1 outside it.
+  (def- rd-u32 ((s str) (off i64) (lim i64)) -> i64
+    (if (or (fx< off 0) (fx> (fx+ off 4) lim) (fx> lim (len s)))
+      -1
+      (fxor (byte s off)
+            (fxor (fxshl (byte s (fx+ off 1)) 8)
+                  (fxor (fxshl (byte s (fx+ off 2)) 16)
+                        (fxshl (byte s (fx+ off 3)) 24))))))
+
+  ;; Bump one key in a counted association list.
+  (def- bump ((xs (list (pair str i64))) (k str)) -> (list (pair str i64))
+    (cond
+      ((null xs) (list (cons k 1)))
+      ((equal (car (car xs)) k) (cons (cons k (fx+ (cdr (car xs)) 1)) (cdr xs)))
+      (t (cons (car xs) (bump (cdr xs) k)))))
+
+  ;; Record an unsupported opcode.
+  (def- add-op ((o Out) (k str)) -> Out
+    (make-Out (bump (out-ops o) k) (out-meths o) (out-fields o) (out-other o)
+              (out-scanned o) (out-insns o)))
+
+  ;; Record an unsupported method reference.
+  (def- add-meth ((o Out) (k str)) -> Out
+    (make-Out (out-ops o) (bump (out-meths o) k) (out-fields o) (out-other o)
+              (out-scanned o) (out-insns o)))
+
+  ;; Record an unsupported field reference.
+  (def- add-field ((o Out) (k str)) -> Out
+    (make-Out (out-ops o) (out-meths o) (bump (out-fields o) k) (out-other o)
+              (out-scanned o) (out-insns o)))
+
+  ;; Record another refusal the verifier would make, such as try/catch or a cap.
+  (def- add-other ((o Out) (k str)) -> Out
+    (make-Out (out-ops o) (out-meths o) (out-fields o) (bump (out-other o) k)
+              (out-scanned o) (out-insns o)))
+
+  ;; The empty findings record.
+  (def- out0 () -> Out (make-Out nil nil nil nil 0 0))
+
+  ;; Lexicographic string order, so reports are deterministic.
+  (def- str-lt-loop ((a str) (b str) (i i64)) -> bool
+    (cond
+      ((fx>= i (len a)) (fx< (len a) (len b)))
+      ((fx>= i (len b)) nil)
+      ((fx< (byte a i) (byte b i)) t)
+      ((fx> (byte a i) (byte b i)) nil)
+      (t (str-lt-loop a b (fx+ i 1)))))
+
+  ;; Insert one counted row into a sorted list.
+  (def- insert-count ((xs (list (pair str i64))) (x (pair str i64))) -> (list (pair str i64))
+    (cond
+      ((null xs) (list x))
+      ((str-lt-loop (car x) (car (car xs)) 0) (cons x xs))
+      (t (cons (car xs) (insert-count (cdr xs) x)))))
+
+  ;; Sort counted rows by key. The lists hold distinct findings, so insertion
+  ;; sort over a few hundred rows costs nothing next to the scan itself.
+  (def- sort-counts ((xs (list (pair str i64))) (acc (list (pair str i64)))) -> (list (pair str i64))
+    (if (null xs) acc (sort-counts (cdr xs) (insert-count acc (car xs)))))
+
+  ;; Append one report section: a heading with its distinct count, then rows.
+  (def- emit-counts ((sb !strbuf) (title str) (xs (list (pair str i64)))) -> !strbuf
+    (let (((sb1 !strbuf) (strbuf-push-str! sb (cat title " (" (str (len xs)) " distinct):\n"))))
+      (if (null xs)
+        (strbuf-push-str! sb1 "  none\n")
+        (emit-count-rows sb1 (sort-counts xs nil)))))
+
+  ;; Append sorted counted rows.
+  (def- emit-count-rows ((sb !strbuf) (xs (list (pair str i64)))) -> !strbuf
+    (if (null xs)
+      sb
+      (emit-count-rows (strbuf-push-str! sb (cat "  " (car (car xs)) " x"
+                                                 (str (cdr (car xs))) "\n"))
+                       (cdr xs))))
+
+  ;; Dalvik opcode names in opcode order, for readable reports.
+  (def- opcode-names () -> (vec str)
+    (vec
+               "nop" "move" "move/from16" "move/16" "move-wide" "move-wide/from16"
+               "move-wide/16" "move-object" "move-object/from16" "move-object/16" "move-result" "move-result-wide"
+               "move-result-object" "move-exception" "return-void" "return" "return-wide" "return-object"
+               "const/4" "const/16" "const" "const/high16" "const-wide/16" "const-wide/32"
+               "const-wide" "const-wide/high16" "const-string" "const-string/jumbo" "const-class" "monitor-enter"
+               "monitor-exit" "check-cast" "instance-of" "array-length" "new-instance" "new-array"
+               "filled-new-array" "filled-new-array/range" "fill-array-data" "throw" "goto" "goto/16"
+               "goto/32" "packed-switch" "sparse-switch" "cmpl-float" "cmpg-float" "cmpl-double"
+               "cmpg-double" "cmp-long" "if-eq" "if-ne" "if-lt" "if-ge"
+               "if-gt" "if-le" "if-eqz" "if-nez" "if-ltz" "if-gez"
+               "if-gtz" "if-lez" "unused" "unused" "unused" "unused"
+               "unused" "unused" "aget" "aget-wide" "aget-object" "aget-boolean"
+               "aget-byte" "aget-char" "aget-short" "aput" "aput-wide" "aput-object"
+               "aput-boolean" "aput-byte" "aput-char" "aput-short" "iget" "iget-wide"
+               "iget-object" "iget-boolean" "iget-byte" "iget-char" "iget-short" "iput"
+               "iput-wide" "iput-object" "iput-boolean" "iput-byte" "iput-char" "iput-short"
+               "sget" "sget-wide" "sget-object" "sget-boolean" "sget-byte" "sget-char"
+               "sget-short" "sput" "sput-wide" "sput-object" "sput-boolean" "sput-byte"
+               "sput-char" "sput-short" "invoke-virtual" "invoke-super" "invoke-direct" "invoke-static"
+               "invoke-interface" "unused" "invoke-virtual/range" "invoke-super/range" "invoke-direct/range" "invoke-static/range"
+               "invoke-interface/range" "unused" "unused" "neg-int" "not-int" "neg-long"
+               "not-long" "neg-float" "neg-double" "int-to-long" "int-to-float" "int-to-double"
+               "long-to-int" "long-to-float" "long-to-double" "float-to-int" "float-to-long" "float-to-double"
+               "double-to-int" "double-to-long" "double-to-float" "int-to-byte" "int-to-char" "int-to-short"
+               "add-int" "sub-int" "mul-int" "div-int" "rem-int" "and-int"
+               "or-int" "xor-int" "shl-int" "shr-int" "ushr-int" "add-long"
+               "sub-long" "mul-long" "div-long" "rem-long" "and-long" "or-long"
+               "xor-long" "shl-long" "shr-long" "ushr-long" "add-float" "sub-float"
+               "mul-float" "div-float" "rem-float" "add-double" "sub-double" "mul-double"
+               "div-double" "rem-double" "add-int/2addr" "sub-int/2addr" "mul-int/2addr" "div-int/2addr"
+               "rem-int/2addr" "and-int/2addr" "or-int/2addr" "xor-int/2addr" "shl-int/2addr" "shr-int/2addr"
+               "ushr-int/2addr" "add-long/2addr" "sub-long/2addr" "mul-long/2addr" "div-long/2addr" "rem-long/2addr"
+               "and-long/2addr" "or-long/2addr" "xor-long/2addr" "shl-long/2addr" "shr-long/2addr" "ushr-long/2addr"
+               "add-float/2addr" "sub-float/2addr" "mul-float/2addr" "div-float/2addr" "rem-float/2addr" "add-double/2addr"
+               "sub-double/2addr" "mul-double/2addr" "div-double/2addr" "rem-double/2addr" "add-int/lit16" "rsub-int"
+               "mul-int/lit16" "div-int/lit16" "rem-int/lit16" "and-int/lit16" "or-int/lit16" "xor-int/lit16"
+               "add-int/lit8" "rsub-int/lit8" "mul-int/lit8" "div-int/lit8" "rem-int/lit8" "and-int/lit8"
+               "or-int/lit8" "xor-int/lit8" "shl-int/lit8" "shr-int/lit8" "ushr-int/lit8" "unused"
+               "unused" "unused" "unused" "unused" "unused" "unused"
+               "unused" "unused" "unused" "unused" "unused" "unused"
+               "unused" "unused" "unused" "unused" "unused" "unused"
+               "unused" "unused" "unused" "unused" "invoke-polymorphic" "invoke-polymorphic/range"
+               "invoke-custom" "invoke-custom/range" "const-method-handle" "const-method-type"))
+
+  ;; The name of one opcode, or a plain numeric label.
+  (def- opcode-name ((op i64)) -> str
+    (let ((ns (opcode-names)))
+      (cat (if (and (fx>= op 0) (fx< op (len ns))) (at ns op) "unused")
+           " (op " (str op) ")")))
+
+  ;; Instruction length in 16-bit code units, or 0 for unused opcodes whose
+  ;; length nothing defines. Payload pseudo-instructions also return 0, since
+  ;; only their switch decides where they end.
+  (def- opcode-len ((op i64) (hi i64)) -> i64
+    (cond
+      ((and (fx= op 0) (not (fx= hi 0))) 0)
+      ((or (fx<= op 1) (fx= op 4) (fx= op 7)
+           (and (fx>= op 10) (fx<= op 18))
+           (fx= op 29) (fx= op 30) (fx= op 33) (fx= op 39) (fx= op 40)
+           (and (fx>= op 123) (fx<= op 143))
+           (and (fx>= op 176) (fx<= op 207))) 1)
+      ((or (fx= op 2) (fx= op 5) (fx= op 8) (fx= op 19) (fx= op 21)
+           (fx= op 22) (fx= op 25) (fx= op 26) (fx= op 28) (fx= op 31)
+           (fx= op 32) (fx= op 34) (fx= op 35) (fx= op 41)
+           (and (fx>= op 45) (fx<= op 61))
+           (and (fx>= op 68) (fx<= op 109))
+           (and (fx>= op 144) (fx<= op 175))
+           (and (fx>= op 208) (fx<= op 226))
+           (fx= op 254) (fx= op 255)) 2)
+      ((or (fx= op 3) (fx= op 6) (fx= op 9) (fx= op 20) (fx= op 23)
+           (fx= op 27) (and (fx>= op 36) (fx<= op 38)) (fx= op 42)
+           (fx= op 43) (fx= op 44)
+           (and (fx>= op 110) (fx<= op 114))
+           (and (fx>= op 116) (fx<= op 120))
+           (fx= op 252) (fx= op 253)) 3)
+      ((or (fx= op 250) (fx= op 251)) 4)
+      ((fx= op 24) 5)
+      (t 0)))
+
+  ;; Copy a DEX string into sb with non-printable bytes marked, reporting
+  ;; whether the verifier's printable ASCII rule would refuse it.
+  (def- sanitize-loop ((s str) (i i64) (n i64) (sb !strbuf) (bad bool)) -> (pair str bool)
+    (if (fx>= i n)
+      (cons (strbuf-to-str sb) bad)
+      (let ((b (byte s i)))
+        (sanitize-loop s (fx+ i 1) n
+                       (strbuf-push-byte! sb (if (and (fx>= b 32) (fx<= b 126)) b 63))
+                       (or bad (or (fx< b 32) (fx> b 126)))))))
+
+  ;; Find the NUL ending a string, bounded by the diagnostic length cap.
+  (def- scan-nul ((s str) (pos i64) (i i64) (limit i64)) -> i64
+    (cond
+      ((or (fx>= i limit) (fx> (fx- i pos) 1024)) -1)
+      ((fx= (byte s i) 0) i)
+      (t (scan-nul s pos (fx+ i 1) limit))))
+
+  ;; Read one DEX string, substituting a placeholder for a malformed one so a
+  ;; single bad entry cannot hide the rest of the report.
+  (def- scan-string ((s str) (off i64) (data-off i64) (data-end i64) (i i64)) -> (pair str bool)
+    (if (or (fx< off data-off) (fx>= off data-end))
+      (cons (cat "<bad-string-" (str i) ">") t)
+      (match (bw/read-uleb128-u32 s off data-end)
+        ((r/Err _) (cons (cat "<bad-string-" (str i) ">") t))
+        ((r/Ok u)
+         (let ((nul (scan-nul s (cdr u) (cdr u) data-end)))
+           (if (fx< nul 0)
+             (cons (cat "<bad-string-" (str i) ">") t)
+             (let ((p (sanitize-loop s (cdr u) nul (strbuf-new (fx- nul (cdr u))) nil)))
+               (cons (car p) (or (cdr p) (fx> (fx- nul (cdr u)) 256))))))))))
+
+  ;; Read the string table, counting entries the verifier would refuse.
+  (def- strings-loop ((s str) (tbl i64) (data-off i64) (data-end i64) (i i64) (cnt i64)
+                      (acc (list str)) (bad i64)) -> (pair (vec str) i64)
+    (if (fx>= i cnt)
+      (cons (bw/list-to-vec (reverse acc)) bad)
+      (let ((p (scan-string s (rd-u32 s (fx+ tbl (fx* i 4)) data-off) data-off data-end i)))
+        (strings-loop s tbl data-off data-end (fx+ i 1) cnt (cons (car p) acc)
+                      (if (cdr p) (fx+ bad 1) bad)))))
+
+  ;; A table string by index, or a placeholder when the index lies.
+  (def- at-or ((xs (vec str)) (i i64) (fallback str)) -> str
+    (if (and (fx>= i 0) (fx< i (len xs))) (at xs i) fallback))
+
+  ;; Read a table of string indices, such as type_ids.
+  (def- types-loop ((s str) (tbl i64) (lim i64) (i i64) (cnt i64) (strs (vec str))
+                    (acc (list str))) -> (vec str)
+    (if (fx>= i cnt)
+      (bw/list-to-vec (reverse acc))
+      (types-loop s tbl lim (fx+ i 1) cnt strs
+                  (cons (at-or strs (rd-u32 s (fx+ tbl (fx* i 4)) lim) "<bad-type>") acc))))
+
+  ;; Join parameter descriptors from a type_list, bounded by the data section.
+  (def- param-loop ((s str) (off i64) (data-end i64) (i i64) (cnt i64) (types (vec str))
+                    (sb !strbuf)) -> str
+    (if (fx>= i cnt)
+      (strbuf-to-str (strbuf-push-byte! sb 41))
+      (param-loop s off data-end (fx+ i 1) cnt types
+                  (strbuf-push-str! sb (at-or types (rd-u16 s (fx+ off (fx* i 2)) data-end)
+                                              "Lbad;")))))
+
+  ;; Read one prototype as (P...)R, or a placeholder when it does not fit.
+  (def- scan-proto ((s str) (base i64) (data-off i64) (data-end i64) (types (vec str))) -> str
+    (let* ((ret (at-or types (rd-u32 s (fx+ base 4) data-off) "Lbad;"))
+           (poff (rd-u32 s (fx+ base 8) data-off)))
+      (cond
+        ((fx= poff 0) (cat "()" ret))
+        ((or (fx< poff data-off) (fx> (fx+ poff 4) data-end)) (cat "(Lbad;)" ret))
+        (t
+         (let ((cnt (rd-u32 s poff data-end)))
+           (if (or (fx< cnt 0) (fx> cnt 64) (fx> (fx+ (fx+ poff 4) (fx* cnt 2)) data-end))
+             (cat "(Lbad;)" ret)
+             (cat (param-loop s (fx+ poff 4) data-end 0 cnt types
+                              (strbuf-push-byte! (strbuf-new 32) 40))
+                  ret)))))))
+
+  ;; Read the prototype table.
+  (def- protos-loop ((s str) (tbl i64) (data-off i64) (data-end i64) (i i64) (cnt i64)
+                     (types (vec str)) (acc (list str))) -> (vec str)
+    (if (fx>= i cnt)
+      (bw/list-to-vec (reverse acc))
+      (protos-loop s tbl data-off data-end (fx+ i 1) cnt types
+                   (cons (scan-proto s (fx+ tbl (fx* i 12)) data-off data-end types) acc))))
+
+  ;; Read field or method references, which share one 8-byte shape.
+  (def- refs-loop ((s str) (tbl i64) (lim i64) (i i64) (cnt i64) (types (vec str))
+                   (descs (vec str)) (strs (vec str)) (acc (list Ref))) -> (vec Ref)
+    (if (fx>= i cnt)
+      (bw/list-to-vec (reverse acc))
+      (let ((base (fx+ tbl (fx* i 8))))
+        (refs-loop s tbl lim (fx+ i 1) cnt types descs strs
+                   (cons (make-Ref (at-or types (rd-u16 s base lim) "<bad-type>")
+                                   (at-or strs (rd-u32 s (fx+ base 4) lim) "<bad-string>")
+                                   (at-or descs (rd-u16 s (fx+ base 2) lim) "<bad-desc>"))
+                         acc)))))
+
+  ;; Read an interfaces type_list, returning nothing when it does not fit.
+  (def- ifaces-loop ((s str) (off i64) (data-end i64) (i i64) (cnt i64) (types (vec str))
+                     (acc (list str))) -> (list str)
+    (if (fx>= i cnt)
+      acc
+      (ifaces-loop s off data-end (fx+ i 1) cnt types
+                   (cons (at-or types (rd-u16 s (fx+ off (fx* i 2)) data-end) "<bad-type>") acc))))
+
+  ;; The interfaces one class declares.
+  (def- scan-ifaces ((s str) (off i64) (data-off i64) (data-end i64) (types (vec str))) -> (list str)
+    (cond
+      ((fx= off 0) nil)
+      ((or (fx< off data-off) (fx> (fx+ off 4) data-end)) nil)
+      (t
+       (let ((cnt (rd-u32 s off data-end)))
+         (if (or (fx< cnt 0) (fx> cnt 64) (fx> (fx+ (fx+ off 4) (fx* cnt 2)) data-end))
+           nil
+           (ifaces-loop s (fx+ off 4) data-end 0 cnt types nil))))))
+
+  ;; Decode encoded_field entries, or nil when the class data is malformed.
+  (def- encoded-fields ((s str) (off i64) (end i64) (rem i64) (prev i64)
+                        (acc (list i64))) -> (? (pair i64 (list i64)))
+    (cond
+      ((fx<= rem 0) (cons off acc))
+      ((fx> rem (MAX-SCAN-ENCODED)) nil)
+      (t
+       (match (bw/read-uleb128-u32 s off end)
+         ((r/Err _) nil)
+         ((r/Ok u1)
+          (match (bw/read-uleb128-u32 s (cdr u1) end)
+            ((r/Err _) nil)
+            ((r/Ok u2)
+             (encoded-fields s (cdr u2) end (fx- rem 1) (fx+ prev (car u1))
+                             (cons (fx+ prev (car u1)) acc)))))))))
+
+  ;; Decode encoded_method entries for one class, or nil when malformed.
+  (def- encoded-methods ((s str) (off i64) (end i64) (rem i64) (prev i64) (direct? bool)
+                         (cls str) (mids (vec Ref))
+                         (acc (list DefMethod))) -> (? (pair i64 (list DefMethod)))
+    (cond
+      ((fx<= rem 0) (cons off acc))
+      ((fx> rem (MAX-SCAN-ENCODED)) nil)
+      (t
+       (match (bw/read-uleb128-u32 s off end)
+         ((r/Err _) nil)
+         ((r/Ok u1)
+          (match (bw/read-uleb128-u32 s (cdr u1) end)
+            ((r/Err _) nil)
+            ((r/Ok u2)
+             (match (bw/read-uleb128-u32 s (cdr u2) end)
+               ((r/Err _) nil)
+               ((r/Ok u3)
+                (let ((mid (fx+ prev (car u1))))
+                  (if (or (fx< mid 0) (fx>= mid (len mids)))
+                    nil
+                    (encoded-methods s (cdr u3) end (fx- rem 1) mid direct? cls mids
+                                     (cons (make-DefMethod cls (ref-name (at mids mid))
+                                                           (ref-desc (at mids mid))
+                                                           (not (fx= (fxand (car u2) 8) 0))
+                                                           direct? (car u3))
+                                           acc)))))))))))))
+
+  ;; Walk class definitions, gathering hierarchy, instance fields, defined
+  ;; methods and hierarchy findings. Malformed class data ends the DEX scan.
+  (def- classes-loop ((s str) (tbl i64) (data-off i64) (data-end i64) (i i64) (cnt i64)
+                      (types (vec str)) (mids (vec Ref)) (classes (list ClassScan))
+                      (defs (list DefMethod)) (inst (list i64))
+                      (o Out)) -> (? (pair (pair (list ClassScan) (list DefMethod))
+                                          (pair (list i64) Out)))
+    (if (fx>= i cnt)
+      (cons (cons classes defs) (cons inst o))
+      (let* ((base (fx+ tbl (fx* i 32)))
+             (cls (at-or types (rd-u32 s base data-off) "<bad-type>"))
+             (sup-idx (rd-u32 s (fx+ base 8) data-off))
+             (sup (if (fx= sup-idx 4294967295) "" (at-or types sup-idx "<bad-type>")))
+             (ifaces (scan-ifaces s (rd-u32 s (fx+ base 12) data-off) data-off data-end types))
+             (cd (rd-u32 s (fx+ base 24) data-off))
+             (o1 (if (or (equal sup "") (apk/apk-allowed-superclass? sup))
+                   o
+                   (add-other o (cat "superclass " sup " of " cls))))
+             (classes1 (cons (make-ClassScan cls sup ifaces) classes)))
+        (cond
+          ((fx= cd 0)
+           (classes-loop s tbl data-off data-end (fx+ i 1) cnt types mids classes1 defs inst o1))
+          ((or (fx< cd data-off) (fx>= cd data-end)) nil)
+          (t
+           (match (bw/read-uleb128-u32 s cd data-end)
+             ((r/Err _) nil)
+             ((r/Ok u0)
+              (match (bw/read-uleb128-u32 s (cdr u0) data-end)
+                ((r/Err _) nil)
+                ((r/Ok u1)
+                 (match (bw/read-uleb128-u32 s (cdr u1) data-end)
+                   ((r/Err _) nil)
+                   ((r/Ok u2)
+                    (match (bw/read-uleb128-u32 s (cdr u2) data-end)
+                      ((r/Err _) nil)
+                      ((r/Ok u3)
+                       (let ((sf (encoded-fields s (cdr u3) data-end (car u0) 0 nil)))
+                         (if (null sf)
+                           nil
+                           (let ((inf (encoded-fields s (car sf) data-end (car u1) 0 inst)))
+                             (if (null inf)
+                               nil
+                               (let ((dm (encoded-methods s (car inf) data-end (car u2) 0 t
+                                                          cls mids defs)))
+                                 (if (null dm)
+                                   nil
+                                   (let ((vm (encoded-methods s (car dm) data-end (car u3) 0 nil
+                                                              cls mids (cdr dm))))
+                                     (if (null vm)
+                                       nil
+                                       (classes-loop s tbl data-off data-end (fx+ i 1) cnt
+                                                     types mids classes1 (cdr vm)
+                                                     (cdr inf) o1))))))))))))))))))))))
+
+  ;; Count parameters in a prototype descriptor, wide types included.
+  (def- param-count-loop ((p str) (i i64) (end i64) (cnt i64)) -> i64
+    (if (fx>= i end)
+      cnt
+      (let ((b (byte p i)))
+        (cond
+          ((fx= b 76)
+           (let ((semi (string-find p ";" i)))
+             (if (or (fx< semi 0) (fx>= semi end))
+               (fx+ cnt 1)
+               (param-count-loop p (fx+ semi 1) end (fx+ cnt 1)))))
+          ((fx= b 91) (param-count-loop p (fx+ i 1) end cnt))
+          (t (param-count-loop p (fx+ i 1) end (fx+ cnt 1)))))))
+
+  ;; The parameter count of (P...)R.
+  (def- param-count ((p str)) -> i64
+    (let ((rp (string-find p ")" 0)))
+      (if (fx< rp 1) 0 (param-count-loop p 1 rp 0))))
+
+  ;; The defined class named cls, if the APK defines it.
+  (def- find-class ((cs (list ClassScan)) (cls str)) -> (? ClassScan)
+    (cond
+      ((null cs) nil)
+      ((equal (classscan-name (car cs)) cls) (car cs))
+      (t (find-class (cdr cs) cls))))
+
+  ;; The defined method matching class, name and prototype exactly.
+  (def- find-def ((ds (list DefMethod)) (cls str) (nm str) (p str)) -> (? DefMethod)
+    (cond
+      ((null ds) nil)
+      ((and (equal (defmethod-cls (car ds)) cls)
+            (equal (defmethod-name (car ds)) nm)
+            (equal (defmethod-proto (car ds)) p)
+            (fx> (defmethod-code-off (car ds)) 0))
+       (car ds))
+      (t (find-def (cdr ds) cls nm p))))
+
+  ;; True when an integer appears in a list.
+  (def- in-i64s? ((xs (list i64)) (x i64)) -> bool
+    (cond
+      ((null xs) nil)
+      ((fx= (car xs) x) t)
+      (t (in-i64s? (cdr xs) x))))
+
+  ;; How many defined classes implement one interface, which is what makes
+  ;; interface dispatch provable rather than general.
+  (def- impl-count ((cs (list ClassScan)) (iface str) (n i64)) -> i64
+    (if (null cs)
+      n
+      (impl-count (cdr cs) iface
+                  (if (seen-str? (classscan-ifaces (car cs)) iface) (fx+ n 1) n))))
+
+  ;; True when a string appears in a list.
+  (def- seen-str? ((xs (list str)) (x str)) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal (car xs) x) t)
+      (t (seen-str? (cdr xs) x))))
+
+  ;; Classify one invoke. Supported means an exact intra-APK method with a
+  ;; matching dispatch kind, an allowlisted external call, or the single
+  ;; click-listener implementation the verifier can prove.
+  (def- scan-invoke ((ctx Ctx) (o Out) (op i64) (argc i64) (midx i64)) -> Out
+    (let ((mids (ctx-mids ctx)))
+      (if (or (fx< midx 0) (fx>= midx (len mids)))
+        (add-other o "invoke with a method index outside the table")
+        (let* ((m (at mids midx))
+               (cls (ref-cls m))
+               (nm (ref-name m))
+               (proto (ref-desc m))
+               (key (cat cls "->" nm ":" proto " via " (opcode-name op)))
+               (owner (find-class (ctx-classes ctx) cls))
+               (def (find-def (ctx-defs ctx) cls nm proto))
+               (want (fx+ (param-count proto) (if (fx= op 113) 0 1)))
+               (range? (and (fx>= op 116) (fx<= op 120))))
+          (cond
+            (range? (add-meth o key))
+            ((not (fx= argc want)) (add-meth o (cat key " (arity " (str argc) ")")))
+            ((fx> argc (apk/apk-max-invoke-args)) (add-meth o (cat key " (arity " (str argc) ")")))
+            ((not (null def))
+             (if (or (and (fx= op 113) (defmethod-is-static def))
+                     (and (fx= op 112) (defmethod-is-direct def)
+                          (not (defmethod-is-static def)))
+                     (and (fx= op 110) (not (defmethod-is-direct def))
+                          (not (defmethod-is-static def))))
+               o
+               (add-meth o key)))
+            ((apk/apk-supported-external-call? op cls nm proto
+                                               (if (null owner) "" (classscan-super owner))) o)
+            ((and (fx= op 114) (equal cls "Landroid/view/View$OnClickListener;")
+                  (equal nm "onClick") (equal proto "(Landroid/view/View;)V")
+                  (fx>= (apk/apk-max-invoke-args) 5)
+                  (fx= (impl-count (ctx-classes ctx) cls 0) 1)) o)
+            (t (add-meth o key)))))))
+
+  ;; Classify one field access. Only declared instance fields of defined
+  ;; classes, read with a matching opcode, are supported.
+  (def- scan-field ((ctx Ctx) (o Out) (op i64) (fidx i64)) -> Out
+    (let ((flds (ctx-fields ctx)))
+      (if (or (fx< fidx 0) (fx>= fidx (len flds)))
+        (add-other o "field access with an index outside the table")
+        (let* ((f (at flds fidx))
+               (key (cat (ref-cls f) "->" (ref-name f) ":" (ref-desc f)
+                         " via " (opcode-name op)))
+               (obj? (or (fx= op 84) (fx= op 91)))
+               (ref? (and (fx> (len (ref-desc f)) 0)
+                          (or (fx= (byte (ref-desc f) 0) 76)
+                              (fx= (byte (ref-desc f) 0) 91)))))
+          (if (and (apk/apk-supported-opcode? op)
+                   (in-i64s? (ctx-inst-fields ctx) fidx)
+                   (not (null (find-class (ctx-classes ctx) (ref-cls f))))
+                   (if obj? ref? (equal (ref-desc f) "I")))
+            o
+            (add-field o key))))))
+
+  ;; Record what one instruction needs beyond its opcode.
+  (def- scan-insn ((s str) (ctx Ctx) (o Out) (base i64) (pc i64) (op i64) (hi i64)) -> Out
+    (let* ((o1 (if (apk/apk-supported-opcode? op) o (add-op o (opcode-name op))))
+           (w1 (rd-u16 s (fx+ base (fx* (fx+ pc 1) 2)) (len s))))
+      (cond
+        ((or (and (fx>= op 110) (fx<= op 114)) (and (fx>= op 116) (fx<= op 120)))
+         (scan-invoke ctx o1 op (if (fx>= op 116) hi (fxshr hi 4)) w1))
+        ((and (fx>= op 82) (fx<= op 109)) (scan-field ctx o1 op w1))
+        ((fx= op 34)
+         (let ((cls (at-or (ctx-types ctx) w1 "<bad-type>")))
+           (if (or (not (null (find-class (ctx-classes ctx) cls)))
+                   (apk/apk-supported-new-instance? cls))
+             o1
+             (add-other o1 (cat "new-instance of " cls)))))
+        ((fx= op 35)
+         (let ((cls (at-or (ctx-types ctx) w1 "<bad-type>")))
+           (if (or (equal cls "[I") (equal cls "[Ljava/lang/String;"))
+             o1
+             (add-other o1 (cat "new-array of " cls)))))
+        (t o1))))
+
+  ;; Walk one method body. An opcode with no defined length ends that method,
+  ;; because nothing can say where its next instruction starts.
+  (def- scan-code ((s str) (ctx Ctx) (o Out) (base i64) (pc i64) (sz i64)) -> Out
+    (if (fx>= pc sz)
+      o
+      (let* ((w0 (rd-u16 s (fx+ base (fx* pc 2)) (len s)))
+             (op (fxand w0 255))
+             (hi (fxshr w0 8))
+             (ln (opcode-len op hi)))
+        (if (or (fx<= ln 0) (fx> (fx+ pc ln) sz))
+          (add-other (if (apk/apk-supported-opcode? op) o (add-op o (opcode-name op)))
+                     "method scan stopped at an instruction with no defined length")
+          (scan-code s ctx (scan-insn s ctx o base pc op hi) base (fx+ pc ln) sz)))))
+
+  ;; Scan every defined method body, counting try/catch and malformed code.
+  (def- scan-methods ((s str) (ctx Ctx) (ds (list DefMethod)) (data-off i64) (data-end i64)
+                      (o Out)) -> Out
+    (if (null ds)
+      o
+      (let ((co (defmethod-code-off (car ds))))
+        (cond
+          ((fx= co 0) (scan-methods s ctx (cdr ds) data-off data-end o))
+          ((or (fx< co data-off) (fx> (fx+ co 16) data-end))
+           (scan-methods s ctx (cdr ds) data-off data-end
+                         (add-other o "code_item outside the data section")))
+          (t
+           (let* ((tries (rd-u16 s (fx+ co 6) data-end))
+                  (sz (rd-u32 s (fx+ co 12) data-end))
+                  (o1 (if (fx> tries 0) (add-other o "try/catch (tries_size > 0)") o)))
+             (if (or (fx< sz 0) (fx> (fx+ (fx+ co 16) (fx* sz 2)) data-end))
+               (scan-methods s ctx (cdr ds) data-off data-end
+                             (add-other o1 "code_item instructions leave the data section"))
+               (let ((o2 (scan-code s ctx o1 (fx+ co 16) 0 sz)))
+                 (scan-methods s ctx (cdr ds) data-off data-end
+                               (make-Out (out-ops o2) (out-meths o2) (out-fields o2)
+                                         (out-other o2) (fx+ (out-scanned o2) 1)
+                                         (fx+ (out-insns o2) sz)))))))))))
+
+  ;; Note verifier caps a scan has passed, once each.
+  (def- note-caps ((o Out) (classes i64) (methods i64) (strings i64) (bad-strings i64)) -> Out
+    (let* ((o1 (if (fx> classes 64) (add-other o "classes over the verifier cap of 64") o))
+           (o2 (if (fx> methods 64) (add-other o1 "methods over the verifier cap of 64") o1))
+           (o3 (if (fx> strings 4096) (add-other o2 "strings over the verifier cap of 4096") o2))
+           (o4 (if (fx> (out-insns o3) 4096)
+                 (add-other o3 "instructions over the verifier cap of 4096") o3)))
+      (if (fx> bad-strings 0)
+        (add-other o4 (cat "strings the verifier refuses (non-ASCII, long or malformed): "
+                           (str bad-strings)))
+        o4)))
+
+  ;; Count overloaded method names, which the flat verifier refuses.
+  (def- overload-rows ((ds (list DefMethod)) (acc (list (pair str i64)))) -> (list (pair str i64))
+    (if (null ds)
+      acc
+      (overload-rows (cdr ds)
+                     (if (fx> (defmethod-code-off (car ds)) 0)
+                       (bump acc (cat (defmethod-cls (car ds)) "->" (defmethod-name (car ds))))
+                       acc))))
+
+  ;; Fold overload counts over one into the findings.
+  (def- note-overloads ((rows (list (pair str i64))) (o Out)) -> Out
+    (cond
+      ((null rows) o)
+      ((fx> (cdr (car rows)) 1)
+       (note-overloads (cdr rows) (add-other o (cat "overloaded " (car (car rows))))))
+      (t (note-overloads (cdr rows) o))))
+
+  ;; Note launcher-shaped onCreate methods the runtime cannot call yet.
+  (def- note-handlers ((ds (list DefMethod)) (o Out)) -> Out
+    (cond
+      ((null ds) o)
+      ((and (equal (defmethod-name (car ds)) "onCreate")
+            (not (apk/apk-supported-oncreate-proto? (defmethod-proto (car ds)))))
+       (note-handlers (cdr ds)
+                      (add-other o (cat "onCreate prototype " (defmethod-proto (car ds))))))
+      (t (note-handlers (cdr ds) o))))
+
+  ;; Scan a DEX completely, or explain which table kept the scanner out.
+  (def- scan-dex ((dex str) (sb !strbuf)) -> !strbuf
+    (let ((n (len dex)))
+      (cond
+        ((or (fx< n 112) (not (equal (sub dex 0 4) "dex\n")))
+         (strbuf-push-str! sb "dex: cannot scan (missing DEX magic or header)\n"))
+        (t
+         (let ((s-cnt (rd-u32 dex 56 n)) (s-off (rd-u32 dex 60 n))
+               (t-cnt (rd-u32 dex 64 n)) (t-off (rd-u32 dex 68 n))
+               (p-cnt (rd-u32 dex 72 n)) (p-off (rd-u32 dex 76 n))
+               (f-cnt (rd-u32 dex 80 n)) (f-off (rd-u32 dex 84 n))
+               (m-cnt (rd-u32 dex 88 n)) (m-off (rd-u32 dex 92 n))
+               (c-cnt (rd-u32 dex 96 n)) (c-off (rd-u32 dex 100 n))
+               (d-sz (rd-u32 dex 104 n)) (d-off (rd-u32 dex 108 n)))
+           (cond
+             ((or (fx< d-off 112) (fx> (fx+ d-off d-sz) n) (fx< d-sz 0)
+                  (fx> s-cnt (MAX-SCAN-STRINGS)) (fx> t-cnt (MAX-SCAN-STRINGS))
+                  (fx> p-cnt (MAX-SCAN-STRINGS)) (fx> f-cnt (MAX-SCAN-STRINGS))
+                  (fx> m-cnt (MAX-SCAN-STRINGS)) (fx> c-cnt (MAX-SCAN-CLASSES))
+                  (fx< s-cnt 0) (fx< t-cnt 0) (fx< p-cnt 0) (fx< f-cnt 0)
+                  (fx< m-cnt 0) (fx< c-cnt 0)
+                  (fx> (fx+ s-off (fx* s-cnt 4)) d-off) (fx> (fx+ t-off (fx* t-cnt 4)) d-off)
+                  (fx> (fx+ p-off (fx* p-cnt 12)) d-off) (fx> (fx+ f-off (fx* f-cnt 8)) d-off)
+                  (fx> (fx+ m-off (fx* m-cnt 8)) d-off) (fx> (fx+ c-off (fx* c-cnt 32)) d-off)
+                  (fx< s-off 112) (fx< t-off 112) (fx< p-off 112) (fx< f-off 112)
+                  (fx< m-off 112) (fx< c-off 112))
+              (strbuf-push-str! sb "dex: cannot scan (header tables leave the file or pass diagnostic caps)\n"))
+             (t
+              (let* ((data-end (fx+ d-off d-sz))
+                     (strs (strings-loop dex s-off d-off data-end 0 s-cnt nil 0))
+                     (types (types-loop dex t-off d-off 0 t-cnt (car strs) nil))
+                     (protos (protos-loop dex p-off d-off data-end 0 p-cnt types nil))
+                     (flds (refs-loop dex f-off d-off 0 f-cnt types types (car strs) nil))
+                     (mids (refs-loop dex m-off d-off 0 m-cnt types protos (car strs) nil))
+                     (cs (classes-loop dex c-off d-off data-end 0 c-cnt types mids nil nil nil (out0))))
+                (if (null cs)
+                  (strbuf-push-str! sb "dex: cannot scan (malformed class data)\n")
+                  (let* ((ctx (make-Ctx types flds mids (car (car cs)) (cdr (car cs))
+                                        (car (cdr cs))))
+                         (o1 (if (fx= (rd-u32 dex 8 n) (apk/dex-adler32 dex 12 n))
+                               (cdr (cdr cs))
+                               (add-other (cdr (cdr cs)) "DEX Adler-32 checksum mismatch")))
+                         (o2 (scan-methods dex ctx (ctx-defs ctx) d-off data-end o1))
+                         (o3 (note-handlers (ctx-defs ctx) (note-overloads (overload-rows (ctx-defs ctx) nil) o2)))
+                         (o4 (note-caps o3 c-cnt (out-scanned o3) s-cnt (cdr strs)))
+                         ((sb1 !strbuf) (strbuf-push-str! sb
+                                          (cat "dex: scanned " (str c-cnt) " classes, "
+                                               (str (out-scanned o4)) " methods, "
+                                               (str (out-insns o4)) " code units\n")))
+                         ((sb2 !strbuf) (emit-counts sb1 "unsupported opcodes" (out-ops o4)))
+                         ((sb3 !strbuf) (emit-counts sb2 "unsupported methods" (out-meths o4)))
+                         ((sb4 !strbuf) (emit-counts sb3 "unsupported fields" (out-fields o4))))
+                    (emit-counts sb4 "other unsupported" (out-other o4))))))))))))
+
+  ;; One extracted entry by name, or the empty string.
+  (def- entry-data ((es (list apk/ApkEntry)) (name str)) -> (? str)
+    (cond
+      ((null es) nil)
+      ((equal (apk/apkentry-name (car es)) name) (apk/apkentry-data (car es)))
+      (t (entry-data (cdr es) name))))
+
+  ;; Keep only resource types the strict parser refuses, plus repeats, since a
+  ;; repeated type is a second configuration.
+  (def- bad-res-types ((xs (list (pair str i64))) (acc (list (pair str i64)))) -> (list (pair str i64))
+    (cond
+      ((null xs) acc)
+      ((or (not (res/apk-res-supported-type? (car (car xs)))) (fx> (cdr (car xs)) 1))
+       (bad-res-types (cdr xs) (cons (car xs) acc)))
+      (t (bad-res-types (cdr xs) acc))))
+
+  ;; Report the resources stage and its unsupported types.
+  (def- report-resources ((es (list apk/ApkEntry)) (sb !strbuf)) -> !strbuf
+    (let ((bytes (entry-data es "resources.arsc")))
+      (if (null bytes)
+        (let (((sb1 !strbuf) (strbuf-push-str! sb "resources: absent\n")))
+          (emit-counts sb1 "unsupported resource types" nil))
+        (let* ((line (match (res/apk-res-parse bytes)
+                       ((res/ResErr m) (cat "resources: refused (" m ")\n"))
+                       ((res/ResOk tbl)
+                        (cat "resources: ok (" (res/apkrestable-package-name tbl) ", "
+                             (str (len (res/apkrestable-entries tbl))) " entries)\n"))))
+               ((sb1 !strbuf) (strbuf-push-str! sb line)))
+          (emit-counts sb1 "unsupported resource types"
+                       (bad-res-types (res/apk-res-type-counts bytes) nil))))))
+
+  ;; Report a container that opened: manifest, resources, layout and DEX each
+  ;; get their own stage, so one refusal cannot hide the others.
+  (def- report-entries ((zip str) (es (list apk/ApkEntry)) (sb !strbuf)) -> !strbuf
+    (let* ((man (entry-data es "AndroidManifest.xml"))
+           (lay (entry-data es "res/layout/activity_main.xml"))
+           (dex (entry-data es "classes.dex"))
+           ((sb1 !strbuf) (strbuf-push-str! sb
+                            (cat "container: ok (" (str (len es)) " entries)\n"
+                                 (if (null man)
+                                   "manifest: missing AndroidManifest.xml\n"
+                                   (match (apk/apk-parse-manifest man)
+                                     ((apk/ApkErr m c)
+                                      (cat "manifest: refused code=" (str c) " (" m ")\n"))
+                                     ((apk/ApkOk mf)
+                                      (cat "manifest: ok (" (apk/apkmanifest-package-name mf)
+                                           ", " (apk/apkmanifest-main-activity mf) ", "
+                                           (str (len (apk/apkmanifest-cap-ids mf)))
+                                           " capabilities)\n")))))))
+           ((sb2 !strbuf) (report-resources es sb1))
+           (tbl (let ((rb (entry-data es "resources.arsc")))
+                  (if (null rb)
+                    nil
+                    (match (res/apk-res-parse rb)
+                      ((res/ResErr _) nil)
+                      ((res/ResOk v) v)))))
+           ((sb3 !strbuf) (strbuf-push-str! sb2
+                            (if (null lay)
+                              "layout: missing res/layout/activity_main.xml\n"
+                              (match (apk/apk-parse-layout-with-res lay tbl)
+                                ((apk/ApkErr m c)
+                                 (cat "layout: refused code=" (str c) " (" m ")\n"))
+                                ((apk/ApkOk ws)
+                                 (cat "layout: ok (" (str (len ws)) " widgets)\n"))))))
+           ((sb4 !strbuf) (if (null dex)
+                            (strbuf-push-str! sb3 "dex: missing classes.dex\n")
+                            (scan-dex dex sb3))))
+      (strbuf-push-str! sb4
+        (match (apk/apk-parse-bundle zip)
+          ((apk/ApkErr m c)
+           (cat "full verified parse: refused code=" (str c) " (" m ")\n"
+                "result: not compatible\n"))
+          ((apk/ApkOk _)
+           "full verified parse: ok\nresult: compatible\n")))))
+
+  ;; Build the read-only compatibility report for one APK. A signing block is
+  ;; always verified first, and unverified bytes are never scanned, because
+  ;; the alignment canonicalization that makes real aapt2 output readable is
+  ;; only allowed after verification succeeds.
+  (def apk-compat-report ((bytes str) (require-signed bool) (pins (list str))) -> str
+    (let (((sb !strbuf) (strbuf-push-str! (strbuf-new 1024) "APK compatibility report\n")))
+      (cond
+        ((or require-signed (not (null pins)) (asig/apk-has-signing-block? bytes))
+         (match (if (null pins)
+                  (asig/apk-verify-v2-v3 bytes)
+                  (asig/apk-verify-v2-v3-pinned bytes pins))
+           ((r/Err e)
+            (strbuf-to-str (strbuf-push-str! sb
+                             (cat "signature: refused code=" (str (car e)) " (" (cdr e) ")\n"
+                                  "scan: skipped, because unverified bytes are not scanned\n"
+                                  "result: not compatible\n"))))
+           ((r/Ok info)
+            (let ((zip (asig/apksiginfo-stripped-zip info))
+                  ((sb1 !strbuf) (strbuf-push-str! sb
+                         (cat "signature: v" (str (asig/apksiginfo-scheme info))
+                              (if (null pins) " verified (unpinned)\n" " verified (pinned)\n")))))
+              (match (apk/apk-parse-zip zip)
+                ((apk/ApkErr m c)
+                 (strbuf-to-str (strbuf-push-str! sb1
+                                  (cat "container: refused code=" (str c) " (" m ")\n"
+                                       "scan: skipped, because the container did not open\n"
+                                       "result: not compatible\n"))))
+                ((apk/ApkOk es) (strbuf-to-str (report-entries zip es sb1))))))))
+        (t
+         (let (((sb1 !strbuf) (strbuf-push-str! sb
+                      "signature: none (local alignment padding is only canonicalized after verification)\n")))
+           (match (apk/apk-parse-zip bytes)
+             ((apk/ApkErr m c)
+              (strbuf-to-str (strbuf-push-str! sb1
+                               (cat "container: refused code=" (str c) " (" m ")\n"
+                                    "scan: skipped, because the container did not open\n"
+                                    "result: not compatible\n"))))
+             ((apk/ApkOk es) (strbuf-to-str (report-entries bytes es sb1))))))))))
