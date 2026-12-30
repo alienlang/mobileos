@@ -1,0 +1,1228 @@
+#!/usr/bin/env alien-run
+;;; tests/apk/test_apk_transpiler.aln -- End-to-end & adversarial security tests for
+;;; AlienDroid-Lite Step 1 (core/apk_dex.aln, apps/apk_runner.aln, hal/linux/apk_transpile.aln).
+;;;
+;;; Covers:
+;;;   - Spec-valid STORED and DEFLATE-compressed Android APKs (ZIP + AXML + DEX v035 with proto_ids)
+;;;   - Full adversarial refusal matrix (ZIP JNI/./lib/duplicates/multi-DEX/CRC/encrypted/cd-sz=0,
+;;;     AXML truncated/EOF chunks/unclosed tags/uses-permission-sdk-23/sdk-m/non-ASCII/two-activity
+;;;     MAIN+LAUNCHER/ambiguous/missing launcher, C1 newline & mod-name injection, C2 invoke OOB
+;;;     nibbles, DEX endian_tag/Adler-32/tries_size>0/wrong-owner method/overloads/wrong shim proto
+;;;     shorty/method_idx_diff=0 bomb/string-pool byte bomb/fall-off-end/switch payload/unresolved call)
+;;;   - Bounded CLI 4 MiB + 1 read refusal on oversized 5 MiB input
+;;;   - Exact signed 32-bit Dalvik arithmetic, truncating div/rem, INT32_MIN/-1, ERR:DIV0 & ERR:FUEL
+;;;     atomic rollback, live core/authority grant/revocation/spoofing/undeclared-cap masking
+;;;   - Non-vacuous Wasm32 --lib --caps none execution (0 imports verified) + bit-exact RGBA parity
+
+(import str :as s)
+(import sh :as sh)
+(import result :as r)
+(import deflate :as z)
+(import os.consent_state :as cs)
+(import core.apk_dex :as apk)
+(import core.authority :as auth)
+(import core.app_surface :as srf)
+(import core.amhal :as amhal)
+(import apps.apk_runner :as run)
+
+;; Print PASS/FAIL line and return 0 on pass or 1 on fail.
+(def- check ((label str) (ok bool)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label)) 1)))
+
+;; True when res is ApkErr with exact code want.
+(def- is-err-code? ((res (apk/ApkResult a)) (want i64)) -> bool
+  (match res
+    ((apk/ApkOk _) nil)
+    ((apk/ApkErr _ code) (fx= code want))))
+
+;; True when res is any ApkErr.
+(def- is-err? ((res (apk/ApkResult a))) -> bool
+  (match res
+    ((apk/ApkOk _) nil)
+    ((apk/ApkErr _ _) t)))
+
+;; ---- Binary Fixture Builders (ZIP, AXML UTF-8/UTF-16LE, DEX v035) ----
+
+;; Append little-endian u16 to strbuf.
+(def- pu16 ((sb !strbuf) (v i64)) -> !strbuf (strbuf-push-u16! sb (fxand v 65535)))
+
+;; Append little-endian u32 to strbuf.
+(def- pu32 ((sb !strbuf) (v i64)) -> !strbuf (strbuf-push-u32! sb (fxand v 4294967295)))
+
+;; Append ULEB128 integer to strbuf.
+(def- puleb ((sb !strbuf) (v i64)) -> !strbuf
+  (let ((b (fxand v 127)) (rest (fxshr v 7)))
+    (if (fx= rest 0)
+      (strbuf-push-byte! sb b)
+      (puleb (strbuf-push-byte! sb (fxor b 128)) rest))))
+
+;; Append n zero bytes to strbuf.
+(def- pzeros ((sb !strbuf) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb (pzeros (strbuf-push-byte! sb 0) (fx- n 1))))
+
+;; Build a ZIP Local File Header + payload.
+(def- zip-lfh-ex ((name str) (comp str) (uncomp-len i64) (crc i64) (meth i64) (flags i64)) -> str
+  (let* (((sb !strbuf) (strbuf-new (fx+ 30 (fx+ (len name) (len comp)))))
+         ((sb !strbuf) (pu32 sb 67324752))
+         ((sb !strbuf) (pu16 sb 20))
+         ((sb !strbuf) (pu16 sb flags))
+         ((sb !strbuf) (pu16 sb meth))
+         ((sb !strbuf) (pu16 sb 0))
+         ((sb !strbuf) (pu16 sb 0))
+         ((sb !strbuf) (pu32 sb crc))
+         ((sb !strbuf) (pu32 sb (len comp)))
+         ((sb !strbuf) (pu32 sb uncomp-len))
+         ((sb !strbuf) (pu16 sb (len name)))
+         ((sb !strbuf) (pu16 sb 0))
+         ((sb !strbuf) (strbuf-push-str! sb name))
+         ((sb !strbuf) (strbuf-push-str! sb comp)))
+    (strbuf-to-str sb)))
+
+;; Build a ZIP Central Directory Header.
+(def- zip-cdh-ex ((name str) (comp-len i64) (uncomp-len i64) (crc i64) (meth i64) (flags i64) (loc-off i64)) -> str
+  (let* (((sb !strbuf) (strbuf-new (fx+ 46 (len name))))
+         ((sb !strbuf) (pu32 sb 33639248))
+         ((sb !strbuf) (pu16 sb 20))
+         ((sb !strbuf) (pu16 sb 20))
+         ((sb !strbuf) (pu16 sb flags))
+         ((sb !strbuf) (pu16 sb meth))
+         ((sb !strbuf) (pu16 sb 0))
+         ((sb !strbuf) (pu16 sb 0))
+         ((sb !strbuf) (pu32 sb crc))
+         ((sb !strbuf) (pu32 sb comp-len))
+         ((sb !strbuf) (pu32 sb uncomp-len))
+         ((sb !strbuf) (pu16 sb (len name)))
+         ((sb !strbuf) (pu16 sb 0))
+         ((sb !strbuf) (pu16 sb 0))
+         ((sb !strbuf) (pu16 sb 0))
+         ((sb !strbuf) (pu16 sb 0))
+         ((sb !strbuf) (pu32 sb 0))
+         ((sb !strbuf) (pu32 sb loc-off))
+         ((sb !strbuf) (strbuf-push-str! sb name)))
+    (strbuf-to-str sb)))
+
+;; Build a ZIP End of Central Directory record.
+(def- zip-eocd ((cnt i64) (cd-sz i64) (cd-off i64)) -> str
+  (let* (((sb !strbuf) (strbuf-new 22))
+         ((sb !strbuf) (pu32 sb 101010256))
+         ((sb !strbuf) (pu16 sb 0))
+         ((sb !strbuf) (pu16 sb 0))
+         ((sb !strbuf) (pu16 sb cnt))
+         ((sb !strbuf) (pu16 sb cnt))
+         ((sb !strbuf) (pu32 sb cd-sz))
+         ((sb !strbuf) (pu32 sb cd-off))
+         ((sb !strbuf) (pu16 sb 0)))
+    (strbuf-to-str sb)))
+
+;; Pack list of (name . data) entries into a STORED or DEFLATE PKZIP archive.
+(def- zip-pack-loop ((es (list (pair str str))) (use-deflate? bool) (loc !strbuf) (cd !strbuf) (cnt i64)) -> str
+  (if (null es)
+    (let* ((ls (strbuf-to-str loc))
+           (cs (strbuf-to-str cd))
+           (eo (zip-eocd cnt (len cs) (len ls))))
+      (cat ls cs eo))
+    (let* ((nm (car (car es)))
+           (raw (cdr (car es)))
+           (crc (apk/apk-crc32 raw))
+           (meth (if use-deflate? 8 0))
+           (comp (if use-deflate? (z/deflate-compress raw) raw))
+           (off (strbuf-len loc))
+           (lfh (zip-lfh-ex nm comp (len raw) crc meth 0))
+           (cdh (zip-cdh-ex nm (len comp) (len raw) crc meth 0 off)))
+      (zip-pack-loop (cdr es) use-deflate?
+                     (strbuf-push-str! loc lfh)
+                     (strbuf-push-str! cd cdh)
+                     (fx+ cnt 1)))))
+
+;; Pack entries using STORED method 0.
+(def- zip-pack ((es (list (pair str str)))) -> str
+  (zip-pack-loop es nil (strbuf-new 1024) (strbuf-new 256) 0))
+
+;; Pack entries using DEFLATE method 8.
+(def- zip-pack-deflate ((es (list (pair str str)))) -> str
+  (zip-pack-loop es t (strbuf-new 1024) (strbuf-new 256) 0))
+
+;; Encode UTF-8 AXML pool string.
+(def- axml-str-utf8 ((txt str)) -> str
+  (let* (((sb !strbuf) (strbuf-new (fx+ (len txt) 3)))
+         ((sb !strbuf) (strbuf-push-byte! sb (len txt)))
+         ((sb !strbuf) (strbuf-push-byte! sb (len txt)))
+         ((sb !strbuf) (strbuf-push-str! sb txt))
+         ((sb !strbuf) (strbuf-push-byte! sb 0)))
+    (strbuf-to-str sb)))
+
+;; Encode UTF-16LE code units + NUL into strbuf.
+(def- axml-utf16-body ((txt str) (i i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i (len txt))
+    (pu16 sb 0)
+    (axml-utf16-body txt (fx+ i 1) (pu16 sb (byte txt i)))))
+
+;; Encode UTF-16LE AXML pool string.
+(def- axml-str-utf16 ((txt str)) -> str
+  (let* (((sb !strbuf) (strbuf-new (fx+ (fx* (len txt) 2) 4)))
+         ((sb !strbuf) (pu16 sb (len txt)))
+         ((sb !strbuf) (axml-utf16-body txt 0 sb)))
+    (strbuf-to-str sb)))
+
+;; Build AXML string pool chunk (UTF-8 or UTF-16LE).
+(def- axml-pool-build ((ss (vec str)) (utf8? bool) (i i64) (offs !strbuf) (dat !strbuf)) -> str
+  (if (fx>= i (len ss))
+    (let* ((os (strbuf-to-str offs))
+           (ds0 (strbuf-to-str dat))
+           (pad (fxand (fx- 4 (fxand (len ds0) 3)) 3))
+           (ds (cat ds0 (strbuf-to-str (pzeros (strbuf-new pad) pad))))
+           (str-start (fx+ 28 (len os)))
+           (chunk-sz (fx+ str-start (len ds)))
+           ((hdr !strbuf) (strbuf-new 28))
+           ((hdr !strbuf) (pu16 hdr 1))
+           ((hdr !strbuf) (pu16 hdr 28))
+           ((hdr !strbuf) (pu32 hdr chunk-sz))
+           ((hdr !strbuf) (pu32 hdr (len ss)))
+           ((hdr !strbuf) (pu32 hdr 0))
+           ((hdr !strbuf) (pu32 hdr (if utf8? 256 0)))
+           ((hdr !strbuf) (pu32 hdr str-start))
+           ((hdr !strbuf) (pu32 hdr 0)))
+      (cat (strbuf-to-str hdr) os ds))
+    (let* ((rel (strbuf-len dat))
+           (enc (if utf8? (axml-str-utf8 (at ss i)) (axml-str-utf16 (at ss i)))))
+      (axml-pool-build ss utf8? (fx+ i 1) (pu32 offs rel) (strbuf-push-str! dat enc)))))
+
+;; Build one 20-byte AXML attribute.
+(def- axml-attr ((name-idx i64) (vtype i64) (vdata i64)) -> str
+  (let* (((sb !strbuf) (strbuf-new 20))
+         ((sb !strbuf) (pu32 sb 4294967295))
+         ((sb !strbuf) (pu32 sb name-idx))
+         ((sb !strbuf) (pu32 sb (if (fx= vtype 3) vdata 4294967295)))
+         ((sb !strbuf) (pu16 sb 8))
+         ((sb !strbuf) (strbuf-push-byte! sb 0))
+         ((sb !strbuf) (strbuf-push-byte! sb vtype))
+         ((sb !strbuf) (pu32 sb vdata)))
+    (strbuf-to-str sb)))
+
+;; Concatenate a list of strings into strbuf.
+(def- join-strs ((xs (list str)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb) (join-strs (cdr xs) (strbuf-push-str! sb (car xs)))))
+
+;; Build AXML START_ELEMENT chunk.
+(def- axml-elem ((tag-idx i64) (attrs (list str))) -> str
+  (let* ((ab (join-strs attrs (strbuf-new 64)))
+         (csz (fx+ 36 (len ab)))
+         ((sb !strbuf) (strbuf-new csz))
+         ((sb !strbuf) (pu16 sb 258))
+         ((sb !strbuf) (pu16 sb 16))
+         ((sb !strbuf) (pu32 sb csz))
+         ((sb !strbuf) (pu32 sb 1))
+         ((sb !strbuf) (pu32 sb 4294967295))
+         ((sb !strbuf) (pu32 sb 4294967295))
+         ((sb !strbuf) (pu32 sb tag-idx))
+         ((sb !strbuf) (pu16 sb 20))
+         ((sb !strbuf) (pu16 sb 20))
+         ((sb !strbuf) (pu16 sb (len attrs)))
+         ((sb !strbuf) (pu16 sb 0))
+         ((sb !strbuf) (pu16 sb 0))
+         ((sb !strbuf) (pu16 sb 0))
+         ((sb !strbuf) (strbuf-push-str! sb ab)))
+    (strbuf-to-str sb)))
+
+;; Build AXML END_ELEMENT chunk.
+(def- axml-end ((tag-idx i64)) -> str
+  (let* (((sb !strbuf) (strbuf-new 24))
+         ((sb !strbuf) (pu16 sb 259))
+         ((sb !strbuf) (pu16 sb 16))
+         ((sb !strbuf) (pu32 sb 24))
+         ((sb !strbuf) (pu32 sb 1))
+         ((sb !strbuf) (pu32 sb 4294967295))
+         ((sb !strbuf) (pu32 sb 4294967295))
+         ((sb !strbuf) (pu32 sb tag-idx)))
+    (strbuf-to-str sb)))
+
+;; Build full AXML document wrapping pool + element chunks.
+(def- axml-doc ((ss (vec str)) (utf8? bool) (chunks (list str))) -> str
+  (let* ((pool (axml-pool-build ss utf8? 0 (strbuf-new 64) (strbuf-new 256)))
+         (body (cat pool (join-strs chunks (strbuf-new 256))))
+         (tot (fx+ 8 (len body)))
+         ((hdr !strbuf) (strbuf-new 8))
+         ((hdr !strbuf) (pu16 hdr 3))
+         ((hdr !strbuf) (pu16 hdr 8))
+         ((hdr !strbuf) (pu32 hdr tot)))
+    (cat (strbuf-to-str hdr) body)))
+
+;; Dalvik Instruction Encoders
+(def- w16 ((v i64)) -> str (strbuf-to-str (pu16 (strbuf-new 2) v)))
+(def- ins-ret-void () -> str (w16 14))
+(def- ins-move-res ((a i64)) -> str (w16 (fxor 10 (fxshl (fxand a 255) 8))))
+(def- ins-const4 ((a i64) (imm i64)) -> str
+  (w16 (fxor 18 (fxshl (fxor (fxand a 15) (fxshl (fxand imm 15) 4)) 8))))
+(def- ins-const-str ((a i64) (sidx i64)) -> str
+  (cat (w16 (fxor 26 (fxshl (fxand a 255) 8))) (w16 sidx)))
+(def- ins-goto ((rel i64)) -> str (w16 (fxor 40 (fxshl (fxand rel 255) 8))))
+(def- ins-if-eqz ((a i64) (rel i64)) -> str
+  (cat (w16 (fxor 56 (fxshl (fxand a 255) 8))) (w16 rel)))
+(def- ins-iget ((a i64) (b i64) (fidx i64)) -> str
+  (cat (w16 (fxor 82 (fxshl (fxor (fxand a 15) (fxshl (fxand b 15) 4)) 8))) (w16 fidx)))
+(def- ins-iput ((a i64) (b i64) (fidx i64)) -> str
+  (cat (w16 (fxor 89 (fxshl (fxor (fxand a 15) (fxshl (fxand b 15) 4)) 8))) (w16 fidx)))
+(def- ins-binop-lit8 ((op i64) (a i64) (b i64) (imm i64)) -> str
+  (cat (w16 (fxor op (fxshl (fxand a 255) 8)))
+       (w16 (fxor (fxand b 255) (fxshl (fxand imm 255) 8)))))
+(def- ins-binop ((op i64) (a i64) (b i64) (c i64)) -> str
+  (cat (w16 (fxor op (fxshl (fxand a 255) 8)))
+       (w16 (fxor (fxand b 255) (fxshl (fxand c 255) 8)))))
+(def- ins-invoke-static ((argc i64) (midx i64) (r0 i64) (r1 i64) (r2 i64)) -> str
+  (cat (w16 (fxor 113 (fxshl (fxshl (fxand argc 15) 4) 8)))
+       (w16 midx)
+       (w16 (fxor (fxand r0 15) (fxor (fxshl (fxand r1 15) 4) (fxshl (fxand r2 15) 8))))))
+
+;; DEX v035 Spec-Valid Builder (including real proto_ids and 4-byte-aligned type_lists)
+(struct ProtoSpec (shorty i64) (ret i64) (params (list i64)))
+(struct MIdSpec (cls i64) (proto i64) (name i64))
+(struct MSpec (mid i64) (regs i64) (tries i64) (code str))
+
+(def- dex-align4 ((sb !strbuf)) -> !strbuf
+  (let ((rem (fxand (strbuf-len sb) 3)))
+    (if (fx= rem 0) sb (pzeros sb (fx- 4 rem)))))
+
+(def- dex-pack-strs ((ss (vec str)) (i i64) (data-base i64) (idx !strbuf) (dat !strbuf)) -> (pair str str)
+  (if (fx>= i (len ss))
+    (cons (strbuf-to-str idx) (strbuf-to-str dat))
+    (let* ((st (at ss i))
+           (off (fx+ data-base (strbuf-len dat)))
+           ((d1 !strbuf) (puleb dat (len st)))
+           ((d2 !strbuf) (strbuf-push-str! d1 st))
+           ((d3 !strbuf) (strbuf-push-byte! d2 0)))
+      (dex-pack-strs ss (fx+ i 1) data-base (pu32 idx off) d3))))
+
+(def- dex-pack-u32s ((xs (vec i64)) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len xs)) (strbuf-to-str sb) (dex-pack-u32s xs (fx+ i 1) (pu32 sb (at xs i)))))
+
+(def- dex-push-u16s ((xs (list i64)) (sb !strbuf)) -> !strbuf
+  (if (null xs) sb (dex-push-u16s (cdr xs) (pu16 sb (car xs)))))
+
+;; Pack DEX proto_ids (12 B each) + 4-byte-aligned type_lists in the data section.
+(def- dex-pack-protos ((ps (vec ProtoSpec)) (i i64) (data-base i64) (ptbl !strbuf) (dat !strbuf)) -> (pair str str)
+  (if (fx>= i (len ps))
+    (cons (strbuf-to-str ptbl) (strbuf-to-str dat))
+    (let* ((p (at ps i))
+           (prms (protospec-params p)))
+      (if (null prms)
+        (let* (((p1 !strbuf) (pu32 ptbl (protospec-shorty p)))
+               ((p2 !strbuf) (pu32 p1 (protospec-ret p)))
+               ((p3 !strbuf) (pu32 p2 0)))
+          (dex-pack-protos ps (fx+ i 1) data-base p3 dat))
+        (let* (((d0 !strbuf) (dex-align4 dat))
+               (poff (fx+ data-base (strbuf-len d0)))
+               ((d1 !strbuf) (pu32 d0 (len prms)))
+               ((d2 !strbuf) (dex-push-u16s prms d1))
+               ((d3 !strbuf) (dex-align4 d2))
+               ((p1 !strbuf) (pu32 ptbl (protospec-shorty p)))
+               ((p2 !strbuf) (pu32 p1 (protospec-ret p)))
+               ((p3 !strbuf) (pu32 p2 poff)))
+          (dex-pack-protos ps (fx+ i 1) data-base p3 d3))))))
+
+(def- dex-pack-flds ((xs (vec (pair i64 i64))) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len xs))
+    (strbuf-to-str sb)
+    (let* ((p (at xs i))
+           ((s1 !strbuf) (pu16 sb (car p)))
+           ((s2 !strbuf) (pu16 s1 0))
+           ((s3 !strbuf) (pu32 s2 (cdr p))))
+      (dex-pack-flds xs (fx+ i 1) s3))))
+
+(def- dex-pack-mids ((xs (vec MIdSpec)) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len xs))
+    (strbuf-to-str sb)
+    (let* ((m (at xs i))
+           ((s1 !strbuf) (pu16 sb (midspec-cls m)))
+           ((s2 !strbuf) (pu16 s1 (midspec-proto m)))
+           ((s3 !strbuf) (pu32 s2 (midspec-name m))))
+      (dex-pack-mids xs (fx+ i 1) s3))))
+
+(def- dex-code-item ((regs i64) (ins i64) (tries i64) (code str)) -> str
+  (let* ((units (/ (len code) 2))
+         ((sb !strbuf) (strbuf-new (fx+ 20 (len code))))
+         ((sb !strbuf) (pu16 sb regs))
+         ((sb !strbuf) (pu16 sb ins))
+         ((sb !strbuf) (pu16 sb 0))
+         ((sb !strbuf) (pu16 sb tries))
+         ((sb !strbuf) (pu32 sb 0))
+         ((sb !strbuf) (pu32 sb units))
+         ((sb !strbuf) (strbuf-push-str! sb code))
+         ((sb !strbuf) (dex-align4 sb)))
+    (strbuf-to-str sb)))
+
+(def- dex-pack-codes ((ms (list MSpec)) (data-base i64) (dat !strbuf)
+                      (offs (list (pair i64 i64)))) -> (pair str (list (pair i64 i64)))
+  (if (null ms)
+    (cons (strbuf-to-str dat) (reverse offs))
+    (let* ((m (car ms))
+           ((d0 !strbuf) (dex-align4 dat))
+           (co (fx+ data-base (strbuf-len d0)))
+           (ci (dex-code-item (mspec-regs m) 0 (mspec-tries m) (mspec-code m))))
+      (dex-pack-codes (cdr ms) data-base (strbuf-push-str! d0 ci)
+                      (cons (cons (mspec-mid m) co) offs)))))
+
+(def- dex-enc-methods ((ps (list (pair i64 i64))) (prev i64) (sb !strbuf)) -> !strbuf
+  (if (null ps)
+    sb
+    (let* ((p (car ps))
+           (mid (car p))
+           (co (cdr p))
+           (diff (fx- mid prev))
+           ((s1 !strbuf) (puleb sb diff))
+           ((s2 !strbuf) (puleb s1 1))
+           ((s3 !strbuf) (puleb s2 co)))
+      (dex-enc-methods (cdr ps) mid s3))))
+
+(def- build-dex-ex ((ss (vec str)) (types (vec i64)) (protos (vec ProtoSpec))
+                    (flds (vec (pair i64 i64))) (mids (vec MIdSpec))
+                    (cls-type-idx i64) (ms (list MSpec)) (endian i64)) -> str
+  (let* ((s-off 112)
+         (t-off (fx+ s-off (fx* (len ss) 4)))
+         (p-off (fx+ t-off (fx* (len types) 4)))
+         (f-off (fx+ p-off (fx* (len protos) 12)))
+         (m-off (fx+ f-off (fx* (len flds) 8)))
+         (c-off (fx+ m-off (fx* (len mids) 8)))
+         (d-off (fx+ c-off 32))
+         (sp (dex-pack-strs ss 0 d-off (strbuf-new 128) (strbuf-new 256)))
+         (s-tbl (car sp))
+         (s-dat (cdr sp))
+         (t-tbl (dex-pack-u32s types 0 (strbuf-new 64)))
+         (pp (dex-pack-protos protos 0 d-off (strbuf-new 96) (strbuf-push-str! (strbuf-new 512) s-dat)))
+         (p-tbl (car pp))
+         (p-dat (cdr pp))
+         (f-tbl (dex-pack-flds flds 0 (strbuf-new 64)))
+         (m-tbl (dex-pack-mids mids 0 (strbuf-new 128)))
+         (cp (dex-pack-codes ms d-off (strbuf-push-str! (strbuf-new 512) p-dat) nil))
+         (d1-str (car cp))
+         (moffs (cdr cp))
+         (cd-off (fx+ d-off (len d1-str)))
+         ((cd-b !strbuf) (strbuf-new 64))
+         ((cd-b !strbuf) (puleb cd-b 0))
+         ((cd-b !strbuf) (puleb cd-b 0))
+         ((cd-b !strbuf) (puleb cd-b (len moffs)))
+         ((cd-b !strbuf) (puleb cd-b 0))
+         ((cd-b !strbuf) (dex-enc-methods moffs 0 cd-b))
+         ((cd-b !strbuf) (dex-align4 cd-b))
+         (data-all (cat d1-str (strbuf-to-str cd-b)))
+         ((cdef !strbuf) (strbuf-new 32))
+         ((cdef !strbuf) (pu32 cdef cls-type-idx))
+         ((cdef !strbuf) (pu32 cdef 1))
+         ((cdef !strbuf) (pu32 cdef 4294967295))
+         ((cdef !strbuf) (pu32 cdef 0))
+         ((cdef !strbuf) (pu32 cdef 4294967295))
+         ((cdef !strbuf) (pu32 cdef 0))
+         ((cdef !strbuf) (pu32 cdef cd-off))
+         ((cdef !strbuf) (pu32 cdef 0))
+         (body (cat s-tbl t-tbl p-tbl f-tbl m-tbl (strbuf-to-str cdef) data-all))
+         (file-sz (fx+ 112 (len body)))
+         ((h2 !strbuf) (strbuf-new 100))
+         ((h2 !strbuf) (pzeros h2 20))
+         ((h2 !strbuf) (pu32 h2 file-sz))
+         ((h2 !strbuf) (pu32 h2 112))
+         ((h2 !strbuf) (pu32 h2 endian))
+         ((h2 !strbuf) (pu32 h2 0))
+         ((h2 !strbuf) (pu32 h2 0))
+         ((h2 !strbuf) (pu32 h2 0))
+         ((h2 !strbuf) (pu32 h2 (len ss)))
+         ((h2 !strbuf) (pu32 h2 s-off))
+         ((h2 !strbuf) (pu32 h2 (len types)))
+         ((h2 !strbuf) (pu32 h2 t-off))
+         ((h2 !strbuf) (pu32 h2 (len protos)))
+         ((h2 !strbuf) (pu32 h2 p-off))
+         ((h2 !strbuf) (pu32 h2 (len flds)))
+         ((h2 !strbuf) (pu32 h2 f-off))
+         ((h2 !strbuf) (pu32 h2 (len mids)))
+         ((h2 !strbuf) (pu32 h2 m-off))
+         ((h2 !strbuf) (pu32 h2 1))
+         ((h2 !strbuf) (pu32 h2 c-off))
+         ((h2 !strbuf) (pu32 h2 (len data-all)))
+         ((h2 !strbuf) (pu32 h2 d-off))
+         (tail (cat (strbuf-to-str h2) body))
+         (adler (z/adler32 tail))
+         ((h1 !strbuf) (strbuf-new 12))
+         ((h1 !strbuf) (strbuf-push-str! h1 "dex\n035"))
+         ((h1 !strbuf) (strbuf-push-byte! h1 0))
+         ((h1 !strbuf) (pu32 h1 adler)))
+    (cat (strbuf-to-str h1) tail)))
+
+;; ---- TipCounter Real APK Fixture (with MAIN+LAUNCHER intent-filter & DEX proto_ids) ----
+
+;; Build a spec-valid AndroidManifest.xml with MAIN+LAUNCHER intent-filter.
+(def- build-manifest ((pkg str) (act str) (perm str) (perm-tag str)) -> str
+  (let ((ss (vec "manifest" "package" pkg "uses-sdk" "minSdkVersion"
+                 perm-tag "name" perm "application" "activity" act
+                 "intent-filter" "action" "android.intent.action.MAIN"
+                 "category" "android.intent.category.LAUNCHER")))
+    (axml-doc ss t
+              (list (axml-elem 0 (list (axml-attr 1 3 2)))
+                    (axml-elem 3 (list (axml-attr 4 16 24)))
+                    (axml-end 3)
+                    (axml-elem 5 (list (axml-attr 6 3 7)))
+                    (axml-end 5)
+                    (axml-elem 8 nil)
+                    (axml-elem 9 (list (axml-attr 6 3 10)))
+                    (axml-elem 11 nil)
+                    (axml-elem 12 (list (axml-attr 6 3 13)))
+                    (axml-end 12)
+                    (axml-elem 14 (list (axml-attr 6 3 15)))
+                    (axml-end 14)
+                    (axml-end 11)
+                    (axml-end 9)
+                    (axml-end 8)
+                    (axml-end 0)))))
+
+;; Build a two-activity manifest: .Details first (no filter), .Start second (with MAIN+LAUNCHER).
+(def- build-two-activity-manifest ((both-launchers? bool)) -> str
+  (let ((ss (vec "manifest" "package" "com.example.twoact" "application" "activity" "name"
+                 ".Details" ".Start" "intent-filter" "action" "android.intent.action.MAIN"
+                 "category" "android.intent.category.LAUNCHER"))
+        (if-chunks (list (axml-elem 8 nil)
+                         (axml-elem 9 (list (axml-attr 5 3 10)))
+                         (axml-end 9)
+                         (axml-elem 11 (list (axml-attr 5 3 12)))
+                         (axml-end 11)
+                         (axml-end 8))))
+    (axml-doc ss t
+              (append (list (axml-elem 0 (list (axml-attr 1 3 2)))
+                            (axml-elem 3 nil)
+                            (axml-elem 4 (list (axml-attr 5 3 6))))
+                      (append (if both-launchers? if-chunks nil)
+                              (append (list (axml-end 4)
+                                            (axml-elem 4 (list (axml-attr 5 3 7))))
+                                      (append if-chunks
+                                              (list (axml-end 4) (axml-end 3) (axml-end 0)))))))))
+
+(def- build-tip-layout () -> str
+  (let ((ss (vec "LinearLayout" "TextView" "Button" "id" "text" "onClick"
+                 "tv_bill" "BILL: $0" "tv_tip" "TIP 20%: $0"
+                 "tv_cam" "CAM: IDLE"
+                 "btn_add" "+ $5" "onAddFive"
+                 "btn_sub" "- $1" "onSubOne"
+                 "btn_cam" "CHECK CAMERA" "onCheckCam"
+                 "btn_rst" "RESET" "onReset")))
+    (axml-doc ss nil
+              (list (axml-elem 0 nil)
+                    (axml-elem 1 (list (axml-attr 3 3 6) (axml-attr 4 3 7)))
+                    (axml-end 1)
+                    (axml-elem 1 (list (axml-attr 3 3 8) (axml-attr 4 3 9)))
+                    (axml-end 1)
+                    (axml-elem 1 (list (axml-attr 3 3 10) (axml-attr 4 3 11)))
+                    (axml-end 1)
+                    (axml-elem 2 (list (axml-attr 3 3 12) (axml-attr 4 3 13) (axml-attr 5 3 14)))
+                    (axml-end 2)
+                    (axml-elem 2 (list (axml-attr 3 3 15) (axml-attr 4 3 16) (axml-attr 5 3 17)))
+                    (axml-end 2)
+                    (axml-elem 2 (list (axml-attr 3 3 18) (axml-attr 4 3 19) (axml-attr 5 3 20)))
+                    (axml-end 2)
+                    (axml-elem 2 (list (axml-attr 3 3 21) (axml-attr 4 3 22) (axml-attr 5 3 23)))
+                    (axml-end 2)
+                    (axml-end 0)))))
+
+(def- build-tip-dex () -> str
+  (let* ((ss (vec "Lcom/example/tipcounter/MainActivity;" "Lorg/alien/Shim;" "bill"
+                  "setText" "setTextInt" "hasCap" "max"
+                  "onCreate" "onAddFive" "onSubOne" "onCheckCam" "onReset"
+                  "BILL: $" "TIP 20%: $" "CAM: READY" "CAM: DENIED"
+                  "V" "I" "Ljava/lang/String;" "VIL" "VILI" "II" "III"))
+         ;; types: 0=MainActivity, 1=Shim, 2=V, 3=I, 4=Ljava/lang/String;
+         (types (vec 0 1 16 17 18))
+         ;; protos: 0=()V, 1=(ILjava/lang/String;)V, 2=(ILjava/lang/String;I)V, 3=(I)I, 4=(II)I
+         (protos (vec (make-ProtoSpec 16 2 nil)
+                      (make-ProtoSpec 19 2 (list 3 4))
+                      (make-ProtoSpec 20 2 (list 3 4 3))
+                      (make-ProtoSpec 21 3 (list 3))
+                      (make-ProtoSpec 22 3 (list 3 3))))
+         (flds (vec (cons 0 2)))
+         (mids (vec (make-MIdSpec 1 1 3) (make-MIdSpec 1 2 4) (make-MIdSpec 1 3 5) (make-MIdSpec 1 4 6)
+                    (make-MIdSpec 0 0 7) (make-MIdSpec 0 0 8) (make-MIdSpec 0 0 9) (make-MIdSpec 0 0 10)
+                    (make-MIdSpec 0 0 11)))
+         (m-create (cat (ins-const4 0 0) (ins-iput 0 0 0) (ins-ret-void)))
+         (m-add5 (cat (ins-iget 0 0 0)
+                      (ins-binop-lit8 (apk/OP-ADD-LIT8) 0 0 5)
+                      (ins-iput 0 0 0)
+                      (ins-const4 1 0)
+                      (ins-const-str 2 12)
+                      (ins-invoke-static 3 1 1 2 0)
+                      (ins-binop-lit8 (apk/OP-DIV-LIT8) 3 0 5)
+                      (ins-const4 1 1)
+                      (ins-const-str 2 13)
+                      (ins-invoke-static 3 1 1 2 3)
+                      (ins-ret-void)))
+         (m-sub1 (cat (ins-iget 0 0 0)
+                      (ins-binop-lit8 (apk/OP-ADD-LIT8) 0 0 -1)
+                      (ins-const4 1 0)
+                      (ins-invoke-static 2 3 0 1 0)
+                      (ins-move-res 0)
+                      (ins-iput 0 0 0)
+                      (ins-const4 1 0)
+                      (ins-const-str 2 12)
+                      (ins-invoke-static 3 1 1 2 0)
+                      (ins-binop-lit8 (apk/OP-DIV-LIT8) 3 0 5)
+                      (ins-const4 1 1)
+                      (ins-const-str 2 13)
+                      (ins-invoke-static 3 1 1 2 3)
+                      (ins-ret-void)))
+         (m-cam (cat (ins-const4 0 (auth/CAP-CAMERA))
+                     (ins-invoke-static 1 2 0 0 0)
+                     (ins-move-res 0)
+                     (ins-if-eqz 0 9)
+                     (ins-const4 1 2)
+                     (ins-const-str 2 14)
+                     (ins-invoke-static 2 0 1 2 0)
+                     (ins-ret-void)
+                     (ins-const4 1 2)
+                     (ins-const-str 2 15)
+                     (ins-invoke-static 2 0 1 2 0)
+                     (ins-ret-void)))
+         (m-rst (cat (ins-const4 0 0)
+                     (ins-iput 0 0 0)
+                     (ins-const4 1 0)
+                     (ins-const-str 2 12)
+                     (ins-invoke-static 3 1 1 2 0)
+                     (ins-const4 1 1)
+                     (ins-const-str 2 13)
+                     (ins-invoke-static 3 1 1 2 0)
+                     (ins-ret-void))))
+    (build-dex-ex ss types protos flds mids 0
+                  (list (make-MSpec 4 4 0 m-create)
+                        (make-MSpec 5 4 0 m-add5)
+                        (make-MSpec 6 4 0 m-sub1)
+                        (make-MSpec 7 4 0 m-cam)
+                        (make-MSpec 8 4 0 m-rst))
+                  305419896)))
+
+(def- build-valid-apk () -> str
+  (zip-pack (list (cons "AndroidManifest.xml"
+                        (build-manifest "com.example.tipcounter" ".MainActivity"
+                                        "android.permission.CAMERA" "uses-permission"))
+                  (cons "res/layout/activity_main.xml" (build-tip-layout))
+                  (cons "res/raw/a..b.txt" "double-dot filename is safe")
+                  (cons "classes.dex" (build-tip-dex)))))
+
+(def- build-deflate-apk () -> str
+  (zip-pack-deflate (list (cons "AndroidManifest.xml"
+                                (build-manifest "com.example.tipcounter" ".MainActivity"
+                                                "android.permission.CAMERA" "uses-permission"))
+                          (cons "res/layout/activity_main.xml" (build-tip-layout))
+                          (cons "classes.dex" (build-tip-dex)))))
+
+;; Build a spec-valid single-method DEX on com.example.tipcounter.MainActivity.
+(def- build-single-dex ((mname str) (regs i64) (tries i64) (code str)) -> str
+  (let ((ss (vec "Lcom/example/tipcounter/MainActivity;" "Lorg/alien/Shim;" "x"
+                 "setText" "setTextInt" "hasCap" mname "OK"
+                 "V" "I" "Ljava/lang/String;" "VIL" "VILI" "II"))
+        (types (vec 0 1 8 9 10))
+        (protos (vec (make-ProtoSpec 8 2 nil)
+                     (make-ProtoSpec 11 2 (list 3 4))
+                     (make-ProtoSpec 12 2 (list 3 4 3))
+                     (make-ProtoSpec 13 3 (list 3))))
+        (flds (vec (cons 0 2)))
+        (mids (vec (make-MIdSpec 1 1 3) (make-MIdSpec 1 2 4) (make-MIdSpec 1 3 5) (make-MIdSpec 0 0 6))))
+    (build-dex-ex ss types protos flds mids 0 (list (make-MSpec 3 regs tries code)) 305419896)))
+
+(def- build-single-layout ((clk str)) -> str
+  (let ((ss (vec "LinearLayout" "TextView" "Button" "id" "text" "onClick"
+                 "tv" "INIT" "btn" "GO" clk)))
+    (axml-doc ss t
+              (list (axml-elem 0 nil)
+                    (axml-elem 1 (list (axml-attr 3 3 6) (axml-attr 4 3 7)))
+                    (axml-end 1)
+                    (axml-elem 2 (list (axml-attr 3 3 8) (axml-attr 4 3 9) (axml-attr 5 3 10)))
+                    (axml-end 2)
+                    (axml-end 0)))))
+
+;; ---- Authority & Surface Helpers ----
+
+(def- grant-camera-for ((app-id str)) -> auth/AuthorityState
+  (let* ((a0 (auth/auth-init "1234"))
+         (sa0 (auth/authoritystate-scanout a0))
+         (a1 (auth/auth-on-lock-frame-presented a0 (cs/scanoutauthority-fence-gen sa0)
+                                                (cs/scanoutauthority-scanout-gen sa0) 10 1))
+         (a2 (auth/authresult-state (auth/auth-verify-pin a1 "1234" 100)))
+         (sa2 (auth/authoritystate-scanout a2))
+         (a3 (auth/auth-on-neutral-frame-presented a2 (cs/scanoutauthority-handoff-token sa2)
+                                                   (cs/scanoutauthority-scanout-gen sa2) 150 2))
+         (a4 (auth/auth-focus-change a3 app-id 200 3))
+         (a5 (auth/auth-record-user-gesture a4 220))
+         (r1 (auth/auth-request-consent a5 app-id (auth/CAP-CAMERA) (auth/LIFE-WHILE-IN-USE)
+                                        "scan receipt" 240 4 24 220 312 340))
+         (a6 (auth/authresult-state r1))
+         (pr (auth/authoritystate-active-prompt a6))
+         (rid (if (null pr) 0 (auth/promptrequest-req-id pr)))
+         (pgen (if (null pr) 0 (auth/promptrequest-present-gen pr)))
+         (dig (if (null pr) "" (auth/promptrequest-content-digest pr)))
+         (a7 (auth/auth-on-presented a6 pgen dig 300 5 360 800))
+         (a8 (auth/auth-advance-trusted-ms a7 900))
+         (a9 (auth/authresult-state (auth/auth-observe-input a8 900 6)))
+         (r2 (auth/auth-accessible-activate a9 rid (auth/BTN-ALLOW) pgen dig 920 7))
+         (a10 (auth/authresult-state r2))
+         (pd (auth/authoritystate-pending-decision a10))
+         (qid (if (null pd) 0 (auth/pendingdecision-query-id pd)))
+         (a11 (auth/authresult-state (auth/auth-on-source-heartbeat a10 0 qid 920 7 930)))
+         (a12 (auth/authresult-state (auth/auth-on-source-heartbeat a11 1 qid 920 7 930)))
+         (a13 (auth/authresult-state (auth/auth-on-source-heartbeat a12 2 qid 920 7 930))))
+    (auth/authresult-state (auth/auth-on-source-heartbeat a13 3 qid 920 7 930))))
+
+(def- render-hash ((msg &u8-vec)) -> i64
+  (let ((ex (srf/make-SurfaceExpect "com.example.tipcounter" 1 0 1))
+        (prof (srf/budget-default)))
+    (match (srf/app-surface-validate msg (u8-vec-len msg) ex prof 360 640)
+      ((srf/Refused _ _) -1)
+      ((srf/Accepted vf)
+       (let (((tgt !u8-vec) (u8-vec-make (fxshl (fx* 360 640) 2) 0))
+             ((lay !u8-vec) (u8-vec-make (srf/app-surface-layer-size 360 640) 0)))
+         (match (srf/app-surface-place vf tgt lay 360 640 0 0)
+           ((srf/Refused _ _) -2)
+           ((srf/Accepted pf)
+            (let* (((l1 !u8-vec) (srf/app-surface-render! lay msg pf))
+                   ((t1 !u8-vec) (srf/app-surface-copy! tgt l1 pf)))
+              (amhal/rgba-fnv1a-56 t1)))))))))
+
+;; ---- Test Groups ----
+
+(def- test-adversarial-zip () -> i64 !io
+  (let* ((jni-apk (zip-pack (list (cons "lib/arm64-v8a/libevil.so" "ELF"))))
+         (dot-jni (zip-pack (list (cons "./lib/arm64-v8a/libevil.so" "ELF"))))
+         (so-root (zip-pack (list (cons "assets/helper.so" "ELF"))))
+         (trav-apk (zip-pack (list (cons "../etc/passwd" "x"))))
+         (dup-apk (zip-pack (list (cons "classes.dex" "a") (cons "classes.dex" "b"))))
+         (mdex-apk (zip-pack (list (cons "classes.dex" "a") (cons "classes2.dex" "b"))))
+         (bad-crc (let* ((raw "hello")
+                         (lfh (zip-lfh-ex "AndroidManifest.xml" raw 5 12345 0 0))
+                         (cdh (zip-cdh-ex "AndroidManifest.xml" 5 5 12345 0 0 0))
+                         (eo (zip-eocd 1 (len cdh) (len lfh))))
+                    (cat lfh cdh eo)))
+         (spoof-nm (let* ((raw "hello")
+                          (crc (apk/apk-crc32 raw))
+                          (lfh (zip-lfh-ex "evil.txt" raw 5 crc 0 0))
+                          (cdh (zip-cdh-ex "good.txt" 5 5 crc 0 0 0))
+                          (eo (zip-eocd 1 (len cdh) (len lfh))))
+                     (cat lfh cdh eo)))
+         (enc-zip (let* ((raw "hello")
+                         (crc (apk/apk-crc32 raw))
+                         (lfh (zip-lfh-ex "a.txt" raw 5 crc 0 1))
+                         (cdh (zip-cdh-ex "a.txt" 5 5 crc 0 1 0))
+                         (eo (zip-eocd 1 (len cdh) (len lfh))))
+                    (cat lfh cdh eo)))
+         (bad-meth (let* ((raw "hello")
+                          (crc (apk/apk-crc32 raw))
+                          (lfh (zip-lfh-ex "a.txt" raw 5 crc 99 0))
+                          (cdh (zip-cdh-ex "a.txt" 5 5 crc 99 0 0))
+                          (eo (zip-eocd 1 (len cdh) (len lfh))))
+                     (cat lfh cdh eo)))
+         (zero-cd (let* ((raw "hello")
+                         (crc (apk/apk-crc32 raw))
+                         (lfh (zip-lfh-ex "a.txt" raw 5 crc 0 0))
+                         (cdh (zip-cdh-ex "a.txt" 5 5 crc 0 0 0))
+                         (eo (zip-eocd 1 0 (len lfh))))
+                    (cat lfh cdh eo))))
+    (+ (check "ZIP JNI lib/arm64-v8a/*.so refused fail-closed" (is-err-code? (apk/apk-parse-zip jni-apk) (apk/APK-ERR-JNI)))
+       (check "ZIP ./lib/arm64-v8a/*.so JNI prefix bypass refused" (is-err? (apk/apk-parse-zip dot-jni)))
+       (check "ZIP assets/*.so native library refused" (is-err-code? (apk/apk-parse-zip so-root) (apk/APK-ERR-JNI)))
+       (check "ZIP path traversal ../ refused fail-closed" (is-err-code? (apk/apk-parse-zip trav-apk) (apk/APK-ERR-PATH)))
+       (check "ZIP duplicate entry shadowing refused" (is-err-code? (apk/apk-parse-zip dup-apk) (apk/APK-ERR-DUP-ENTRY)))
+       (check "ZIP multi-DEX classes2.dex refused fail-closed" (is-err-code? (apk/apk-parse-zip mdex-apk) (apk/APK-ERR-MULTIDEX)))
+       (check "ZIP CRC-32 tamper refused fail-closed" (is-err-code? (apk/apk-parse-zip bad-crc) (apk/APK-ERR-CRC)))
+       (check "ZIP local/central filename spoof refused" (is-err? (apk/apk-parse-zip spoof-nm)))
+       (check "ZIP encrypted GPBF bit refused" (is-err? (apk/apk-parse-zip enc-zip)))
+       (check "ZIP unsupported compression method (99) refused" (is-err-code? (apk/apk-parse-zip bad-meth) (apk/APK-ERR-METHOD)))
+       (check "ZIP cd-sz=0 malformed EOCD refused" (is-err? (apk/apk-parse-zip zero-cd))))))
+
+(def- test-adversarial-axml-and-injection () -> i64 !io
+  (let* ((inj-pkg (build-manifest "com.evil.x\n(import sh)" ".Main" "android.permission.CAMERA" "uses-permission"))
+         (inj-act (build-manifest "com.example.ok" ".Main\n(def pwn () -> i64 1)" "android.permission.CAMERA" "uses-permission"))
+         (spoof-notes (build-manifest "app.notes" ".MainActivity" "android.permission.CAMERA" "uses-permission"))
+         (bad-perm (build-manifest "com.example.ok" ".Main" "android.permission.READ_CONTACTS" "uses-permission"))
+         (bad-sdk23 (build-manifest "com.example.ok" ".Main" "android.permission.READ_CONTACTS" "uses-permission-sdk-23"))
+         (bad-sdkm (build-manifest "com.example.ok" ".Main" "android.permission.READ_CONTACTS" "uses-permission-sdk-m"))
+         (non-ascii (build-manifest "com.example.ok" ".Main" (cat "bad" (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 195))) "uses-permission"))
+         (unclosed (axml-doc (vec "manifest") t (list (axml-elem 0 nil))))
+         (no-launcher (axml-doc (vec "manifest" "package" "com.example.nolaunch" "application" "activity" "name" ".Only")
+                                t (list (axml-elem 0 (list (axml-attr 1 3 2)))
+                                        (axml-elem 3 nil)
+                                        (axml-elem 4 (list (axml-attr 5 3 6)))
+                                        (axml-end 4) (axml-end 3) (axml-end 0))))
+         (two-act-ok (match (apk/apk-parse-manifest (build-two-activity-manifest nil))
+                       ((apk/ApkErr _ _) nil)
+                       ((apk/ApkOk m) (equal (apk/apkmanifest-main-activity m) ".Start"))))
+         (two-act-ambig (is-err-code? (apk/apk-parse-manifest (build-two-activity-manifest t)) (apk/APK-ERR-AXML)))
+         ;; M2: MAIN in one <intent-filter> and LAUNCHER in a sibling <intent-filter> on same Activity
+         (split-filter (let ((ss (vec "manifest" "package" "com.example.split" "application" "activity" "name"
+                                      ".Start" "intent-filter" "action" "android.intent.action.MAIN"
+                                      "category" "android.intent.category.LAUNCHER")))
+                         (axml-doc ss t
+                                   (list (axml-elem 0 (list (axml-attr 1 3 2)))
+                                         (axml-elem 3 nil)
+                                         (axml-elem 4 (list (axml-attr 5 3 6)))
+                                         (axml-elem 7 nil)
+                                         (axml-elem 8 (list (axml-attr 5 3 9))) (axml-end 8)
+                                         (axml-end 7)
+                                         (axml-elem 7 nil)
+                                         (axml-elem 10 (list (axml-attr 5 3 11))) (axml-end 10)
+                                         (axml-end 7)
+                                         (axml-end 4) (axml-end 3) (axml-end 0)))))
+         ;; M2: MAIN and LAUNCHER split across two <activity> elements with same name .Start
+         (split-act (let ((ss (vec "manifest" "package" "com.example.splitact" "application" "activity" "name"
+                                   ".Start" "intent-filter" "action" "android.intent.action.MAIN"
+                                   "category" "android.intent.category.LAUNCHER")))
+                      (axml-doc ss t
+                                (list (axml-elem 0 (list (axml-attr 1 3 2)))
+                                      (axml-elem 3 nil)
+                                      (axml-elem 4 (list (axml-attr 5 3 6)))
+                                      (axml-elem 7 nil)
+                                      (axml-elem 8 (list (axml-attr 5 3 9))) (axml-end 8)
+                                      (axml-end 7) (axml-end 4)
+                                      (axml-elem 4 (list (axml-attr 5 3 6)))
+                                      (axml-elem 7 nil)
+                                      (axml-elem 10 (list (axml-attr 5 3 11))) (axml-end 10)
+                                      (axml-end 7) (axml-end 4)
+                                      (axml-end 3) (axml-end 0)))))
+         ;; M1(R4): nested <intent-filter> carrying LAUNCHER inside outer <intent-filter> carrying MAIN
+         (nested-filter (let ((ss (vec "manifest" "package" "com.example.nested" "application" "activity" "name"
+                                       ".Start" "intent-filter" "action" "android.intent.action.MAIN"
+                                       "category" "android.intent.category.LAUNCHER")))
+                          (axml-doc ss t
+                                    (list (axml-elem 0 (list (axml-attr 1 3 2)))
+                                          (axml-elem 3 nil)
+                                          (axml-elem 4 (list (axml-attr 5 3 6)))
+                                          (axml-elem 7 nil)
+                                          (axml-elem 8 (list (axml-attr 5 3 9))) (axml-end 8)
+                                          (axml-elem 7 nil)
+                                          (axml-elem 10 (list (axml-attr 5 3 11))) (axml-end 10)
+                                          (axml-end 7)
+                                          (axml-end 7) (axml-end 4) (axml-end 3) (axml-end 0)))))
+         ;; M1(R5): <application><activity name=".B"> nested inside <intent-filter> of .A refused!
+         (nested-app-act (let ((ss (vec "manifest" "package" "com.example.hijack" "application" "activity" "name"
+                                        ".A" "intent-filter" "action" "android.intent.action.MAIN"
+                                        "category" "android.intent.category.LAUNCHER" ".B")))
+                           (axml-doc ss t
+                                     (list (axml-elem 0 (list (axml-attr 1 3 2)))
+                                           (axml-elem 3 nil)
+                                           (axml-elem 4 (list (axml-attr 5 3 6)))
+                                           (axml-elem 7 nil)
+                                           (axml-elem 8 (list (axml-attr 5 3 9))) (axml-end 8)
+                                           (axml-elem 10 (list (axml-attr 5 3 11))) (axml-end 10)
+                                           (axml-elem 3 nil)
+                                           (axml-elem 4 (list (axml-attr 5 3 12))) (axml-end 4)
+                                           (axml-end 3)
+                                           (axml-end 7) (axml-end 4) (axml-end 3) (axml-end 0)))))
+         (short8 (let* (((sb !strbuf) (strbuf-new 8))
+                        ((sb !strbuf) (pu16 sb 258))
+                        ((sb !strbuf) (pu16 sb 0))
+                        ((sb !strbuf) (pu32 sb 8)))
+                   (axml-doc (vec "Button") t (list (strbuf-to-str sb)))))
+         (trunc28 (let* (((sb !strbuf) (strbuf-new 28))
+                         ((sb !strbuf) (pu16 sb 258))
+                         ((sb !strbuf) (pu16 sb 16))
+                         ((sb !strbuf) (pu32 sb 28))
+                         ((sb !strbuf) (pzeros sb 20)))
+                    (axml-doc (vec "Button") t (list (strbuf-to-str sb)))))
+         (inj-mname (build-single-dex "onGo\n(def pwn () -> i64 9)" 2 0 (ins-ret-void))))
+    (+ (check "C1: newline injection in manifest package refused" (is-err? (apk/apk-parse-manifest inj-pkg)))
+       (check "C1: newline injection in manifest activity refused" (is-err? (apk/apk-parse-manifest inj-act)))
+       (check "C1: newline injection in DEX method name refused" (is-err? (apk/dex-parse-program inj-mname)))
+       (check "C1: invalid CLI module name refused"
+                 (and (not (apk/apk-valid-mod-name? "bad; (import sh)"))
+                      (not (apk/apk-valid-mod-name? "a..b"))
+                      (apk/apk-valid-mod-name? "apps.tip_counter")))
+       (check "H4: first-party app.notes package spoofing refused" (is-err? (apk/apk-parse-manifest spoof-notes)))
+       (check "AXML unsupported uses-permission refused" (is-err-code? (apk/apk-parse-manifest bad-perm) (apk/APK-ERR-PERM)))
+       (check "AXML unsupported uses-permission-sdk-23 refused" (is-err-code? (apk/apk-parse-manifest bad-sdk23) (apk/APK-ERR-PERM)))
+       (check "AXML unsupported uses-permission-sdk-m refused" (is-err-code? (apk/apk-parse-manifest bad-sdkm) (apk/APK-ERR-PERM)))
+       (check "AXML non-ASCII UTF-8 string refused" (is-err-code? (apk/apk-parse-manifest non-ascii) (apk/APK-ERR-AXML)))
+       (check "AXML unclosed element at EOF refused" (is-err-code? (apk/apk-parse-manifest unclosed) (apk/APK-ERR-AXML)))
+       (check "AXML missing MAIN+LAUNCHER intent-filter refused" (is-err-code? (apk/apk-parse-manifest no-launcher) (apk/APK-ERR-AXML)))
+       (check "AXML two-activity manifest selects .Start (with MAIN+LAUNCHER) over .Details" two-act-ok)
+       (check "AXML ambiguous two MAIN+LAUNCHER Activities refused" two-act-ambig)
+       (check "M2: split sibling intent-filters (MAIN in #1, LAUNCHER in #2) refused"
+              (is-err-code? (apk/apk-parse-manifest split-filter) (apk/APK-ERR-AXML)))
+       (check "M2: split duplicate activity tags (MAIN in #1, LAUNCHER in #2) refused"
+              (is-err-code? (apk/apk-parse-manifest split-act) (apk/APK-ERR-AXML)))
+       (check "M1(R4): nested intent-filter refused fail-closed"
+              (is-err-code? (apk/apk-parse-manifest nested-filter) (apk/APK-ERR-AXML)))
+       (check "M1(R5): nested application/activity inside intent-filter refused fail-closed"
+              (is-err-code? (apk/apk-parse-manifest nested-app-act) (apk/APK-ERR-AXML)))
+       (check "AXML 8-byte forged START_ELEMENT refused" (is-err-code? (apk/apk-parse-layout short8) (apk/APK-ERR-AXML)))
+       (check "AXML 28-byte truncated START_ELEMENT at EOF refused" (is-err-code? (apk/apk-parse-layout trunc28) (apk/APK-ERR-AXML))))))
+
+(def- test-adversarial-dex () -> i64 !io
+  (let* ((bad-magic "dex\n040\x0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
+         (bad-adler (let ((d (build-tip-dex)))
+                      (cat (sub d 0 8) "\x01\x02\x03\x04" (sub d 12 (len d)))))
+         (bad-endian (build-dex-ex (vec "Lcom/example/tipcounter/MainActivity;") (vec 0) (vec) (vec) (vec) 0 nil 2018915346))
+         (bad-jmp (build-single-dex "onGo" 2 0 (cat (ins-goto 50) (ins-ret-void))))
+         (bad-op (build-single-dex "onGo" 2 0 (cat (w16 255) (ins-ret-void))))
+         (falloff (build-single-dex "onGo" 2 0 (ins-const4 0 1)))
+         (sw-pay (build-single-dex "onGo" 2 0 (cat (w16 256) (ins-ret-void))))
+         (has-try (build-single-dex "onGo" 2 1 (ins-ret-void)))
+         (oob-inv (build-single-dex "onGo" 1 0 (cat (ins-invoke-static 1 2 0 15 15) (ins-ret-void))))
+         (unres-call (let ((ss (vec "Lcom/example/tipcounter/MainActivity;" "Landroid/content/Context;"
+                                    "checkSelfPermission" "onGo" "V" "I" "II"))
+                           (types (vec 0 1 4 5))
+                           (protos (vec (make-ProtoSpec 4 2 nil) (make-ProtoSpec 6 3 (list 3))))
+                           (mids (vec (make-MIdSpec 1 1 2) (make-MIdSpec 0 0 3))))
+                       (build-dex-ex ss types protos (vec) mids 0
+                                     (list (make-MSpec 1 2 0 (cat (ins-invoke-static 1 0 0 0 0) (ins-ret-void))))
+                                     305419896)))
+         ;; M1: shorty claims "VIL" with parameters_off=0 (empty parameter list) -> refused!
+         (bad-proto-empty (let ((ss (vec "Lcom/example/tipcounter/MainActivity;" "Lorg/alien/Shim;"
+                                         "setText" "onGo" "V" "VIL"))
+                                (types (vec 0 1 4))
+                                (protos (vec (make-ProtoSpec 4 2 nil) (make-ProtoSpec 5 2 nil)))
+                                (mids (vec (make-MIdSpec 1 1 2) (make-MIdSpec 0 0 3))))
+                            (build-dex-ex ss types protos (vec) mids 0
+                                          (list (make-MSpec 1 2 0 (cat (ins-invoke-static 2 0 0 1 0) (ins-ret-void))))
+                                          305419896)))
+         ;; M1: matching shorty "VIL" but wrong ref descriptor (ILjava/lang/Object;)V -> refused!
+         (bad-proto-obj (let ((ss (vec "Lcom/example/tipcounter/MainActivity;" "Lorg/alien/Shim;"
+                                       "setText" "onGo" "V" "I" "Ljava/lang/Object;" "VIL"))
+                              (types (vec 0 1 4 5 6))
+                              (protos (vec (make-ProtoSpec 4 2 nil) (make-ProtoSpec 7 2 (list 3 4))))
+                              (mids (vec (make-MIdSpec 1 1 2) (make-MIdSpec 0 0 3))))
+                          (build-dex-ex ss types protos (vec) mids 0
+                                        (list (make-MSpec 1 2 0 (cat (ins-invoke-static 2 0 0 1 0) (ins-ret-void))))
+                                        305419896)))
+         ;; Wrong-owner encoded_method: MainActivity class_data_item encodes a method owned by LOther;
+         (wrong-owner (let ((ss (vec "Lcom/example/tipcounter/MainActivity;" "LOther;" "onGo" "V"))
+                            (types (vec 0 1 3))
+                            (protos (vec (make-ProtoSpec 3 2 nil)))
+                            (mids (vec (make-MIdSpec 1 0 2))))
+                        (build-dex-ex ss types protos (vec) mids 0
+                                      (list (make-MSpec 0 1 0 (ins-ret-void)))
+                                      305419896)))
+         ;; Ambiguous method overload: two distinct method_ids with same name "onGo" on MainActivity
+         (overload (let ((ss (vec "Lcom/example/tipcounter/MainActivity;" "onGo" "V" "I" "VI"))
+                         (types (vec 0 2 3))
+                         (protos (vec (make-ProtoSpec 2 1 nil) (make-ProtoSpec 4 1 (list 2))))
+                         (mids (vec (make-MIdSpec 0 0 1) (make-MIdSpec 0 1 1))))
+                     (build-dex-ex ss types protos (vec) mids 0
+                                   (list (make-MSpec 0 1 0 (ins-ret-void))
+                                         (make-MSpec 1 1 0 (ins-ret-void)))
+                                   305419896)))
+         ;; M3(R4): void parameter (V)V, array-of-void ([V)V, and unterminated ref (Lfoo)V refused!
+         (void-param (let ((ss (vec "Lcom/example/tipcounter/MainActivity;" "onGo" "V" "VV"))
+                           (types (vec 0 2))
+                           (protos (vec (make-ProtoSpec 3 1 (list 1))))
+                           (mids (vec (make-MIdSpec 0 0 1))))
+                       (build-dex-ex ss types protos (vec) mids 0 (list (make-MSpec 0 1 0 (ins-ret-void))) 305419896)))
+         (arr-void-param (let ((ss (vec "Lcom/example/tipcounter/MainActivity;" "onGo" "V" "[V" "VL"))
+                               (types (vec 0 2 3))
+                               (protos (vec (make-ProtoSpec 4 1 (list 2))))
+                               (mids (vec (make-MIdSpec 0 0 1))))
+                           (build-dex-ex ss types protos (vec) mids 0 (list (make-MSpec 0 1 0 (ins-ret-void))) 305419896)))
+         (bad-ref-param (let ((ss (vec "Lcom/example/tipcounter/MainActivity;" "onGo" "V" "Lfoo" "VL"))
+                              (types (vec 0 2 3))
+                              (protos (vec (make-ProtoSpec 4 1 (list 2))))
+                              (mids (vec (make-MIdSpec 0 0 1))))
+                          (build-dex-ex ss types protos (vec) mids 0 (list (make-MSpec 0 1 0 (ins-ret-void))) 305419896)))
+         ;; L2(R4): invoke-virtual on static Lorg/alien/Shim; refused fail-closed!
+         (virt-shim (let ((code (cat (w16 (fxor 110 (fxshl (fxshl 1 4) 8))) (w16 2) (w16 0) (ins-ret-void))))
+                      (build-single-dex "onGo" 2 0 code)))
+         (dup-mid-bomb (let ((ss (vec "Lcom/example/tipcounter/MainActivity;" "onGo" "V"))
+                             (types (vec 0 2))
+                             (protos (vec (make-ProtoSpec 2 1 nil)))
+                             (mids (vec (make-MIdSpec 0 0 1))))
+                         (build-dex-ex ss types protos (vec) mids 0
+                                       (list (make-MSpec 0 1 0 (ins-ret-void))
+                                             (make-MSpec 0 1 0 (ins-ret-void)))
+                                       305419896))))
+    (+ (check "DEX bad magic refused" (is-err-code? (apk/dex-parse-program bad-magic) (apk/APK-ERR-DEX)))
+       (check "DEX bad Adler-32 checksum refused" (is-err-code? (apk/dex-parse-program bad-adler) (apk/APK-ERR-DEX)))
+       (check "DEX bad endian_tag refused" (is-err-code? (apk/dex-parse-program bad-endian) (apk/APK-ERR-DEX)))
+       (check "DEX dex-adler32 OOB bounds return -1 safely" (fx= (apk/dex-adler32 "abc" -1 2) -1))
+       (check "DEX out-of-bounds branch target refused" (is-err-code? (apk/dex-parse-program bad-jmp) (apk/APK-ERR-VERIFY)))
+       (check "DEX unsupported opcode refused" (is-err-code? (apk/dex-parse-program bad-op) (apk/APK-ERR-OPCODE)))
+       (check "DEX fall-off-end method refused" (is-err-code? (apk/dex-parse-program falloff) (apk/APK-ERR-VERIFY)))
+       (check "DEX switch-payload pseudo-op refused" (is-err-code? (apk/dex-parse-program sw-pay) (apk/APK-ERR-OPCODE)))
+       (check "DEX tries_size > 0 try/catch refused" (is-err-code? (apk/dex-parse-program has-try) (apk/APK-ERR-VERIFY)))
+       (check "C2/H1: invoke with nonzero unused OOB register nibbles refused" (is-err-code? (apk/dex-parse-program oob-inv) (apk/APK-ERR-VERIFY)))
+       (check "M3: unresolved checkSelfPermission call refused fail-closed" (is-err-code? (apk/dex-parse-program unres-call) (apk/APK-ERR-UNRESOLVED-CALL)))
+       (check "M1: proto_id shorty VIL with parameters_off=0 refused" (is-err-code? (apk/dex-parse-program bad-proto-empty) (apk/APK-ERR-DEX)))
+       (check "M1: wrong shim ref descriptor (ILjava/lang/Object;)V refused" (is-err-code? (apk/dex-parse-program bad-proto-obj) (apk/APK-ERR-UNRESOLVED-CALL)))
+       (check "M1: encoded_method owned by another class refused" (is-err-code? (apk/dex-parse-program wrong-owner) (apk/APK-ERR-VERIFY)))
+       (check "M1: ambiguous overloaded method name on class refused" (is-err-code? (apk/dex-parse-program overload) (apk/APK-ERR-VERIFY)))
+       (check "M3(R4): DEX void parameter (V)V descriptor refused" (is-err-code? (apk/dex-parse-program void-param) (apk/APK-ERR-DEX)))
+       (check "M3(R4): DEX array-of-void ([V)V descriptor refused" (is-err-code? (apk/dex-parse-program arr-void-param) (apk/APK-ERR-DEX)))
+       (check "M3(R4): DEX unterminated reference (Lfoo)V descriptor refused" (is-err-code? (apk/dex-parse-program bad-ref-param) (apk/APK-ERR-DEX)))
+       (check "L2(R4): invoke-virtual on static Lorg/alien/Shim; refused" (is-err-code? (apk/dex-parse-program virt-shim) (apk/APK-ERR-VERIFY)))
+       (check "H3: DEX non-increasing method_idx_diff=0 bomb refused" (is-err-code? (apk/dex-parse-program dup-mid-bomb) (apk/APK-ERR-DEX))))))
+
+(def- make-many-strs ((s str) (n i64) (acc (vec str))) -> (vec str)
+  (if (fx<= n 0) acc (make-many-strs s (fx- n 1) (vec-push acc s))))
+
+(def- test-string-bomb-and-arith () -> i64 !io
+  (let* ((s256 "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+         (bomb-dex (build-dex-ex (make-many-strs s256 260 (vec)) (vec) (vec) (vec) (vec) 0 nil 305419896))
+         (loop-dex (build-single-dex "onGo" 2 0 (cat (ins-const4 0 7) (ins-iput 0 0 0) (ins-goto 0))))
+         (loop-apk (zip-pack (list (cons "AndroidManifest.xml"
+                                         (build-manifest "com.example.tipcounter" ".MainActivity"
+                                                         "android.permission.CAMERA" "uses-permission"))
+                                   (cons "res/layout/activity_main.xml" (build-single-layout "onGo"))
+                                   (cons "classes.dex" loop-dex))))
+         (div0-dex (build-single-dex "onGo" 3 0 (cat (ins-const4 0 9) (ins-iput 0 0 0)
+                                                     (ins-const4 1 0) (ins-binop (apk/OP-DIV-INT) 2 0 1)
+                                                     (ins-ret-void))))
+         (div0-apk (zip-pack (list (cons "AndroidManifest.xml"
+                                         (build-manifest "com.example.tipcounter" ".MainActivity"
+                                                         "android.permission.CAMERA" "uses-permission"))
+                                   (cons "res/layout/activity_main.xml" (build-single-layout "onGo"))
+                                   (cons "classes.dex" div0-dex))))
+         (a0 (auth/auth-init "1234"))
+         (tid "com.example.tipcounter")
+         (loop-ok (match (apk/apk-parse-bundle loop-apk)
+                    ((apk/ApkErr _ _) nil)
+                    ((apk/ApkOk b)
+                     (let* ((s0 (run/apk-app-init b tid a0))
+                            (s1 (run/apk-app-on-touch s0 tid a0 100 105 360)))
+                       (and (equal (run/apk-app-last-error s1) "ERR:FUEL")
+                            (fx= (run/apk-app-field s1 0) 0))))))
+         (div0-ok (match (apk/apk-parse-bundle div0-apk)
+                    ((apk/ApkErr _ _) nil)
+                    ((apk/ApkOk b)
+                     (let* ((s0 (run/apk-app-init b tid a0))
+                            (s1 (run/apk-app-on-touch s0 tid a0 100 105 360)))
+                       (and (equal (run/apk-app-last-error s1) "ERR:DIV0")
+                            (fx= (run/apk-app-field s1 0) 0)))))))
+    (+ (check "H3: DEX string-pool aggregate byte-cap bomb refused"
+              (is-err-code? (apk/dex-parse-program bomb-dex) (apk/APK-ERR-LIMIT)))
+       (check "H2: signed 32-bit Dalvik wrap & truncating div/rem + INT32_MIN/-1 exact"
+              (and (fx= (apk/apk-i32-wrap (fx+ 2147483647 1)) -2147483648)
+                   (fx= (apk/apk-i32-div -7 2) -3)
+                   (fx= (apk/apk-i32-rem -7 2) -1)
+                   (fx= (apk/apk-i32-div 7 -2) -3)
+                   (fx= (apk/apk-i32-rem 7 -2) 1)
+                   (fx= (apk/apk-i32-div -2147483648 -1) -2147483648)
+                   (fx= (apk/apk-i32-rem -2147483648 -1) 0)))
+       (check "M6: infinite-loop DEX returns ERR:FUEL with atomic state rollback" loop-ok)
+       (check "H2: divide-by-zero DEX returns ERR:DIV0 with atomic state rollback" div0-ok))))
+
+(def- test-e2e-authority-and-aot () -> i64 (!io !fs !exec !try)
+  (let ((apk-bytes (build-valid-apk))
+        (def-bytes (build-deflate-apk))
+        (tid "com.example.tipcounter"))
+    (match (apk/apk-parse-bundle apk-bytes)
+      ((apk/ApkErr msg code)
+       (progn (print (cat "[FAIL] parse valid APK: " msg " code=" (str code))) 1))
+      ((apk/ApkOk b)
+       (let* ((deflate-ok (match (apk/apk-parse-bundle def-bytes) ((apk/ApkOk _) t) ((apk/ApkErr _ _) nil)))
+              (man (apk/apkbundle-manifest b))
+              (a-none (auth/auth-init "1234"))
+              (a-cam (grant-camera-for tid))
+              (a-revoked (auth/auth-revoke-all-grants a-cam))
+              (a-notes (grant-camera-for "app.notes"))
+              (spoof-mask (run/apk-cap-mask-from-authority b "app.notes" a-notes))
+              (s0 (run/apk-app-init b tid a-none))
+              (s1 (run/apk-app-on-touch s0 tid a-none 100 210 360))
+              (s2 (run/apk-app-on-touch s1 tid a-none 100 210 360))
+              (s3 (run/apk-app-on-touch s2 tid a-none 100 270 360))
+              (s4 (run/apk-app-on-touch s3 tid a-none 100 330 360))
+              (s5 (run/apk-app-on-touch s4 tid a-cam 100 330 360))
+              (s6 (run/apk-app-on-touch s5 tid a-revoked 100 330 360))
+              (s7 (run/apk-app-on-touch s6 tid a-revoked 100 390 360))
+              ((msg-s4 !u8-vec) (run/apk-encode-surface-v1 s4 360 640 1 1 1))
+              (hash-s4 (render-hash msg-s4))
+              ((msg-s5 !u8-vec) (run/apk-encode-surface-v1 s5 360 640 1 1 1))
+              (hash-s5 (render-hash msg-s5))
+              (alien-home (sh/getenv-or "ALIEN_HOME" "../alien"))
+              (tdir (sh/mktemp-dir "apk-aot-test"))
+              (apk-path (cat tdir "/tip.apk"))
+              (big-path (cat tdir "/big4m1.apk"))
+              (link-path (cat tdir "/link.apk"))
+              (out-aln (cat tdir "/transpiled_tip.aln"))
+              (drv-aln (cat tdir "/run_aot.aln"))
+              (wasm-drv (cat tdir "/wasm_probe.aln"))
+              (wasm-out (cat tdir "/wasm_probe.wasm"))
+              (w-ok (sh/write-atomic apk-path apk-bytes 420))
+              (_mkbig (sh/exec-cmd (list "truncate" "-s" "4194305" big-path) nil))
+              (_mklnk (sh/exec-cmd (list "ln" "-s" apk-path link-path) nil))
+              (cli-big (sh/exec-cmd (list (cat alien-home "/build/alien-run")
+                                          "--lib-dir" (cat alien-home "/lib") "--lib-dir" "."
+                                          "hal/linux/apk_transpile.aln" big-path out-aln "transpiled_tip")
+                                    nil))
+              (cli-lnk (sh/exec-cmd (list (cat alien-home "/build/alien-run")
+                                          "--lib-dir" (cat alien-home "/lib") "--lib-dir" "."
+                                          "hal/linux/apk_transpile.aln" link-path out-aln "transpiled_tip")
+                                    nil))
+              (cli-dir (sh/exec-cmd (list (cat alien-home "/build/alien-run")
+                                          "--lib-dir" (cat alien-home "/lib") "--lib-dir" "."
+                                          "hal/linux/apk_transpile.aln" tdir out-aln "transpiled_tip")
+                                    nil))
+              (cli-bad (sh/exec-cmd (list (cat alien-home "/build/alien-run")
+                                          "--lib-dir" (cat alien-home "/lib") "--lib-dir" "."
+                                          "hal/linux/apk_transpile.aln" apk-path out-aln "bad; (import sh)")
+                                    nil))
+              (cli-r (sh/exec-cmd (list (cat alien-home "/build/alien-run")
+                                        "--lib-dir" (cat alien-home "/lib") "--lib-dir" "."
+                                        "hal/linux/apk_transpile.aln" apk-path out-aln "transpiled_tip")
+                                  nil))
+              (chk-nat (sh/exec-cmd (list (cat alien-home "/build/alien")
+                                          "--caps" "none" "--lib-dir" (cat alien-home "/lib")
+                                          "--lib-dir" "." "--lib-dir" tdir
+                                          "--check-only" "--file" out-aln)
+                                    nil))
+              ;; Non-vacuous Wasm32 --lib --caps none driver that ACTUALLY executes the AOT module
+              ;; and renders its core/app_surface v1 RGBA frame inside Node WebAssembly.Instance(mod, {}).
+              (wasm-drv-src (cat
+                              "(module wasm_probe\n"
+                              "  (import transpiled_tip :as app)\n"
+                              "  (import core.authority :as auth)\n"
+                              "  (import core.app_surface :as srf)\n"
+                              "  (import core.amhal :as amhal)\n"
+                              "  (export wasm-run)\n"
+                              "  (def wasm-run () -> i64\n"
+                              "    (let* ((tid \"com.example.tipcounter\")\n"
+                              "           (a0 (auth/auth-init \"1234\"))\n"
+                              "           (s0 (app/app-init tid a0))\n"
+                              "           (s1 (app/app-on-touch s0 tid a0 100 210 360))\n"
+                              "           (s2 (app/app-on-touch s1 tid a0 100 210 360))\n"
+                              "           (s3 (app/app-on-touch s2 tid a0 100 270 360))\n"
+                              "           (s4 (app/app-on-touch s3 tid a0 100 330 360))\n"
+                              "           ((msg !u8-vec) (app/app-encode-surface-v1 s4 360 640 1 1 1))\n"
+                              "           (ex (srf/make-SurfaceExpect \"com.example.tipcounter\" 1 0 1)))\n"
+                              "      (match (srf/app-surface-validate msg (u8-vec-len msg) ex (srf/budget-default) 360 640)\n"
+                              "        ((srf/Refused _ _) -1)\n"
+                              "        ((srf/Accepted vf)\n"
+                              "         (let (((tgt !u8-vec) (u8-vec-make (fxshl (fx* 360 640) 2) 0))\n"
+                              "               ((lay !u8-vec) (u8-vec-make (srf/app-surface-layer-size 360 640) 0)))\n"
+                              "           (match (srf/app-surface-place vf tgt lay 360 640 0 0)\n"
+                              "             ((srf/Refused _ _) -2)\n"
+                              "             ((srf/Accepted pf)\n"
+                              "              (let* (((l1 !u8-vec) (srf/app-surface-render! lay msg pf))\n"
+                              "                     ((t1 !u8-vec) (srf/app-surface-copy! tgt l1 pf)))\n"
+                              "                (amhal/rgba-fnv1a-56 t1)))))))))\n"
+                              "  (export-c \"wasm_run\" wasm-run () -> i64))\n"))
+              (w-wdrv (sh/write-atomic wasm-drv wasm-drv-src 420))
+              (chk-wasm (sh/exec-cmd (list (cat alien-home "/build/alien")
+                                           "--target" "wasm32-unknown-unknown" "--lib" "--caps" "none"
+                                           "--wasm-no-eh" "--wasm-no-tail-call"
+                                           "--lib-dir" (cat alien-home "/lib")
+                                           "--lib-dir" "." "--lib-dir" tdir
+                                           "--file" wasm-drv "--out-obj" wasm-out)
+                                     nil))
+              (run-wasm (sh/exec-cmd (list "node" "-e"
+                                           "const fs=require('fs');const m=new WebAssembly.Module(fs.readFileSync(process.argv[1]));const imps=WebAssembly.Module.imports(m).length;const inst=new WebAssembly.Instance(m,{});console.log(imps+'|'+inst.exports.wasm_run().toString());"
+                                           wasm-out)
+                                     nil))
+              (want-wasm (cat "0|" (str hash-s4) "\n"))
+              (drv-src (cat
+                         "(import transpiled_tip :as app)\n"
+                         "(import os.consent_state :as cs)\n"
+                         "(import core.authority :as auth)\n"
+                         "(import core.app_surface :as srf)\n"
+                         "(import core.amhal :as amhal)\n"
+                         "(def- grant-cam ((app-id str)) -> auth/AuthorityState\n"
+                         "  (let* ((a0 (auth/auth-init \"1234\"))\n"
+                         "         (sa0 (auth/authoritystate-scanout a0))\n"
+                         "         (a1 (auth/auth-on-lock-frame-presented a0 (cs/scanoutauthority-fence-gen sa0) (cs/scanoutauthority-scanout-gen sa0) 10 1))\n"
+                         "         (a2 (auth/authresult-state (auth/auth-verify-pin a1 \"1234\" 100)))\n"
+                         "         (sa2 (auth/authoritystate-scanout a2))\n"
+                         "         (a3 (auth/auth-on-neutral-frame-presented a2 (cs/scanoutauthority-handoff-token sa2) (cs/scanoutauthority-scanout-gen sa2) 150 2))\n"
+                         "         (a4 (auth/auth-focus-change a3 app-id 200 3))\n"
+                         "         (a5 (auth/auth-record-user-gesture a4 220))\n"
+                         "         (r1 (auth/auth-request-consent a5 app-id (auth/CAP-CAMERA) (auth/LIFE-WHILE-IN-USE) \"scan\" 240 4 24 220 312 340))\n"
+                         "         (a6 (auth/authresult-state r1))\n"
+                         "         (pr (auth/authoritystate-active-prompt a6))\n"
+                         "         (rid (if (null pr) 0 (auth/promptrequest-req-id pr)))\n"
+                         "         (pgen (if (null pr) 0 (auth/promptrequest-present-gen pr)))\n"
+                         "         (dig (if (null pr) \"\" (auth/promptrequest-content-digest pr)))\n"
+                         "         (a7 (auth/auth-on-presented a6 pgen dig 300 5 360 800))\n"
+                         "         (a8 (auth/auth-advance-trusted-ms a7 900))\n"
+                         "         (a9 (auth/authresult-state (auth/auth-observe-input a8 900 6)))\n"
+                         "         (r2 (auth/auth-accessible-activate a9 rid (auth/BTN-ALLOW) pgen dig 920 7))\n"
+                         "         (a10 (auth/authresult-state r2))\n"
+                         "         (pd (auth/authoritystate-pending-decision a10))\n"
+                         "         (qid (if (null pd) 0 (auth/pendingdecision-query-id pd)))\n"
+                         "         (a11 (auth/authresult-state (auth/auth-on-source-heartbeat a10 0 qid 920 7 930)))\n"
+                         "         (a12 (auth/authresult-state (auth/auth-on-source-heartbeat a11 1 qid 920 7 930)))\n"
+                         "         (a13 (auth/authresult-state (auth/auth-on-source-heartbeat a12 2 qid 920 7 930))))\n"
+                         "    (auth/authresult-state (auth/auth-on-source-heartbeat a13 3 qid 920 7 930))))\n"
+                         "(def xa-cli-main () -> i64 !io\n"
+                         "  (let* ((tid \"com.example.tipcounter\")\n"
+                         "         (a0 (auth/auth-init \"1234\"))\n"
+                         "         (ac (grant-cam tid))\n"
+                         "         (ar (auth/auth-revoke-all-grants ac))\n"
+                         "         (an (grant-cam \"app.notes\"))\n"
+                         "         (sm (app/app-cap-mask-from-authority \"app.notes\" an))\n"
+                         "         (s0 (app/app-init tid a0))\n"
+                         "         (s1 (app/app-on-touch s0 tid a0 100 210 360))\n"
+                         "         (s2 (app/app-on-touch s1 tid a0 100 210 360))\n"
+                         "         (s3 (app/app-on-touch s2 tid a0 100 270 360))\n"
+                         "         (s4 (app/app-on-touch s3 tid a0 100 330 360))\n"
+                         "         (s5 (app/app-on-touch s4 tid ac 100 330 360))\n"
+                         "         (s6 (app/app-on-touch s5 tid ar 100 330 360))\n"
+                         "         ((msg !u8-vec) (app/app-encode-surface-v1 s5 360 640 1 1 1))\n"
+                         "         (ex (srf/make-SurfaceExpect \"com.example.tipcounter\" 1 0 1))\n"
+                         "         (h (match (srf/app-surface-validate msg (u8-vec-len msg) ex (srf/budget-default) 360 640)\n"
+                         "              ((srf/Refused _ _) -1)\n"
+                         "              ((srf/Accepted vf)\n"
+                         "               (let (((tgt !u8-vec) (u8-vec-make (fxshl (fx* 360 640) 2) 0))\n"
+                         "                     ((lay !u8-vec) (u8-vec-make (srf/app-surface-layer-size 360 640) 0)))\n"
+                         "                 (match (srf/app-surface-place vf tgt lay 360 640 0 0)\n"
+                         "                   ((srf/Refused _ _) -2)\n"
+                         "                   ((srf/Accepted pf)\n"
+                         "                    (let* (((l1 !u8-vec) (srf/app-surface-render! lay msg pf))\n"
+                         "                           ((t1 !u8-vec) (srf/app-surface-copy! tgt l1 pf)))\n"
+                         "                      (amhal/rgba-fnv1a-56 t1)))))))))\n"
+                         "    (progn\n"
+                         "      (print (cat (str sm) \"|\" (app/app-widget-text s4 2) \"|\" (app/app-widget-text s5 0)\n"
+                         "                  \"|\" (app/app-widget-text s5 1) \"|\" (app/app-widget-text s5 2)\n"
+                         "                  \"|\" (app/app-widget-text s6 2) \"|\" (str (app/app-field s5 0))\n"
+                         "                  \"|\" (str h)))\n"
+                         "      0)))\n"))
+              (w-drv (sh/write-atomic drv-aln drv-src 420))
+              (run-aot (sh/exec-cmd (list (cat alien-home "/build/alien-run")
+                                          "--lib-dir" (cat alien-home "/lib")
+                                          "--lib-dir" "." "--lib-dir" tdir
+                                          drv-aln)
+                                    nil))
+              (want-line (cat "0|CAM: DENIED|BILL: $9|TIP 20%: $1|CAM: READY|CAM: DENIED|9|" (str hash-s5) "\n"))
+              (_rm (sh/rm-rf tdir)))
+         (+ (check "DEFLATE-compressed (method 8) APK parses cleanly via upstream zip_checked + deflate" deflate-ok)
+            (check "Manifest package, minSdk, MAIN+LAUNCHER Activity, and CAP-CAMERA parsed"
+                   (and (equal (apk/apkmanifest-package-name man) "com.example.tipcounter")
+                        (fx= (apk/apkmanifest-min-sdk man) 24)
+                        (equal (apk/apkmanifest-main-activity man) ".MainActivity")
+                        (equal (apk/apkbundle-launcher-class b) "Lcom/example/tipcounter/MainActivity;")
+                        (fx= (len (apk/apkmanifest-cap-ids man)) 1)))
+            (check "UTF-16LE AXML layout parsed 7 widgets cleanly (plus safe a..b.txt ZIP entry)"
+                   (fx= (len (apk/apkbundle-widgets b)) 7))
+            (check "H4: reserved app.notes identity gets cap-mask=0 even when app.notes holds CAMERA"
+                   (fx= spoof-mask 0))
+            (check "Dalvik onAddFive + onSubOne compute BILL: $9 / TIP 20%: $1"
+                   (and (equal (run/apk-app-widget-text s3 0) "BILL: $9")
+                        (equal (run/apk-app-widget-text s3 1) "TIP 20%: $1")))
+            (check "Live core/authority: CAMERA denied -> attested grant -> immediate revoke!"
+                   (and (equal (run/apk-app-widget-text s4 2) "CAM: DENIED")
+                        (equal (run/apk-app-widget-text s5 2) "CAM: READY")
+                        (equal (run/apk-app-widget-text s6 2) "CAM: DENIED")
+                        (equal (run/apk-app-widget-text s7 0) "BILL: $0")))
+            (check "apps/apk_runner emits valid core/app_surface v1 frame passing validate + render"
+                   (and (fx> (u8-vec-len msg-s5) 0) (fx> hash-s5 0)))
+            (check "M3: CLI hal/linux/apk_transpile.aln refuses 4 MiB + 1 byte file via fd-fstat/bounded read"
+                   (and (not (fx= (at cli-big 0) 0)) (s/contains (at cli-big 1) "4 MiB")))
+            (check "M3: CLI hal/linux/apk_transpile.aln refuses symlink (NOFOLLOW) and directory (REGONLY)"
+                   (and (not (fx= (at cli-lnk 0) 0)) (not (fx= (at cli-dir 0) 0))))
+            (check "CLI hal/linux/apk_transpile.aln refuses invalid module name fail-closed"
+                   (not (fx= (at cli-bad 0) 0)))
+            (check "CLI hal/linux/apk_transpile.aln emits standalone Pure Alien .aln module"
+                   (and w-ok (fx= (at cli-r 0) 0)))
+            (check "AOT-transpiled APK compiles cleanly on native x86-64 --caps none"
+                   (fx= (at chk-nat 0) 0))
+            (check "M5/L1: AOT-transpiled APK executes live in Wasm32 --lib --caps none (0 imports) with positive bit-exact RGBA"
+                   (and w-wdrv (fx> hash-s4 0) (fx= (at chk-wasm 0) 0) (fx= (at run-wasm 0) 0)
+                        (equal (at run-wasm 1) want-wasm)))
+            (check "AOT-compiled APK matches runner on live authority, revocation, fields, and bit-exact RGBA"
+                   (and w-drv (fx> hash-s5 0) (fx= (at run-aot 0) 0) (equal (at run-aot 1) want-line)))))))))
+
+;; Run all 68 APK transpiler & security checks.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((fails (+ (test-adversarial-zip)
+                  (test-adversarial-axml-and-injection)
+                  (test-adversarial-dex)
+                  (test-string-bomb-and-arith)
+                  (test-e2e-authority-and-aot))))
+    (if (fx= fails 0)
+      (progn (print "[PASS] test_apk_transpiler (all 68 checks passed)") 0)
+      (progn (print (cat "[FAIL] test_apk_transpiler fails=" (str fails))) 1))))

@@ -638,3 +638,4 @@ Subsystem guides with animated `360 x 800` RGBA captures cover every UI-bearing 
   [Wasm32 GitHub Pages preview](https://alienlang.github.io/mobileos/))
 - [Browser, Comms and Media Apps](apps-browser-comms-media.md)
 - [Terminal, Files, Clock/Calendar, App Store and Settings](apps-productivity-and-system.md)
+- [Android APK Transpilation (AlienDroid-Lite)](android-apk-transpilation.md)

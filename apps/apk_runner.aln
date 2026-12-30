@@ -1,0 +1,301 @@
+;;; apps/apk_runner.aln -- Mini-Android Shim runner for parsed pure-DEX APKs
+;;; (--caps none, Wasm32 imports=0).
+;;;
+;;; Executes verified Dalvik methods with exact 32-bit signed Dalvik arithmetic,
+;;; atomic rollback on ERR:DIV0 / ERR:FUEL (4096-step fuel cap), live MobileOS
+;;; core/authority capability checks bound to a host-supplied third-party app ID
+;;; (never the APK's self-asserted manifest package name), and renders bit-exact
+;;; core/app_surface v1 frames matching AOT-transpiled modules.
+
+(module apps.apk_runner
+  (import core.apk_dex :as apk)
+  (import core.authority :as auth)
+  (import core.app_surface :as srf)
+  (import core.raster :as rst)
+
+  (export ApkExecOut make-ApkExecOut apkexecout-flds apkexecout-texts
+          apkexecout-ret apkexecout-rets apkexecout-ok apkexecout-err
+          ApkAppState make-ApkAppState apkappstate-bundle apkappstate-flds
+          apkappstate-texts apkappstate-last-error
+          apk-cap-mask-from-authority apk-exec-method apk-app-init
+          apk-app-on-touch apk-app-widget-text apk-app-field
+          apk-app-last-error apk-encode-surface-v1)
+
+  ;; Record type ApkExecOut.
+  (struct ApkExecOut
+    (flds (vec i64))
+    (texts (vec str))
+    (ret i64)
+    (rets str)
+    (ok bool)
+    (err str))
+
+  ;; Record type ApkAppState.
+  (struct ApkAppState
+    (bundle apk/ApkBundle)
+    (flds (vec i64))
+    (texts (vec str))
+    (last-error str))
+
+  ;; Helper make-i64-vec-loop.
+  (def- make-i64-vec-loop ((n i64) (v i64) (acc (vec i64))) -> (vec i64)
+    (if (fx<= n 0) acc (make-i64-vec-loop (fx- n 1) v (vec-push acc v))))
+  ;; Helper make-i64-vec.
+  (def- make-i64-vec ((n i64) (v i64)) -> (vec i64) (make-i64-vec-loop n v (vec)))
+
+  ;; Helper make-str-vec-loop.
+  (def- make-str-vec-loop ((n i64) (v str) (acc (vec str))) -> (vec str)
+    (if (fx<= n 0) acc (make-str-vec-loop (fx- n 1) v (vec-push acc v))))
+  ;; Helper make-str-vec.
+  (def- make-str-vec ((n i64) (v str)) -> (vec str) (make-str-vec-loop n v (vec)))
+
+  ;; Evaluate live core/authority grants for the host-supplied trusted third-party
+  ;; app-id, strictly intersected with the APK's declared manifest capability mask.
+  (def apk-cap-mask-from-authority ((bundle apk/ApkBundle) (app-id str) (a auth/AuthorityState)) -> i64
+    (let ((live (apk/apk-live-cap-mask (apk/apkmanifest-cap-ids (apk/apkbundle-manifest bundle)) app-id a)))
+      (fxand live (apk/apkbundle-declared-cap-mask bundle))))
+
+  ;; Helper eval-cmp.
+  (def- eval-cmp ((op i64) (a i64) (b i64)) -> bool
+    (cond
+      ((fx= op (apk/OP-IF-EQ)) (fx= a b))
+      ((fx= op (apk/OP-IF-NE)) (not (fx= a b)))
+      ((fx= op (apk/OP-IF-LT)) (fx< a b))
+      ((fx= op (apk/OP-IF-GE)) (fx>= a b))
+      ((fx= op (apk/OP-IF-GT)) (fx> a b))
+      ((fx= op (apk/OP-IF-LE)) (fx<= a b))
+      ((fx= op (apk/OP-IF-EQZ)) (fx= a 0))
+      ((fx= op (apk/OP-IF-NEZ)) (not (fx= a 0)))
+      ((fx= op (apk/OP-IF-LTZ)) (fx< a 0))
+      ((fx= op (apk/OP-IF-GEZ)) (fx>= a 0))
+      ((fx= op (apk/OP-IF-GTZ)) (fx> a 0))
+      (t (fx<= a 0))))
+
+  ;; Helper shim-invoke.
+  (def- shim-invoke ((sym str) (a i64) (b i64) (c i64) (sa str) (sb str) (sc str)
+                     (flds (vec i64)) (texts (vec str)) (cap-mask i64) (dmask i64)) -> ApkExecOut
+    (cond
+      ((equal sym "setText")
+       (let ((nt (if (and (fx>= a 0) (fx< a (len texts)))
+                   (vec-set texts a (apk/apk-clamp-text sb))
+                   texts)))
+         (make-ApkExecOut flds nt 0 "" t "")))
+      ((equal sym "setTextInt")
+       (let ((nt (if (and (fx>= a 0) (fx< a (len texts)))
+                   (vec-set texts a (apk/apk-clamp-text (cat sb (str c))))
+                   texts)))
+         (make-ApkExecOut flds nt 0 "" t "")))
+      ((equal sym "hasCap")
+       (let ((g (if (and (fx>= a 0) (fx<= a 30)
+                         (not (fx= (fxand (fxand cap-mask dmask) (fxshl 1 a)) 0)))
+                  1 0)))
+         (make-ApkExecOut flds texts g "" t "")))
+      ((equal sym "max")
+       (make-ApkExecOut flds texts (if (fx> a b) a b) "" t ""))
+      ((equal sym "min")
+       (make-ApkExecOut flds texts (if (fx< a b) a b) "" t ""))
+      ((equal sym "clamp")
+       (make-ApkExecOut flds texts (if (fx< a b) b (if (fx> a c) c a)) "" t ""))
+      (t (make-ApkExecOut flds texts 0 "" nil "ERR:UNRESOLVED"))))
+
+  ;; Helper exec-loop.
+  (def- exec-loop ((insns (vec apk/DexInsn)) (pc i64) (regs (vec i64)) (sregs (vec str))
+                   (flds (vec i64)) (texts (vec str)) (ret i64) (rets str)
+                   (cap-mask i64) (dmask i64) (fuel i64)) -> ApkExecOut
+    (cond
+      ((fx<= fuel 0) (make-ApkExecOut flds texts 0 "" nil "ERR:FUEL"))
+      ((or (fx< pc 0) (fx>= pc (len insns))) (make-ApkExecOut flds texts 0 "" t ""))
+      (t
+       (let* ((ins (at insns pc))
+              (op (apk/dexinsn-op ins))
+              (a (apk/dexinsn-r0 ins))
+              (b (apk/dexinsn-r1 ins))
+              (c (apk/dexinsn-r2 ins))
+              (imm (apk/dexinsn-imm ins))
+              (tgt (apk/dexinsn-target ins))
+              (sym (apk/dexinsn-sym ins))
+              (nf (fx- fuel 1)))
+         (cond
+           ((fx= op (apk/OP-NOP))
+            (exec-loop insns (fx+ pc 1) regs sregs flds texts ret "" cap-mask dmask nf))
+           ((fx= op (apk/OP-MOVE))
+            (exec-loop insns (fx+ pc 1) (vec-set regs a (at regs b)) (vec-set sregs a (at sregs b))
+                       flds texts ret "" cap-mask dmask nf))
+           ((fx= op (apk/OP-MOVE-RESULT))
+            (exec-loop insns (fx+ pc 1) (vec-set regs a ret) (vec-set sregs a rets)
+                       flds texts ret rets cap-mask dmask nf))
+           ((fx= op (apk/OP-RET-VOID))
+            (make-ApkExecOut flds texts 0 "" t ""))
+           ((fx= op (apk/OP-RET))
+            (make-ApkExecOut flds texts (at regs a) (at sregs a) t ""))
+           ((or (fx= op (apk/OP-CONST-4)) (fx= op (apk/OP-CONST-16)) (fx= op (apk/OP-CONST)))
+            (exec-loop insns (fx+ pc 1) (vec-set regs a (apk/apk-i32-wrap imm)) sregs
+                       flds texts ret "" cap-mask dmask nf))
+           ((fx= op (apk/OP-CONST-STR))
+            (exec-loop insns (fx+ pc 1) regs (vec-set sregs a sym)
+                       flds texts ret "" cap-mask dmask nf))
+           ((fx= op (apk/OP-GOTO))
+            (exec-loop insns tgt regs sregs flds texts ret "" cap-mask dmask nf))
+           ((and (fx>= op (apk/OP-IF-EQ)) (fx<= op (apk/OP-IF-LEZ)))
+            (let ((vb (if (fx>= op (apk/OP-IF-EQZ)) 0 (at regs b))))
+              (exec-loop insns (if (eval-cmp op (at regs a) vb) tgt (fx+ pc 1))
+                         regs sregs flds texts ret "" cap-mask dmask nf)))
+           ((fx= op (apk/OP-IGET))
+            (exec-loop insns (fx+ pc 1) (vec-set regs a (at flds imm)) sregs
+                       flds texts ret "" cap-mask dmask nf))
+           ((fx= op (apk/OP-IPUT))
+            (exec-loop insns (fx+ pc 1) regs sregs (vec-set flds imm (at regs a))
+                       texts ret "" cap-mask dmask nf))
+           ((or (fx= op (apk/OP-INVOKE-VIRTUAL))
+                (fx= op (apk/OP-INVOKE-DIRECT))
+                (fx= op (apk/OP-INVOKE-STATIC)))
+            (let* ((ra (if (fx>= imm 1) (at regs a) 0))
+                   (rb (if (fx>= imm 2) (at regs b) 0))
+                   (rc (if (fx>= imm 3) (at regs c) 0))
+                   (sa (if (fx>= imm 1) (at sregs a) ""))
+                   (sb (if (fx>= imm 2) (at sregs b) ""))
+                   (sc (if (fx>= imm 3) (at sregs c) ""))
+                   (o (shim-invoke sym ra rb rc sa sb sc flds texts cap-mask dmask)))
+              (if (not (apkexecout-ok o))
+                o
+                (exec-loop insns (fx+ pc 1) regs sregs (apkexecout-flds o) (apkexecout-texts o)
+                           (apkexecout-ret o) (apkexecout-rets o) cap-mask dmask nf))))
+           ((or (fx= op (apk/OP-DIV-INT)) (fx= op (apk/OP-REM-INT))
+                (fx= op (apk/OP-DIV-LIT16)) (fx= op (apk/OP-DIV-LIT8)))
+            (let* ((lhs (at regs b))
+                   (rhs (if (or (fx= op (apk/OP-DIV-LIT16)) (fx= op (apk/OP-DIV-LIT8))) imm (at regs c)))
+                   (dv (apk/apk-i32-wrap rhs)))
+              (if (fx= dv 0)
+                (make-ApkExecOut flds texts 0 "" nil "ERR:DIV0")
+                (let ((res (if (fx= op (apk/OP-REM-INT))
+                             (apk/apk-i32-rem lhs dv)
+                             (apk/apk-i32-div lhs dv))))
+                  (exec-loop insns (fx+ pc 1) (vec-set regs a res) sregs
+                             flds texts ret "" cap-mask dmask nf)))))
+           (t
+            (let* ((lhs (at regs b))
+                   (res (cond
+                          ((fx= op (apk/OP-ADD-INT)) (apk/apk-i32-wrap (fx+ lhs (at regs c))))
+                          ((fx= op (apk/OP-SUB-INT)) (apk/apk-i32-wrap (fx- lhs (at regs c))))
+                          ((fx= op (apk/OP-MUL-INT)) (apk/apk-i32-wrap (fx* lhs (at regs c))))
+                          ((or (fx= op (apk/OP-ADD-LIT16)) (fx= op (apk/OP-ADD-LIT8)))
+                           (apk/apk-i32-wrap (fx+ lhs imm)))
+                          (t (apk/apk-i32-wrap (fx* lhs imm))))))
+              (exec-loop insns (fx+ pc 1) (vec-set regs a res) sregs
+                         flds texts ret "" cap-mask dmask nf))))))))
+
+  ;; Helper find-launcher-method.
+  (def- find-launcher-method ((ms (vec apk/DexMethod)) (i i64) (lcls str) (name str)) -> i64
+    (if (fx>= i (len ms))
+      -1
+      (let ((m (at ms i)))
+        (if (and (equal (apk/dexmethod-class-name m) lcls)
+                 (equal (apk/dexmethod-name m) name))
+          i
+          (find-launcher-method ms (fx+ i 1) lcls name)))))
+
+  ;; Execute a verified launcher-Activity method with live core/authority grants
+  ;; for the host-supplied third-party app-id (no raw caller mask accepted).
+  (def apk-exec-method ((bundle apk/ApkBundle) (app-id str) (a auth/AuthorityState)
+                        (name str) (flds (vec i64)) (texts (vec str))) -> ApkExecOut
+    (let* ((ms (apk/dexprogram-methods (apk/apkbundle-program bundle)))
+           (lcls (apk/apkbundle-launcher-class bundle))
+           (dmask (apk/apkbundle-declared-cap-mask bundle))
+           (mask (apk-cap-mask-from-authority bundle app-id a))
+           (midx (find-launcher-method ms 0 lcls name)))
+      (if (fx< midx 0)
+        (make-ApkExecOut flds texts 0 "" t "")
+        (let ((m (at ms midx)))
+          (exec-loop (apk/dexmethod-insns m) 0
+                     (make-i64-vec (apk/dexmethod-regs m) 0)
+                     (make-str-vec (apk/dexmethod-regs m) "")
+                     flds texts 0 "" mask dmask 4096)))))
+
+  ;; Build initial widget text vector from the parsed AXML layout.
+  (def- init-texts-loop ((ws (vec apk/ApkWidget)) (i i64) (acc (vec str))) -> (vec str)
+    (if (fx>= i (len ws))
+      acc
+      (init-texts-loop ws (fx+ i 1) (vec-push acc (apk/apkwidget-text (at ws i))))))
+
+  ;; Initialize an APK app state and invoke onCreate with live authority grants.
+  (def apk-app-init ((bundle apk/ApkBundle) (app-id str) (a auth/AuthorityState)) -> ApkAppState
+    (let* ((nflds (let ((k (len (apk/dexprogram-fields (apk/apkbundle-program bundle)))))
+                    (if (fx< k 1) 1 k)))
+           (f0 (make-i64-vec nflds 0))
+           (t0 (init-texts-loop (apk/apkbundle-widgets bundle) 0 (vec)))
+           (o (apk-exec-method bundle app-id a "onCreate" f0 t0)))
+      (if (apkexecout-ok o)
+        (make-ApkAppState bundle (apkexecout-flds o) (apkexecout-texts o) "")
+        (make-ApkAppState bundle f0 t0 (apkexecout-err o)))))
+
+  ;; Hit-test vertical widget stack to find the tapped Button index, or -1.
+  (def- hit-button-loop ((ws (vec apk/ApkWidget)) (i i64) (y i64) (tx i64) (ty i64) (vw i64)) -> i64
+    (if (fx>= i (len ws))
+      -1
+      (let ((is-btn (equal (apk/apkwidget-kind (at ws i)) "Button")))
+        (if is-btn
+          (if (and (fx>= tx 20) (fx< tx (fx- vw 20)) (fx>= ty y) (fx< ty (fx+ y 48)))
+            i
+            (hit-button-loop ws (fx+ i 1) (fx+ y 60) tx ty vw))
+          (hit-button-loop ws (fx+ i 1) (fx+ y 48) tx ty vw)))))
+
+  ;; Dispatch a touch event to the tapped button's handler with live authority grants
+  ;; and atomic rollback on ERR:DIV0 / ERR:FUEL.
+  (def apk-app-on-touch ((st ApkAppState) (app-id str) (a auth/AuthorityState)
+                         (x i64) (y i64) (w i64)) -> ApkAppState
+    (let* ((b (apkappstate-bundle st))
+           (ws (apk/apkbundle-widgets b))
+           (idx (hit-button-loop ws 0 48 x y w)))
+      (if (fx< idx 0)
+        st
+        (let ((clk (apk/apkwidget-on-click (at ws idx))))
+          (if (equal clk "")
+            st
+            (let ((o (apk-exec-method b app-id a clk (apkappstate-flds st) (apkappstate-texts st))))
+              (if (apkexecout-ok o)
+                (make-ApkAppState b (apkexecout-flds o) (apkexecout-texts o) "")
+                (make-ApkAppState b (apkappstate-flds st) (apkappstate-texts st)
+                                  (apkexecout-err o)))))))))
+
+  ;; Helper apk-app-widget-text.
+  (def apk-app-widget-text ((st ApkAppState) (idx i64)) -> str
+    (let ((ts (apkappstate-texts st)))
+      (if (or (fx< idx 0) (fx>= idx (len ts))) "" (at ts idx))))
+
+  ;; Helper apk-app-field.
+  (def apk-app-field ((st ApkAppState) (idx i64)) -> i64
+    (let ((fs (apkappstate-flds st)))
+      (if (or (fx< idx 0) (fx>= idx (len fs))) 0 (at fs idx))))
+
+  ;; Helper apk-app-last-error.
+  (def apk-app-last-error ((st ApkAppState)) -> str (apkappstate-last-error st))
+
+  ;; Helper emit-widget-ops.
+  (def- emit-widget-ops ((ws (vec apk/ApkWidget)) (ts (vec str)) (i i64) (y i64) (vw i64)
+                         (ops (list rst/DrawOp))) -> (list rst/DrawOp)
+    (if (fx>= i (len ws))
+      ops
+      (let* ((is-btn (equal (apk/apkwidget-kind (at ws i)) "Button"))
+             (txt (apk/apk-clamp-text (at ts i)))
+             (bw (fx- vw 40)))
+        (if is-btn
+          (let* ((o1 (rst/dl-fill-rrect ops 20 y bw 48 12 (rst/rgba 20 35 56 255)))
+                 (o2 (rst/dl-stroke-rrect o1 20 y bw 48 12 2 (rst/rgba 45 212 191 255)))
+                 (o3 (rst/dl-draw-text o2 34 (fx+ y 16) txt (rst/rgba 240 253 250 255) 1)))
+            (emit-widget-ops ws ts (fx+ i 1) (fx+ y 60) vw o3))
+          (let* ((o1 (rst/dl-fill-rrect ops 20 y bw 36 10 (rst/rgba 15 23 42 255)))
+                 (o2 (rst/dl-draw-text o1 32 (fx+ y 10) txt (rst/rgba 226 232 240 255) 1)))
+            (emit-widget-ops ws ts (fx+ i 1) (fx+ y 48) vw o2))))))
+
+  ;; Helper apk-encode-surface-v1.
+  (def apk-encode-surface-v1 ((st ApkAppState) (vw i64) (vh i64) (gen i64) (seq i64) (epoch i64)) -> !u8-vec
+    (if (or (fx< vw 64) (fx< vh 80) (fx= (srf/app-surface-layer-size vw vh) 0))
+      (u8-vec-make 0 0)
+      (let* ((b (apkappstate-bundle st))
+             (pkg (apk/apk-clamp-text (apk/apkmanifest-package-name (apk/apkbundle-manifest b))))
+             (o0 (rst/dl-fill-rect nil 0 0 vw 34 (rst/rgba 9 13 26 255)))
+             (o1 (rst/dl-draw-text o0 14 10 pkg (rst/rgba 45 212 191 255) 1))
+             (ops (reverse (emit-widget-ops (apk/apkbundle-widgets b) (apkappstate-texts st) 0 48 vw o1))))
+        (match (srf/app-surface-encode gen seq epoch (rst/rgba 6 10 19 255) nil ops)
+          ((srf/Accepted bytes) (u8-vec-copy-str (u8-vec-make (len bytes) 0) 0 bytes))
+          ((srf/Refused _ _) (u8-vec-make 0 0)))))))
