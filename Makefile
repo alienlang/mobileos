@@ -20,7 +20,6 @@ BASE ?= $(shell if git show-ref --verify --quiet refs/remotes/origin/main && \
 HEAD ?= HEAD
 PRE_PUSH_BASE ?= $(BASE)
 PRE_PUSH_BRANCH := $(shell git rev-parse --abbrev-ref HEAD 2>/dev/null)
-PRE_PUSH_REVIEW_FLAG ?= $(if $(filter main,$(PRE_PUSH_BRANCH)),,--skip-review-trailer)
 PRE_PUSH_FF_FLAG ?= $(if $(filter main,$(PRE_PUSH_BRANCH)),$(if $(filter root,$(PRE_PUSH_BASE)),,--require-ff),)
 INSTALL_HOOKS_REF ?= HEAD
 
@@ -60,10 +59,10 @@ endef
 # Check the commit range with the copied gate.
 define GATE_RANGE
 ALIEN_HOME="$$ah" "$$ah/build/alien-run" --lib-dir "$$ah/lib" "$$gdir/check_pre_push.aln" \
-		--base "$(PRE_PUSH_BASE)" --head "$(HEAD)" --trusted-ref "$(HEAD)" $(PRE_PUSH_REVIEW_FLAG) $(PRE_PUSH_FF_FLAG)
+		--base "$(PRE_PUSH_BASE)" --head "$(HEAD)" --trusted-ref "$(HEAD)" $(PRE_PUSH_FF_FLAG)
 endef
 
-# Run the commit range check without compiling, so a bad trailer, path or format fails in seconds. A pass proves
+# Run the commit range check without compiling, so a bad message, path or format fails in seconds. A pass proves
 # nothing about compilation, so the gate's own [PASS] line is withheld.
 check-quick: check-toolchain
 	@$(GATE_COPY); \

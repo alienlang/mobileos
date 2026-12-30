@@ -202,12 +202,14 @@ make install-hooks ALIEN_HOME=/path/to/alien
 - `make test` runs `make test-suite`, then all of `make test-gate`.
 - `make check` is the check to run before a push. It does not run the product tests or the gate regression suite.
   It needs a clean working tree, and then:
-  - checks the commit rules first, so a bad trailer fails in seconds. That `[QUICK]` step is not a pass of `make check`;
+  - checks the commit rules first, so a bad message fails in seconds. That `[QUICK]` step is not a pass of `make check`;
   - checks the format of every committed `.aln` and `.als` source. It compile-checks `.aln` files for the host
     (`core/` and `apps/` with `--caps none`), except `hal/web/`, which it checks as Wasm32 libraries. It compiles
     `.als` files for `aarch64-none`;
   - runs the gate's own self-test, then runs the full gate on the commits that are not on `origin/main` (or on the
-    whole history when there are none). On a branch other than `main` it does not ask for review trailers.
+    whole history when there are none). Every branch answers to the same commit rules, and a public commit
+    records no review: the gate refuses `Reviewed-By:`, `Author-Families:` and `Provider-Block-Fallback:`
+    anywhere in the message, in the trailer block or the body.
 - The Makefile refuses `make -i`, which would report failed checks as passed, and `MAKEFLAGS=...` or `GNUMAKEFLAGS=...`
   on the command line, which could hide it.
 - `make install-hooks` installs read-only `pre-commit` and `pre-push` hooks, with a pinned copy of the gate and the

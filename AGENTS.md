@@ -33,28 +33,41 @@ This file adds only `alienlang/mobileos`-specific boundaries and gates. Read
   tooling improvements back to [`https://github.com/alienlang/alien`](https://github.com/alienlang/alien) first.
 - Cryptography changes belong upstream with its maintainers.
 
-## Who must review what
+## Review, and what public history records
 
-Critical paths need reviews from three distinct model families, everything else from one. The aim is independent
-opinions from different families, not particular providers. The lists named here, and the accepted reviewer names
-(`reviewer-bits`), are in `tools/scripts/check_pre_push.aln`.
+Review happens before a change lands, and its record stays outside this repository. Public history doesn't
+name reviewers, authors' affiliations, or models and providers at all.
 
-- **Families:** independent reviewers and `muse` are the four designated families. Any three of them make a full
-  review, and a fourth is welcome. Only literal lowercase `muse` names its family. Some reviewer names count as a
-  review but fill none of the three seats.
-- **Who may take a seat:** if a reviewer model refuses, errors or is not available, another family or another version
-  that fills a seat may take its seat. Being an accepted reviewer name is not enough, because a secondary version
-  counts as a review without filling one. The trailer names the model that really ran. The author's own family may
-  fill one of the three seats, but it is not an independent opinion, so at least two seats go to other families. The
-  gate counts families and cannot see who wrote a change.
-- **Critical paths** need three distinct families, even when only one path in the commit is critical. They are:
+- **Forbidden attribution trailers:** the gate refuses `Reviewed-By:`, `Author-Families:` and
+  `Provider-Block-Fallback:` anywhere in the raw message of every introduced commit, in the trailer block or
+  the body, on any path and in every mode. Letter case, spaces, tabs, indentation and a bare carriage return
+  don't disguise a key, because the gate splits every kind of line ending and squeezes each key before its
+  first colon. Older callers may still pass `--skip-review-trailer`, and the gate accepts the flag so they
+  keep running, but it excuses nothing; no hook, workflow or `Makefile` rule here passes it any more.
+- **What the gate covers:** the commit-message checks apply to the commits a range introduces
+  (`--base..--head`, with `root` meaning the whole history reachable from `--head`). When `--head` names an
+  annotated tag, the gate checks that tag's headers and the private text and ASCII of the whole tag object,
+  but the tag message sits outside the commit range and doesn't get the commit-message checks, and the gate
+  doesn't enumerate other tags. Don't put attribution in a tag message either; that's a rule for the person
+  tagging, not something the gate can see.
+- **Model and provider names:** don't put them in commit messages, gates, docs or workflows. The gate carries
+  no list of such names, since writing one into it would break the rule it would enforce, so it can't
+  recognise a name on its own. What it does scan for is private text (internal hostnames, UUIDs, private
+  addresses, workstation paths, credential prefixes and hashed proprietary identifiers) plus blocked tokens
+  the environment supplies, in commit objects, added diff lines and scanned blobs. Model-name scrubbing
+  belongs to the external publication guards, while this gate enforces the three forbidden trailers itself,
+  on pre-push and in CI alike.
+- **How much review a change needs:** critical paths need three independent reviews, even when only one path
+  in the commit is critical, and every other commit on `main` needs at least one. The lists below live in
+  `tools/scripts/check_pre_push.aln`, and the gate's self-test checks the classifier, but the range gate
+  doesn't consult it: every commit answers to the same message rule, so the classification tells maintainers
+  how much review to get before landing rather than deciding whether a message passes.
   - `Makefile`, `ALIEN_REV`, everything under `.github/`, `.githooks/`, `tools/` and `hal/`, and files in `core/` named
     for consent, PIN, sandbox, security or capability.
   - **Crypto paths:** the files in `CRYPTO-FILES`, and every path with a name from `CRYPTO-NAMES` or `CRYPTO-WORDS` in
     any letter case. Names count for every `.aln` and `.als` file outside `tests/` and `docs/`, and for every file
     under `core/`, `hal/`, `tools/`, `lib/`, `src/` and `ext/`. A new file with such a name is critical from the start.
   - **Access files:** the files in `ACCESS-FILES`.
-- **Every other commit on `main`** needs a passing review from at least one family.
 - **What belongs in `CRYPTO-FILES`:** a file whose name does not say so, but which makes, chooses, checks or compares a
   hash, MAC, signature, key, PIN, salt or random number, or vouches for one, when a trust decision depends on the
   result. Trust decisions are who gets access, what counts as consent, which data is genuine, and what the user is told
@@ -62,25 +75,30 @@ opinions from different families, not particular providers. The lists named here
   - A fingerprint of the user's or an app's content that is shown to the user counts, because the user may rely on it.
     A hash of program state, even if shown, or of drawn pixels, does not count. Neither does a counter that nobody has
     to keep secret.
-  - Every file in `core/`, `apps/` and `hal/` that uses a hash must be a critical path or have one line of reason in
-    `tools/test_review_rule.aln`; `make test-gate` fails otherwise. Before you add a reason, check that nobody relies
-    on the hash.
+  - There's no hash inventory any more, and `tools/test_review_rule.aln` keeps no matching list, so
+    `make test-gate` won't catch a file that starts using a hash without being listed. That check belonged to
+    the old trailer rule and went with it. When a file in `core/`, `apps/` or `hal/` starts using a hash, work
+    out whether anyone relies on the result and list the file in the same change if they do.
 - **What belongs in `ACCESS-FILES`:** any other file in `core/` or `apps/` where a mistake could let an app reach a
   file, host, sensor or other app without a grant, change what a consent prompt says or who answers it, or show or
   accept something it should not while the phone is locked. `core/raster.aln` is listed because it draws the prompt and
   dims what is behind it. A file that only draws its own screen, calculates or stores, and leaves every such decision
   to another file, does not belong.
 - **Keep the lists current:** when you add, rename or split such a file, or an unlisted file starts to do this, add its
-  path to the list and to the matching list in `tools/test_review_rule.aln` in the same change. If unsure, list it.
-- **Merges:** a merge commit is judged by every path it changes against each parent. The commits it brings in are not
-  judged one by one, except those that touch a crypto path, which each need their own three families.
-- **When a change to these rules takes effect:** pushes and pull requests are judged by the gate already on `main`, so
-  a new reviewer name or listed file counts only after the commit that adds it has landed.
-- **Older commits:** on an up-to-date `main`, `make check` judges the whole history again by the lists as they read
-  today, and no commit is exempt. On a topic branch it skips reviews by default, so before a change to the lists lands,
-  check the whole history with reviews: `make check-quick BASE=root PRE_PUSH_REVIEW_FLAG= ALIEN_HOME=/path/to/alien`.
-  If `main` changed a file with too few families before it was listed, move its sensitive code to a new file that is
-  listed from the start.
+  path to the list in `tools/scripts/check_pre_push.aln` in the same change. The self-test reads both lists
+  directly, so there's no second copy to keep in step. If unsure, list it.
+- **Merges:** every introduced commit answers for its own message, identity, tree and diffs, first-parent or
+  not, so a merge can't carry a side commit's attribution trailer into the public history. Identity rules
+  still differ by position, since first-parent commits on `main` need the canonical committer while merged
+  side commits need a clean contributor identity.
+- **When a change to these rules takes effect:** pushes and pull requests are judged by the gate already on `main`, or
+  by the base commit's gate in CI, so a newly forbidden key or a newly listed file counts only after the commit that
+  adds it has landed. A change to the gate therefore has to pass the older gate too, in one commit that leaves
+  both readings green.
+- **Older commits:** on an up-to-date `main`, `make check` judges the whole history again and no commit is exempt.
+  Before a change to the message rule lands, check the whole history with
+  `make check-quick BASE=root ALIEN_HOME=/path/to/alien`, because a range check over new commits won't see an
+  older message the new rule would refuse.
 
 ## MobileOS boundaries
 
@@ -106,36 +124,39 @@ opinions from different families, not particular providers. The lists named here
     the server, or push a topic branch instead.
 - Run `make check ALIEN_HOME=/path/to/alien` before every push.
 - Run `make test ALIEN_HOME=/path/to/alien` (or `make test-gate ALIEN_HOME=/path/to/alien`) whenever changing
-  `Makefile`, `.githooks/`, CI workflows, or `tools/scripts/check_pre_push.aln`. A change to the review rule also needs
-  a row in `tools/test_review_rule.aln`.
+  `Makefile`, `.githooks/`, CI workflows, or `tools/scripts/check_pre_push.aln`. A change to the attribution rule also
+  needs a row in `tools/test_review_rule.aln`.
 - Every `tests/test_*.aln` needs its own line in `test-root-suites`, in the same plain form as the others. The one
   exception is `tests/test_anti_vendor.aln`, which only `test-gate` runs. Suites in `tests/*/` are found on their own,
   deeper ones never run. `make test-gate` fails when a suite is left out.
-- Write each review as one line, `Reviewed-By: <name>[, ...] (0C/0H/0M[/NL])`, with single spaces, no tabs and no
-  indented next line. Keep all trailers together in Git's final trailer block, which is what
-  `git interpret-trailers --parse --no-divider` reads: the last paragraph, not counting blank lines or `#` comments
-  after it. A review line above that block is refused. The gate reads the raw message and ignores every Git setting
-  that could change it.
+- Record no review in the commit at all. A landing commit carries the bot `Co-authored-by:` line and, when
+  a contributor signed the change off, a clean `Signed-off-by:` line; it carries no other co-author, though
+  a pull request or merged side commit may. Keep those trailers together in Git's final trailer block, which
+  is what `git interpret-trailers --parse --no-divider` reads:
+  the last paragraph, not counting blank lines or `#` comments after it. The forbidden attribution keys are
+  refused wherever they stand, trailer block or body, and the gate reads the raw message while ignoring every
+  Git setting that could change how a trailer is read.
 - Merges into `main` via pull request rely on the active GitHub repository ruleset (`main`, enforcing linear history,
   no branch deletion, and no force pushes) alongside the base-pinned `.github/workflows/pre-push-gate.yml` check
   (`Pure-Alien Pre-Push Gate (Trusted Base)`) and `.github/workflows/ci.yml` (`Hygiene Gate, Source Checks, and Tests`).
 - Landing external contributor PRs onto `main`: because the active `main` ruleset enforces linear history, maintainers
-  land reviewed PRs as a canonical reviewed squash commit (preserving the external contributor as `Author`, with
-  canonical maintainer `Committer`, `Co-authored-by:` bot trailer, and `Reviewed-By:` with three distinct designated
-  panel families on critical paths, while all commits must pass non-corporate email, `Signed-off-by:`, IP, ASCII,
-  format, size, and boundary checks; `--no-ff` merges are only possible for configured ruleset bypass actors). A merge is
-  refused when it brings in a crypto commit without its own review by three families, so squash such a branch. Direct
-  non-maintainer commits on first-parent `main` are rejected.
-- Bumping `ALIEN_REV`: every `ALIEN_REV` bump on `main` requires a `Reviewed-By:` trailer with three distinct
-  designated panel families. When an `ALIEN_REV` toolchain bump introduces new stdlib or compiler APIs,
-  land it locally in two steps:
+  land reviewed PRs as a canonical squash commit, preserving the external contributor as `Author`, with the
+  canonical maintainer as `Committer` and the `Co-authored-by:` bot trailer. Review the change as deeply as
+  its paths need before you land it, and record none of that review in the commit. All commits must still pass
+  the non-corporate email, `Signed-off-by:`, IP, ASCII, format, size and boundary checks, and `--no-ff` merges
+  are only possible for configured ruleset bypass actors. A merge wouldn't hide anything in any case, since
+  the gate judges every introduced commit on its own message, crypto paths included. Direct non-maintainer
+  commits on first-parent `main` are rejected.
+- Bumping `ALIEN_REV`: `ALIEN_REV` is a critical path, so get three independent reviews of a bump before it
+  lands on `main`, without recording them in the commit. When an `ALIEN_REV` toolchain bump introduces new
+  stdlib or compiler APIs, land it locally in two steps:
   1. Land the `ALIEN_REV` bump commit first (keeping all sources compiling cleanly under both the old and new
-     toolchains) through the normal installed hooks (`pre-commit` + `pre-push` + three-family `Reviewed-By:`).
+     toolchains) through the normal installed hooks (`pre-commit` + `pre-push`).
   2. Rebuild Alien at the new revision, refresh your local hook snapshot against the updated `origin/main` with
      `make install-hooks INSTALL_HOOKS_REF=origin/main ALIEN_HOME=/path/to/alien`, and then commit and push the
      follow-up source changes using the new APIs.
   During CI push runs where `ALIEN_REV` changes relative to the trusted base commit, `.github/workflows/ci.yml` also
-  runs the base-pinned gate with `--skip-compile` (enforcing all IP, OSS, ASCII, identity, trailer, format, and size
+  runs the base-pinned gate with `--skip-compile` (enforcing all IP, OSS, ASCII, identity, attribution, format, and size
   rules) and immediately compile-checks and tests all candidate sources against the new `ALIEN_REV` toolchain via
   `make check-sources` and `make test-suite`; the gate regressions run as parallel `make test-gate GATE_SHARD=K/N` jobs.
 - Mark plans as plans and never report a skipped gate as passed.
