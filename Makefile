@@ -117,7 +117,7 @@ check-sources:
 		find . -type f -name '*.aln' -print0 | xargs -0 -r sh -c 'set -e; ah="$$1"; shift; for f in "$$@"; do \
 			case "$$f" in \
 				./hal/web/*) "$$ah/build/alien" --target wasm32-unknown-unknown --lib --lib-dir "$$ah/lib" --lib-dir . --check-only --file "$$f" ;; \
-				./core/*|./apps/*|./hal/linux/backup_transfer_policy.aln|./hal/linux/biometric_lockout_policy.aln|./hal/linux/clock_base.aln|./hal/linux/init_linux.aln|./hal/linux/virtio_rng_entropy_policy.aln|./hal/linux/nfc_tap_privacy_policy.aln|./hal/linux/sensor_privacy_policy.aln|./hal/linux/factory_reset_wipe_policy.aln|./hal/linux/power_button.aln|./hal/linux/usb_debug_auth_policy.aln) "$$ah/build/alien" --caps none --lib-dir "$$ah/lib" --lib-dir . --check-only --file "$$f" ;; \
+				./core/*|./apps/*|./hal/linux/backup_transfer_policy.aln|./hal/linux/biometric_lockout_policy.aln|./hal/linux/clock_base.aln|./hal/linux/init_linux.aln|./hal/linux/virtio_rng_entropy_policy.aln|./hal/linux/nfc_tap_privacy_policy.aln|./hal/linux/sensor_privacy_policy.aln|./hal/linux/factory_reset_wipe_policy.aln|./hal/linux/power_button.aln|./hal/linux/usb_debug_auth_policy.aln|./hal/linux/dm_verity_rootfs_policy.aln) "$$ah/build/alien" --caps none --lib-dir "$$ah/lib" --lib-dir . --check-only --file "$$f" ;; \
 				*) "$$ah/build/alien" --lib-dir "$$ah/lib" --lib-dir . --check-only --file "$$f" ;; \
 			esac; done' _ "$$ah" && \
 		find . -type f -name '*.als' -print0 | xargs -0 -r sh -c 'set -e; ah="$$1"; obj="$$2"; shift 2; for f in "$$@"; do \

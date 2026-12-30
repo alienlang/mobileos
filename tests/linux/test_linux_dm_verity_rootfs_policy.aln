@@ -1,0 +1,1360 @@
+#!/usr/bin/env alien-run
+;;; tests/linux/test_linux_dm_verity_rootfs_policy.aln -- dm-verity rootfs admission and tamper response.
+;;; An independent oracle below keeps its own structs, literal bounds and decisions, and calls no policy helper:
+;;; it finds hex digits by membership, block sizes from a list and tree sizes with a ceiling division. Catalogs
+;;; break one admission rule at a time, including the expected mapper name, path, device and mount point, and a
+;;; confirmation catalog proves that nothing operates before that mapper is mounted read-only as the root while any
+;;; later mapper or mount change quarantines. Loops cover every nearby mount flag, clock id and outcome, salt and
+;;; digest length, tree count (one block is excluded) and corruption clock, and a seeded walk of 2,500 steps
+;;; compares every result and whole state with the oracle. SHA-256 of the walk and of its last state are pinned, and the report has no host data.
+
+(import str :as s)
+(import crypto :as c)
+(import hal.linux.clock_base :as cb)
+(import hal.linux.dm_verity_rootfs_policy :as p)
+
+;; ---------------------------------------------------------------------------
+;; Tables and text helpers
+;; ---------------------------------------------------------------------------
+
+;; One case: label, text seen, text wanted.
+(struct Row (label str) (got str) (want str))
+
+;; One case that compares texts.
+(def- row ((label str) (got str) (want str)) -> Row (make-Row label got want))
+
+;; One case that compares numbers.
+(def- num ((label str) (got i64) (want i64)) -> Row (make-Row label (str got) (str want)))
+
+;; Bool as text.
+(def- tf ((b bool)) -> str (if b "true" "false"))
+
+;; One text line for each failed case.
+(def- bad-lines ((rows (list Row)) (acc str)) -> str
+  (if (null rows)
+    acc
+    (let ((r (car rows)))
+      (bad-lines (cdr rows)
+                 (if (equal (row-got r) (row-want r))
+                   acc
+                   (cat acc "  mismatch: " (row-label r) ": got " (row-got r) ", want " (row-want r) "\n"))))))
+
+;; Text for one table: a result line and the failed cases.
+(def- table ((name str) (rows (list Row))) -> str
+  (let ((bad (bad-lines rows "")))
+    (cat (if (equal bad "") "[PASS] " "[FAIL] ") name " (" (str (len rows)) " cases)\n" bad)))
+
+;; The text s repeated n times.
+(def- rep ((x str) (n i64)) -> str
+  (if (fx<= n 0) "" (cat x (rep x (fx- n 1)))))
+
+;; Text s with the character at i replaced by ch.
+(def- swap ((x str) (i i64) (ch str)) -> str
+  (cat (sub x 0 i) ch (sub x (fx+ i 1) (len x))))
+
+;; The pinned root digest of the fixtures, written out here.
+(def- DIGEST () -> str "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+;; Another well-formed digest, differing only in its last character.
+(def- DIGEST2 () -> str "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde0")
+;; The fixture salt, 16 bytes.
+(def- SALT () -> str "00112233445566778899aabbccddeeff")
+
+;; The oracle's own atime normalization: a lone relatime bit (2097152) clears, everything else stays.
+(def- m-norm ((flags i64)) -> i64
+  (let ((a (fxand flags 18875392)))
+    (if (fx= a 2097152) (fx- flags 2097152) flags)))
+;; The oracle's planned sets: 7, and 7 with noatime (1024).
+(def- m-planned? ((flags i64)) -> bool (or (fx= flags 7) (fx= flags 1031)))
+;; The oracle's observed sets after normalization.
+(def- m-observed? ((flags i64)) -> bool (m-planned? (m-norm flags)))
+;; The oracle's closed observed bit set: no bit outside 7 plus the three atime bits.
+(def- m-observed-bits? ((flags i64)) -> bool
+  (and (fx>= flags 0) (fx= (fxand flags 18875399) flags)))
+
+;; ---------------------------------------------------------------------------
+;; The oracle's own types and conversions to the policy
+;; ---------------------------------------------------------------------------
+
+;; A clock reading: id, clock_base outcome and milliseconds.
+(struct Reading (id i64) (status i64) (ms i64))
+;; Signed active-slot metadata.
+(struct Sl (slot i64) (epoch i64) (floor i64) (digest str) (signed bool) (active bool))
+;; A dm-verity table.
+(struct Tb (version i64) (start i64) (sectors i64) (data-dev i64) (hash-dev i64) (data-bs i64) (hash-bs i64) (blocks i64) (hash-start i64)
+           (alg str) (digest str) (salt str) (options (list str)))
+;; Device capacities in bytes.
+(struct Dv (data-cap i64) (hash-cap i64))
+;; The mapper and its mount: activity, slot, epoch, planned flags, target name, mapper path and device, mount point,
+;; mounted, plus the observed facts: observed flags, mount id, root device major and minor and superblock identity.
+(struct Mt (active bool) (slot i64) (epoch i64) (flags i64) (name str) (path str) (dev i64) (point str) (mounted bool)
+           (obs i64) (mid i64) (major i64) (minor i64) (sb str))
+;; One admission attempt.
+(struct Case (slot Sl) (tb Tb) (dv Dv) (mt Mt) (clock Reading))
+;; One runtime snapshot.
+(struct Snap (event i64) (tb Tb) (dv Dv) (mt Mt))
+;; The oracle state. Phase 0 empty, 1 awaiting mount, 2 quarantined, 3 mount confirmed.
+(struct Model (phase i64) (slot i64) (epoch i64) (mode i64) (tb Tb) (dv Dv) (mt Mt) (last i64) (step i64)
+              (barrier i64) (reason i64))
+;; An oracle result.
+(struct MRes (m Model) (code i64) (actions i64))
+
+;; The table no boot has bound yet.
+(def- no-table () -> Tb (make-Tb 0 0 0 0 0 0 0 0 0 "" "" "" nil))
+;; The mount no boot has bound yet.
+(def- no-mount () -> Mt (make-Mt nil -1 0 0 "" "" 0 "" nil 0 0 0 0 ""))
+;; A fresh oracle boot.
+(def- m-init () -> Model (make-Model 0 -1 0 0 (no-table) (make-Dv 0 0) (no-mount) -1 0 0 0))
+
+;; Convert slot metadata for the policy.
+(def- to-slot ((x Sl)) -> p/VeritySlot
+  (p/make-verityslot (sl-slot x) (sl-epoch x) (sl-floor x) (sl-digest x) (sl-signed x) (sl-active x)))
+;; Convert a table for the policy.
+(def- to-table ((x Tb)) -> p/VerityTable
+  (p/make-veritytable (tb-version x) (tb-start x) (tb-sectors x) (tb-data-dev x) (tb-hash-dev x) (tb-data-bs x) (tb-hash-bs x) (tb-blocks x)
+                      (tb-hash-start x) (tb-alg x) (tb-digest x) (tb-salt x) (tb-options x)))
+;; Convert devices for the policy.
+(def- to-devices ((x Dv)) -> p/VerityDevices (p/make-veritydevices (dv-data-cap x) (dv-hash-cap x)))
+;; Convert a mount for the policy.
+(def- to-mount ((x Mt)) -> p/VerityMount
+  (p/make-veritymount (mt-active x) (mt-slot x) (mt-epoch x) (mt-flags x) (mt-name x) (mt-path x) (mt-dev x)
+                      (mt-point x) (mt-mounted x) (mt-obs x) (mt-mid x) (mt-major x) (mt-minor x) (mt-sb x)))
+
+;; Options as one text, so state snapshots show them whole.
+(def- opts-text ((xs (list str))) -> str
+  (if (null xs) "" (cat (car xs) "/" (opts-text (cdr xs)))))
+
+;; A table as text.
+(def- tb-text ((x Tb)) -> str
+  (cat (str (tb-version x)) "," (str (tb-start x)) "," (str (tb-sectors x)) "," (str (tb-data-dev x)) "," (str (tb-hash-dev x)) "," (str (tb-data-bs x)) ","
+       (str (tb-hash-bs x)) "," (str (tb-blocks x)) "," (str (tb-hash-start x)) "," (tb-alg x) "," (tb-digest x)
+       "," (tb-salt x) "," (opts-text (tb-options x))))
+
+;; A policy table as the oracle's table, for snapshots only.
+(def- from-table ((x p/VerityTable)) -> Tb
+  (make-Tb (p/veritytable-version x) (p/veritytable-target-start-sector x) (p/veritytable-target-sectors x)
+           (p/veritytable-data-device x) (p/veritytable-hash-device x)
+           (p/veritytable-data-block-size x) (p/veritytable-hash-block-size x) (p/veritytable-data-blocks x)
+           (p/veritytable-hash-start-block x) (p/veritytable-algorithm x) (p/veritytable-root-digest x)
+           (p/veritytable-salt x) (p/veritytable-options x)))
+
+;; A planned mapper binding as text, without mounted or the observed facts, so the oracle can compare the plan alone.
+(def- mt-binding-text ((x Mt)) -> str
+  (cat (tf (mt-active x)) "," (str (mt-slot x)) "," (str (mt-epoch x)) "," (str (mt-flags x)) "," (mt-name x) ","
+       (mt-path x) "," (str (mt-dev x)) "," (mt-point x)))
+
+;; A confirmed binding as text: planned binding plus normalized observed flags and the effective root identity.
+(def- mt-confirmed-text ((x Mt)) -> str
+  (cat (mt-binding-text x) "," (str (m-norm (mt-obs x))) "," (str (mt-mid x)) "," (str (mt-major x)) ","
+       (str (mt-minor x)) "," (mt-sb x)))
+
+;; A whole mount as text, mounted and every observed field included.
+(def- mt-text ((x Mt)) -> str (cat (mt-confirmed-text x) "," (str (mt-obs x)) "," (tf (mt-mounted x))))
+
+;; A policy mount as the oracle's mount, for snapshots only.
+(def- from-mount ((x p/VerityMount)) -> Mt
+  (make-Mt (p/veritymount-target-active x) (p/veritymount-slot x) (p/veritymount-epoch x) (p/veritymount-flags x)
+           (p/veritymount-target-name x) (p/veritymount-mapper-path x) (p/veritymount-mapper-device x)
+           (p/veritymount-mount-point x) (p/veritymount-mounted x) (p/veritymount-observed-flags x)
+           (p/veritymount-mount-id x) (p/veritymount-root-dev-major x) (p/veritymount-root-dev-minor x)
+           (p/veritymount-root-superblock x)))
+
+;; Whole state text from plain fields, shared by the two snapshots so they can be compared.
+(def- snap-of ((phase i64) (slot i64) (epoch i64) (mode i64) (tb Tb) (data-cap i64) (hash-cap i64) (mt Mt)
+               (last i64) (step i64) (barrier i64) (reason i64)) -> str
+  (cat "phase=" (str phase) " slot=" (str slot) " epoch=" (str epoch) " mode=" (str mode) " tb=[" (tb-text tb)
+       "] caps=" (str data-cap) "," (str hash-cap) " mt=[" (mt-text mt) "] last=" (str last) " step=" (str step)
+       " barrier=" (str barrier) " reason=" (str reason)))
+
+;; Whole policy state as text.
+(def- snapshot ((st p/VerityState)) -> str
+  (snap-of (p/veritystate-phase st) (p/veritystate-slot st) (p/veritystate-epoch st) (p/veritystate-mode st)
+           (from-table (p/veritystate-table st)) (p/veritydevices-data-capacity (p/veritystate-devices st))
+           (p/veritydevices-hash-capacity (p/veritystate-devices st)) (from-mount (p/veritystate-mount st))
+           (p/veritystate-last-ms st) (p/veritystate-step-id st) (p/veritystate-barrier-step st)
+           (p/veritystate-reason st)))
+
+;; Whole oracle state as text.
+(def- m-snapshot ((m Model)) -> str
+  (snap-of (model-phase m) (model-slot m) (model-epoch m) (model-mode m) (model-tb m) (dv-data-cap (model-dv m))
+           (dv-hash-cap (model-dv m)) (model-mt m) (model-last m) (model-step m) (model-barrier m)
+           (model-reason m)))
+
+;; A result as text: code, actions, step and the whole state.
+(def- result-text ((code i64) (actions i64) (step i64) (snap str)) -> str
+  (cat "code=" (str code) " actions=" (str actions) " step=" (str step) " " snap))
+
+;; A policy result as text.
+(def- got-text ((r p/VerityResult)) -> str
+  (result-text (p/verityresult-code r) (p/verityresult-actions r) (p/verityresult-step-id r)
+               (snapshot (p/verityresult-state r))))
+
+;; An oracle result as text.
+(def- want-text ((r MRes)) -> str
+  (result-text (mres-code r) (mres-actions r) (model-step (mres-m r)) (m-snapshot (mres-m r))))
+
+;; ---------------------------------------------------------------------------
+;; The independent oracle. Every bound is a literal here.
+;; ---------------------------------------------------------------------------
+
+;; True when x is in xs.
+(def- m-in? ((x i64) (xs (list i64))) -> bool
+  (and (pairp xs) (or (fx= x (car xs)) (m-in? x (cdr xs)))))
+
+;; True when every character of x is a lowercase hex digit, found by membership in the digit text.
+(def- m-hex? ((x str) (i i64)) -> bool
+  (or (fx>= i (len x))
+      (and (fx>= (bytes-find-byte "0123456789abcdef" 0 (byte x i)) 0) (m-hex? x (fx+ i 1)))))
+
+;; True when x has a character other than the zero digit.
+(def- m-nonzero? ((x str)) -> bool
+  (not (equal x (rep "0" (len x)))))
+
+;; A root digest: 64 lowercase hex characters, not all zero.
+(def- m-digest? ((x str)) -> bool
+  (and (fx= (len x) 64) (m-hex? x 0) (m-nonzero? x)))
+
+;; A salt: whole bytes, 16 to 64 of them, lowercase hex, not all zero.
+(def- m-salt? ((x str)) -> bool
+  (and (m-in? (len x) '(32 34 36 38 40 42 44 46 48 50 52 54 56 58 60 62 64 66 68 70 72 74 76 78 80 82 84 86 88 90
+                        92 94 96 98 100 102 104 106 108 110 112 114 116 118 120 122 124 126 128))
+       (m-hex? x 0) (m-nonzero? x)))
+
+;; The corruption mode: the options must be one of the two exact one-option lists.
+(def- m-mode ((options (list str))) -> i64
+  (cond
+    ((equal options (list "restart_on_corruption")) 1)
+    ((equal options (list "panic_on_corruption")) 2)
+    (t 0)))
+
+;; Tree blocks above n items. Ceiling division gives each level, and a level of one ends it.
+(def- m-tree-from ((n i64) (per i64)) -> i64
+  (let ((level (fx/ (fx+ n (fx- per 1)) per)))
+    (if (fx= level 1) 1 (fx+ level (m-tree-from level per)))))
+
+;; Exact tree blocks, or -1 outside the bounds.
+(def- m-tree ((blocks i64) (bs i64)) -> i64
+  (if (and (fx>= blocks 2) (fx<= blocks 1099511627776) (m-in? bs '(4096 8192 16384 32768 65536)))
+    (m-tree-from blocks (fx/ bs 32))
+    -1))
+
+;; Signed, active slot whose epoch has not rolled back, with a well-formed digest.
+(def- m-slot? ((x Sl)) -> bool
+  (and (sl-signed x) (sl-active x) (m-in? (sl-slot x) '(0 1))
+       (fx>= (sl-epoch x) 1) (fx<= (sl-epoch x) 4294967295)
+       (fx>= (sl-floor x) 0) (fx<= (sl-floor x) (sl-epoch x)) (fx<= (sl-floor x) 4294967295)
+       (m-digest? (sl-digest x))))
+
+;; Table fields other than geometry.
+(def- m-table? ((x Tb)) -> bool
+  (and (fx= (tb-version x) 1)
+       (m-device-valid? (tb-data-dev x)) (m-device-valid? (tb-hash-dev x))
+       (m-in? (tb-data-bs x) '(4096 8192 16384 32768 65536))
+       (m-in? (tb-hash-bs x) '(4096 8192 16384 32768 65536))
+       (fx>= (tb-blocks x) 2) (fx<= (tb-blocks x) 1099511627776)
+       (fx>= (tb-hash-start x) 0) (fx<= (tb-hash-start x) 1099511627776)
+       (fx= (tb-start x) 0) (fx= (fx* (tb-sectors x) 512) (fx* (tb-blocks x) (tb-data-bs x)))
+       (equal (tb-alg x) "sha256") (m-digest? (tb-digest x)) (m-salt? (tb-salt x))
+       (not (fx= (m-mode (tb-options x)) 0))))
+
+;; Geometry: data from byte 0 and the whole tree fit, and a shared device holds them apart with one capacity.
+(def- m-geometry? ((x Tb) (dv Dv)) -> bool
+  (let* ((data-end (fx* (tb-blocks x) (tb-data-bs x)))
+         (hash-lo (fx* (tb-hash-start x) (tb-hash-bs x)))
+         (hash-hi (fx+ hash-lo (fx* (m-tree (tb-blocks x) (tb-hash-bs x)) (tb-hash-bs x)))))
+    (and (fx>= (dv-data-cap dv) 1) (fx<= (dv-data-cap dv) 72057594037927936)
+         (fx>= (dv-hash-cap dv) 1) (fx<= (dv-hash-cap dv) 72057594037927936)
+         (fx<= data-end (dv-data-cap dv)) (fx<= hash-hi (dv-hash-cap dv))
+         (or (not (fx= (tb-data-dev x) (tb-hash-dev x)))
+             (and (fx= (dv-data-cap dv) (dv-hash-cap dv)) (fx>= hash-lo data-end))))))
+
+;; An exact CLOCK-OK (0) CLOCK_BOOTTIME (7) reading in range that never went back.
+(def- m-clock? ((m Model) (k Reading)) -> bool
+  (and (fx= (reading-id k) 7) (fx= (reading-status k) 0) (fx>= (reading-ms k) 0)
+       (fx<= (reading-ms k) 999999999999999999) (fx>= (reading-ms k) (model-last m))))
+
+;; Refuse with a code and no actions.
+(def- m-refuse ((m Model) (code i64)) -> MRes (make-MRes m code 0))
+;; Quarantine answer: lock fence (4) plus recovery reboot (8).
+(def- m-barrier ((m Model)) -> MRes (make-MRes m 7 12))
+
+;; Latch quarantine, keeping the first reason and barrier step and every bound field, the old time included.
+(def- m-quarantine ((m Model) (reason i64)) -> MRes
+  (if (fx= (model-phase m) 2)
+    (m-barrier m)
+    (let ((step (fx+ (model-step m) 1)))
+      (m-barrier (make-Model 2 (model-slot m) (model-epoch m) (model-mode m) (model-tb m) (model-dv m)
+                             (model-mt m) (model-last m) step step reason)))))
+
+;; A canonical packed device id: major 1 to 4095 and minor 0 to 1048575 packed as major times 1048576 plus minor,
+;; so the packed range is exactly 1048576 through 4294967295.
+(def- m-device-valid? ((d i64)) -> bool (and (fx>= d 1048576) (fx<= d 4294967295)))
+;; The oracle's observed evidence: supported observed flags that normalize to the plan, plus a present identity
+;; with a canonical root major and minor packed as the mapper device.
+(def- m-observed-evidence? ((x Mt)) -> bool
+  (if (mt-mounted x)
+    (and (m-observed-bits? (mt-obs x)) (m-observed? (mt-obs x))
+         (fx= (m-norm (mt-obs x)) (mt-flags x))
+         (fx>= (mt-mid x) 1) (fx<= (mt-mid x) 4294967295)
+         (fx>= (mt-major x) 1) (fx<= (mt-major x) 4095)
+         (fx>= (mt-minor x) 0) (fx<= (mt-minor x) 1048575)
+         (fx>= (len (mt-sb x)) 1) (fx<= (len (mt-sb x)) 128)
+         (fx= (mt-dev x) (fx+ (fx* (mt-major x) 1048576) (mt-minor x))))
+    t))
+;; The oracle's unset observed fields before any mount.
+(def- m-unset? ((x Mt)) -> bool
+  (and (fx= (mt-obs x) 0) (fx= (mt-mid x) 0) (fx= (mt-major x) 0) (fx= (mt-minor x) 0)
+       (equal (mt-sb x) "")))
+;; The expected mapper, not yet mounted: the slot's literal name and path, a device of its own, "/" and planned flags.
+(def- m-mount? ((sl Sl) (tb Tb) (x Mt)) -> bool
+  (and (mt-active x) (not (mt-mounted x)) (m-unset? x) (fx= (mt-slot x) (sl-slot sl)) (fx= (mt-epoch x) (sl-epoch sl))
+       (equal (mt-name x) (if (fx= (sl-slot sl) 0) "verity-rootfs-a" "verity-rootfs-b"))
+       (equal (mt-path x) (if (fx= (sl-slot sl) 0) "/dev/mapper/verity-rootfs-a" "/dev/mapper/verity-rootfs-b"))
+       (m-device-valid? (mt-dev x))
+       (not (m-in? (mt-dev x) (list (tb-data-dev tb) (tb-hash-dev tb))))
+       (equal (mt-point x) "/") (m-in? (mt-flags x) '(7 1031))))
+
+;; Admit one rootfs and order its mount. The check order is quarantine, phase, clock, slot, table, digest, mapper.
+(def- m-admit ((m Model) (x Case)) -> MRes
+  (let ((sl (case-slot x)) (tb (case-tb x)) (mt (case-mt x)))
+    (cond
+      ((fx= (model-phase m) 2) (m-barrier m))
+      ((not (fx= (model-phase m) 0)) (m-refuse m 1))
+      ((not (m-clock? m (case-clock x))) (m-refuse m 2))
+      ((not (m-slot? sl)) (m-refuse m 3))
+      ((not (and (m-table? tb) (m-geometry? tb (case-dv x)))) (m-refuse m 4))
+      ((not (equal (tb-digest tb) (sl-digest sl))) (m-refuse m 5))
+      ((not (m-mount? sl tb mt)) (m-refuse m 6))
+      (t (make-MRes (make-Model 1 (sl-slot sl) (sl-epoch sl) (m-mode (tb-options tb)) tb (case-dv x) mt
+                                (reading-ms (case-clock x)) (fx+ (model-step m) 1) 0 0)
+                    0 1)))))
+
+;; The reason for a reported event: 1 to 7 keep their code, the rest are unknown (8).
+(def- m-reason ((event i64)) -> i64
+  (if (m-in? event '(1 2 3 4 5 6 7)) event 8))
+
+;; Why a clean snapshot is tamper, or 0, leaving mounted aside. Missing target, table, slot, then the whole mapper.
+;; After confirmation the full confirmed binding decides; before it the planned binding plus observed evidence decide.
+(def- m-snap-reason ((m Model) (x Snap)) -> i64
+  (cond
+    ((not (mt-active (snap-mt x))) 4)
+    ((not (and (equal (tb-text (snap-tb x)) (tb-text (model-tb m)))
+               (fx= (dv-data-cap (snap-dv x)) (dv-data-cap (model-dv m)))
+               (fx= (dv-hash-cap (snap-dv x)) (dv-hash-cap (model-dv m)))))
+     3)
+    ((not (and (fx= (mt-slot (snap-mt x)) (model-slot m)) (fx= (mt-epoch (snap-mt x)) (model-epoch m)))) 7)
+    ((fx= (model-phase m) 3)
+     (if (equal (mt-confirmed-text (snap-mt x)) (mt-confirmed-text (model-mt m))) 0 6))
+    ((and (not (mt-mounted (snap-mt x))) (not (m-unset? (snap-mt x)))) 6)
+    ((not (equal (mt-binding-text (snap-mt x)) (mt-binding-text (model-mt m)))) 6)
+    ((not (m-observed-evidence? (snap-mt x))) 6)
+    (t 0)))
+
+;; Why a clean snapshot is not the confirmed root mount: the binding reason, else 6 when it is not mounted.
+(def- m-mounted-reason ((m Model) (x Snap)) -> i64
+  (let ((r (m-snap-reason m x)))
+    (cond ((not (fx= r 0)) r) ((not (mt-mounted (snap-mt x))) 6)
+          ((not (m-observed-evidence? (snap-mt x))) 6) (t 0))))
+
+;; Confirm the ordered mount, the only way to phase 3. Tamper quarantines before the clock is looked at.
+(def- m-confirm ((m Model) (x Snap) (k Reading)) -> MRes
+  (cond
+    ((fx= (model-phase m) 2) (m-barrier m))
+    ((not (fx= (snap-event x) 0)) (m-quarantine m (m-reason (snap-event x))))
+    ((fx= (model-phase m) 3)
+     (cond
+       ((not (fx= (m-snap-reason m x) 0)) (m-quarantine m (m-snap-reason m x)))
+       ((not (mt-mounted (snap-mt x))) (m-quarantine m 6))
+       ((not (m-observed-evidence? (snap-mt x))) (m-quarantine m 6))
+       (t (m-refuse m 1))))
+    ((not (fx= (model-phase m) 1)) (m-refuse m 1))
+    ((not (fx= (m-mounted-reason m x) 0)) (m-quarantine m (m-mounted-reason m x)))
+    ((not (m-clock? m k)) (m-refuse m 2))
+    (t (make-MRes (make-Model 3 (model-slot m) (model-epoch m) (model-mode m) (model-tb m) (model-dv m) (snap-mt x)
+                              (reading-ms k) (fx+ (model-step m) 1) 0 0)
+                  0 2))))
+
+;; Observe a snapshot. Tamper is settled before the clock, and only a confirmed, still mounted root earns telemetry:
+;; an exact snapshot while awaiting the mount is out of phase, mounted or not.
+(def- m-observe ((m Model) (x Snap) (k Reading)) -> MRes
+  (cond
+    ((fx= (model-phase m) 2) (m-barrier m))
+    ((not (fx= (snap-event x) 0)) (m-quarantine m (m-reason (snap-event x))))
+    ((fx= (model-phase m) 0) (m-refuse m 1))
+    ((not (fx= (m-snap-reason m x) 0)) (m-quarantine m (m-snap-reason m x)))
+    ((fx= (model-phase m) 1) (m-refuse m 1))
+    ((not (mt-mounted (snap-mt x))) (m-quarantine m 6))
+    ((not (m-clock? m k)) (m-refuse m 2))
+    (t (make-MRes (model-with-last m (reading-ms k)) 0 2))))
+
+;; Admit normal operation only with a fresh whole snapshot as root evidence. Tamper fences before the clock.
+(def- m-operation ((m Model) (x Snap) (k Reading)) -> MRes
+  (cond
+    ((fx= (model-phase m) 2) (m-barrier m))
+    ((not (fx= (snap-event x) 0)) (m-quarantine m (m-reason (snap-event x))))
+    ((fx= (model-phase m) 0) (m-refuse m 1))
+    ((not (fx= (m-snap-reason m x) 0)) (m-quarantine m (m-snap-reason m x)))
+    ((fx= (model-phase m) 1) (m-refuse m 1))
+    ((not (mt-mounted (snap-mt x))) (m-quarantine m 6))
+    ((not (m-clock? m k)) (m-refuse m 2))
+    (t (make-MRes (model-with-last m (reading-ms k)) 0 2))))
+
+;; Report corruption. The clock plays no part at all; the clean event is refused.
+(def- m-corrupt ((m Model) (event i64)) -> MRes
+  (cond
+    ((fx= (model-phase m) 2) (m-barrier m))
+    ((fx= event 0) (m-refuse m 8))
+    (t (m-quarantine m (m-reason event)))))
+
+;; ---------------------------------------------------------------------------
+;; Running the policy
+;; ---------------------------------------------------------------------------
+
+;; Admit a case.
+(def- run-admit ((st p/VerityState) (x Case)) -> p/VerityResult
+  (p/dm-verity-admit-rootfs st (to-slot (case-slot x)) (to-table (case-tb x)) (to-devices (case-dv x))
+                            (to-mount (case-mt x)) (reading-id (case-clock x)) (reading-status (case-clock x))
+                            (reading-ms (case-clock x))))
+
+;; A snapshot for the policy.
+(def- to-snap ((x Snap)) -> p/VeritySnapshot
+  (p/make-veritysnapshot (snap-event x) (to-table (snap-tb x)) (to-devices (snap-dv x)) (to-mount (snap-mt x))))
+
+;; Confirm the ordered mount from a snapshot under a clock.
+(def- run-confirm ((st p/VerityState) (x Snap) (k Reading)) -> p/VerityResult
+  (p/dm-verity-confirm-mount st (to-snap x) (reading-id k) (reading-status k) (reading-ms k)))
+
+;; Observe a snapshot under a clock.
+(def- run-observe ((st p/VerityState) (x Snap) (k Reading)) -> p/VerityResult
+  (p/dm-verity-observe st (to-snap x) (reading-id k) (reading-status k) (reading-ms k)))
+
+;; Admit normal operation with a fresh snapshot under a clock.
+(def- run-operation ((st p/VerityState) (x Snap) (k Reading)) -> p/VerityResult
+  (p/dm-verity-admit-operation st (to-snap x) (reading-id k) (reading-status k) (reading-ms k)))
+
+;; Report corruption under a clock the policy must not need.
+(def- run-corrupt ((st p/VerityState) (event i64) (k Reading)) -> p/VerityResult
+  (p/dm-verity-corruption-event st event (reading-id k) (reading-status k) (reading-ms k)))
+
+;; An exact clock reading at ms.
+(def- ok-clock ((ms i64)) -> Reading (make-Reading 7 0 ms))
+
+;; The expected unmounted mapper of a slot, at an epoch and flags, on the packed device 253:2.
+(def- mapper ((slot i64) (epoch i64) (flags i64)) -> Mt
+  (make-Mt t slot epoch flags (if (fx= slot 0) "verity-rootfs-a" "verity-rootfs-b")
+           (if (fx= slot 0) "/dev/mapper/verity-rootfs-a" "/dev/mapper/verity-rootfs-b") 265289730 "/" nil 0 0 0 0 ""))
+
+;; The standard valid boot: slot B, epoch 7 over floor 5, 1000 blocks of 4096 with the tree on its own device.
+(def- good () -> Case
+  (make-Case (make-Sl 1 7 5 (DIGEST) t t)
+             (make-Tb 1 0 8000 265289728 265289729 4096 4096 1000 0 "sha256" (DIGEST) (SALT) (list "restart_on_corruption"))
+             (make-Dv 100000000 100000000)
+             (make-Mt t 1 7 7 "verity-rootfs-b" "/dev/mapper/verity-rootfs-b" 265289730 "/" nil 0 0 0 0 "")
+             (ok-clock 1000)))
+
+;; The good case with one part replaced.
+(def- ws ((x Sl)) -> Case (case-with-slot (good) x))
+(def- wt ((x Tb)) -> Case (case-with-tb (good) x))
+(def- wd ((x Dv)) -> Case (case-with-dv (good) x))
+(def- wm ((x Mt)) -> Case (case-with-mt (good) x))
+(def- wc ((x Reading)) -> Case (case-with-clock (good) x))
+;; Parts of the good case.
+(def- s0 () -> Sl (case-slot (good)))
+(def- t0 () -> Tb (case-tb (good)))
+(def- m0 () -> Mt (case-mt (good)))
+
+;; The good case's mapper once the kernel shows it mounted, and the two exact snapshots of the good boot.
+;; Observed flags carry the relatime default (2097159), which normalizes to the plan (7).
+(def- mm0 () -> Mt
+  (make-Mt t 1 7 7 "verity-rootfs-b" "/dev/mapper/verity-rootfs-b" 265289730 "/" t 2097159 41 253 2 "sb-root-01"))
+(def- clean-snap () -> Snap (make-Snap 0 (t0) (case-dv (good)) (mm0)))
+(def- unmounted-snap () -> Snap (make-Snap 0 (t0) (case-dv (good)) (m0)))
+;; The awaiting and confirmed policy and oracle states of the good boot. Confirmation is at the same 1000 ms.
+(def- awaiting () -> p/VerityState (p/verityresult-state (run-admit (p/dm-verity-init) (good))))
+(def- m-awaiting () -> Model (mres-m (m-admit (m-init) (good))))
+(def- mounted () -> p/VerityState (p/verityresult-state (run-confirm (awaiting) (clean-snap) (ok-clock 1000))))
+(def- m-mounted () -> Model (mres-m (m-confirm (m-awaiting) (clean-snap) (ok-clock 1000))))
+
+;; Rows for cases admitted from a fresh boot, each compared whole with the oracle.
+(def- case-rows ((label str) (cs (vec Case)) (i i64) (acc (list Row))) -> (list Row)
+  (if (fx>= i (len cs))
+    (reverse acc)
+    (case-rows label cs (fx+ i 1)
+               (cons (row (cat label " " (str i)) (got-text (run-admit (p/dm-verity-init) (at cs i)))
+                          (want-text (m-admit (m-init) (at cs i))))
+                     acc))))
+
+;; ---------------------------------------------------------------------------
+;; Constants, clock ties and hash tree
+;; ---------------------------------------------------------------------------
+
+;; Every published constant, plus the clock_base values the policy must use.
+(def- constant-rows () -> (list Row)
+  (list (num "empty" (p/PHASE-EMPTY) 0) (num "awaiting mount" (p/PHASE-AWAITING-MOUNT) 1) (num "mount confirmed" (p/PHASE-MOUNT-CONFIRMED) 3)
+        (num "quarantine" (p/PHASE-CORRUPT-QUARANTINE) 2) (num "ok" (p/VERITY-OK) 0)
+        (num "err phase" (p/VERITY-ERR-PHASE) 1) (num "err clock" (p/VERITY-ERR-CLOCK) 2)
+        (num "err slot" (p/VERITY-ERR-SLOT) 3) (num "err table" (p/VERITY-ERR-TABLE) 4)
+        (num "err digest" (p/VERITY-ERR-DIGEST) 5) (num "err mount" (p/VERITY-ERR-MOUNT) 6)
+        (num "quarantined" (p/VERITY-QUARANTINED) 7) (num "err event" (p/VERITY-ERR-EVENT) 8)
+        (num "clean" (p/VERITY-CLEAN) 0) (num "corrupt" (p/VERITY-CORRUPT) 1)
+        (num "io" (p/VERITY-IO-ERROR) 2) (num "table tamper" (p/VERITY-TABLE-TAMPER) 3)
+        (num "missing" (p/VERITY-TARGET-MISSING) 4) (num "emergency" (p/VERITY-EMERGENCY-LOCK) 5)
+        (num "mount tamper" (p/VERITY-MOUNT-TAMPER) 6) (num "slot tamper" (p/VERITY-SLOT-TAMPER) 7)
+        (num "unknown" (p/VERITY-UNKNOWN-EVENT) 8) (num "mode none" (p/MODE-NONE) 0)
+        (num "mode restart" (p/MODE-RESTART-ON-CORRUPTION) 1) (num "mode panic" (p/MODE-PANIC-ON-CORRUPTION) 2)
+        (num "slot a" (p/SLOT-A) 0) (num "slot b" (p/SLOT-B) 1) (num "act none" (p/ACTION-NONE) 0)
+        (num "act mount" (p/ACTION-MOUNT-VERIFIED-RO) 1) (num "act continue" (p/ACTION-CONTINUE) 2)
+        (num "act fence" (p/ACTION-LOCK-FENCE) 4) (num "act reboot" (p/ACTION-RECOVERY-REBOOT) 8)
+        (num "version" (p/VERITY-VERSION) 1) (num "min bs" (p/VERITY-MIN-BLOCK-SIZE) 4096)
+        (num "max bs" (p/VERITY-MAX-BLOCK-SIZE) 65536) (num "max blocks" (p/VERITY-MAX-BLOCKS) 1099511627776)
+        (num "max cap" (p/VERITY-MAX-CAPACITY) 72057594037927936) (num "max dev" (p/VERITY-MAX-DEVICE) 4294967295)
+        (num "max epoch" (p/VERITY-MAX-EPOCH) 4294967295) (num "max ms" (p/VERITY-MAX-MS) 999999999999999999)
+        (num "digest bytes" (p/VERITY-DIGEST-BYTES) 32) (num "digest hex" (p/VERITY-DIGEST-HEX) 64)
+        (num "min salt" (p/VERITY-MIN-SALT-HEX) 32) (num "max salt" (p/VERITY-MAX-SALT-HEX) 128)
+        (num "sector bytes" (p/VERITY-SECTOR-BYTES) 512) (num "min data blocks" (p/VERITY-MIN-DATA-BLOCKS) 2)
+        (num "max mount id" (p/VERITY-MAX-MOUNT-ID) 4294967295) (num "max major" (p/VERITY-MAX-MAJOR) 4095)
+        (num "max minor" (p/VERITY-MAX-MINOR) 1048575) (num "max superblock" (p/VERITY-MAX-SUPERBLOCK) 128)
+        (num "device radix" (p/VERITY-DEVICE-RADIX) 1048576)
+        (num "ro" (p/MOUNT-RO) 1) (num "nosuid" (p/MOUNT-NOSUID) 2) (num "nodev" (p/MOUNT-NODEV) 4)
+        (num "noatime" (p/MOUNT-NOATIME) 1024) (num "relatime" (p/MOUNT-RELATIME) 2097152)
+        (num "strictatime" (p/MOUNT-STRICTATIME) 16777216) (num "clock_boottime" (cb/CLOCK-BOOTTIME) 7)
+        (num "clock_monotonic" (cb/CLOCK-MONOTONIC) 1) (num "clock-ok" (cb/CLOCK-OK) 0)
+        (num "clock-clamped" (cb/CLOCK-CLAMPED) 1)
+        (num "norm plain" (p/dm-verity-normalize-flags 7) 7)
+        (num "norm relatime" (p/dm-verity-normalize-flags 2097159) 7)
+        (num "norm noatime" (p/dm-verity-normalize-flags 1031) 1031)
+        (num "norm strictatime" (p/dm-verity-normalize-flags 16777223) 16777223)
+        (num "norm both atime" (p/dm-verity-normalize-flags 2098183) 2098183)
+        (row "init state" (snapshot (p/dm-verity-init)) (m-snapshot (m-init)))
+        (row "init not quarantined" (tf (p/dm-verity-quarantined? (p/dm-verity-init))) "false")
+        (row "init no operation" (tf (p/dm-verity-operation-allowed? (p/dm-verity-init))) "false")
+        (row "awaiting allows no operation" (tf (p/dm-verity-operation-allowed? (awaiting))) "false")
+        (row "confirmed allows operation" (tf (p/dm-verity-operation-allowed? (mounted))) "true")
+        (row "confirmed not quarantined" (tf (p/dm-verity-quarantined? (mounted))) "false")))
+
+;; Wrong tree sizes for block counts from n down, over every size in the list.
+(def- tree-bad ((n i64) (bs (list i64))) -> i64
+  (cond
+    ((fx< n 0) 0)
+    ((null bs) (tree-bad (fx- n 1) '(2048 4096 6144 8192 16384 32768 65536 131072)))
+    (t (fx+ (if (fx= (p/dm-verity-hash-tree-blocks n (car bs)) (m-tree n (car bs))) 0 1)
+            (tree-bad n (cdr bs))))))
+
+;; Exact tree sizes at the level limits, written as literals, and the whole small range against the oracle.
+(def- tree-rows () -> (list Row)
+  (list (num "one block excluded" (p/dm-verity-hash-tree-blocks 1 4096) -1)
+        (num "one block, largest hash block" (p/dm-verity-hash-tree-blocks 1 65536) -1)
+        (num "two blocks" (p/dm-verity-hash-tree-blocks 2 4096) 1)
+        (num "128 blocks fill one" (p/dm-verity-hash-tree-blocks 128 4096) 1)
+        (num "129 needs a level" (p/dm-verity-hash-tree-blocks 129 4096) 3)
+        (num "16384 blocks" (p/dm-verity-hash-tree-blocks 16384 4096) 129)
+        (num "16385 blocks" (p/dm-verity-hash-tree-blocks 16385 4096) 132)
+        (num "1000 blocks" (p/dm-verity-hash-tree-blocks 1000 4096) 9)
+        (num "2048 at 65536" (p/dm-verity-hash-tree-blocks 2048 65536) 1)
+        (num "2049 at 65536" (p/dm-verity-hash-tree-blocks 2049 65536) 3)
+        (num "largest count" (p/dm-verity-hash-tree-blocks 1099511627776 4096) 8657571873)
+        (num "too many" (p/dm-verity-hash-tree-blocks 1099511627777 4096) -1)
+        (num "none" (p/dm-verity-hash-tree-blocks 0 4096) -1)
+        (num "negative" (p/dm-verity-hash-tree-blocks -5 4096) -1)
+        (num "bad size" (p/dm-verity-hash-tree-blocks 100 6144) -1)
+        (num "0..520 blocks x 8 sizes disagree" (tree-bad 520 nil) 0)))
+
+;; ---------------------------------------------------------------------------
+;; Admission catalogs. Each case breaks or stretches one rule.
+;; ---------------------------------------------------------------------------
+
+;; A case whose data block size or block count also carries the matching target length, so only that rule speaks.
+(def- data-bs-case ((n i64)) -> Case
+  (wt (tb-with-sectors (tb-with-data-bs (t0) n) (fx/ (fx* 1000 n) 512))))
+(def- blocks-case ((n i64)) -> Case
+  (wt (tb-with-sectors (tb-with-blocks (t0) n) (fx* n 8))))
+
+;; Signed slot metadata: unsigned, inactive, other slots, epoch and floor limits, rollback and digest spelling.
+(def- slot-cases () -> (vec Case)
+  (vec (good)
+       (ws (sl-with-signed (s0) nil)) (ws (sl-with-active (s0) nil))
+       (ws (sl-with-active (sl-with-signed (s0) nil) nil))
+       (case-with-mt (ws (sl-with-slot (s0) 0)) (mapper 0 7 7))
+       (ws (sl-with-slot (s0) -1)) (ws (sl-with-slot (s0) 2)) (ws (sl-with-slot (s0) 4294967295))
+       (case-with-mt (ws (make-Sl 1 1 0 (DIGEST) t t)) (mt-with-epoch (m0) 1))
+       (case-with-mt (ws (make-Sl 1 4294967295 4294967295 (DIGEST) t t)) (mt-with-epoch (m0) 4294967295))
+       (case-with-mt (ws (make-Sl 0 4294967295 0 (DIGEST) t t)) (make-Mt t 0 4294967295 1031 "verity-rootfs-a" "/dev/mapper/verity-rootfs-a" 265289730 "/" nil 0 0 0 0 ""))
+       (ws (sl-with-epoch (s0) 0)) (ws (sl-with-epoch (s0) -1)) (ws (sl-with-epoch (s0) 4294967296))
+       (ws (sl-with-floor (s0) -1)) (ws (sl-with-floor (s0) 4294967296)) (ws (sl-with-floor (s0) 7))
+       (ws (sl-with-floor (s0) 8)) (ws (sl-with-floor (s0) 0))
+       (ws (sl-with-digest (s0) "")) (ws (sl-with-digest (s0) (rep "a" 63)))
+       (ws (sl-with-digest (s0) (rep "a" 65))) (ws (sl-with-digest (s0) (rep "0" 64)))
+       (ws (sl-with-digest (s0) (swap (DIGEST) 10 "A"))) (ws (sl-with-digest (s0) (swap (DIGEST) 10 "g")))
+       (ws (sl-with-digest (s0) (swap (DIGEST) 0 "/"))) (ws (sl-with-digest (s0) (swap (DIGEST) 63 ":")))
+       (ws (sl-with-digest (s0) (swap (DIGEST) 32 "`"))) (ws (sl-with-digest (s0) (DIGEST2)))))
+
+;; Table scalars: version, devices, block sizes, counts and algorithm.
+(def- table-cases () -> (vec Case)
+  (vec (wt (tb-with-version (t0) 0)) (wt (tb-with-version (t0) 2)) (wt (tb-with-version (t0) -1))
+       (wt (tb-with-data-dev (t0) 0)) (wt (tb-with-data-dev (t0) -1)) (wt (tb-with-data-dev (t0) 4294967296))
+       (wt (tb-with-data-dev (t0) 4294967295)) (wt (tb-with-data-dev (t0) 1))
+       (wt (tb-with-hash-dev (t0) 0)) (wt (tb-with-hash-dev (t0) -1)) (wt (tb-with-hash-dev (t0) 4294967296))
+       (wt (tb-with-hash-dev (t0) 4294967295)) (wt (tb-with-hash-dev (t0) 1))
+       (data-bs-case 8192) (data-bs-case 16384) (data-bs-case 32768)
+       (data-bs-case 65536) (data-bs-case 0) (data-bs-case 1)
+       (data-bs-case 2048) (data-bs-case 4095) (data-bs-case 4097)
+       (data-bs-case 6144) (data-bs-case 65535) (data-bs-case 65537)
+       (data-bs-case 131072) (data-bs-case -4096)
+       (wt (tb-with-hash-bs (t0) 8192)) (wt (tb-with-hash-bs (t0) 16384)) (wt (tb-with-hash-bs (t0) 32768))
+       (wt (tb-with-hash-bs (t0) 65536)) (wt (tb-with-hash-bs (t0) 0)) (wt (tb-with-hash-bs (t0) 2048))
+       (wt (tb-with-hash-bs (t0) 4095)) (wt (tb-with-hash-bs (t0) 4097)) (wt (tb-with-hash-bs (t0) 6144))
+       (wt (tb-with-hash-bs (t0) 65535)) (wt (tb-with-hash-bs (t0) 65537)) (wt (tb-with-hash-bs (t0) 131072))
+       (blocks-case 1) (blocks-case 2) (blocks-case 3) (blocks-case 128) (blocks-case 129)
+       (blocks-case 0) (blocks-case -1) (blocks-case 1099511627777)
+       (wt (tb-with-hash-start (t0) -1)) (wt (tb-with-hash-start (t0) 1099511627777))
+       (wt (tb-with-hash-start (t0) 5))
+       (wt (tb-with-start (t0) 1)) (wt (tb-with-start (t0) -1)) (wt (tb-with-start (t0) 8000))
+       (wt (tb-with-sectors (t0) 7999)) (wt (tb-with-sectors (t0) 8001)) (wt (tb-with-sectors (t0) 0))
+       (wt (tb-with-sectors (t0) -8000)) (wt (tb-with-sectors (t0) 1000))
+       (wt (tb-with-alg (t0) "md5")) (wt (tb-with-alg (t0) "sha1")) (wt (tb-with-alg (t0) ""))
+       (wt (tb-with-alg (t0) "SHA256")) (wt (tb-with-alg (t0) "sha256 ")) (wt (tb-with-alg (t0) "sha512"))
+       (wt (tb-with-alg (t0) "sha25"))))
+
+;; Digest, salt and options. Only the two fail-closed modes, alone, may pass.
+(def- crypto-cases () -> (vec Case)
+  (vec (wt (tb-with-digest (t0) (DIGEST2)))
+       (wt (tb-with-digest (t0) (swap (DIGEST) 0 "1")))
+       (wt (tb-with-digest (t0) (swap (DIGEST) 32 "1")))
+       (wt (tb-with-digest (t0) "")) (wt (tb-with-digest (t0) (rep "a" 63)))
+       (wt (tb-with-digest (t0) (rep "a" 65))) (wt (tb-with-digest (t0) (rep "0" 64)))
+       (wt (tb-with-digest (t0) (swap (DIGEST) 10 "F"))) (wt (tb-with-digest (t0) (swap (DIGEST) 10 "g")))
+       (wt (tb-with-digest (t0) (swap (DIGEST) 63 " ")))
+       (case-with-slot (wt (tb-with-digest (t0) (cat (rep "0" 63) "1"))) (sl-with-digest (s0) (cat (rep "0" 63) "1")))
+       (case-with-slot (wt (tb-with-digest (t0) (rep "f" 64))) (sl-with-digest (s0) (rep "f" 64)))
+       (wt (tb-with-salt (t0) "")) (wt (tb-with-salt (t0) (rep "a" 30))) (wt (tb-with-salt (t0) (rep "a" 31)))
+       (wt (tb-with-salt (t0) (rep "a" 33))) (wt (tb-with-salt (t0) (rep "a" 34)))
+       (wt (tb-with-salt (t0) (rep "b" 128))) (wt (tb-with-salt (t0) (rep "b" 129)))
+       (wt (tb-with-salt (t0) (rep "b" 130))) (wt (tb-with-salt (t0) (rep "0" 32)))
+       (wt (tb-with-salt (t0) (cat (rep "0" 31) "1")))
+       (wt (tb-with-salt (t0) (swap (SALT) 3 "A"))) (wt (tb-with-salt (t0) (swap (SALT) 31 "g")))
+       (wt (tb-with-salt (t0) (swap (SALT) 0 "/"))) (wt (tb-with-salt (t0) (swap (SALT) 1 ":")))
+       (wt (tb-with-salt (t0) (swap (SALT) 2 "`")))
+       (wt (tb-with-options (t0) (list "panic_on_corruption")))
+       (wt (tb-with-options (t0) nil))
+       (wt (tb-with-options (t0) (list "ignore_corruption")))
+       (wt (tb-with-options (t0) (list "ignore_zero_blocks")))
+       (wt (tb-with-options (t0) (list "check_at_most_once")))
+       (wt (tb-with-options (t0) (list "try_verify_in_tasklet")))
+       (wt (tb-with-options (t0) (list ""))) (wt (tb-with-options (t0) (list "restart")))
+       (wt (tb-with-options (t0) (list "Restart_on_corruption")))
+       (wt (tb-with-options (t0) (list "restart_on_corruption ")))
+       (wt (tb-with-options (t0) (list "fec_device")))
+       (wt (tb-with-options (t0) (list "restart_on_corruption" "restart_on_corruption")))
+       (wt (tb-with-options (t0) (list "restart_on_corruption" "panic_on_corruption")))
+       (wt (tb-with-options (t0) (list "panic_on_corruption" "ignore_zero_blocks")))
+       (wt (tb-with-options (t0) (list "ignore_corruption" "panic_on_corruption")))
+       (wt (tb-with-options (t0) (list "check_at_most_once" "restart_on_corruption")))))
+
+;; A case on one shared device, with the given hash start and capacities.
+(def- shared ((hash-start i64) (cap i64)) -> Case
+  (make-Case (s0) (tb-with-hash-start (tb-with-hash-dev (t0) 265289728) hash-start) (make-Dv cap cap) (m0) (ok-clock 1000)))
+
+;; Geometry: exact fits, one byte short, shared-device overlap and the largest legal shapes. The good data ends
+;; at 4096000 and its nine tree blocks take 36864 bytes.
+(def- geometry-cases () -> (vec Case)
+  (vec (wd (make-Dv 4096000 36864)) (wd (make-Dv 4095999 36864)) (wd (make-Dv 4096000 36863))
+       (wd (make-Dv 0 36864)) (wd (make-Dv -1 36864)) (wd (make-Dv 4096000 0)) (wd (make-Dv 4096000 -1))
+       (wd (make-Dv 72057594037927936 72057594037927936))
+       (wd (make-Dv 72057594037927937 36864)) (wd (make-Dv 4096000 72057594037927937))
+       (wd (make-Dv 1 1))
+       (shared 1000 4132864) (shared 1000 4132863) (shared 999 4132864) (shared 0 4132864)
+       (shared 1001 4132864) (shared 2000 100000000) (shared 1000 100000000)
+       (case-with-dv (shared 1000 4132864) (make-Dv 4132864 100000000))
+       (case-with-dv (shared 1000 4132864) (make-Dv 100000000 4132864))
+       (case-with-dv (wt (tb-with-hash-start (t0) 1099511627776)) (make-Dv 4096000 72057594037927936))
+       (case-with-dv (blocks-case 1099511627776) (make-Dv 4503599627370496 72057594037927936))
+       (case-with-dv (blocks-case 1099511627776) (make-Dv 4503599627370495 72057594037927936))
+       (make-Case (s0) (make-Tb 1 0 16000 265289728 265289728 8192 4096 1000 2000 "sha256" (DIGEST) (SALT) (list "panic_on_corruption"))
+                  (make-Dv 8228864 8228864) (m0) (ok-clock 1000))
+       (make-Case (s0) (make-Tb 1 0 16000 265289728 265289728 8192 4096 1000 1999 "sha256" (DIGEST) (SALT) (list "panic_on_corruption"))
+                  (make-Dv 8228864 8228864) (m0) (ok-clock 1000))
+       (make-Case (s0) (make-Tb 1 0 8000 265289728 265289728 4096 8192 1000 500 "sha256" (DIGEST) (SALT) (list "panic_on_corruption"))
+                  (make-Dv 4136960 4136960) (m0) (ok-clock 1000))
+       (make-Case (s0) (make-Tb 1 0 8000 265289728 265289728 4096 8192 1000 499 "sha256" (DIGEST) (SALT) (list "panic_on_corruption"))
+                  (make-Dv 4136960 4136960) (m0) (ok-clock 1000))
+       (case-with-dv (wt (tb-with-hash-start (t0) 1000)) (make-Dv 4096000 4132864))
+       (case-with-dv (wt (tb-with-hash-start (t0) 1000)) (make-Dv 4096000 4132863))))
+
+;; Mapper, mount and clock: only this slot's canonical unmounted mapper for "/", no read-write spelling or extra
+;; flag, no observed evidence yet, and no clock but an exact CLOCK-OK boottime.
+(def- mount-clock-cases () -> (vec Case)
+  (vec (wm (mt-with-flags (m0) 1031)) (wm (mt-with-active (m0) nil))
+       (wm (mt-with-slot (m0) 0)) (wm (mt-with-slot (m0) 2)) (wm (mt-with-slot (m0) -1))
+       (wm (mt-with-epoch (m0) 6)) (wm (mt-with-epoch (m0) 8)) (wm (mt-with-epoch (m0) 0))
+       (wm (mt-with-flags (m0) 0)) (wm (mt-with-flags (m0) 6)) (wm (mt-with-flags (m0) 1))
+       (wm (mt-with-flags (m0) 3)) (wm (mt-with-flags (m0) 5)) (wm (mt-with-flags (m0) 15))
+       (wm (mt-with-flags (m0) 1030)) (wm (mt-with-flags (m0) 1039)) (wm (mt-with-flags (m0) -7))
+       (wm (mt-with-flags (m0) 4095))
+       (wm (mt-with-flags (m0) 2097159)) (wm (mt-with-flags (m0) 16777223))
+       (wm (mt-with-flags (m0) 2098183)) (wm (mt-with-flags (m0) 18875395))
+       (wm (mt-with-mounted (m0) t))
+       (wm (mt-with-obs (m0) 7)) (wm (mt-with-obs (m0) 2097159)) (wm (mt-with-mid (m0) 41))
+       (wm (mt-with-major (m0) 1)) (wm (mt-with-minor (m0) 1)) (wm (mt-with-sb (m0) "sb-root-01"))
+       (wm (mt-with-mid (m0) 4294967296)) (wm (mt-with-major (m0) 4294967296))
+       (wm (mt-with-name (m0) "verity-rootfs-a")) (wm (mt-with-name (m0) "rootfs"))
+       (wm (mt-with-name (m0) "")) (wm (mt-with-name (m0) "Verity-rootfs-b"))
+       (wm (mt-with-name (m0) "verity-rootfs-b ")) (wm (mt-with-name (m0) "verity-rootfs-c"))
+       (wm (mt-with-path (m0) "/dev/mapper/verity-rootfs-a")) (wm (mt-with-path (m0) "/dev/dm-0"))
+       (wm (mt-with-path (m0) "")) (wm (mt-with-path (m0) "verity-rootfs-b"))
+       (wm (mt-with-path (m0) "/dev/mapper//verity-rootfs-b"))
+       (wm (mt-with-path (m0) "/dev/mapper/verity-rootfs-b/"))
+       (wm (mt-with-dev (m0) 0)) (wm (mt-with-dev (m0) -1)) (wm (mt-with-dev (m0) 4294967296))
+       (wm (mt-with-dev (m0) 10)) (wm (mt-with-dev (m0) 11)) (wm (mt-with-dev (m0) 1))
+       (wm (mt-with-dev (m0) 4294967295)) (wm (mt-with-dev (m0) 12))
+       (wm (mt-with-point (m0) "")) (wm (mt-with-point (m0) "/mnt")) (wm (mt-with-point (m0) "//"))
+       (wm (mt-with-point (m0) "/.")) (wm (mt-with-point (m0) " /"))
+       (case-with-mt (wt (tb-with-data-dev (t0) 265289730)) (m0))
+       (case-with-mt (wt (tb-with-hash-dev (t0) 265289730)) (m0))
+       (case-with-mt (ws (sl-with-slot (s0) 0)) (mt-with-slot (m0) 0))
+       (wc (ok-clock 0)) (wc (ok-clock 999999999999999999)) (wc (ok-clock 1000000000000000000))
+       (wc (ok-clock -1)) (wc (make-Reading 1 0 1000)) (wc (make-Reading 0 0 1000))
+       (wc (make-Reading 7 1 1000)) (wc (make-Reading 7 2 1000)) (wc (make-Reading 7 3 -1))
+       (wc (make-Reading 7 -1 1000)) (wc (make-Reading -1 0 1000)) (wc (make-Reading 8 0 1000))))
+
+;; Check order, with the expected codes written as literals: 2 clock, 3 slot, 4 table, 5 digest, 6 mount.
+(def- order-rows () -> (list Row)
+  (let* ((bad-slot (sl-with-signed (s0) nil))
+         (bad-tb (tb-with-alg (t0) "md5"))
+         (wrong (tb-with-digest (t0) (DIGEST2)))
+         (bad-mt (mt-with-flags (m0) 0))
+         (mk (lambda ((sl Sl) (tb Tb) (mt Mt) (k Reading)) -> i64
+               (p/verityresult-code (run-admit (p/dm-verity-init) (make-Case sl tb (case-dv (good)) mt k))))))
+    (list (num "bad clock hides all" (mk bad-slot bad-tb bad-mt (make-Reading 1 0 0)) 2)
+          (num "clamped hides all" (mk bad-slot bad-tb bad-mt (make-Reading 7 1 1000)) 2)
+          (num "bad slot hides table" (mk bad-slot bad-tb bad-mt (ok-clock 1000)) 3)
+          (num "bad table hides digest and mount" (mk (s0) (tb-with-digest bad-tb (DIGEST2)) bad-mt (ok-clock 1000)) 4)
+          (num "wrong digest hides mount" (mk (s0) wrong bad-mt (ok-clock 1000)) 5)
+          (num "read-write mount" (mk (s0) (t0) bad-mt (ok-clock 1000)) 6)
+          (num "second admission" (p/verityresult-code (run-admit (mounted) (good))) 1)
+          (row "second admission keeps state" (snapshot (p/verityresult-state (run-admit (mounted) (good))))
+               (snapshot (mounted)))
+          (num "second admission, bad clock too"
+               (p/verityresult-code (run-admit (mounted) (wc (make-Reading 1 1 -5)))) 1)
+          (row "refusal keeps fresh state"
+               (snapshot (p/verityresult-state (run-admit (p/dm-verity-init) (wt bad-tb))))
+               (snapshot (p/dm-verity-init))))))
+
+;; ---------------------------------------------------------------------------
+;; Exhaustive loops
+;; ---------------------------------------------------------------------------
+
+;; Disagreements over mount flags from n down to -2.
+(def- flags-bad ((n i64)) -> i64
+  (if (fx< n -2)
+    0
+    (let ((x (wm (mt-with-flags (m0) n))))
+      (fx+ (if (equal (got-text (run-admit (p/dm-verity-init) x)) (want-text (m-admit (m-init) x))) 0 1)
+           (flags-bad (fx- n 1))))))
+
+;; Observed flag values around the relatime and strictatime points, each confirmed on the awaiting boot.
+(def- OBSERVED-FLAGS () -> (list i64) '(-7 -1 0 1 6 7 15 1031 1030 4095 2097159 2097183 2097152 2098183 16777223 16777216 18875399 18875395 16777223))
+;; Disagreements over observed flags in the list, confirmed and then operated.
+(def- observed-bad ((xs (list i64))) -> i64
+  (if (null xs)
+    0
+    (let* ((c (clean-snap))
+           (x (snap-with-mt c (mt-with-obs (mm0) (car xs))))
+           (bad (fx+ (fx+ (if (equal (got-text (run-confirm (awaiting) x (ok-clock 2000)))
+                              (want-text (m-confirm (m-awaiting) x (ok-clock 2000)))) 0 1)
+                     (if (equal (got-text (run-observe (mounted) x (ok-clock 2000)))
+                              (want-text (m-observe (m-mounted) x (ok-clock 2000)))) 0 1))
+                     (if (equal (got-text (run-operation (mounted) x (ok-clock 2000)))
+                              (want-text (m-operation (m-mounted) x (ok-clock 2000)))) 0 1))))
+      (fx+ bad (observed-bad (cdr xs))))))
+
+;; Disagreements over salt and digest lengths from n down to 0, two attempts at each length.
+(def- lengths-bad ((n i64)) -> i64
+  (if (fx< n 0)
+    0
+    (let* ((a (wt (tb-with-salt (t0) (rep "a" n))))
+           (b (wt (tb-with-digest (t0) (rep "a" n))))
+           (bad (fx+ (if (equal (got-text (run-admit (p/dm-verity-init) a)) (want-text (m-admit (m-init) a))) 0 1)
+                     (if (equal (got-text (run-admit (p/dm-verity-init) b)) (want-text (m-admit (m-init) b))) 0 1))))
+      (fx+ bad (lengths-bad (fx- n 1))))))
+
+;; Reading times every id and outcome is tried at.
+(def- CLOCK-MS () -> (list i64) '(-1 0 999 1000 1001 999999999999999999 1000000000000000000))
+
+;; Disagreements for one clock id and status over the times, in admission and in a later operation call.
+(def- clock-ms-bad ((id i64) (status i64) (xs (list i64))) -> i64
+  (if (null xs)
+    0
+    (let* ((k (make-Reading id status (car xs)))
+           (x (wc k))
+           (bad (fx+ (if (equal (got-text (run-admit (p/dm-verity-init) x)) (want-text (m-admit (m-init) x))) 0 1)
+                     (if (equal (got-text (run-operation (mounted) (clean-snap) k)) (want-text (m-operation (m-mounted) (clean-snap) k))) 0 1))))
+      (fx+ bad (clock-ms-bad id status (cdr xs))))))
+
+;; Disagreements over statuses from st down to -1 for one clock id.
+(def- clock-status-bad ((id i64) (st i64)) -> i64
+  (if (fx< st -1) 0 (fx+ (clock-ms-bad id st (CLOCK-MS)) (clock-status-bad id (fx- st 1)))))
+
+;; Disagreements over clock ids from id down to -1.
+(def- clocks-bad ((id i64)) -> i64
+  (if (fx< id -1) 0 (fx+ (clock-status-bad id 11) (clocks-bad (fx- id 1)))))
+
+;; The exhaustive loops, each as one row whose label says how much it covered.
+(def- exhaustive-rows () -> (list Row)
+  (list (num "mount flags -2..1100 disagree" (flags-bad 1100) 0)
+        (num "observed flags atime points disagree" (observed-bad (OBSERVED-FLAGS)) 0)
+        (num "salt and digest lengths 0..140 disagree" (lengths-bad 140) 0)
+        (num "clock ids -1..9 x outcomes -1..11 x 7 times x 2 calls disagree" (clocks-bad 9) 0)))
+
+;; ---------------------------------------------------------------------------
+;; Runtime: snapshots, corruption and the latched barrier
+;; ---------------------------------------------------------------------------
+
+;; Snapshots that change one bound field at a time, the whole mapper mount included, plus the clean one. The good
+;; boot confirmed planned flags 7 with relatime observed on device 253:2 at "/".
+(def- snap-cases () -> (vec Snap)
+  (let ((c (clean-snap)))
+    (vec c
+         (snap-with-mt c (mt-with-active (mm0) nil))
+         (snap-with-tb c (tb-with-version (t0) 2)) (snap-with-tb c (tb-with-start (t0) 1))
+         (snap-with-tb c (tb-with-sectors (t0) 8001)) (snap-with-tb c (tb-with-data-dev (t0) 12))
+         (snap-with-tb c (tb-with-hash-dev (t0) 12)) (snap-with-tb c (tb-with-data-bs (t0) 8192))
+         (snap-with-tb c (tb-with-hash-bs (t0) 8192)) (snap-with-tb c (tb-with-blocks (t0) 999))
+         (snap-with-tb c (tb-with-blocks (t0) 1001)) (snap-with-tb c (tb-with-hash-start (t0) 1))
+         (snap-with-tb c (tb-with-alg (t0) "sha1")) (snap-with-tb c (tb-with-digest (t0) (DIGEST2)))
+         (snap-with-tb c (tb-with-digest (t0) (swap (DIGEST) 0 "1")))
+         (snap-with-tb c (tb-with-salt (t0) (swap (SALT) 31 "0")))
+         (snap-with-tb c (tb-with-options (t0) (list "panic_on_corruption")))
+         (snap-with-tb c (tb-with-options (t0) (list "ignore_corruption")))
+         (snap-with-tb c (tb-with-options (t0) nil))
+         (snap-with-tb c (tb-with-options (t0) (list "restart_on_corruption" "check_at_most_once")))
+         (snap-with-dv c (make-Dv 100000001 100000000)) (snap-with-dv c (make-Dv 100000000 100000001))
+         (snap-with-dv c (make-Dv 0 0))
+         (snap-with-mt c (mt-with-slot (mm0) 0)) (snap-with-mt c (mt-with-epoch (mm0) 8))
+         (snap-with-mt c (mt-with-epoch (mm0) 6))
+         (snap-with-mt c (mt-with-flags (mm0) 1031)) (snap-with-mt c (mt-with-flags (mm0) 6))
+         (snap-with-mt c (mt-with-flags (mm0) 0)) (snap-with-mt c (mt-with-flags (mm0) 15))
+         (snap-with-mt c (mt-with-obs (mm0) 1031)) (snap-with-mt c (mt-with-obs (mm0) 16777223))
+         (snap-with-mt c (mt-with-obs (mm0) 2098183)) (snap-with-mt c (mt-with-obs (mm0) 7))
+         (snap-with-mt c (mt-with-obs (mm0) 6)) (snap-with-mt c (mt-with-obs (mm0) 0))
+         (snap-with-mt c (mt-with-mid (mm0) 42)) (snap-with-mt c (mt-with-mid (mm0) 0))
+         (snap-with-mt c (mt-with-major (mm0) 1)) (snap-with-mt c (mt-with-minor (mm0) 18))
+         (snap-with-mt c (mt-with-sb (mm0) "sb-other-99")) (snap-with-mt c (mt-with-sb (mm0) ""))
+         (snap-with-mt c (mt-with-mounted (mm0) nil))
+         (snap-with-mt c (mt-with-name (mm0) "verity-rootfs-a")) (snap-with-mt c (mt-with-name (mm0) "rootfs"))
+         (snap-with-mt c (mt-with-path (mm0) "/dev/mapper/verity-rootfs-a"))
+         (snap-with-mt c (mt-with-path (mm0) "/dev/dm-0"))
+         (snap-with-mt c (mt-with-dev (mm0) 265289731)) (snap-with-mt c (mt-with-dev (mm0) 265289728))
+         (snap-with-mt c (mt-with-dev (mm0) 0))
+         (snap-with-mt c (mt-with-point (mm0) "/mnt")) (snap-with-mt c (mt-with-point (mm0) ""))
+         (snap-with-mt c (mt-with-path (mt-with-name (mm0) "verity-rootfs-a") "/dev/mapper/verity-rootfs-a"))
+         (make-Snap 0 (tb-with-version (t0) 2) (make-Dv 0 0) (no-mount))
+         (make-Snap 0 (tb-with-version (t0) 2) (make-Dv 0 0) (make-Mt t 0 0 0 "" "" 0 "" t 0 0 0 0 ""))
+         (make-Snap 0 (t0) (case-dv (good)) (make-Mt t 0 0 0 "" "" 0 "" t 0 0 0 0 "")))))
+
+;; Rows for snapshots observed on the confirmed boot, each under a good clock and under a broken one.
+(def- snap-rows ((cs (vec Snap)) (i i64) (acc (list Row))) -> (list Row)
+  (if (fx>= i (len cs))
+    (reverse acc)
+    (let ((x (at cs i)))
+      (snap-rows cs (fx+ i 1)
+                 (cons (row (cat "snapshot " (str i) " broken clock")
+                            (got-text (run-observe (mounted) x (make-Reading 1 1 -50)))
+                            (want-text (m-observe (m-mounted) x (make-Reading 1 1 -50))))
+                       (cons (row (cat "snapshot " (str i))
+                                  (got-text (run-observe (mounted) x (ok-clock 2000)))
+                                  (want-text (m-observe (m-mounted) x (ok-clock 2000))))
+                             acc))))))
+
+;; Clocks corruption must survive: unavailable, negative, regressive, clamped, wrong clock and a good one.
+(def- BAD-CLOCKS () -> (vec Reading)
+  (vec (make-Reading -1 -1 -1) (make-Reading 7 0 -9999) (make-Reading 7 0 5) (make-Reading 7 1 1000)
+       (make-Reading 1 0 2000) (make-Reading 7 2 -1) (ok-clock 2000) (make-Reading 7 0 1000000000000000000)))
+
+;; Disagreements for events from e down to -2, each under every bad clock, on empty, awaiting and confirmed boots
+;; and through the corruption, observation and confirmation calls, with a snapshot whose live binding is also wrong.
+(def- events-bad ((e i64) (i i64)) -> i64
+  (cond
+    ((fx< e -2) 0)
+    ((fx>= i (len (BAD-CLOCKS))) (events-bad (fx- e 1) 0))
+    (t (let* ((k (at (BAD-CLOCKS) i))
+              (snap (make-Snap e (tb-with-version (t0) 2) (make-Dv 0 0) (no-mount)))
+              (pairs (list (list (got-text (run-corrupt (p/dm-verity-init) e k)) (want-text (m-corrupt (m-init) e)))
+                           (list (got-text (run-corrupt (mounted) e k)) (want-text (m-corrupt (m-mounted) e)))
+                           (list (got-text (run-observe (p/dm-verity-init) snap k))
+                                 (want-text (m-observe (m-init) snap k)))
+                           (list (got-text (run-observe (mounted) snap k))
+                                 (want-text (m-observe (m-mounted) snap k)))
+                           (list (got-text (run-corrupt (awaiting) e k)) (want-text (m-corrupt (m-awaiting) e)))
+                           (list (got-text (run-observe (awaiting) snap k))
+                                 (want-text (m-observe (m-awaiting) snap k)))
+                           (list (got-text (run-confirm (p/dm-verity-init) snap k))
+                                 (want-text (m-confirm (m-init) snap k)))
+                           (list (got-text (run-confirm (awaiting) snap k))
+                                 (want-text (m-confirm (m-awaiting) snap k)))
+                           (list (got-text (run-confirm (mounted) snap k))
+                                 (want-text (m-confirm (m-mounted) snap k))))))
+         (fx+ (bad-pairs pairs) (events-bad e (fx+ i 1)))))))
+
+;; How many two-text pairs disagree.
+(def- bad-pairs ((xs (list (list str)))) -> i64
+  (if (null xs) 0 (fx+ (if (equal (car (car xs)) (car (cdr (car xs)))) 0 1) (bad-pairs (cdr xs)))))
+
+;; The barrier in plain literals, and proof that nothing at all re-admits the boot afterward.
+(def- barrier-rows () -> (list Row)
+  (let* ((hit (run-corrupt (mounted) 1 (make-Reading 7 1 -50)))
+         (q (p/verityresult-state hit))
+         (same (lambda ((r p/VerityResult)) -> str
+                 (cat (str (p/verityresult-code r)) "," (str (p/verityresult-actions r)) ","
+                      (tf (equal (snapshot (p/verityresult-state r)) (snapshot q)))))))
+    (list (num "corruption code" (p/verityresult-code hit) 7)
+          (num "fence and recovery reboot" (p/verityresult-actions hit) 12)
+          (num "phase" (p/veritystate-phase q) 2)
+          (num "reason is corruption" (p/veritystate-reason q) 1)
+          (num "barrier step after admission and confirmation" (p/veritystate-barrier-step q) 3)
+          (num "result step" (p/verityresult-step-id hit) 3)
+          (num "bad time not stored" (p/veritystate-last-ms q) 1000)
+          (num "bound slot kept" (p/veritystate-slot q) 1)
+          (row "no operation after corruption" (tf (p/dm-verity-operation-allowed? q)) "false")
+          (row "quarantined" (tf (p/dm-verity-quarantined? q)) "true")
+          (row "good admission after corruption" (same (run-admit q (good))) "7,12,true")
+          (row "clean snapshot after corruption" (same (run-observe q (clean-snap) (ok-clock 2000))) "7,12,true")
+          (row "confirmation after corruption" (same (run-confirm q (clean-snap) (ok-clock 2000))) "7,12,true")
+          (row "operation after corruption" (same (run-operation q (clean-snap) (ok-clock 2000))) "7,12,true")
+          (row "clean event after corruption" (same (run-corrupt q 0 (ok-clock 2000))) "7,12,true")
+          (row "second corruption keeps first barrier" (same (run-corrupt q 4 (ok-clock 2000))) "7,12,true")
+          (row "emergency lock after corruption"
+               (same (p/dm-verity-emergency-lock q 7 0 2000)) "7,12,true")
+          (num "emergency lock, confirmed, no clock"
+               (p/veritystate-reason (p/verityresult-state (p/dm-verity-emergency-lock (mounted) -1 -1 -1))) 5)
+          (num "emergency lock before admission"
+               (p/veritystate-barrier-step
+                 (p/verityresult-state (p/dm-verity-emergency-lock (p/dm-verity-init) 7 1 -5))) 1)
+          (num "clean snapshot before admission"
+               (p/verityresult-code (run-observe (p/dm-verity-init) (clean-snap) (ok-clock 0))) 1)
+          (num "operation before admission" (p/verityresult-code (run-operation (p/dm-verity-init) (clean-snap) (ok-clock 0))) 1)
+          (num "clean corruption call" (p/verityresult-code (run-corrupt (mounted) 0 (ok-clock 2000))) 8)
+          (num "unknown event quarantines"
+               (p/veritystate-reason (p/verityresult-state (run-corrupt (mounted) 99 (ok-clock 2000)))) 8)
+          (num "events -2..11 x 8 clocks x 9 calls disagree" (events-bad 11 0) 0))))
+
+;; ---------------------------------------------------------------------------
+;; Mount confirmation: nothing operates before it, and the confirmed mapper stays bound
+;; ---------------------------------------------------------------------------
+
+;; Confirmation snapshots that change one bound field at a time, plus the exact mounted and unmounted ones. The
+;; snapshot catalog above already changes every table and device field; this one keeps the mount-facing cases.
+(def- confirm-cases () -> (vec Snap)
+  (let ((c (clean-snap)))
+    (vec c (unmounted-snap)
+         (snap-with-mt c (mt-with-active (mm0) nil))
+         (snap-with-mt c (mt-with-flags (mm0) 6)) (snap-with-mt c (mt-with-flags (mm0) 0))
+         (snap-with-mt c (mt-with-flags (mm0) 1031)) (snap-with-mt c (mt-with-flags (mm0) 15))
+         (snap-with-mt c (mt-with-name (mm0) "verity-rootfs-a")) (snap-with-mt c (mt-with-name (mm0) "rootfs"))
+         (snap-with-mt c (mt-with-path (mm0) "/dev/mapper/verity-rootfs-a"))
+         (snap-with-mt c (mt-with-path (mm0) "/dev/dm-0"))
+         (snap-with-mt c (mt-with-dev (mm0) 265289731)) (snap-with-mt c (mt-with-dev (mm0) 265289728))
+         (snap-with-mt c (mt-with-dev (mm0) 265289729)) (snap-with-mt c (mt-with-dev (mm0) 0))
+         (snap-with-mt c (mt-with-point (mm0) "/mnt")) (snap-with-mt c (mt-with-point (mm0) ""))
+         (snap-with-mt c (mt-with-slot (mm0) 0)) (snap-with-mt c (mt-with-epoch (mm0) 8))
+         (snap-with-mt c (mt-with-obs (mm0) 1031)) (snap-with-mt c (mt-with-obs (mm0) 16777223))
+         (snap-with-mt c (mt-with-obs (mm0) 6)) (snap-with-mt c (mt-with-obs (mm0) 0))
+         (snap-with-mt c (mt-with-mid (mm0) 42)) (snap-with-mt c (mt-with-mid (mm0) 0))
+         (snap-with-mt c (mt-with-major (mm0) 1)) (snap-with-mt c (mt-with-minor (mm0) 18))
+         (snap-with-mt c (mt-with-sb (mm0) "sb-other-99")) (snap-with-mt c (mt-with-sb (mm0) ""))
+         (snap-with-mt c (mt-with-obs (mm0) 7))
+         (snap-with-tb c (tb-with-digest (t0) (DIGEST2)))
+         (snap-with-tb c (tb-with-options (t0) (list "ignore_corruption")))
+         (snap-with-tb c (tb-with-blocks (t0) 1001))
+         (snap-with-dv c (make-Dv 100000001 100000000))
+         (snap-with-event c 1) (snap-with-event c 99)
+         (snap-with-mt (unmounted-snap) (mt-with-dev (m0) 265289731))
+         (snap-with-mt (unmounted-snap) (mt-with-mid (m0) 41))
+         (snap-with-mt (unmounted-snap) (mt-with-major (m0) 253))
+         (snap-with-mt (unmounted-snap) (mt-with-minor (m0) 2))
+         (snap-with-mt (unmounted-snap) (mt-with-sb (m0) "sb-root-01")))))
+
+;; Rows for confirmation snapshots on the awaiting boot, each under a good clock and under a broken one, and the
+;; same snapshot merely observed there, so telemetry cannot sneak in before confirmation either.
+(def- confirm-rows ((cs (vec Snap)) (i i64) (acc (list Row))) -> (list Row)
+  (if (fx>= i (len cs))
+    (reverse acc)
+    (let ((x (at cs i)))
+      (confirm-rows cs (fx+ i 1)
+                    (cons (row (cat "observe awaiting " (str i))
+                               (got-text (run-observe (awaiting) x (ok-clock 2000)))
+                               (want-text (m-observe (m-awaiting) x (ok-clock 2000))))
+                          (cons (row (cat "confirm " (str i) " broken clock")
+                                     (got-text (run-confirm (awaiting) x (make-Reading 1 1 -50)))
+                                     (want-text (m-confirm (m-awaiting) x (make-Reading 1 1 -50))))
+                                (cons (row (cat "confirm " (str i))
+                                           (got-text (run-confirm (awaiting) x (ok-clock 2000)))
+                                           (want-text (m-confirm (m-awaiting) x (ok-clock 2000))))
+                                      acc)))))))
+
+;; A result in plain literals: code, actions, phase, reason and step.
+(def- shape ((r p/VerityResult)) -> str
+  (cat (str (p/verityresult-code r)) "," (str (p/verityresult-actions r)) ","
+       (str (p/veritystate-phase (p/verityresult-state r))) "," (str (p/veritystate-reason (p/verityresult-state r)))
+       "," (str (p/verityresult-step-id r))))
+
+;; The confirmation gates themselves, written as literals so the oracle cannot be wrong in the same way. Phases are
+;; 1 awaiting, 2 quarantined and 3 confirmed, and mount tamper is reason 6.
+(def- confirm-gate-rows () -> (list Row)
+  (let* ((c (clean-snap))
+         (ok (run-confirm (awaiting) c (ok-clock 1500)))
+         (st (p/verityresult-state ok))
+         (mt (p/veritystate-mount st))
+         (rw (snap-with-mt c (mt-with-flags (mm0) 6))))
+    (list (row "admission only orders the mount" (shape (run-admit (p/dm-verity-init) (good))) "0,1,1,0,1")
+          (row "operation before confirmation" (shape (run-operation (awaiting) c (ok-clock 2000))) "1,0,1,0,1")
+          (row "operation refusal keeps state"
+               (snapshot (p/verityresult-state (run-operation (awaiting) c (ok-clock 2000)))) (snapshot (awaiting)))
+          (row "mounted telemetry before confirmation" (shape (run-observe (awaiting) c (ok-clock 2000))) "1,0,1,0,1")
+          (row "unmounted telemetry before confirmation"
+               (shape (run-observe (awaiting) (unmounted-snap) (ok-clock 2000))) "1,0,1,0,1")
+          (row "tampered telemetry while awaiting quarantines"
+               (shape (run-observe (awaiting) (snap-with-mt c (mt-with-dev (mm0) 265289731)) (make-Reading 1 1 -50)))
+               "7,12,2,6,2")
+          (row "second admission while awaiting" (shape (run-admit (awaiting) (good))) "1,0,1,0,1")
+          (row "confirmation before admission" (shape (run-confirm (p/dm-verity-init) c (ok-clock 0))) "1,0,0,0,0")
+          (row "unmounted confirmation quarantines" (shape (run-confirm (awaiting) (unmounted-snap) (ok-clock 2000)))
+               "7,12,2,6,2")
+          (row "read-write confirmation quarantines" (shape (run-confirm (awaiting) rw (ok-clock 2000))) "7,12,2,6,2")
+          (row "other mapper device quarantines"
+               (shape (run-confirm (awaiting) (snap-with-mt c (mt-with-dev (mm0) 265289731)) (ok-clock 2000))) "7,12,2,6,2")
+          (row "other slot mapper quarantines"
+               (shape (run-confirm (awaiting)
+                                   (snap-with-mt c (mt-with-path (mt-with-name (mm0) "verity-rootfs-a")
+                                                                 "/dev/mapper/verity-rootfs-a"))
+                                   (ok-clock 2000)))
+               "7,12,2,6,2")
+          (row "mapper mounted elsewhere quarantines"
+               (shape (run-confirm (awaiting) (snap-with-mt c (mt-with-point (mm0) "/mnt")) (ok-clock 2000)))
+               "7,12,2,6,2")
+          (row "reloaded table at confirmation quarantines"
+               (shape (run-confirm (awaiting) (snap-with-tb c (tb-with-blocks (t0) 1001)) (ok-clock 2000)))
+               "7,12,2,3,2")
+          (row "exact confirmation, bad clock" (shape (run-confirm (awaiting) c (make-Reading 7 1 1000))) "2,0,1,0,1")
+          (row "bad clock keeps the awaiting state"
+               (snapshot (p/verityresult-state (run-confirm (awaiting) c (make-Reading 7 1 1000))))
+               (snapshot (awaiting)))
+          (row "exact confirmation" (shape ok) "0,2,3,0,2")
+          (row "different block device as root quarantines"
+               (shape (run-confirm (awaiting) (snap-with-mt c (mt-with-minor (mm0) 10)) (ok-clock 2000))) "7,12,2,6,2")
+          (row "unbound root device at confirmation quarantines"
+               (shape (run-confirm (awaiting) (snap-with-mt c (mt-with-major (mt-with-minor (mm0) 10) 1)) (ok-clock 2000))) "7,12,2,6,2")
+          (num "confirmation time stored" (p/veritystate-last-ms st) 1500)
+          (row "confirmed target name kept" (p/veritymount-target-name mt) "verity-rootfs-b")
+          (row "confirmed mapper path kept" (p/veritymount-mapper-path mt) "/dev/mapper/verity-rootfs-b")
+          (num "confirmed mapper device kept" (p/veritymount-mapper-device mt) 265289730)
+          (row "confirmed mount point kept" (p/veritymount-mount-point mt) "/")
+          (num "confirmed read-only flags kept" (p/veritymount-flags mt) 7)
+          (row "confirmed mounted kept" (tf (p/veritymount-mounted mt)) "true")
+          (row "operation after confirmation" (shape (run-operation st c (ok-clock 1500))) "0,2,3,0,2")
+          (row "telemetry after confirmation" (shape (run-observe st c (ok-clock 1600))) "0,2,3,0,2")
+          (row "second confirmation" (shape (run-confirm st c (ok-clock 1600))) "1,0,3,0,2")
+          (row "repeat confirmation missing mount quarantines"
+               (shape (run-confirm st (snap-with-mt c (mt-with-mounted (mm0) nil)) (ok-clock 1600))) "7,12,2,6,3")
+          (row "repeat confirmation unmounted listed device quarantines"
+               (shape (run-confirm st (unmounted-snap) (ok-clock 1600))) "7,12,2,6,3")
+          (row "repeat confirmation missing target quarantines"
+               (shape (run-confirm st (make-Snap 0 (t0) (case-dv (good)) (no-mount)) (ok-clock 1600))) "7,12,2,4,3")
+          (row "repeat confirmation incomplete mount id quarantines"
+               (shape (run-confirm st (snap-with-mt c (mt-with-mid (mm0) 0)) (ok-clock 1600))) "7,12,2,6,3")
+          (row "repeat confirmation incomplete superblock quarantines"
+               (shape (run-confirm st (snap-with-mt c (mt-with-sb (mm0) "")) (ok-clock 1600))) "7,12,2,6,3")
+          (row "repeat confirmation incomplete root device quarantines"
+               (shape (run-confirm st (snap-with-mt c (mt-with-major (mt-with-minor (mm0) 0) 0)) (ok-clock 1600))) "7,12,2,6,3")
+          (row "repeat confirmation unbound root device quarantines"
+               (shape (run-confirm st (snap-with-mt c (mt-with-minor (mm0) 301)) (ok-clock 1600))) "7,12,2,6,3")
+          (row "exact repeat keeps state"
+               (snapshot (p/verityresult-state (run-confirm st c (ok-clock 1600)))) (snapshot st))
+          (row "repeat confirmation changed binding fences"
+               (shape (run-confirm st (snap-with-mt c (mt-with-mid (mm0) 42)) (ok-clock 1600))) "7,12,2,6,3")
+          (row "repeat confirmation changed superblock fences"
+               (shape (run-confirm st (snap-with-mt c (mt-with-sb (mm0) "sb-other-99")) (ok-clock 1600))) "7,12,2,6,3")
+          (row "operation missing evidence fences"
+               (shape (run-operation st (make-Snap 0 (t0) (case-dv (good)) (no-mount)) (ok-clock 1600))) "7,12,2,4,3")
+          (row "operation unsupported table fences"
+               (shape (run-operation st (snap-with-tb c (tb-with-alg (t0) "sha1")) (ok-clock 1600))) "7,12,2,3,3")
+          (row "operation unmounted evidence fences"
+               (shape (run-operation st (unmounted-snap) (ok-clock 1600))) "7,12,2,6,3")
+          (row "operation listed but unmounted fences"
+               (shape (run-operation st (snap-with-mt c (mt-with-mounted (mm0) nil)) (ok-clock 1600))) "7,12,2,6,3")
+          (row "operation changed mount id fences"
+               (shape (run-operation st (snap-with-mt c (mt-with-mid (mm0) 42)) (ok-clock 1600))) "7,12,2,6,3")
+          (row "operation strictatime observed fences"
+               (shape (run-operation st (snap-with-mt c (mt-with-obs (mm0) 16777223)) (ok-clock 1600))) "7,12,2,6,3")
+          (row "operation noatime observed against relatime plan fences"
+               (shape (run-operation st (snap-with-mt c (mt-with-obs (mm0) 1031)) (ok-clock 1600))) "7,12,2,6,3")
+          (row "relatime plain observed still operates"
+               (shape (run-operation st (snap-with-mt c (mt-with-obs (mm0) 7)) (ok-clock 1600))) "0,2,3,0,2")
+          (row "strictatime confirmation quarantines"
+               (shape (run-confirm (awaiting) (snap-with-mt c (mt-with-obs (mm0) 16777223)) (ok-clock 2000))) "7,12,2,6,2")
+          (row "missing identity confirmation quarantines"
+               (shape (run-confirm (awaiting) (snap-with-mt c (mt-with-mid (mm0) 0)) (ok-clock 2000))) "7,12,2,6,2")
+          (row "missing superblock confirmation quarantines"
+               (shape (run-confirm (awaiting) (snap-with-mt c (mt-with-sb (mm0) "")) (ok-clock 2000))) "7,12,2,6,2")
+          (num "confirmed observed relatime kept" (p/veritymount-observed-flags mt) 2097159)
+          (num "confirmed mount id kept" (p/veritymount-mount-id mt) 41)
+          (num "confirmed major kept" (p/veritymount-root-dev-major mt) 253)
+          (num "confirmed minor kept" (p/veritymount-root-dev-minor mt) 2)
+          (row "confirmed superblock kept" (p/veritymount-root-superblock mt) "sb-root-01")
+          (row "read-write remount quarantines" (shape (run-observe st rw (make-Reading 1 1 -50))) "7,12,2,6,3")
+          (row "unmount quarantines" (shape (run-observe st (unmounted-snap) (ok-clock 1600))) "7,12,2,6,3")
+          (row "swapped mapper device quarantines"
+               (shape (run-observe st (snap-with-mt c (mt-with-dev (mm0) 265289731)) (ok-clock 1600))) "7,12,2,6,3")
+          (num "one-block rootfs is a table error"
+               (p/verityresult-code (run-admit (p/dm-verity-init) (blocks-case 1))) 4)
+          (num "two-block rootfs admitted" (p/verityresult-code (run-admit (p/dm-verity-init) (blocks-case 2))) 0))))
+
+;; ---------------------------------------------------------------------------
+;; Canonical device identity and contradictory unmounted evidence
+;; ---------------------------------------------------------------------------
+
+;; Body of the identity-boundary and M1 regression rows, as literals on the policy alone. Admission codes are 0 ok,
+;; 3 slot, 4 table and 6 mount; quarantine shapes are 7,12,2,6 with step 2 from the awaiting boot (step 3 once
+;; confirmed). Packed devices: 253:0 is 265289728, 253:1 is 265289729, 253:2 is 265289730, 1:0 is 1048576 and
+;; 4095:1048575 is 4294967295. The two aliasing rows pin both minor bounds: 252:1048578 and 254:-1048574 pack
+;; to 253:2 (265289730) and would confirm if either bound were dropped, while the unmodified policy quarantines.
+(def- device-identity-rows () -> (list Row)
+  (let ((c (clean-snap)) (u (unmounted-snap)))
+    (list (num "data device below canonical range refused"
+               (p/verityresult-code (run-admit (p/dm-verity-init) (wt (tb-with-data-dev (t0) 1048575)))) 4)
+          (num "data device at canonical minimum admitted"
+               (p/verityresult-code (run-admit (p/dm-verity-init) (wt (tb-with-data-dev (t0) 1048576)))) 0)
+          (num "data device at canonical maximum admitted"
+               (p/verityresult-code (run-admit (p/dm-verity-init) (wt (tb-with-data-dev (t0) 4294967295)))) 0)
+          (num "data device above maximum refused"
+               (p/verityresult-code (run-admit (p/dm-verity-init) (wt (tb-with-data-dev (t0) 4294967296)))) 4)
+          (num "hash device below canonical range refused"
+               (p/verityresult-code (run-admit (p/dm-verity-init) (wt (tb-with-hash-dev (t0) 1048575)))) 4)
+          (num "hash device at canonical minimum admitted"
+               (p/verityresult-code (run-admit (p/dm-verity-init) (wt (tb-with-hash-dev (t0) 1048576)))) 0)
+          (num "mapper device below canonical range refused"
+               (p/verityresult-code (run-admit (p/dm-verity-init) (wm (mt-with-dev (m0) 1048575)))) 6)
+          (num "mapper device at canonical minimum admitted"
+               (p/verityresult-code (run-admit (p/dm-verity-init) (wm (mt-with-dev (m0) 1048576)))) 0)
+          (num "mapper device at canonical maximum admitted"
+               (p/verityresult-code (run-admit (p/dm-verity-init) (wm (mt-with-dev (m0) 4294967295)))) 0)
+          (row "major 0 refused at confirmation"
+               (shape (run-confirm (awaiting)
+                                   (snap-with-mt c (mt-with-dev (mt-with-minor (mt-with-major (mm0) 0) 2) 2))
+                                   (ok-clock 2000))) "7,12,2,6,2")
+          (row "major 4096 refused at confirmation"
+               (shape (run-confirm (awaiting)
+                                   (snap-with-mt c (mt-with-dev (mt-with-minor (mt-with-major (mm0) 4096) 2) 4294967298))
+                                   (ok-clock 2000))) "7,12,2,6,2")
+          (row "minor 1048576 refused at confirmation"
+               (shape (run-confirm (awaiting)
+                                   (snap-with-mt c (mt-with-minor (mm0) 1048576))
+                                   (ok-clock 2000))) "7,12,2,6,2")
+          (row "aliasing minor above maximum refused at confirmation"
+               (shape (run-confirm (awaiting)
+                                   (snap-with-mt c (mt-with-minor (mt-with-major (mm0) 252) 1048578))
+                                   (ok-clock 2000))) "7,12,2,6,2")
+          (row "aliasing minor below zero refused at confirmation"
+               (shape (run-confirm (awaiting)
+                                   (snap-with-mt c (mt-with-minor (mt-with-major (mm0) 254) -1048574))
+                                   (ok-clock 2000))) "7,12,2,6,2")
+          (row "distinct pair 252:1048575 never confirms as 253:2"
+               (shape (run-confirm (awaiting)
+                                   (snap-with-mt c (mt-with-minor (mt-with-major (mm0) 252) 1048575))
+                                   (ok-clock 2000))) "7,12,2,6,2")
+          (row "canonical maximum pair confirms"
+               (shape (run-confirm (p/verityresult-state
+                                     (run-admit (p/dm-verity-init) (wm (mt-with-dev (m0) 4294967295))))
+                                   (snap-with-mt c (mt-with-dev (mt-with-minor (mt-with-major (mm0) 4095) 1048575) 4294967295))
+                                   (ok-clock 2000))) "0,2,3,0,2")
+          (row "mount id 4294967296 refused at confirmation"
+               (shape (run-confirm (awaiting) (snap-with-mt c (mt-with-mid (mm0) 4294967296)) (ok-clock 2000))) "7,12,2,6,2")
+          (row "mount id 4294967295 confirms"
+               (shape (run-confirm (awaiting) (snap-with-mt c (mt-with-mid (mm0) 4294967295)) (ok-clock 2000))) "0,2,3,0,2")
+          (row "superblock length 128 confirms"
+               (shape (run-confirm (awaiting) (snap-with-mt c (mt-with-sb (mm0) (rep "s" 128))) (ok-clock 2000))) "0,2,3,0,2")
+          (row "superblock length 129 refused at confirmation"
+               (shape (run-confirm (awaiting) (snap-with-mt c (mt-with-sb (mm0) (rep "s" 129))) (ok-clock 2000))) "7,12,2,6,2")
+          (row "unmounted with mount id while awaiting quarantines"
+               (shape (run-observe (awaiting) (snap-with-mt u (mt-with-mid (m0) 41)) (ok-clock 2000))) "7,12,2,6,2")
+          (row "unmounted with root major while awaiting quarantines"
+               (shape (run-observe (awaiting) (snap-with-mt u (mt-with-major (m0) 253)) (ok-clock 2000))) "7,12,2,6,2")
+          (row "unmounted with root minor while awaiting quarantines"
+               (shape (run-observe (awaiting) (snap-with-mt u (mt-with-minor (m0) 2)) (ok-clock 2000))) "7,12,2,6,2")
+          (row "unmounted with superblock while awaiting quarantines"
+               (shape (run-observe (awaiting) (snap-with-mt u (mt-with-sb (m0) "sb-root-01")) (ok-clock 2000))) "7,12,2,6,2")
+          (row "unmounted with mount id fences operation while awaiting"
+               (shape (run-operation (awaiting) (snap-with-mt u (mt-with-mid (m0) 41)) (ok-clock 2000))) "7,12,2,6,2")
+          (row "unmounted with mount id at confirmation quarantines"
+               (shape (run-confirm (awaiting) (snap-with-mt u (mt-with-mid (m0) 41)) (ok-clock 2000))) "7,12,2,6,2")
+          (row "clean unmounted while awaiting stays out of phase"
+               (shape (run-observe (awaiting) u (ok-clock 2000))) "1,0,1,0,1"))))
+
+;; ---------------------------------------------------------------------------
+;; The seeded walk
+;; ---------------------------------------------------------------------------
+
+;; Steps and seed.
+(def- STEPS () -> i64 2500)
+(def- SEED () -> i64 531)
+;; SHA-256 over all steps, and of the last state.
+(def- GOLDEN-WALK () -> str "f2ddd7096ff952bf58062d37ccef572e635e2d22c0c0d5e7f90cb9e0e524ac83")
+(def- GOLDEN-STATE () -> str "50a94b5440b8e63fd4516a52e3764ed21c85b27475f971c04673ec111aea8d05")
+
+;; One step of the MINSTD generator.
+(def- rand-next ((r i64)) -> i64 (mod (fx* r 48271) 2147483647))
+
+;; A number below n from r, with its own salt for each use in a step.
+(def- pick ((r i64) (salt i64) (n i64)) -> i64
+  (let ((a (rand-next (fx+ (mod r 1000000007) (fx* salt 7919)))))
+    (mod (fxshr (rand-next (fxxor a (fxshr a 15))) 5) n)))
+
+;; Walk state: both states, the digest chain, masks of codes, actions, phases and reasons, and the first difference.
+(struct Walk (st p/VerityState) (m Model) (dig str) (codes i64) (actions i64) (phases i64) (reasons i64) (bad str))
+
+;; A valid admission case that varies slot, epoch, mode, flags, shape and time.
+(def- valid-case ((r i64)) -> Case
+  (let* ((slot (pick r 1 2))
+         (epoch (at (vec 1 7 100 4294967295) (pick r 2 4)))
+         (bs (at (vec 4096 8192 16384) (pick r 3 3)))
+         (blocks (at (vec 2 128 129 1000 5000) (pick r 4 5))))
+    (make-Case (make-Sl slot epoch (if (fx= (pick r 5 2) 0) 0 epoch) (DIGEST) t t)
+               (make-Tb 1 0 (fx/ (fx* blocks bs) 512) 265289728 265289729 bs bs blocks 0 "sha256" (DIGEST)
+                        (if (fx= (pick r 6 2) 0) (SALT) (rep "c" 128))
+                        (list (if (fx= (pick r 7 2) 0) "restart_on_corruption" "panic_on_corruption")))
+               (make-Dv 100000000 100000000)
+               (mt-with-dev (mapper slot epoch (if (fx= (pick r 8 2) 0) 7 1031))
+                            (at (vec 265289730 265289731 4294967295) (pick r 23 3)))
+               (ok-clock (pick r 9 5000)))))
+
+;; A case from the catalogs, a valid one often, and a wrong root digest often enough to reach its code.
+(def- walk-case ((r i64)) -> Case
+  (let ((k (pick r 10 10)))
+    (cond
+      ((fx= (pick r 22 12) 0) (wt (tb-with-digest (t0) (DIGEST2))))
+      ((fx< k 4) (valid-case r))
+      ((fx= k 4) (at (slot-cases) (pick r 11 (len (slot-cases)))))
+      ((fx= k 5) (at (table-cases) (pick r 12 (len (table-cases)))))
+      ((fx= k 6) (at (crypto-cases) (pick r 13 (len (crypto-cases)))))
+      ((fx= k 7) (at (geometry-cases) (pick r 14 (len (geometry-cases)))))
+      (t (at (mount-clock-cases) (pick r 15 (len (mount-clock-cases))))))))
+
+;; A clock for the current boot: mostly exact and forward, sometimes clamped, wrong, regressive or absent.
+(def- walk-clock ((m Model) (r i64)) -> Reading
+  (let* ((base (if (fx< (model-last m) 0) 0 (model-last m))) (k (pick r 16 10)))
+    (cond
+      ((fx< k 6) (ok-clock (fx+ base (pick r 17 3000))))
+      ((fx= k 6) (make-Reading 7 1 base))
+      ((fx= k 7) (make-Reading 1 0 (fx+ base 10)))
+      ((fx= k 8) (ok-clock (fx- base (fx+ 1 (pick r 18 500)))))
+      (t (make-Reading -1 -1 -1)))))
+
+;; The mounted form of a mount: itself when already mounted, else the same planned binding with observed facts set.
+(def- exact-mount ((x Mt)) -> Mt
+  (if (mt-mounted x)
+    x
+    (make-Mt (mt-active x) (mt-slot x) (mt-epoch x) (mt-flags x) (mt-name x) (mt-path x) (mt-dev x) (mt-point x) t
+             (if (fx= (mt-flags x) 1031) 1031 2097159) 41 (fx/ (mt-dev x) 1048576) (mod (mt-dev x) 1048576) "sb-root-01")))
+;; A snapshot of what the oracle has bound, usually exact and sometimes with one thing wrong or an event.
+(def- walk-snap ((m Model) (r i64)) -> Snap
+  (let* ((exact (make-Snap 0 (model-tb m) (model-dv m) (exact-mount (model-mt m))))
+         (k (pick r 19 22)))
+    (cond
+      ((fx< k 5) exact)
+      ((fx= k 5) (snap-with-event exact (fx- (pick r 20 14) 2)))
+      ((fx= k 6) (snap-with-mt exact (mt-with-active (snap-mt exact) nil)))
+      ((fx= k 7) (snap-with-tb exact (tb-with-blocks (model-tb m) (fx+ (tb-blocks (model-tb m)) 1))))
+      ((fx= k 8) (snap-with-tb exact (tb-with-digest (model-tb m) (DIGEST2))))
+      ((fx= k 9) (snap-with-mt exact (mt-with-flags (snap-mt exact) (fx+ (mt-flags (model-mt m)) 1))))
+      ((fx= k 10) (snap-with-mt exact (mt-with-epoch (snap-mt exact) (fx+ (model-epoch m) 1))))
+      ((fx= k 11) (snap-with-mt exact (mt-with-dev (snap-mt exact) (fx+ (mt-dev (model-mt m)) 1))))
+      ((fx= k 12) (snap-with-mt exact (mt-with-name (snap-mt exact) "verity-rootfs-c")))
+      ((fx= k 13) (snap-with-mt exact (mt-with-point (snap-mt exact) "/mnt")))
+      ((fx= k 14) (snap-with-mt exact (mt-with-mounted (snap-mt exact) nil)))
+      ((fx= k 15) (snap-with-mt exact (mt-with-path (snap-mt exact) "/dev/dm-0")))
+      ((fx= k 16) (snap-with-mt exact (mt-with-obs (snap-mt exact) (fx+ (mt-obs (snap-mt exact)) 1))))
+      ((fx= k 17) (snap-with-mt exact (mt-with-mid (snap-mt exact) (fx+ (mt-mid (snap-mt exact)) 1))))
+      ((fx= k 18) (snap-with-mt exact (mt-with-major (snap-mt exact) (fx+ (mt-major (snap-mt exact)) 1))))
+      ((fx= k 19) (snap-with-mt exact (mt-with-minor (snap-mt exact) (fx+ (mt-minor (snap-mt exact)) 1))))
+      ((fx= k 20) (snap-with-mt exact (mt-with-sb (snap-mt exact) "sb-other-99")))
+      (t (snap-with-dv exact (make-Dv (fx+ (dv-data-cap (model-dv m)) 1) (dv-hash-cap (model-dv m))))))))
+
+;; Settle one step: compare it whole, extend the digest and note what it reached.
+(def- settle ((wk Walk) (i i64) (what str) (r p/VerityResult) (mr MRes)) -> Walk
+  (let* ((st (p/verityresult-state r)) (got (got-text r)) (want (want-text mr)))
+    (make-Walk st (mres-m mr)
+               (c/sha256-hex (cat (walk-dig wk) "\n" what "\n" got))
+               (fxor (walk-codes wk) (fxshl 1 (p/verityresult-code r)))
+               (fxor (walk-actions wk) (fxshl 1 (p/verityresult-actions r)))
+               (fxor (walk-phases wk) (fxshl 1 (p/veritystate-phase st)))
+               (fxor (walk-reasons wk) (fxshl 1 (p/veritystate-reason st)))
+               (cond
+                 ((not (equal (walk-bad wk) "")) (walk-bad wk))
+                 ((equal got want) "")
+                 (t (cat "step " (str i) " " what ": got " got ", want " want))))))
+
+;; One step: a new boot, an admission, a confirmation, a snapshot, an operation, corruption or an emergency lock. New boots come
+;; often, each probed with the clean event so the fresh state itself is compared, because quarantine is rightly
+;; absorbing and a single boot would test little after the first tamper.
+(def- step ((wk Walk) (i i64) (r i64)) -> Walk
+  (let ((k (pick r 0 100)) (m (walk-m wk)) (st (walk-st wk)))
+    (cond
+      ((fx< k 14)
+       (settle wk i "boot" (run-corrupt (p/dm-verity-init) 0 (ok-clock 0)) (m-corrupt (m-init) 0)))
+      ((fx< k 42) (let ((x (walk-case r))) (settle wk i "admit" (run-admit st x) (m-admit m x))))
+      ((fx< k 58) (let ((x (walk-snap m r)) (ck (walk-clock m r)))
+                    (settle wk i "confirm" (run-confirm st x ck) (m-confirm m x ck))))
+      ((fx< k 74) (let ((x (walk-snap m r)) (ck (walk-clock m r)))
+                    (settle wk i "observe" (run-observe st x ck) (m-observe m x ck))))
+      ((fx< k 85) (let ((x (walk-snap m r)) (ck (walk-clock m r)))
+                    (settle wk i "operation" (run-operation st x ck) (m-operation m x ck))))
+      ((fx< k 95) (let ((e (fx- (pick r 21 14) 2)))
+                    (settle wk i "corrupt" (run-corrupt st e (walk-clock m r)) (m-corrupt m e))))
+      (t (let ((ck (walk-clock m r)))
+           (settle wk i "emergency" (p/dm-verity-emergency-lock st (reading-id ck) (reading-status ck) (reading-ms ck))
+                   (m-corrupt m 5)))))))
+
+;; Run the steps from i on.
+(def- walk-from ((wk Walk) (i i64) (r i64)) -> Walk
+  (if (fx>= i (STEPS)) wk (walk-from (step wk i r) (fx+ i 1) (rand-next r))))
+
+;; The whole walk.
+(def- run-walk () -> Walk
+  (walk-from (make-Walk (p/dm-verity-init) (m-init) "" 0 0 0 0 "") 0 (SEED)))
+
+;; The walk report: agreement, what it reached and both pinned digests.
+(def- walk-report () -> str
+  (let* ((wk (run-walk)) (last (c/sha256-hex (snapshot (walk-st wk)))))
+    (cat (table "seeded walk against the oracle"
+                (list (row "every step equals the oracle" (walk-bad wk) "")
+                      (num "codes 0..8 all reached" (walk-codes wk) 511)
+                      (num "actions 0,1,2,12 all reached" (walk-actions wk) 4103)
+                      (num "phases 0..3 all reached" (walk-phases wk) 15)
+                      (num "reasons 0..8 all reached" (walk-reasons wk) 511)
+                      (row "digest of all steps" (walk-dig wk) (GOLDEN-WALK))
+                      (row "digest of the last state" last (GOLDEN-STATE))))
+         "steps " (str (STEPS)) ", seed " (str (SEED)) "\n"
+         "walk  sha256 " (walk-dig wk) "\n"
+         "state sha256 " last "\n")))
+
+;; Everything this file checks, as text that must be the same on every target.
+(def- report () -> str
+  (cat (table "constants and clock ties" (constant-rows))
+       (table "hash tree sizes" (tree-rows))
+       (table "signed slot metadata" (case-rows "slot" (slot-cases) 0 nil))
+       (table "table scalars" (case-rows "table" (table-cases) 0 nil))
+       (table "digest, salt and options" (case-rows "crypto" (crypto-cases) 0 nil))
+       (table "geometry and overlap" (case-rows "geometry" (geometry-cases) 0 nil))
+       (table "mount and clock" (case-rows "mount" (mount-clock-cases) 0 nil))
+       (table "check order" (order-rows))
+       (table "exhaustive loops" (exhaustive-rows))
+       (table "mount confirmation catalog" (confirm-rows (confirm-cases) 0 nil))
+       (table "mount confirmation gates" (confirm-gate-rows))
+       (table "canonical device identity" (device-identity-rows))
+       (table "runtime snapshots" (snap-rows (snap-cases) 0 nil))
+       (table "latched barrier" (barrier-rows))
+       (walk-report)))
+
+;; Print the report and exit nonzero on any failure.
+(def xa-cli-main () -> i64 !io
+  (let ((r (report)))
+    (print (s/trim r))
+    (if (s/contains r "[FAIL]") 1 0)))

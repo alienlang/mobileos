@@ -552,6 +552,45 @@ system; missing system calls fail closed. Live device access and the P5 QEMU boo
 P5 has not run. `hal/linux/virtio_rng_entropy_policy.aln` is a pure Backend B boot-entropy policy that nothing calls:
 it is not yet wired into `core/keychain.aln` or `core/authority.aln`.
 P5 has not run.
+`hal/linux/dm_verity_rootfs_policy.aln` is the pure (`--caps none`), unwired and host-tested Linux dm-verity rootfs
+policy. Upstream `os.boot_ctl` and `os.boot_access` keep the A/B slot state, slot choice and anti-rollback records,
+while this policy owns only the Linux side: it validates one closed dm-verity version 1 sha256 table, pins its root
+digest to the signed active-slot metadata it is given, allows only `restart_on_corruption` or `panic_on_corruption`,
+and admits a single verified rootfs with no fallback to an unverified or read-write rootfs; one-block data devices
+are explicitly excluded. Admitting the table only binds the active slot's canonical mapper name, path, planned flags
+and kernel device for `/` and orders the mount, so no operation or clean telemetry is allowed until a fresh whole
+snapshot confirms that same mapper is actually mounted read-only as the root with observed flags that normalize to
+the plan and with the effective root identity (mount id, root device major and minor, superblock) bound from that
+snapshot. Every device id there, data, hash, mapper and the observed root major and minor, is the canonical Linux
+major and minor packed as major times 1048576 plus minor (major 1 to 4095, minor 0 to 1048575, major 0 refused),
+and the adapter feeds the snapshot from a stable read of the DM table and DM status (`DM_TABLE_STATUS`, `DM_DEV_STATUS`),
+which return `dm_ioctl.event_nr`, `dm_ioctl.target_count` and `dm_ioctl.flags` plus the full dm-verity target table
+parameters (root digest, salt, data and hash device numbers, status letter `V` or `C`) plus mountinfo and root stat,
+re-read as the full `DM_TABLE_STATUS` target line and root digest alongside `DM_DEV_STATUS`, mountinfo and root stat to
+confirm it did not move, failing closed when it cannot be read or changed, because a same-device table swap leaves
+major:minor and mount id identical so only that full table and root digest re-read catches it. Neither ioctl returns a
+table generation field. The confirmed mount stays in
+the state, and corruption, a reloaded or changed live table, mapper or mount
+(a read-write remount or an unmount included, and any contradictory unmounted evidence while awaiting the mount),
+a missing target or an emergency lock latch quarantine for the rest
+of the boot and demand an authority lock fence plus a durable recovery-reboot barrier, even when the clock is broken,
+because that path stores no time. Normal calls instead need an exact `CLOCK-OK` `CLOCK_BOOTTIME` reading, and every
+protected operation must carry a fresh whole snapshot as root evidence that fences on missing, incomplete or
+unsupported evidence before the operation is admitted. One PID 1 integrity owner serializes every call and
+holds the only authoritative state, which is deliberately not serializable for resume: a same-boot claim keyed by
+the kernel boot generation means a restarted owner fences authority first, then attempts a bounded persistence of
+the latched step, reason and boot generation to pre-allocated pstore, NVRAM or BCB, reboots into recovery when the
+write completes, and halts in the current boot on failure or timeout rather than ever initializing a fresh,
+unquarantined boot. A failed or timed-out persistence leaves no durable barrier and no healthy-boot marker that forces
+recovery, so for the current boot the owner keeps the lock fence held, never clears the pending barrier and never enters
+a normal unlocked session, and halts and stays locked with no unlocked operation until external recovery. This pure
+`--caps none` policy has no bootloader or NVRAM write mechanism of its own, so a barrier record that is not persisted
+before power loss or reboot does not survive it: if the platform bootloader and initramfs provide no out-of-band
+rollback-protected barrier store or forced-recovery latch, the next boot starts empty from a fresh `dm-verity-init` on
+the established slot and can lose the quarantine across an unrecorded reboot. Cross-reboot persistence therefore depends
+on the host and bootloader persisting the barrier record, or failing to recovery when the durable store is unreadable,
+and is lost otherwise. A slow or hung write never delays the fence or the reboot. PID 1 does not mount a
+live dm-verity rootfs yet, so the policy is not a booted-system claim; its header lists what the future adapter owes.
 
 Hardware privacy is split by device family, because one policy that tried to cover every sensor would end
 up granting the weakest rules to all of them. `hal/linux/sensor_privacy_policy.aln` owns Linux IIO and IMU
