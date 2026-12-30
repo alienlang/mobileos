@@ -486,6 +486,26 @@ adapter implementing the 10 safety obligations in `init_linux.aln` section 13. H
 system; missing system calls fail closed. Live device access and the P5 QEMU boot harness remain unverified.
 P5 has not run. `hal/linux/virtio_rng_entropy_policy.aln` is a pure Backend B boot-entropy policy that nothing calls:
 it is not yet wired into `core/keychain.aln` or `core/authority.aln`.
+P5 has not run.
+
+Hardware privacy is split by device family, because one policy that tried to cover every sensor would end
+up granting the weakest rules to all of them. `hal/linux/sensor_privacy_policy.aln` owns Linux IIO and IMU
+streams, plus trusted proximity and ambient light. It's pure and capability-free, and no broker calls it
+yet, so it doesn't close any hole in a running system today. The policy gives apps 0 Hz and revokes every
+app stream and high-rate grant while the device is lock-fenced, while a PIN keypad, a secret field, a
+biometric prompt or a consent dialog is up, during lockdown, and while Sensors Off is on. That fence
+matters more than the rate caps, since a fast accelerometer or gyroscope can help recover taps on a
+keypad. The shell names each secret surface separately, so closing a password field doesn't reopen the
+sensors under its confirmation field. A foreground app otherwise gets at most 50 Hz in total for one
+sensor, or 200 Hz with a grant bound to its current focus, and staggered or recreated listeners can't
+add up to more than that. Its samples arrive coarsely quantized in batches that expire instead of
+arriving late, while a focus change evicts grant-dependent streams and purges every pending batch. The
+hard budget is 32 open streams, with 30 for apps and 2 reserved for trusted roles. Proximity stays
+with the shell during a call and ambient light stays with the display role; neither one reaches an app.
+Camera and microphone capture on V4L2 and ALSA belongs to a `camera_mic_privacy_policy`, and GNSS belongs
+to a `location_privacy_policy`. Neither sibling exists in the tree yet, and the sensor policy isn't a
+substitute for either. Upstream `os.hal_sensor` covers a different job, capture permits and power rails
+for AlienOS endpoints, so the Linux policy doesn't copy it.
 The design below describes the target.
 
 `hal/linux/nfc_tap_privacy_policy.aln` is an unwired pure Backend B policy, and no NFC service calls it yet. It owns NFC

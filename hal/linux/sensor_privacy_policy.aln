@@ -1,0 +1,1068 @@
+;;; hal/linux/sensor_privacy_policy.aln -- Backend B IIO sensor privacy, rate and batching policy.
+;;; Pure Alien (--caps none). The caller owns every IIO descriptor and this module decides, from the live
+;;; core.authority state and trusted shell events, whether an app may hold a motion or pressure stream and
+;;; whether a sample may enter or leave that stream's batch. No sensor broker calls this module yet.
+;;;
+;;; Ownership: this module owns Linux IIO and IMU streams, plus the trusted proximity and ambient-light
+;;; streams. Camera and microphone capture on V4L2 and ALSA belongs to a camera_mic_privacy_policy, and
+;;; GNSS belongs to a location_privacy_policy; neither sibling is in this tree yet, and neither may use
+;;; this module as a substitute. Upstream os.hal_sensor is a different job: it models capture permits and
+;;; power rails for AlienOS sensor endpoints, and it knows nothing about Linux IIO sampling rates, secret
+;;; input fields or the MobileOS lock fence, so nothing here copies or reimplements it.
+;;;
+;;; High-rate motion sensors leak secrets. An accelerometer or gyroscope running fast enough can recover
+;;; taps on a PIN keypad, and a magnetometer or barometer adds more signal, so app delivery stops outright
+;;; rather than slowing down whenever a secret is being entered:
+;;; - The app fence gives 0 Hz and revokes every app stream and high-rate grant while auth/lock-fenced? holds
+;;;   on the live AuthorityState (before first unlock, locked, a lock or neutral latch still pending, or a
+;;;   revocation barrier or display quarantine pending), while lockdown latches, while the shell reports a
+;;;   PIN keypad, a password or other secret field, a biometric prompt or a system consent dialog, while
+;   core.authority itself holds an active consent prompt, and while the global Sensors Off switch is on.
+;;;   The shell names every secret surface with its own token, and this policy tracks each start in a
+;;;   bounded table, because a consent dialog can open over a password field and a password field sits
+;;;   beside its confirmation field. Ending any one of them, including a duplicate or unknown-kind
+;;;   surface, must not reopen the sensors under another one that is still visible.
+;;; - Proximity and ambient light never reach an app. The trusted shell alone may stream proximity, and
+;;;   only during a call, for pocket and ear screen-off; the display role alone may stream ambient light
+;;;   for auto-brightness. Lock and secret input do not stop those two, because a locked call still needs
+;;;   its ear sensor, but Sensors Off revokes them too.
+; - A third-party app may subscribe only while it is the foreground app in the live AuthorityState. The
+;;;   default ceiling is 50 Hz and a grant raises it to 200 Hz, and both ceilings bind the aggregate for
+;;;   one app and one sensor, not each listener on its own. Admission adds the exact rates of every
+;;;   listener, while a short-lived ledger spaces accepted samples across listeners and across stream
+;;;   churn, so eight staggered or repeatedly recreated listeners still cannot build a faster stream.
+;;;   The grant is bound to the current session, focus and barrier epochs, and at most one grant record
+;;;   is ever kept. Any focus change evicts every subscription that needed the grant and purges every
+;;;   pending batch from the old focus, so a later grant cannot revive either one.
+;;; - Samples are coarsely quantized in fixed point as they enter a batch and a batch leaves no sooner
+;;;   than 100 ms after its window opened, dropping instead of delivering once it is more than 1000 ms
+;;;   stale. Pending samples go on the front of the batch and it is reversed once when it leaves, so a
+;;;   long batch costs linear work. The hard stream budget is 32 open streams altogether, made up of
+;;;   at most 30 app streams and the 2 reserved trusted streams, with at most 8 streams for one app.
+;;;   That reservation means a full app table cannot take the ear sensor away from a call.
+;;;
+;;; Time comes from a hal/linux/clock_base.aln CLOCK_BOOTTIME reading, through sensor-now-from-clock,
+;;; because boottime counts suspended time and a batch queued before suspend then expires instead of
+;;; looking fresh on resume. The adapter takes the whole ClockStep and accepts only a CLOCK-OK reading
+;;; whose time agrees with its state, since a clamped regressive reading carries an old uptime that
+;;; must not look fresh. The full range works, well past the 49.71 days where u32 milliseconds wrap
+;;; and past 366 days. Every revoking event -- lock now, lockdown, focus lost, secret input start,
+;;; Sensors Off on, app exit, grant revoked, call end and unsubscribe -- still revokes on a negative,
+;;; regressive or out-of-range timestamp, without storing that timestamp. Non-revoking calls refuse a
+;;; bad clock, although they still clear app streams when the authority state they were handed shows
+;;; the fence closed.
+;;;
+;;; Duties this module cannot discharge itself, for the future broker and shell:
+;;; - The shell reports every secret surface before it becomes visible, with a token it does not share
+;;;   with another visible surface, and it ends that exact token and kind only after the surface is
+;;;   hidden. A report that arrives late has already let samples into a batch. When a broker restarts,
+;;;   the shell re-reports every visible surface before the broker admits an app.
+;;; - The broker discards kernel queues and its own buffers on every revocation, and it ingests only samples
+;;;   captured after the subscription that receives them. This policy sees the time of the call, not the
+;;;   capture time of a queued IIO sample.
+;;; - The broker authenticates callers from the transport, programs the hardware at no more than the admitted
+;;;   aggregate, and never hands an app an IIO descriptor. App ids and client kinds here are claims, not
+;;;   proof. It also takes every timestamp from sensor-now-from-clock and passes a refused reading
+;;;   through as -1, rather than reaching for an uptime the clock policy didn't accept.
+
+(module hal.linux.sensor_privacy_policy
+  (export
+    SENSOR-ACCEL SENSOR-GYRO SENSOR-MAG SENSOR-BARO SENSOR-PROXIMITY SENSOR-ALS
+    SENSOR-SECRET-PIN SENSOR-SECRET-PASSWORD SENSOR-SECRET-BIOMETRIC SENSOR-SECRET-CONSENT SENSOR-SECRET-UNKNOWN
+    SENSOR-CLIENT-SHELL SENSOR-CLIENT-DISPLAY
+    SENSOR-MAX-DEFAULT-HZ SENSOR-MAX-HIGH-HZ SENSOR-MIN-PERIOD-MS SENSOR-MIN-HIGH-PERIOD-MS SENSOR-MAX-PERIOD-MS
+    SENSOR-MIN-BATCH-MS SENSOR-MAX-BATCH-MS SENSOR-FLUSH-GRACE-MS
+    SENSOR-MAX-STREAMS-PER-APP SENSOR-MAX-STREAMS SENSOR-MAX-APP-STREAMS SENSOR-MAX-SYSTEM-STREAMS
+    SENSOR-MAX-SECRET-SURFACES SENSOR-MAX-RATE-MARKS SENSOR-MAX-GRANTS
+    SENSOR-MAX-APP-ID-BYTES SENSOR-MAX-STREAM-ID SENSOR-MAX-UPTIME-MS
+    SENSOR-OK SENSOR-ERR-BAD-CLOCK SENSOR-REVOKED-BAD-CLOCK SENSOR-ERR-STALE-AUTH SENSOR-ERR-LOCKED
+    SENSOR-ERR-LOCKDOWN SENSOR-ERR-SECRET SENSOR-ERR-SENSORS-OFF SENSOR-ERR-BAD-APP SENSOR-ERR-NOT-FOREGROUND
+    SENSOR-ERR-BAD-KIND SENSOR-ERR-SYSTEM-ONLY SENSOR-ERR-BAD-STREAM-ID SENSOR-ERR-BAD-RATE SENSOR-ERR-NO-GRANT
+    SENSOR-ERR-DUPLICATE SENSOR-ERR-PER-APP-FULL SENSOR-ERR-GLOBAL-FULL SENSOR-ERR-NO-STREAM SENSOR-ERR-TOO-SOON
+    SENSOR-ERR-BAD-SAMPLE SENSOR-ERR-NOT-DUE SENSOR-ERR-EXPIRED SENSOR-ERR-EMPTY SENSOR-ERR-BAD-CLIENT
+    SENSOR-ERR-NO-CALL SENSOR-ERR-NOT-LOCKDOWN SENSOR-ERR-RATE-CAP SENSOR-ERR-RATE-LEDGER-FULL
+    SENSOR-ERR-NO-SECRET SENSOR-ERR-SECRET-OVERFLOW
+    SensorSample sensorsample-p sensorsample-x sensorsample-y sensorsample-z
+    SensorStream sensorstream-p sensorstream-app-id sensorstream-stream-id sensorstream-kind
+    sensorstream-period-ms sensorstream-batch-ms sensorstream-grant-dependent
+    sensorstream-window-start-ms sensorstream-has-sample
+    sensorstream-last-sample-ms sensorstream-pending
+    SystemStream systemstream-p systemstream-client systemstream-kind systemstream-period-ms
+    systemstream-has-sample systemstream-last-sample-ms
+    HighRateGrant highrategrant-p highrategrant-app-id highrategrant-session-epoch
+    highrategrant-focus-epoch highrategrant-barrier-gen
+    SecretSurface secretsurface-p secretsurface-surface-id secretsurface-kind
+    RateMark ratemark-p ratemark-app-id ratemark-kind ratemark-last-ms
+    SensorPrivacyState sensorprivacystate-p sensorprivacystate-has-clock sensorprivacystate-last-ms
+    sensorprivacystate-has-auth sensorprivacystate-seen-session sensorprivacystate-seen-focus
+    sensorprivacystate-seen-barrier sensorprivacystate-seen-foreground
+    sensorprivacystate-secrets sensorprivacystate-secret-overflow sensorprivacystate-sensors-off
+    sensorprivacystate-lockdown sensorprivacystate-call-active sensorprivacystate-streams
+    sensorprivacystate-system-streams sensorprivacystate-grants sensorprivacystate-rate-marks
+    SensorStep sensorstep-p sensorstep-state sensorstep-status sensorstep-samples
+    sensor-init sensor-now-from-clock sensor-valid-app-id? sensor-app-kind? sensor-system-kind?
+    sensor-quantize sensor-app-stream-count sensor-total-app-stream-count sensor-stream-count
+    sensor-subscribe sensor-unsubscribe sensor-ingest sensor-flush sensor-grant-high-rate
+    sensor-lock-now sensor-lockdown sensor-lockdown-end sensor-focus-lost
+    sensor-secret-start sensor-secret-end sensor-sensors-off sensor-app-exit sensor-grant-revoked
+    sensor-call-start sensor-call-end sensor-system-subscribe sensor-system-sample)
+
+  (import core.authority :as auth)
+  (import hal.linux.clock_base :as cb)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Kinds, limits and status codes
+  ;; ---------------------------------------------------------------------------
+
+  ;; Accelerometer, in mm/s^2 on three axes.
+  (def SENSOR-ACCEL () -> i64 1)
+  ;; Gyroscope, in millidegrees per second on three axes.
+  (def SENSOR-GYRO () -> i64 2)
+  ;; Magnetometer, in nanotesla on three axes.
+  (def SENSOR-MAG () -> i64 3)
+  ;; Barometer, in pascals on x alone.
+  (def SENSOR-BARO () -> i64 4)
+  ;; Proximity, 0 for near and 1 for far on x alone. Trusted shell only.
+  (def SENSOR-PROXIMITY () -> i64 5)
+  ;; Ambient light, in lux on x alone. Display role only.
+  (def SENSOR-ALS () -> i64 6)
+
+  ;; Secret input kind: the PIN keypad.
+  (def SENSOR-SECRET-PIN () -> i64 1)
+  ;; Secret input kind: a password or other secret text field.
+  (def SENSOR-SECRET-PASSWORD () -> i64 2)
+  ;; Secret input kind: a biometric prompt.
+  (def SENSOR-SECRET-BIOMETRIC () -> i64 3)
+  ;; Secret input kind: a system consent or permission dialog.
+  (def SENSOR-SECRET-CONSENT () -> i64 4)
+  ;; Kind for a secret surface the shell could not classify. Any other unknown kind fences too, and the
+  ;; policy keeps the exact kind it was given so ending a surface still needs an exact match.
+  (def SENSOR-SECRET-UNKNOWN () -> i64 5)
+
+  ;; System client: the trusted shell, which may stream proximity during a call and nothing else.
+  (def SENSOR-CLIENT-SHELL () -> i64 1)
+  ;; System client: the display role, which may stream ambient light and nothing else.
+  (def SENSOR-CLIENT-DISPLAY () -> i64 2)
+
+  ;; Default app sampling ceiling in hertz.
+  (def SENSOR-MAX-DEFAULT-HZ () -> i64 50)
+  ;; App sampling ceiling in hertz with an explicit foreground high-rate grant.
+  (def SENSOR-MAX-HIGH-HZ () -> i64 200)
+  ;; Shortest default app period in milliseconds, which is 50 Hz.
+  (def SENSOR-MIN-PERIOD-MS () -> i64 20)
+  ;; Shortest granted app period in milliseconds, which is 200 Hz.
+  (def SENSOR-MIN-HIGH-PERIOD-MS () -> i64 5)
+  ;; Longest app period in milliseconds. A slower stream would only hold a table slot for nothing.
+  (def SENSOR-MAX-PERIOD-MS () -> i64 60000)
+  ;; Shortest app batch window in milliseconds, so no app sees a sample younger than this bound allows.
+  (def SENSOR-MIN-BATCH-MS () -> i64 100)
+  ;; Longest app batch window in milliseconds, which also bounds a pending batch at 200 samples.
+  (def SENSOR-MAX-BATCH-MS () -> i64 1000)
+  ;; How long after a batch falls due it may still leave. Past this the batch is dropped, not delivered.
+  (def SENSOR-FLUSH-GRACE-MS () -> i64 1000)
+  ;; Most streams one app may hold, across all kinds and listener ids.
+  (def SENSOR-MAX-STREAMS-PER-APP () -> i64 8)
+  ;; Most open streams altogether. The app and trusted budgets below add up to exactly this hard cap.
+  (def SENSOR-MAX-STREAMS () -> i64 32)
+  ;; Most app streams in the whole table, suspended ones included.
+  (def SENSOR-MAX-APP-STREAMS () -> i64 30)
+  ;; Trusted streams reserved inside the total: proximity for the shell and ambient light for the display.
+  (def SENSOR-MAX-SYSTEM-STREAMS () -> i64 2)
+  ;; Most secret surfaces tracked one by one. A start past this latches the overflow fence instead of
+  ;; being forgotten, because a forgotten keypad is much worse than sensors that stay off.
+  (def SENSOR-MAX-SECRET-SURFACES () -> i64 64)
+  ;; Most fresh per-app, per-sensor sample marks. A mark is dropped once it is 20 ms old, when no
+  ;; spacing rule can still need it, and a full ledger refuses an unrecorded sample for that long.
+  (def SENSOR-MAX-RATE-MARKS () -> i64 32)
+  ;; Most high-rate grant records. Only the foreground app can hold one, and every transition that could
+  ;; make it stale removes it, so old grant records never accumulate.
+  (def SENSOR-MAX-GRANTS () -> i64 1)
+  ;; Longest accepted app id in bytes.
+  (def SENSOR-MAX-APP-ID-BYTES () -> i64 128)
+  ;; Largest listener id an app may name inside its own stream set.
+  (def SENSOR-MAX-STREAM-ID () -> i64 1000000)
+  ;; Largest CLOCK_BOOTTIME uptime clock_base can hand over, its last millisecond above a zero origin.
+  (def SENSOR-MAX-UPTIME-MS () -> i64 (fx+ (fx* (cb/CLOCK-MAX-SEC) 1000) 999))
+
+  ;; Status: the call did what it asked.
+  (def SENSOR-OK () -> i64 0)
+  ;; Status: a non-revoking call arrived with a negative, regressive or out-of-range time.
+  (def SENSOR-ERR-BAD-CLOCK () -> i64 1)
+  ;; Status: a revoking call arrived with a bad time, so it revoked and stored no time.
+  (def SENSOR-REVOKED-BAD-CLOCK () -> i64 2)
+  ;; Status: the authority state is older than one this policy has already seen.
+  (def SENSOR-ERR-STALE-AUTH () -> i64 3)
+  ;; Status: auth/lock-fenced? holds on the live authority state.
+  (def SENSOR-ERR-LOCKED () -> i64 4)
+  ;; Status: lockdown latches, and it stays latched until the shell ends it on an unlocked device.
+  (def SENSOR-ERR-LOCKDOWN () -> i64 5)
+  ;; Status: secret input or a system consent prompt is active.
+  (def SENSOR-ERR-SECRET () -> i64 6)
+  ;; Status: the global Sensors Off switch is on.
+  (def SENSOR-ERR-SENSORS-OFF () -> i64 7)
+  ;; Status: the app id is empty, oversized or not strict app id text.
+  (def SENSOR-ERR-BAD-APP () -> i64 8)
+  ;; Status: the app is not the foreground app in the live authority state.
+  (def SENSOR-ERR-NOT-FOREGROUND () -> i64 9)
+  ;; Status: no such sensor kind.
+  (def SENSOR-ERR-BAD-KIND () -> i64 10)
+  ;; Status: proximity or ambient light, which an app may never stream.
+  (def SENSOR-ERR-SYSTEM-ONLY () -> i64 11)
+  ;; Status: the listener id is outside 1 to SENSOR-MAX-STREAM-ID.
+  (def SENSOR-ERR-BAD-STREAM-ID () -> i64 12)
+  ;; Status: the period or batch window is outside its admitted range.
+  (def SENSOR-ERR-BAD-RATE () -> i64 13)
+  ;; Status: an aggregate over 50 Hz, a fast listener included, without a live foreground grant.
+  (def SENSOR-ERR-NO-GRANT () -> i64 14)
+  ;; Status: that app already holds that listener id, or that system client already streams.
+  (def SENSOR-ERR-DUPLICATE () -> i64 15)
+  ;; Status: the app already holds 8 streams.
+  (def SENSOR-ERR-PER-APP-FULL () -> i64 16)
+  ;; Status: the table already holds 30 app streams, its whole share of the 32-stream hard cap.
+  (def SENSOR-ERR-GLOBAL-FULL () -> i64 17)
+  ;; Status: no stream matches the call.
+  (def SENSOR-ERR-NO-STREAM () -> i64 18)
+  ;; Status: the sample is younger than the admitted period allows, so it is dropped.
+  (def SENSOR-ERR-TOO-SOON () -> i64 19)
+  ;; Status: the sample is out of range, or it carries axes its sensor does not have.
+  (def SENSOR-ERR-BAD-SAMPLE () -> i64 20)
+  ;; Status: the batch window has not closed yet, so nothing leaves.
+  (def SENSOR-ERR-NOT-DUE () -> i64 21)
+  ;; Status: the batch went stale and was dropped rather than delivered late.
+  (def SENSOR-ERR-EXPIRED () -> i64 22)
+  ;; Status: the window closed with no sample in it.
+  (def SENSOR-ERR-EMPTY () -> i64 23)
+  ;; Status: that system client may not stream that sensor.
+  (def SENSOR-ERR-BAD-CLIENT () -> i64 24)
+  ;; Status: proximity outside a call.
+  (def SENSOR-ERR-NO-CALL () -> i64 25)
+  ;; Status: a lockdown end when lockdown is not latched.
+  (def SENSOR-ERR-NOT-LOCKDOWN () -> i64 26)
+  ;; Status: the app's listeners for that sensor would add up to more than 200 Hz, grant or no grant.
+  (def SENSOR-ERR-RATE-CAP () -> i64 27)
+  ;; Status: the fresh sample ledger is full, so a sample it could not space safely is refused.
+  (def SENSOR-ERR-RATE-LEDGER-FULL () -> i64 28)
+  ;; Status: no tracked secret surface matches that exact token and kind.
+  (def SENSOR-ERR-NO-SECRET () -> i64 29)
+  ;; Status: a secret start arrived with the surface table full, so the overflow fence latched.
+  (def SENSOR-ERR-SECRET-OVERFLOW () -> i64 30)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. State
+  ;; ---------------------------------------------------------------------------
+
+  ;; One quantized sample. Sensors with fewer axes keep the rest at 0, and no capture time is kept.
+  (struct SensorSample (x i64) (y i64) (z i64))
+
+  ;; One app stream and its open batch. Pending samples are newest first, so adding one is constant work
+  ;; and the batch is reversed once as it leaves. The last sample time survives a flush, because clearing
+  ;; it would let a sample land right after the window closed and break the admitted period there. A
+  ;; grant-dependent stream is one whose admission took its app and sensor over 50 Hz in total, which
+  ;; covers a listener under 20 ms and the extra ordinary listeners that only a grant made room for.
+  (struct SensorStream
+    (app-id str)
+    (stream-id i64)
+    (kind i64)
+    (period-ms i64)
+    (batch-ms i64)
+    (grant-dependent bool)
+    (window-start-ms i64)
+    (has-sample bool)
+    (last-sample-ms i64)
+    (pending (list SensorSample)))
+
+  ;; One trusted system stream. It holds no batch, since the shell needs the ear sensor without delay.
+  (struct SystemStream
+    (client i64)
+    (kind i64)
+    (period-ms i64)
+    (has-sample bool)
+    (last-sample-ms i64))
+
+  ;; A high-rate grant bound to the authority epochs that were live when the shell gave it.
+  (struct HighRateGrant
+    (app-id str)
+    (session-epoch i64)
+    (focus-epoch i64)
+    (barrier-gen i64))
+
+  ;; One visible secret surface, named by the shell's token. Duplicate starts are separate records, so
+  ;; they take just as many exact ends, and an unknown kind is kept exactly as it arrived.
+  (struct SecretSurface (surface-id i64) (kind i64))
+
+  ;; Last accepted app sample for one app and sensor, kept briefly across listeners and stream churn.
+  ;; Without this mark, unsubscribing and recreating a listener would erase the spacing it had earned.
+  (struct RateMark (app-id str) (kind i64) (last-ms i64))
+
+  ;; Whole policy state. It has no exported constructor, so a caller cannot forge a stream or a grant, and
+  ;; it remembers the newest authority epochs and foreground app it has seen. The foreground name matters
+  ;; beside the focus epoch, because two snapshots from different branches can carry the same epochs while
+  ;; naming different apps. Rate marks survive fences and revocations, since clearing them would let a
+  ;; quick transition become a burst, and the clock floor retires each one as soon as it stops mattering.
+  (struct SensorPrivacyState
+    (has-clock bool)
+    (last-ms i64)
+    (has-auth bool)
+    (seen-session i64)
+    (seen-focus i64)
+    (seen-barrier i64)
+    (seen-foreground str)
+    (secrets (list SecretSurface))
+    (secret-overflow bool)
+    (sensors-off bool)
+    (lockdown bool)
+    (call-active bool)
+    (streams (list SensorStream))
+    (system-streams (list SystemStream))
+    (grants (list HighRateGrant))
+    (rate-marks (list RateMark)))
+
+  ;; Result of one call: the new state, a status, and the samples that left, which most calls keep empty.
+  (struct SensorStep (state SensorPrivacyState) (status i64) (samples (list SensorSample)))
+
+  ;; What the shared preamble found: the reconciled state, and why the call itself may still be refused.
+  (struct Prep (state SensorPrivacyState) (clock-ok bool) (stale bool) (fence i64))
+
+  ;; State at boot. It admits nothing until a live authority state and a good clock arrive together.
+  (def sensor-init () -> SensorPrivacyState
+    (make-SensorPrivacyState nil 0 nil 0 0 0 "" nil nil nil nil nil nil nil nil nil))
+
+  ;; Uptime to feed this policy from one clock-base-observe result, or -1 for anything else. The outcome
+  ;; has to be CLOCK-OK, because a clamped regressive reading returns the old uptime and an invalid or
+  ;; wrong-clock reading returns no usable time at all. The state also has to be anchored to
+  ;; CLOCK_BOOTTIME, since monotonic time would hide suspend, and its uptime has to agree with the step,
+  ;; which keeps an event timestamp from being passed off as a fresh clock reading. Callers feed the -1
+  ;; through unchanged: admitting and sampling calls then refuse it, while revoking events still revoke.
+  (def sensor-now-from-clock ((r cb/ClockStep)) -> i64
+    (let ((c (cb/clockstep-state r)))
+      (if (and (fx= (cb/clockstep-status r) (cb/CLOCK-OK))
+               (fx= (cb/clockbase-clock-id c) (cb/CLOCK-BOOTTIME))
+               (fx= (cb/clockstep-ms r) (cb/clockbase-uptime-ms c)))
+        (cb/clockstep-ms r)
+        -1)))
+
+  ;; Result with no samples leaving.
+  (def- plain ((st SensorPrivacyState) (status i64)) -> SensorStep
+    (make-SensorStep st status nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. App ids, kinds, ranges and quantization
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when b is a lowercase ASCII letter.
+  (def- lower? ((b i64)) -> bool (and (fx>= b 97) (fx<= b 122)))
+
+  ;; True when b may continue a label: a lowercase letter, a digit, a hyphen or an underscore.
+  (def- label-byte? ((b i64)) -> bool
+    (or (lower? b) (and (fx>= b 48) (fx<= b 57)) (fx= b 45) (fx= b 95)))
+
+  ;; Scan an app id label by label. Every label starts with a letter, so a doubled dot, a leading dot, a
+  ;; trailing dot and a digit-led label all fail here, and at least one dot has to appear somewhere.
+  (def- app-id-loop ((s str) (i i64) (n i64) (label-start bool) (dots i64)) -> bool
+    (if (fx>= i n)
+      (and (not label-start) (fx>= dots 1))
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 46)
+           (if label-start nil (app-id-loop s (fx+ i 1) n t (fx+ dots 1))))
+          (label-start
+           (if (lower? b) (app-id-loop s (fx+ i 1) n nil dots) nil))
+          (t
+           (if (label-byte? b) (app-id-loop s (fx+ i 1) n nil dots) nil))))))
+
+  ;; True when s is an app id this policy accepts: 1 to 128 bytes of dotted lowercase labels, and not a
+  ;; system name. The broker still proves who the caller is; this only keeps the table key sane.
+  (def sensor-valid-app-id? ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx>= n 1)
+           (fx<= n (SENSOR-MAX-APP-ID-BYTES))
+           (not (and (fx>= n 4) (equal (sub s 0 4) "sys.")))
+           (not (and (fx>= n 7) (equal (sub s 0 7) "system.")))
+           (app-id-loop s 0 n t 0))))
+
+  ;; True when kind is one an app may stream: accelerometer, gyroscope, magnetometer or barometer.
+  (def sensor-app-kind? ((kind i64)) -> bool (and (fx>= kind 1) (fx<= kind 4)))
+
+  ;; True when kind is reserved for a trusted role: proximity or ambient light.
+  (def sensor-system-kind? ((kind i64)) -> bool (or (fx= kind 5) (fx= kind 6)))
+
+  ;; Coarse fixed-point step for a kind, or 0 for a kind that does not exist. Motion gets 0.1 m/s^2 and
+  ;; 5 degrees per second, magnetic field 5 uT and pressure 100 Pa, which is about 8 m of altitude.
+  (def- quant-step ((kind i64)) -> i64
+    (cond
+      ((fx= kind 1) 100)
+      ((fx= kind 2) 5000)
+      ((fx= kind 3) 5000)
+      ((fx= kind 4) 100)
+      ((fx= kind 5) 1)
+      ((fx= kind 6) 10)
+      (t 0)))
+
+  ;; Round v to the nearest step of kind, with a tie going up, or return 0 for an unknown kind or a value
+  ;; far outside any sensor range. The range guard comes first, so adding half a step cannot overflow.
+  (def sensor-quantize ((kind i64) (v i64)) -> i64
+    (let ((step (quant-step kind)))
+      (if (or (fx= step 0) (fx< v -10000000) (fx> v 10000000))
+        0
+        (fx* (/ (fx+ v (/ step 2)) step) step))))
+
+  ;; True when v lies in the closed range lo to hi.
+  (def- in-range? ((v i64) (lo i64) (hi i64)) -> bool (and (fx>= v lo) (fx<= v hi)))
+
+  ;; True when all three axes of a motion sample lie within limit either way.
+  (def- axes-ok? ((limit i64) (x i64) (y i64) (z i64)) -> bool
+    (and (in-range? x (fx- 0 limit) limit)
+         (in-range? y (fx- 0 limit) limit)
+         (in-range? z (fx- 0 limit) limit)))
+
+  ;; True when a raw sample is plausible for its sensor. Single-axis sensors must send 0 elsewhere, so a
+  ;; broken or hostile driver cannot smuggle a second channel through an axis the hardware does not have.
+  (def- sample-ok? ((kind i64) (x i64) (y i64) (z i64)) -> bool
+    (cond
+      ((fx= kind 1) (axes-ok? 80000 x y z))
+      ((fx= kind 2) (axes-ok? 2000000 x y z))
+      ((fx= kind 3) (axes-ok? 5000000 x y z))
+      ((fx= kind 4) (and (in-range? x 30000 110000) (fx= y 0) (fx= z 0)))
+      ((fx= kind 5) (and (in-range? x 0 1) (fx= y 0) (fx= z 0)))
+      ((fx= kind 6) (and (in-range? x 0 100000) (fx= y 0) (fx= z 0)))
+      (t nil)))
+
+  ;; Quantize every axis of an accepted raw sample.
+  (def- quantized ((kind i64) (x i64) (y i64) (z i64)) -> SensorSample
+    (make-SensorSample (sensor-quantize kind x) (sensor-quantize kind y) (sensor-quantize kind z)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Tables
+  ;; ---------------------------------------------------------------------------
+
+  ;; How many of xs belong to app-id.
+  (def- count-app ((xs (list SensorStream)) (app-id str) (n i64)) -> i64
+    (if (null xs)
+      n
+      (count-app (cdr xs) app-id
+                 (if (equal (sensorstream-app-id (car xs)) app-id) (fx+ n 1) n))))
+
+  ;; Streams the named app holds right now.
+  (def sensor-app-stream-count ((st SensorPrivacyState) (app-id str)) -> i64
+    (count-app (sensorprivacystate-streams st) app-id 0))
+
+  ;; App streams in the whole table right now, against their budget of 30.
+  (def sensor-total-app-stream-count ((st SensorPrivacyState)) -> i64
+    (len (sensorprivacystate-streams st)))
+
+  ;; Open streams altogether, trusted ones included, against the hard cap of 32.
+  (def sensor-stream-count ((st SensorPrivacyState)) -> i64
+    (fx+ (len (sensorprivacystate-streams st)) (len (sensorprivacystate-system-streams st))))
+
+  ;; Exact sum of listener rates as a fraction of one sample per millisecond. Periods are whole
+  ;; milliseconds, so arbitrary-precision integers keep a boundary such as 30 ms plus 60 ms at exactly
+  ;; 50 Hz instead of letting rounded rates admit a little too much or refuse an exact combination.
+  (struct RateFraction (num int) (den int))
+
+  ;; Add one period to a rate sum without reducing it. At most eight listeners take part, so the numbers
+  ;; stay small for arbitrary-precision arithmetic.
+  (def- rate-add ((f RateFraction) (period-ms i64)) -> RateFraction
+    (make-RateFraction (+ (* (ratefraction-num f) period-ms) (ratefraction-den f))
+                       (* (ratefraction-den f) period-ms)))
+
+  ;; Add every listener of one app and sensor to a rate sum.
+  (def- rate-sum ((xs (list SensorStream)) (app-id str) (kind i64) (f RateFraction)) -> RateFraction
+    (cond
+      ((null xs) f)
+      ((and (equal (sensorstream-app-id (car xs)) app-id) (fx= (sensorstream-kind (car xs)) kind))
+       (rate-sum (cdr xs) app-id kind (rate-add f (sensorstream-period-ms (car xs)))))
+      (t (rate-sum (cdr xs) app-id kind f))))
+
+  ;; True when a new listener would keep one app and sensor within one sample per spacing milliseconds.
+  ;; A spacing of 20 is the 50 Hz ceiling and a spacing of 5 is the granted 200 Hz ceiling.
+  (def- aggregate-within? ((st SensorPrivacyState) (app-id str) (kind i64)
+                           (period-ms i64) (spacing i64)) -> bool
+    (let ((f (rate-sum (sensorprivacystate-streams st) app-id kind (make-RateFraction 1 period-ms))))
+      (<= (* (ratefraction-num f) spacing) (ratefraction-den f))))
+
+  ;; Last accepted sample for one app and sensor, or -1 when the ledger holds no fresh mark for it.
+  (def- rate-mark-last ((xs (list RateMark)) (app-id str) (kind i64)) -> i64
+    (cond
+      ((null xs) -1)
+      ((and (equal (ratemark-app-id (car xs)) app-id) (fx= (ratemark-kind (car xs)) kind))
+       (ratemark-last-ms (car xs)))
+      (t (rate-mark-last (cdr xs) app-id kind))))
+
+  ;; Marks of xs apart from one app and sensor, in their old order.
+  (def- drop-rate-mark ((xs (list RateMark)) (app-id str) (kind i64)
+                        (acc (list RateMark))) -> (list RateMark)
+    (cond
+      ((null xs) (reverse acc))
+      ((and (equal (ratemark-app-id (car xs)) app-id) (fx= (ratemark-kind (car xs)) kind))
+       (drop-rate-mark (cdr xs) app-id kind acc))
+      (t (drop-rate-mark (cdr xs) app-id kind (cons (car xs) acc)))))
+
+  ;; Marks a spacing rule could still need at now. A mark goes once it is 20 ms old, because the longest
+  ;; aggregate spacing is 20 ms and the stored clock never goes back.
+  (def- fresh-rate-marks ((xs (list RateMark)) (now i64) (acc (list RateMark))) -> (list RateMark)
+    (cond
+      ((null xs) (reverse acc))
+      ((fx< (fx- now (ratemark-last-ms (car xs))) (SENSOR-MIN-PERIOD-MS))
+       (fresh-rate-marks (cdr xs) now (cons (car xs) acc)))
+      (t (fresh-rate-marks (cdr xs) now acc))))
+
+  ;; The stream of app-id with listener id, or nil.
+  (def- find-stream ((xs (list SensorStream)) (app-id str) (stream-id i64)) -> (? SensorStream)
+    (cond
+      ((null xs) nil)
+      ((and (equal (sensorstream-app-id (car xs)) app-id)
+            (fx= (sensorstream-stream-id (car xs)) stream-id))
+       (car xs))
+      (t (find-stream (cdr xs) app-id stream-id))))
+
+  ;; Keep the streams of xs that are not the one named, in their old order.
+  (def- drop-stream ((xs (list SensorStream)) (app-id str) (stream-id i64)
+                     (acc (list SensorStream))) -> (list SensorStream)
+    (cond
+      ((null xs) (reverse acc))
+      ((and (equal (sensorstream-app-id (car xs)) app-id)
+            (fx= (sensorstream-stream-id (car xs)) stream-id))
+       (drop-stream (cdr xs) app-id stream-id acc))
+      (t (drop-stream (cdr xs) app-id stream-id (cons (car xs) acc)))))
+
+  ;; Keep the streams of xs that belong to someone else, in their old order.
+  (def- drop-app-streams ((xs (list SensorStream)) (app-id str)
+                          (acc (list SensorStream))) -> (list SensorStream)
+    (cond
+      ((null xs) (reverse acc))
+      ((equal (sensorstream-app-id (car xs)) app-id) (drop-app-streams (cdr xs) app-id acc))
+      (t (drop-app-streams (cdr xs) app-id (cons (car xs) acc)))))
+
+  ;; Put s where the stream with its own app and listener id used to be, keeping the table order stable.
+  (def- replace-stream ((xs (list SensorStream)) (s SensorStream)
+                        (acc (list SensorStream))) -> (list SensorStream)
+    (cond
+      ((null xs) (reverse acc))
+      ((and (equal (sensorstream-app-id (car xs)) (sensorstream-app-id s))
+            (fx= (sensorstream-stream-id (car xs)) (sensorstream-stream-id s)))
+       (replace-stream (cdr xs) s (cons s acc)))
+      (t (replace-stream (cdr xs) s (cons (car xs) acc)))))
+
+  ;; Keep the grants of xs that belong to someone else, in their old order.
+  (def- drop-app-grants ((xs (list HighRateGrant)) (app-id str)
+                         (acc (list HighRateGrant))) -> (list HighRateGrant)
+    (cond
+      ((null xs) (reverse acc))
+      ((equal (highrategrant-app-id (car xs)) app-id) (drop-app-grants (cdr xs) app-id acc))
+      (t (drop-app-grants (cdr xs) app-id (cons (car xs) acc)))))
+
+  ;; True when xs holds the grant for app-id. The preamble has already removed a grant when any epoch or
+  ;; the foreground app moved, and giving a grant replaces the only record, so a record still here is the
+  ;; live one for the epochs it carries.
+  (def- grant-live? ((xs (list HighRateGrant)) (app-id str)) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal (highrategrant-app-id (car xs)) app-id) t)
+      (t (grant-live? (cdr xs) app-id))))
+
+  ;; Streams that survive a focus change: only the ones that never needed a grant, and those with every
+  ;; pending sample purged. A stream can stay suspended for its app, but motion data from the old focus
+  ;; cannot wait around for a new grant or a later return to the foreground to make it look current.
+  (def- focus-survivors ((xs (list SensorStream)) (acc (list SensorStream))) -> (list SensorStream)
+    (cond
+      ((null xs) (reverse acc))
+      ((sensorstream-grant-dependent (car xs)) (focus-survivors (cdr xs) acc))
+      (t (focus-survivors (cdr xs) (cons (sensorstream-with-pending (car xs) nil) acc)))))
+
+  ;; True when xs tracks that exact secret token and kind.
+  (def- secret-tracked? ((xs (list SecretSurface)) (surface-id i64) (kind i64)) -> bool
+    (cond
+      ((null xs) nil)
+      ((and (fx= (secretsurface-surface-id (car xs)) surface-id)
+            (fx= (secretsurface-kind (car xs)) kind))
+       t)
+      (t (secret-tracked? (cdr xs) surface-id kind))))
+
+  ;; xs with one exact secret surface removed and the rest in their old order. One duplicate goes at a
+  ;; time, which is what makes a duplicate start take a duplicate end.
+  (def- drop-secret-one ((xs (list SecretSurface)) (surface-id i64) (kind i64)
+                         (acc (list SecretSurface))) -> (list SecretSurface)
+    (cond
+      ((null xs) (reverse acc))
+      ((and (fx= (secretsurface-surface-id (car xs)) surface-id)
+            (fx= (secretsurface-kind (car xs)) kind))
+       (drop-secret-rest (cdr xs) acc))
+      (t (drop-secret-one (cdr xs) surface-id kind (cons (car xs) acc)))))
+
+  ;; The untouched tail after a removed secret, joined behind the reversed front in linear work.
+  (def- drop-secret-rest ((xs (list SecretSurface)) (acc (list SecretSurface))) -> (list SecretSurface)
+    (if (null acc) xs (drop-secret-rest (cons (car acc) xs) (cdr acc))))
+
+  ;; The system stream of client, or nil.
+  (def- find-system ((xs (list SystemStream)) (client i64)) -> (? SystemStream)
+    (cond
+      ((null xs) nil)
+      ((fx= (systemstream-client (car xs)) client) (car xs))
+      (t (find-system (cdr xs) client))))
+
+  ;; Keep the system streams of xs whose kind is not kind, in their old order.
+  (def- drop-system-kind ((xs (list SystemStream)) (kind i64)
+                          (acc (list SystemStream))) -> (list SystemStream)
+    (cond
+      ((null xs) (reverse acc))
+      ((fx= (systemstream-kind (car xs)) kind) (drop-system-kind (cdr xs) kind acc))
+      (t (drop-system-kind (cdr xs) kind (cons (car xs) acc)))))
+
+  ;; Put s where its client's system stream used to be.
+  (def- replace-system ((xs (list SystemStream)) (s SystemStream)
+                        (acc (list SystemStream))) -> (list SystemStream)
+    (cond
+      ((null xs) (reverse acc))
+      ((fx= (systemstream-client (car xs)) (systemstream-client s))
+       (replace-system (cdr xs) s (cons s acc)))
+      (t (replace-system (cdr xs) s (cons (car xs) acc)))))
+
+  ;; State with no app streams and no grants. System streams stay, because a locked call keeps its ear sensor.
+  (def- clear-apps ((st SensorPrivacyState)) -> SensorPrivacyState
+    (sensorprivacystate-with-grants (sensorprivacystate-with-streams st nil) nil))
+
+  ;; State with one app's streams and grants gone. An id that is not even an app id clears every app, since
+  ;; a revocation the policy cannot aim is safer wide than dropped.
+  (def- revoke-app ((st SensorPrivacyState) (app-id str)) -> SensorPrivacyState
+    (if (sensor-valid-app-id? app-id)
+      (sensorprivacystate-with-grants
+        (sensorprivacystate-with-streams st (drop-app-streams (sensorprivacystate-streams st) app-id nil))
+        (drop-app-grants (sensorprivacystate-grants st) app-id nil))
+      (clear-apps st)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. The shared preamble: clock floor, authority epochs and the app fence
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when now is a boottime uptime this policy may store: in range, and never behind the last one.
+  (def- clock-ok? ((st SensorPrivacyState) (now i64)) -> bool
+    (and (fx>= now 0)
+         (fx<= now (SENSOR-MAX-UPTIME-MS))
+         (or (not (sensorprivacystate-has-clock st)) (fx>= now (sensorprivacystate-last-ms st)))))
+
+  ;; True when core.authority holds a consent prompt that is still live. An invalidated or consumed
+  ;; prompt stays in the field, and fencing on that would turn sensors off for good after one dialog.
+  (def- prompt-live? ((a auth/AuthorityState)) -> bool
+    (let ((pr (auth/authoritystate-active-prompt a)))
+      (and (not (null pr))
+           (not (auth/promptrequest-invalidated pr))
+           (not (auth/promptrequest-consumed pr)))))
+
+  ;; Why apps get nothing right now, or 0 when the fence is open. Lockdown or a lock outranks secret input,
+  ;; and secret input outranks Sensors Off, so the status names the strongest reason that is true.
+  (def- fence-status ((st SensorPrivacyState) (a auth/AuthorityState)) -> i64
+    (cond
+      ((sensorprivacystate-lockdown st) (SENSOR-ERR-LOCKDOWN))
+      ((auth/lock-fenced? a) (SENSOR-ERR-LOCKED))
+      ((or (not (null (sensorprivacystate-secrets st)))
+           (sensorprivacystate-secret-overflow st)
+           (prompt-live? a))
+       (SENSOR-ERR-SECRET))
+      ((sensorprivacystate-sensors-off st) (SENSOR-ERR-SENSORS-OFF))
+      (t 0)))
+
+  ;; Store the epochs and foreground app of a. A moved session or revocation barrier clears every app
+  ;; stream and the grant, since either one means a lock or a revocation happened somewhere behind this
+  ;; snapshot. Any focus change is narrower but still decisive: the grant goes, every subscription that
+  ;; needed it is evicted and every pending batch is purged, while ordinary subscriptions stay suspended
+  ;; and empty. A different foreground name counts as a focus change even when the epoch matches, so a
+  ;; snapshot from another branch cannot inherit the previous app's fast streams or samples.
+  (def- see-auth ((st SensorPrivacyState) (a auth/AuthorityState)) -> SensorPrivacyState
+    (let* ((known (sensorprivacystate-has-auth st))
+           (hard (and known
+                      (or (fx> (auth/authoritystate-session-epoch a)
+                               (sensorprivacystate-seen-session st))
+                          (fx> (auth/authoritystate-barrier-gen a)
+                               (sensorprivacystate-seen-barrier st)))))
+           (focus-moved (and known
+                             (or (fx> (auth/authoritystate-focus-epoch a)
+                                      (sensorprivacystate-seen-focus st))
+                                 (not (equal (auth/authoritystate-foreground-app a)
+                                             (sensorprivacystate-seen-foreground st))))))
+           (s1 (cond
+                 (hard (clear-apps st))
+                 (focus-moved
+                  (sensorprivacystate-with-grants
+                    (sensorprivacystate-with-streams
+                      st (focus-survivors (sensorprivacystate-streams st) nil))
+                    nil))
+                 (t st))))
+      (sensorprivacystate-with-seen-foreground
+        (sensorprivacystate-with-seen-barrier
+          (sensorprivacystate-with-seen-focus
+            (sensorprivacystate-with-seen-session
+              (sensorprivacystate-with-has-auth s1 t)
+              (auth/authoritystate-session-epoch a))
+            (auth/authoritystate-focus-epoch a))
+          (auth/authoritystate-barrier-gen a))
+        (auth/authoritystate-foreground-app a))))
+
+  ;; Advance the clock floor and retire spent rate marks when the time is good, then fold in the authority
+  ;; state unless it is stale. A bad time retires nothing. A closed fence clears app streams and grants
+  ;; here, in every call, so no call can observe a lock or a PIN
+  ;; keypad and still leave a batch waiting to leave afterwards.
+  (def- prepare ((st SensorPrivacyState) (a auth/AuthorityState) (now i64)) -> Prep
+    (let* ((ok (clock-ok? st now))
+           (s1 (if ok
+                 (sensorprivacystate-with-rate-marks
+                   (sensorprivacystate-with-last-ms (sensorprivacystate-with-has-clock st t) now)
+                   (fresh-rate-marks (sensorprivacystate-rate-marks st) now nil))
+                 st))
+           (stale (and (sensorprivacystate-has-auth s1)
+                       (or (fx< (auth/authoritystate-session-epoch a) (sensorprivacystate-seen-session s1))
+                           (fx< (auth/authoritystate-focus-epoch a) (sensorprivacystate-seen-focus s1))
+                           (fx< (auth/authoritystate-barrier-gen a) (sensorprivacystate-seen-barrier s1))))))
+      (if stale
+        (make-Prep s1 ok t 0)
+        (let* ((s2 (see-auth s1 a))
+               (fence (fence-status s2 a))
+               (s3 (if (fx= fence 0) s2 (clear-apps s2))))
+          (make-Prep s3 ok nil fence)))))
+
+  ;; Status for a revoking call that has already done its work.
+  (def- revoked ((p Prep)) -> i64 (if (prep-clock-ok p) (SENSOR-OK) (SENSOR-REVOKED-BAD-CLOCK)))
+
+  ;; Refusal shared by non-revoking calls, or 0 when the call may go on.
+  (def- blocked ((p Prep)) -> i64
+    (cond
+      ((not (prep-clock-ok p)) (SENSOR-ERR-BAD-CLOCK))
+      ((prep-stale p) (SENSOR-ERR-STALE-AUTH))
+      (t 0)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. App streams: subscribe, ingest and flush
+  ;; ---------------------------------------------------------------------------
+
+  ;; Checks that only make sense once the fence is open and the app is in front, in the order the status
+  ;; codes promise: kind, listener id, the listener's own rate, duplicate, the table caps, and only then
+  ;; the aggregate. Table shape comes before the aggregate so a duplicate listener, which adds no rate at
+  ;; all, still reports as a duplicate instead of as a missing grant.
+  (def- subscribe-check ((st SensorPrivacyState) (app-id str) (stream-id i64) (kind i64)
+                         (period-ms i64) (batch-ms i64)) -> i64
+    (cond
+      ((sensor-system-kind? kind) (SENSOR-ERR-SYSTEM-ONLY))
+      ((not (sensor-app-kind? kind)) (SENSOR-ERR-BAD-KIND))
+      ((or (fx< stream-id 1) (fx> stream-id (SENSOR-MAX-STREAM-ID))) (SENSOR-ERR-BAD-STREAM-ID))
+      ((or (fx< period-ms (SENSOR-MIN-HIGH-PERIOD-MS))
+           (fx> period-ms (SENSOR-MAX-PERIOD-MS))
+           (fx< batch-ms (SENSOR-MIN-BATCH-MS))
+           (fx> batch-ms (SENSOR-MAX-BATCH-MS)))
+       (SENSOR-ERR-BAD-RATE))
+      ((not (null (find-stream (sensorprivacystate-streams st) app-id stream-id))) (SENSOR-ERR-DUPLICATE))
+      ((fx>= (sensor-app-stream-count st app-id) (SENSOR-MAX-STREAMS-PER-APP)) (SENSOR-ERR-PER-APP-FULL))
+      ((fx>= (sensor-total-app-stream-count st) (SENSOR-MAX-APP-STREAMS)) (SENSOR-ERR-GLOBAL-FULL))
+      ((not (aggregate-within? st app-id kind period-ms (SENSOR-MIN-HIGH-PERIOD-MS)))
+       (SENSOR-ERR-RATE-CAP))
+      ((and (not (aggregate-within? st app-id kind period-ms (SENSOR-MIN-PERIOD-MS)))
+            (not (grant-live? (sensorprivacystate-grants st) app-id)))
+       (SENSOR-ERR-NO-GRANT))
+      (t 0)))
+
+  ;; Admit one app stream, opening its first batch window now. The app must be the foreground app of the
+  ;; live authority state, and the preamble has already revoked everything if the fence was closed.
+  (def sensor-subscribe ((st SensorPrivacyState) (a auth/AuthorityState) (app-id str) (stream-id i64)
+                         (kind i64) (period-ms i64) (batch-ms i64) (now i64)) -> SensorStep
+    (let* ((p (prepare st a now)) (s1 (prep-state p)) (stop (blocked p)))
+      (cond
+        ((not (fx= stop 0)) (plain s1 stop))
+        ((not (fx= (prep-fence p) 0)) (plain s1 (prep-fence p)))
+        ((not (sensor-valid-app-id? app-id)) (plain s1 (SENSOR-ERR-BAD-APP)))
+        ((not (equal app-id (auth/authoritystate-foreground-app a))) (plain s1 (SENSOR-ERR-NOT-FOREGROUND)))
+        (t
+         (let ((why (subscribe-check s1 app-id stream-id kind period-ms batch-ms)))
+           (if (not (fx= why 0))
+             (plain s1 why)
+             (plain (sensorprivacystate-with-streams
+                      s1
+                      (cons (make-SensorStream
+                              app-id stream-id kind period-ms batch-ms
+                              (not (aggregate-within? s1 app-id kind period-ms (SENSOR-MIN-PERIOD-MS)))
+                              now nil 0 nil)
+                            (sensorprivacystate-streams s1)))
+                    (SENSOR-OK))))))))
+
+  ;; Drop one app stream and its pending batch. This revokes, so a bad clock cannot keep the stream alive.
+  (def sensor-unsubscribe ((st SensorPrivacyState) (a auth/AuthorityState) (app-id str)
+                           (stream-id i64) (now i64)) -> SensorStep
+    (let* ((p (prepare st a now)) (s1 (prep-state p)))
+      (if (null (find-stream (sensorprivacystate-streams s1) app-id stream-id))
+        (plain s1 (SENSOR-ERR-NO-STREAM))
+        (plain (sensorprivacystate-with-streams
+                 s1 (drop-stream (sensorprivacystate-streams s1) app-id stream-id nil))
+               (revoked p)))))
+
+  ;; Outcome shared by ingest and flush before either looks at timing: the stream, or the refusal to give.
+  ;; A background app loses its streams here. A grant-dependent stream cannot be reached without its
+  ;; grant, because the preamble and every revocation remove the grant and those streams together.
+  (struct Reach (state SensorPrivacyState) (status i64) (stream SensorStream))
+
+  ;; Placeholder stream for a refusal, where no stream was reached and the status says why.
+  (def- no-stream () -> SensorStream (make-SensorStream "" 0 0 0 0 nil 0 nil 0 nil))
+
+  ;; Find the stream a delivery call names, revoking what the call itself proves is over.
+  (def- reach ((p Prep) (a auth/AuthorityState) (app-id str) (stream-id i64)) -> Reach
+    (let ((s1 (prep-state p)) (stop (blocked p)))
+      (cond
+        ((not (fx= stop 0)) (make-Reach s1 stop (no-stream)))
+        ((not (fx= (prep-fence p) 0)) (make-Reach s1 (prep-fence p) (no-stream)))
+        ((not (sensor-valid-app-id? app-id)) (make-Reach s1 (SENSOR-ERR-BAD-APP) (no-stream)))
+        ((not (equal app-id (auth/authoritystate-foreground-app a)))
+         (make-Reach (revoke-app s1 app-id) (SENSOR-ERR-NOT-FOREGROUND) (no-stream)))
+        (t
+         (let ((s (find-stream (sensorprivacystate-streams s1) app-id stream-id)))
+           (if (null s)
+             (make-Reach s1 (SENSOR-ERR-NO-STREAM) (no-stream))
+             (make-Reach s1 0 s)))))))
+
+  ;; Stream s with a fresh empty window opening now. The last sample time stays, on purpose.
+  (def- reopen ((s SensorStream) (now i64)) -> SensorStream
+    (sensorstream-with-pending (sensorstream-with-window-start-ms s now) nil))
+
+  ;; Put one raw sample into its batch, quantized on the way in. The listener's own period is only the
+  ;; first spacing check. A ledger mark for the app and sensor then spaces accepted samples across every
+  ;; listener, at 20 ms without a grant and 5 ms with one, which is what stops staggered listeners and
+  ;; listener churn from adding up to more than 50 or 200 Hz in delivered samples. A sample arriving
+  ;; after the window closed drops the stale batch instead of joining it, so the broker flushes first.
+  (def sensor-ingest ((st SensorPrivacyState) (a auth/AuthorityState) (app-id str) (stream-id i64)
+                      (x i64) (y i64) (z i64) (now i64)) -> SensorStep
+    (let ((r (reach (prepare st a now) a app-id stream-id)))
+      (if (not (fx= (reach-status r) 0))
+        (plain (reach-state r) (reach-status r))
+        (let* ((s0 (reach-stream r))
+               (s (if (fx>= now (fx+ (sensorstream-window-start-ms s0) (sensorstream-batch-ms s0)))
+                    (reopen s0 now)
+                    s0))
+               (s1 (sensorprivacystate-with-streams
+                     (reach-state r)
+                     (replace-stream (sensorprivacystate-streams (reach-state r)) s nil)))
+               (mark (rate-mark-last (sensorprivacystate-rate-marks s1) app-id (sensorstream-kind s)))
+               (spacing (if (grant-live? (sensorprivacystate-grants s1) app-id)
+                          (SENSOR-MIN-HIGH-PERIOD-MS)
+                          (SENSOR-MIN-PERIOD-MS))))
+          (cond
+            ((not (sample-ok? (sensorstream-kind s) x y z)) (plain s1 (SENSOR-ERR-BAD-SAMPLE)))
+            ((and (sensorstream-has-sample s)
+                  (fx< (fx- now (sensorstream-last-sample-ms s)) (sensorstream-period-ms s)))
+             (plain s1 (SENSOR-ERR-TOO-SOON)))
+            ((and (fx>= mark 0) (fx< (fx- now mark) spacing)) (plain s1 (SENSOR-ERR-TOO-SOON)))
+            ((and (fx< mark 0)
+                  (fx>= (len (sensorprivacystate-rate-marks s1)) (SENSOR-MAX-RATE-MARKS)))
+             (plain s1 (SENSOR-ERR-RATE-LEDGER-FULL)))
+            (t
+             (let ((s2 (sensorstream-with-pending
+                         (sensorstream-with-last-sample-ms (sensorstream-with-has-sample s t) now)
+                         (cons (quantized (sensorstream-kind s) x y z) (sensorstream-pending s)))))
+               (plain (sensorprivacystate-with-rate-marks
+                        (sensorprivacystate-with-streams
+                          s1 (replace-stream (sensorprivacystate-streams s1) s2 nil))
+                        (cons (make-RateMark app-id (sensorstream-kind s) now)
+                              (drop-rate-mark (sensorprivacystate-rate-marks s1)
+                                              app-id (sensorstream-kind s) nil)))
+                      (SENSOR-OK)))))))))
+
+  ;; Hand over a closed batch and open the next window now. Nothing leaves early, and a batch left more
+  ;; than the grace past its deadline is dropped, because late motion data is still motion data about a
+  ;; moment the app may no longer be entitled to watch.
+  (def sensor-flush ((st SensorPrivacyState) (a auth/AuthorityState) (app-id str)
+                     (stream-id i64) (now i64)) -> SensorStep
+    (let ((r (reach (prepare st a now) a app-id stream-id)))
+      (if (not (fx= (reach-status r) 0))
+        (plain (reach-state r) (reach-status r))
+        (let* ((s (reach-stream r))
+               (due (fx+ (sensorstream-window-start-ms s) (sensorstream-batch-ms s)))
+               (s1 (sensorprivacystate-with-streams
+                     (reach-state r)
+                     (replace-stream (sensorprivacystate-streams (reach-state r)) (reopen s now) nil))))
+          (cond
+            ((fx< now due) (plain (reach-state r) (SENSOR-ERR-NOT-DUE)))
+            ((null (sensorstream-pending s)) (plain s1 (SENSOR-ERR-EMPTY)))
+            ((fx> now (fx+ due (SENSOR-FLUSH-GRACE-MS))) (plain s1 (SENSOR-ERR-EXPIRED)))
+            (t (make-SensorStep s1 (SENSOR-OK) (reverse (sensorstream-pending s)))))))))
+
+  ;; Give the foreground app the high-rate grant the shell decided on, bound to the epochs live right now.
+  ;; This record replaces any record that came before it, rather than joining a growing table, and the
+  ;; fence refuses the grant outright while anything is closed.
+  (def sensor-grant-high-rate ((st SensorPrivacyState) (a auth/AuthorityState) (app-id str)
+                               (now i64)) -> SensorStep
+    (let* ((p (prepare st a now)) (s1 (prep-state p)) (stop (blocked p)))
+      (cond
+        ((not (fx= stop 0)) (plain s1 stop))
+        ((not (fx= (prep-fence p) 0)) (plain s1 (prep-fence p)))
+        ((not (sensor-valid-app-id? app-id)) (plain s1 (SENSOR-ERR-BAD-APP)))
+        ((not (equal app-id (auth/authoritystate-foreground-app a))) (plain s1 (SENSOR-ERR-NOT-FOREGROUND)))
+        (t
+         (plain (sensorprivacystate-with-grants
+                  s1
+                  (list (make-HighRateGrant app-id
+                                            (sensorprivacystate-seen-session s1)
+                                            (sensorprivacystate-seen-focus s1)
+                                            (sensorprivacystate-seen-barrier s1))))
+                (SENSOR-OK))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Trusted events. Every revoking one works on a bad clock.
+  ;; ---------------------------------------------------------------------------
+
+  ;; The device locked. App streams and grants end now; the live authority state keeps them out afterwards.
+  (def sensor-lock-now ((st SensorPrivacyState) (a auth/AuthorityState) (now i64)) -> SensorStep
+    (let ((p (prepare st a now)))
+      (plain (clear-apps (prep-state p)) (revoked p))))
+
+  ;; Lockdown latches and revokes every app. It does not lift itself when an unlocked snapshot shows up.
+  (def sensor-lockdown ((st SensorPrivacyState) (a auth/AuthorityState) (now i64)) -> SensorStep
+    (let ((p (prepare st a now)))
+      (plain (sensorprivacystate-with-lockdown (clear-apps (prep-state p)) t) (revoked p))))
+
+  ;; End lockdown, which only a good clock and a device the authority calls unlocked may do. Ending it
+  ;; revives nothing, since every stream and grant died when the latch closed.
+  (def sensor-lockdown-end ((st SensorPrivacyState) (a auth/AuthorityState) (now i64)) -> SensorStep
+    (let* ((p (prepare st a now)) (s1 (prep-state p)) (stop (blocked p)))
+      (cond
+        ((not (fx= stop 0)) (plain s1 stop))
+        ((not (sensorprivacystate-lockdown s1)) (plain s1 (SENSOR-ERR-NOT-LOCKDOWN)))
+        ((auth/lock-fenced? a) (plain s1 (SENSOR-ERR-LOCKED)))
+        (t (plain (sensorprivacystate-with-lockdown s1 nil) (SENSOR-OK))))))
+
+  ;; The named app lost focus, so its streams, batches and grant end rather than waiting for it to return.
+  (def sensor-focus-lost ((st SensorPrivacyState) (a auth/AuthorityState) (app-id str)
+                          (now i64)) -> SensorStep
+    (let ((p (prepare st a now)))
+      (plain (revoke-app (prep-state p) app-id) (revoked p))))
+
+  ;; One secret surface is about to appear, named by the shell's surface token. Every app stream ends
+  ;; before the surface is visible, which is the ordering the shell owes this call. A start revokes on
+  ;; any clock, token or kind, including unknown kinds and tokens the shell should not have reused,
+  ;; because refusing to record one would be exactly how a keypad gets forgotten. When the bounded table
+  ;; is full the overflow fence latches instead. It does not clear when tracked surfaces end, since the
+  ;; policy no longer knows which surfaces those ends belonged to, and it clears only when the broker
+  ;; restarts and the shell re-reports everything that is visible.
+  (def sensor-secret-start ((st SensorPrivacyState) (a auth/AuthorityState) (surface-id i64) (kind i64)
+                            (now i64)) -> SensorStep
+    (let* ((p (prepare st a now)) (s1 (clear-apps (prep-state p))))
+      (if (fx>= (len (sensorprivacystate-secrets s1)) (SENSOR-MAX-SECRET-SURFACES))
+        (plain (sensorprivacystate-with-secret-overflow s1 t) (SENSOR-ERR-SECRET-OVERFLOW))
+        (plain (sensorprivacystate-with-secrets
+                 s1 (cons (make-SecretSurface surface-id kind) (sensorprivacystate-secrets s1)))
+               (revoked p)))))
+
+  ;; One exact secret surface went away. Other tracked surfaces, the overflow latch and any authority
+  ;; prompt still keep the fence closed. A bad clock ends none of them, and neither does a token paired
+  ;; with the wrong kind or an end for a surface that was already removed.
+  (def sensor-secret-end ((st SensorPrivacyState) (a auth/AuthorityState) (surface-id i64) (kind i64)
+                          (now i64)) -> SensorStep
+    (let* ((p (prepare st a now)) (s1 (prep-state p)) (stop (blocked p)))
+      (cond
+        ((not (fx= stop 0)) (plain s1 stop))
+        ((not (secret-tracked? (sensorprivacystate-secrets s1) surface-id kind))
+         (plain s1 (SENSOR-ERR-NO-SECRET)))
+        (t
+         (plain (sensorprivacystate-with-secrets
+                  s1 (drop-secret-one (sensorprivacystate-secrets s1) surface-id kind nil))
+                (SENSOR-OK))))))
+
+  ;; The global Sensors Off switch. Turning it on revokes apps, grants and the trusted streams alike, on
+  ;; any clock at all; turning it off needs a good clock and brings nothing back by itself.
+  (def sensor-sensors-off ((st SensorPrivacyState) (a auth/AuthorityState) (off bool)
+                           (now i64)) -> SensorStep
+    (let* ((p (prepare st a now)) (s1 (prep-state p)))
+      (if off
+        (plain (sensorprivacystate-with-sensors-off
+                 (sensorprivacystate-with-system-streams (clear-apps s1) nil) t)
+               (revoked p))
+        (let ((stop (blocked p)))
+          (if (not (fx= stop 0))
+            (plain s1 stop)
+            (plain (sensorprivacystate-with-sensors-off s1 nil) (SENSOR-OK)))))))
+
+  ;; The named app exited, so its streams, batches and grant end with it.
+  (def sensor-app-exit ((st SensorPrivacyState) (a auth/AuthorityState) (app-id str)
+                        (now i64)) -> SensorStep
+    (let ((p (prepare st a now)))
+      (plain (revoke-app (prep-state p) app-id) (revoked p))))
+
+  ;; The shell took the named app's grant back. Its streams all end, not only the fast ones, because a
+  ;; broker that has to argue about which stream the grant covered will eventually keep the wrong one.
+  (def sensor-grant-revoked ((st SensorPrivacyState) (a auth/AuthorityState) (app-id str)
+                             (now i64)) -> SensorStep
+    (let ((p (prepare st a now)))
+      (plain (revoke-app (prep-state p) app-id) (revoked p))))
+
+  ;; A call started, which is what lets the shell ask for proximity at all.
+  (def sensor-call-start ((st SensorPrivacyState) (a auth/AuthorityState) (now i64)) -> SensorStep
+    (let* ((p (prepare st a now)) (s1 (prep-state p)) (stop (blocked p)))
+      (if (not (fx= stop 0))
+        (plain s1 stop)
+        (plain (sensorprivacystate-with-call-active s1 t) (SENSOR-OK)))))
+
+  ;; The call ended, so proximity ends with it even on a bad clock. Ambient light is untouched.
+  (def sensor-call-end ((st SensorPrivacyState) (a auth/AuthorityState) (now i64)) -> SensorStep
+    (let ((p (prepare st a now)))
+      (plain (sensorprivacystate-with-call-active
+               (sensorprivacystate-with-system-streams
+                 (prep-state p)
+                 (drop-system-kind (sensorprivacystate-system-streams (prep-state p)) (SENSOR-PROXIMITY) nil))
+               nil)
+             (revoked p))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. Trusted proximity and ambient light
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when this client may stream this sensor. The pairing is exact, so the display role cannot ask
+  ;; for proximity and the shell cannot ask for ambient light, let alone either of them asking for motion.
+  (def- client-ok? ((client i64) (kind i64)) -> bool
+    (or (and (fx= client (SENSOR-CLIENT-SHELL)) (fx= kind (SENSOR-PROXIMITY)))
+        (and (fx= client (SENSOR-CLIENT-DISPLAY)) (fx= kind (SENSOR-ALS)))))
+
+  ;; True when period suits a system sensor: proximity may run at 20 ms for a quick ear screen-off, while
+  ;; ambient light has no business sampling faster than 100 ms for auto-brightness.
+  (def- system-period-ok? ((kind i64) (period-ms i64)) -> bool
+    (if (fx= kind (SENSOR-PROXIMITY))
+      (in-range? period-ms 20 1000)
+      (in-range? period-ms 100 10000)))
+
+  ;; Admit a trusted stream. Lock and secret input do not refuse it; Sensors Off, a bad pairing, a call
+  ;; that is not running and a period outside the sensor's range all do. The exact client pairings and
+  ;; duplicate check bound this table at the 2 streams reserved for it inside the total of 32.
+  (def sensor-system-subscribe ((st SensorPrivacyState) (a auth/AuthorityState) (client i64)
+                                (kind i64) (period-ms i64) (now i64)) -> SensorStep
+    (let* ((p (prepare st a now)) (s1 (prep-state p)) (stop (blocked p)))
+      (cond
+        ((not (fx= stop 0)) (plain s1 stop))
+        ((sensorprivacystate-sensors-off s1) (plain s1 (SENSOR-ERR-SENSORS-OFF)))
+        ((not (client-ok? client kind)) (plain s1 (SENSOR-ERR-BAD-CLIENT)))
+        ((and (fx= kind (SENSOR-PROXIMITY)) (not (sensorprivacystate-call-active s1)))
+         (plain s1 (SENSOR-ERR-NO-CALL)))
+        ((not (system-period-ok? kind period-ms)) (plain s1 (SENSOR-ERR-BAD-RATE)))
+        ((not (null (find-system (sensorprivacystate-system-streams s1) client))) (plain s1 (SENSOR-ERR-DUPLICATE)))
+        (t
+         (plain (sensorprivacystate-with-system-streams
+                  s1
+                  (cons (make-SystemStream client kind period-ms nil 0)
+                        (sensorprivacystate-system-streams s1)))
+                (SENSOR-OK))))))
+
+  ;; Deliver one trusted sample, quantized, at no more than the admitted period. A proximity stream cannot
+  ;; outlive its call here, because the call end event is what removes the stream.
+  (def sensor-system-sample ((st SensorPrivacyState) (a auth/AuthorityState) (client i64) (kind i64)
+                             (x i64) (y i64) (z i64) (now i64)) -> SensorStep
+    (let* ((p (prepare st a now)) (s1 (prep-state p)) (stop (blocked p))
+           (s (find-system (sensorprivacystate-system-streams s1) client)))
+      (cond
+        ((not (fx= stop 0)) (plain s1 stop))
+        ((sensorprivacystate-sensors-off s1) (plain s1 (SENSOR-ERR-SENSORS-OFF)))
+        ((not (client-ok? client kind)) (plain s1 (SENSOR-ERR-BAD-CLIENT)))
+        ((null s) (plain s1 (SENSOR-ERR-NO-STREAM)))
+        ((not (sample-ok? kind x y z)) (plain s1 (SENSOR-ERR-BAD-SAMPLE)))
+        ((and (systemstream-has-sample s)
+              (fx< (fx- now (systemstream-last-sample-ms s)) (systemstream-period-ms s)))
+         (plain s1 (SENSOR-ERR-TOO-SOON)))
+        (t
+         (make-SensorStep
+           (sensorprivacystate-with-system-streams
+             s1
+             (replace-system (sensorprivacystate-system-streams s1)
+                             (systemstream-with-last-sample-ms (systemstream-with-has-sample s t) now)
+                             nil))
+           (SENSOR-OK)
+           (list (quantized kind x y z))))))))
