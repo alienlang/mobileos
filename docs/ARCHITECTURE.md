@@ -506,6 +506,63 @@ uninstall and grants on an in-memory registry with a bundled test catalog. After
 app's version and publisher, so an older version or another publisher cannot take its id. The preview does not use these
 modules yet.
 
+### 4.4 Screen capture guard
+
+`core/screen_capture_guard.aln` is mobile-specific compositor policy: it composes the live authority, the verified
+compositor presentation and the exact output frame into one verdict for screenshots and recorded frames. It owns
+no device, no clock read and no encoder, and it is pure (`--caps none`). Upstream keeps the general pipeline;
+this module keeps only the mobile question of whether these pixels may leave the compositor. Nothing calls it yet.
+
+- **Every emission binds three live values.** A screenshot or recorded frame that returns `FRAME-CLEAR` names a
+  live `CaptureAuthority` (locked from `auth/lock-fenced?`, plus revocation-pending, quarantined, session and
+  focus epochs and the serialized host id), a verified `CapturePresentation` for that exact frame (present
+  generation, content digest and event sequence, attested on scanout, with matching epochs and host), and a
+  fresh `CaptureFrame` (strictly increasing frame id, with the presented generation and digest). Any missing,
+  stale or unverified value fails closed to black or refusal, never to clear.
+- **The fence is serialized and total.** One bound host owns the state. Consent and any in-flight or buffered
+  output die at once on stop, lock, focus or session change, revocation, quarantine, host change and restart,
+  and the fence generation advances so queued output under an old generation is discarded. A restart rebinds
+  the host, drops consent and recording, and keeps the clock, screenshot gap and frame monotonicity. A restart
+  with an invalid host id unbinds to the sentinel host that accepts nothing, and latched epochs move forward
+  only, so an older or malformed epoch never replaces a valid latch. The restart authority must name the new
+  host epochs correctly; a bogus huge epoch or frame id latches its mark forever until `capture-init`, which
+  is the only recovery and which also drops both marks. A non-lock fence outranks a locked scene for the
+  terminal reason, so a revocation or quarantine that ends a recording reports its own reason; a lock keeps
+  the scene shade detail. A locked authority with malformed epochs reports the host error first; both fail
+  closed.
+- **Authority before clock.** The authority fence, host ownership and epoch checks run before the clock, so a
+  bad clock never masks a lock or a revocation. The clock must be a `CLOCK-OK` `CLOCK-BOOTTIME` reading with
+  a fresh non-regressing time; a monotonic reading, a clamped reading, an error status, a negative time and
+  a regressing time are all refused. Revoking calls still revoke on a bad clock, without storing that time.
+  A bad-clock refusal returns the settled state, so the fence it saw is enforced by later calls too, and it
+  still remembers a newer verified fresh presentation sequence so an older token or sequence cannot record
+  after it. A stale older epoch authority is refused and never emits a clear frame.
+- **The indicator report names the exact frame.** The serialized host calls `record-ack-indicator` with the
+  verified presentation of the exact output frame and only then `record-frame` with the same present
+  generation, content digest and event sequence, with the indicator visible on that frame, in
+  event-sequence order. A report for an earlier frame, an out-of-order or replayed sequence, or a frame
+  whose generation or digest differs from the stored report fails closed to black or refusal, never to
+  clear. The frame and presentation high-water marks never go back on a refusal. Every emitted black frame,
+  including the last black frame that ends a recording and a secret screenshot or start refusal, consumes its
+  frame id, its indicator report and one past its presentation sequence when verified and fresh, so the same
+  presentation can never clear after a secret or terminal black frame, while a static clear at the same
+  sequence still may with a new report. At the largest sequence the black frame latches the sequence
+  exhausted instead of storing one past it, so no presentation clears again until capture-init; a restart
+  keeps the latch. A stale older epoch snapshot consumes no id, report or sequence, so it
+  can never poison a fresher epoch. Unverified evidence never moves the sequence mark. Every clear frame
+  consumes its indicator report so one report never clears twice without a new report.
+- **Consent dies in every phase.** An authenticated stop, lock, revocation fence or user refusal retires an
+  unused consent token whether the recording is idle, armed, active or stopping, and the fence advances so
+  queued output under the old generation is discarded. A refusal retires the token even when the clock is
+  bad or the presentation is unverified or stale, so a declined token can never start a recording. Every
+  emitted black frame consumes its frame id and, when verified and fresh, its presentation sequence, so an
+  older report can never clear a newer frame again. A revocation or quarantine that ends a recording is
+  recorded as `STOP-AUTHORITY`; only a lock is `STOP-LOCK`.
+
+The guard checks for the 150-line and 3000-line limits, ASCII and formatting, and the gate registration sit
+with the module. `tools/scripts/check_pre_push.aln` lists the guard in `ACCESS-FILES` because a mistake here
+would show a locked, consented or secure surface it must not show.
+
 ## 5. Backend A: bare metal
 
 `hal/a64/amhal_a64.aln` provides AMHAL-1 protocol codecs and state machines for VirtIO-GPU, VirtIO-Input and
