@@ -1,0 +1,702 @@
+;;; hal/linux/nfc_tap_privacy_policy.aln -- Backend B NFC polling, tap-to-pay and tag privacy policy.
+;;;
+;;; This unwired pure policy owns NFC RF polling admission, host card emulation (HCE) tap-to-pay
+;;; admission and NDEF tag sanitization for a future trusted Linux NFC service, which keeps the
+;;; Linux rfkill switches itself. Nothing here opens a device, drives an NFCC, reads a clock or
+;;; routes an APDU or tag to an app; the service may act only on a result below.
+;;;
+;;; The RF field starts off and NFC starts disabled. A grant needs the live AuthorityState to pass
+;;; auth/lock-fenced?, the display fully on, airplane mode off, no hardware fault and the setting
+;;; on, so a locked, sleeping or pocket phone cannot be skimmed. Payment also needs one explicit
+;;; payment-sheet confirmation. Each tag or payment session belongs to the foreground app and its
+;;; current session and focus epochs, lasts at most 30 seconds, and ends in one RF-OFF step. The
+;;; service must confirm that exact step before another grant, and a tap or tag adds a cooldown.
+;;;
+;;; Duties of the trusted service: serialize each authority transition before the matching call and
+;;; pass only the current AuthorityState, never a kept copy; take app ids from the transport, not a
+;;; request; probe the controller and read the rfkill switches before clearing their boot latches,
+;;; then report display sleep, airplane mode, the setting and faults as they change; reserve
+;;; nfc-confirm-payment for the system payment sheet; bound the bytes read from a tag before calling;
+;;; execute RF-OFF before RF-ON and confirm a step only after the controller reports the field off;
+;;; and deliver records or APDUs only to the app named by a successful result. Token and step ids are
+;;; correlation ids on that trusted channel, not secrets or proof of who sent a request. A sanitized
+;;; URI is data for the foreground app, never permission to open it without the usual user action.
+;;;
+;;; Times are raw CLOCK_BOOTTIME readings fed through hal/linux/clock_base.aln. Its i64 uptime does
+;;; not wrap at 49.71 days or a year. A bad or regressive reading stores no timestamp and never
+;;; leaves the field on, while every cutoff below still cuts the field on such a reading.
+;;;
+;;; 100% pure (--caps none): the caller makes the clock_gettime, device and delivery calls.
+
+(module hal.linux.nfc_tap_privacy_policy
+  (export
+    NFC-PAYMENT-TOKEN-TTL-MS NFC-POLLING-MAX-MS NFC-TAP-COOLDOWN-MS NFC-MAX-NDEF-PAYLOAD-BYTES
+    NFC-MAX-NDEF-RECORDS NFC-MODE-OFF NFC-MODE-POLLING NFC-MODE-HCE
+    NFC-EFFECT-NONE NFC-EFFECT-RF-OFF NFC-EFFECT-RF-ON NFC-RECORD-TEXT NFC-RECORD-URI
+    NFC-EV-LOCK-NOW NFC-EV-LOCKDOWN NFC-EV-DISPLAY-OFF NFC-EV-AIRPLANE-ON NFC-EV-NFC-DISABLED
+    NFC-EV-FOCUS-LOST NFC-EV-HARDWARE-FAULT NFC-EV-DISPLAY-ON NFC-EV-AIRPLANE-OFF
+    NFC-EV-NFC-ENABLED NFC-EV-HARDWARE-RECOVERED NFC-EV-SESSION-CANCELLED
+    NFC-OK NFC-ERR-BAD-CLOCK NFC-ERR-LOCKED NFC-ERR-DISABLED NFC-ERR-DISPLAY-OFF
+    NFC-ERR-AIRPLANE NFC-ERR-FAULT NFC-ERR-BACKGROUND NFC-ERR-BUSY NFC-ERR-TEARDOWN-PENDING
+    NFC-ERR-COOLDOWN NFC-ERR-NO-SESSION NFC-ERR-NO-CONFIRMATION NFC-ERR-TOKEN NFC-ERR-EXPIRED
+    NFC-ERR-NDEF NFC-ERR-EPOCH NFC-ERR-BAD-EVENT NFC-ERR-STALE-STEP
+    NfcTapState nfctapstate-p nfctapstate-clock nfctapstate-enabled nfctapstate-display-on
+    nfctapstate-airplane nfctapstate-fault nfctapstate-mode nfctapstate-owner
+    nfctapstate-session-epoch nfctapstate-focus-epoch nfctapstate-started-ms
+    nfctapstate-active-step nfctapstate-pending-step nfctapstate-next-step
+    nfctapstate-token-id nfctapstate-next-token nfctapstate-last-tap-ms
+    NfcNdefRecord nfcndefrecord-p nfcndefrecord-kind nfcndefrecord-language nfcndefrecord-text
+    NfcTapResult nfctapresult-p nfctapresult-state nfctapresult-code nfctapresult-effect
+    nfctapresult-step-id nfctapresult-token-id nfctapresult-app-id nfctapresult-records
+    nfctapresult-clock-status
+    nfc-init nfc-rf-on? nfc-environment nfc-tick nfc-request-polling nfc-confirm-payment
+    nfc-hce-tap nfc-tag nfc-confirm-field-off)
+
+  (import core.authority :as auth)
+  (import hal.linux.clock_base :as cb)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Limits, events and result codes
+  ;; ---------------------------------------------------------------------------
+
+  ;; Longest life of a single-use payment token, from the confirmed payment sheet.
+  (def NFC-PAYMENT-TOKEN-TTL-MS () -> i64 30000)
+  ;; Longest reader polling session, so an unlocked phone does not listen without end.
+  (def NFC-POLLING-MAX-MS () -> i64 30000)
+  ;; Quiet time after a payment tap or tag presentation before the field may rise again.
+  (def NFC-TAP-COOLDOWN-MS () -> i64 1500)
+  ;; Ceiling on the summed record payloads of one tag.
+  (def NFC-MAX-NDEF-PAYLOAD-BYTES () -> i64 4096)
+  ;; Ceiling on the records of one tag.
+  (def NFC-MAX-NDEF-RECORDS () -> i64 8)
+
+  ;; No RF session. The field is off, though its teardown may still await confirmation.
+  (def NFC-MODE-OFF () -> i64 0)
+  ;; Reader polling for one tag, bound to one foreground app.
+  (def NFC-MODE-POLLING () -> i64 1)
+  ;; Host card emulation for one confirmed payment, bound to one foreground app.
+  (def NFC-MODE-HCE () -> i64 2)
+
+  ;; The service has no RF command to run for this result.
+  (def NFC-EFFECT-NONE () -> i64 0)
+  ;; The service must turn the RF field off, for the result step when one is named.
+  (def NFC-EFFECT-RF-OFF () -> i64 1)
+  ;; The service may turn the RF field on for the result step and mode in the new state.
+  (def NFC-EFFECT-RF-ON () -> i64 2)
+
+  ;; Sanitized well-known text record.
+  (def NFC-RECORD-TEXT () -> i64 1)
+  ;; Sanitized well-known URI record, expanded and always https.
+  (def NFC-RECORD-URI () -> i64 2)
+
+  ;; The phone locked now. The caller locks the authority first and passes that state.
+  (def NFC-EV-LOCK-NOW () -> i64 1)
+  ;; Lockdown began, with the same caller order as an ordinary lock.
+  (def NFC-EV-LOCKDOWN () -> i64 2)
+  ;; The display turned off or dimmed to sleep.
+  (def NFC-EV-DISPLAY-OFF () -> i64 3)
+  ;; Airplane mode or an NFC RF kill became active.
+  (def NFC-EV-AIRPLANE-ON () -> i64 4)
+  ;; The user turned the NFC setting off.
+  (def NFC-EV-NFC-DISABLED () -> i64 5)
+  ;; The foreground app lost focus.
+  (def NFC-EV-FOCUS-LOST () -> i64 6)
+  ;; The controller faulted. Only a recovery event clears this latch.
+  (def NFC-EV-HARDWARE-FAULT () -> i64 7)
+  ;; The display is fully on again.
+  (def NFC-EV-DISPLAY-ON () -> i64 8)
+  ;; Airplane mode and the RF kill are both clear.
+  (def NFC-EV-AIRPLANE-OFF () -> i64 9)
+  ;; The user turned the NFC setting on.
+  (def NFC-EV-NFC-ENABLED () -> i64 10)
+  ;; The trusted service recovered the controller after a fault.
+  (def NFC-EV-HARDWARE-RECOVERED () -> i64 11)
+  ;; The user or system sheet cancelled the current session.
+  (def NFC-EV-SESSION-CANCELLED () -> i64 12)
+
+  ;; The call succeeded, or a cutoff was applied.
+  (def NFC-OK () -> i64 0)
+  ;; The CLOCK_BOOTTIME reading was invalid or went backwards.
+  (def NFC-ERR-BAD-CLOCK () -> i64 1)
+  ;; auth/lock-fenced? held for the live authority, whatever its raw locked field said.
+  (def NFC-ERR-LOCKED () -> i64 2)
+  ;; The NFC setting is off, as it is by default.
+  (def NFC-ERR-DISABLED () -> i64 3)
+  ;; The display is off or has not been reported fully on.
+  (def NFC-ERR-DISPLAY-OFF () -> i64 4)
+  ;; Airplane mode or an NFC RF kill is active.
+  (def NFC-ERR-AIRPLANE () -> i64 5)
+  ;; A controller fault has not been recovered.
+  (def NFC-ERR-FAULT () -> i64 6)
+  ;; The proposed app is not the valid foreground app or the session owner.
+  (def NFC-ERR-BACKGROUND () -> i64 7)
+  ;; Another RF session is already live.
+  (def NFC-ERR-BUSY () -> i64 8)
+  ;; The previous field-off step has no confirmed teardown yet.
+  (def NFC-ERR-TEARDOWN-PENDING () -> i64 9)
+  ;; The cooldown after a tap or tag has not elapsed.
+  (def NFC-ERR-COOLDOWN () -> i64 10)
+  ;; No session of the kind this presentation needs is live.
+  (def NFC-ERR-NO-SESSION () -> i64 11)
+  ;; The system payment sheet gave no explicit user confirmation.
+  (def NFC-ERR-NO-CONFIRMATION () -> i64 12)
+  ;; The payment token does not match the live single-use token.
+  (def NFC-ERR-TOKEN () -> i64 13)
+  ;; The polling session or payment token outlived its 30 seconds.
+  (def NFC-ERR-EXPIRED () -> i64 14)
+  ;; The tag bytes are not a strict, safe NDEF message.
+  (def NFC-ERR-NDEF () -> i64 15)
+  ;; The live foreground app or one of its epochs no longer matches the session.
+  (def NFC-ERR-EPOCH () -> i64 16)
+  ;; The environment event kind is unknown.
+  (def NFC-ERR-BAD-EVENT () -> i64 17)
+  ;; A field-off reply names no pending step, so it is stale or a duplicate.
+  (def NFC-ERR-STALE-STEP () -> i64 18)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. State
+  ;; ---------------------------------------------------------------------------
+
+  ;; Whole policy state; its constructor stays private. Steps name RF cycles, started-ms and
+  ;; last-tap-ms are CLOCK_BOOTTIME uptime or -1, and a token exists only in HCE mode.
+  (struct NfcTapState
+    (clock cb/ClockBase)
+    (enabled bool)
+    (display-on bool)
+    (airplane bool)
+    (fault bool)
+    (mode i64)
+    (owner str)
+    (session-epoch i64)
+    (focus-epoch i64)
+    (started-ms i64)
+    (active-step i64)
+    (pending-step i64)
+    (next-step i64)
+    (token-id i64)
+    (next-token i64)
+    (last-tap-ms i64))
+
+  ;; One record safe to hand to the foreground app. Language is empty for a URI, whose text is
+  ;; the expanded https URI rather than the prefixed bytes from the tag.
+  (struct NfcNdefRecord (kind i64) (language str) (text str))
+
+  ;; Result of one call. Records and a delivery app appear only on success, clock-status is the
+  ;; clock_base status of the reading, and -1 means the call read no clock at all.
+  (struct NfcTapResult
+    (state NfcTapState)
+    (code i64)
+    (effect i64)
+    (step-id i64)
+    (token-id i64)
+    (app-id str)
+    (records (list NfcNdefRecord))
+    (clock-status i64))
+
+  ;; Fresh policy at boot. Nothing is assumed clear: the setting and display are off, and the
+  ;; airplane and fault latches hold until the service has read the switches and probed the chip.
+  (def nfc-init () -> NfcTapState
+    (make-NfcTapState (cb/clock-base-init) nil nil t t 0 "" 0 0 -1 0 0 1 0 1 -1))
+
+  ;; True when a polling or HCE session currently holds the RF field.
+  (def nfc-rf-on? ((st NfcTapState)) -> bool
+    (not (fx= (nfctapstate-mode st) 0)))
+
+  ;; Plain result with no delivery. Its step is the pending teardown, else the active session.
+  (def- plain ((st NfcTapState) (code i64) (effect i64) (clock-status i64)) -> NfcTapResult
+    (make-NfcTapResult st code effect
+      (if (fx> (nfctapstate-pending-step st) 0)
+        (nfctapstate-pending-step st)
+        (nfctapstate-active-step st))
+      0 "" nil clock-status))
+
+  ;; End a live session and owe its field-off step, wiping owner, epochs and token. A presentation
+  ;; also starts the cooldown; a cutoff of an idle policy keeps any older pending step as it was.
+  (def- cut ((st NfcTapState) (presentation bool) (now i64)) -> NfcTapState
+    (if (fx= (nfctapstate-mode st) 0)
+      st
+      (make-NfcTapState (nfctapstate-clock st) (nfctapstate-enabled st)
+        (nfctapstate-display-on st) (nfctapstate-airplane st) (nfctapstate-fault st)
+        0 "" 0 0 -1 0 (nfctapstate-active-step st) (nfctapstate-next-step st)
+        0 (nfctapstate-next-token st)
+        (if presentation now (nfctapstate-last-tap-ms st)))))
+
+  ;; Feed one raw CLOCK_BOOTTIME reading through clock_base, keeping its counters either way.
+  (def- observe ((st NfcTapState) (sec int) (nsec int)) -> cb/ClockStep
+    (cb/clock-base-observe (nfctapstate-clock st) (cb/CLOCK-BOOTTIME) sec nsec))
+
+  ;; State carrying the clock from one observed reading.
+  (def- with-clock ((st NfcTapState) (r cb/ClockStep)) -> NfcTapState
+    (nfctapstate-with-clock st (cb/clockstep-state r)))
+
+  ;; A bad reading proves nothing about a deadline, so it cuts any live field and stores no time.
+  (def- bad-clock ((st NfcTapState) (r cb/ClockStep)) -> NfcTapResult
+    (plain (cut (with-clock st r) nil -1) (NFC-ERR-BAD-CLOCK) (NFC-EFFECT-RF-OFF)
+           (cb/clockstep-status r)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Live fences
+  ;; ---------------------------------------------------------------------------
+
+  ;; Why a live session must die now, or NFC-OK. The authority is read afresh on every good call,
+  ;; so a lock or focus change the service failed to report still cannot produce a delivery.
+  (def- live-cut-code ((st NfcTapState) (a auth/AuthorityState) (now i64)) -> i64
+    (cond
+      ((fx= (nfctapstate-mode st) 0) (NFC-OK))
+      ((auth/lock-fenced? a) (NFC-ERR-LOCKED))
+      ((not (and (equal (nfctapstate-owner st) (auth/authoritystate-foreground-app a))
+                 (fx= (nfctapstate-session-epoch st) (auth/authoritystate-session-epoch a))
+                 (fx= (nfctapstate-focus-epoch st) (auth/authoritystate-focus-epoch a))))
+       (NFC-ERR-EPOCH))
+      ((fx> (fx- now (nfctapstate-started-ms st))
+            (if (fx= (nfctapstate-mode st) (NFC-MODE-HCE))
+              (NFC-PAYMENT-TOKEN-TTL-MS)
+              (NFC-POLLING-MAX-MS)))
+       (NFC-ERR-EXPIRED))
+      (t (NFC-OK))))
+
+  ;; Result cutting a doomed session, or nil when the call may go on.
+  (def- reap ((st NfcTapState) (a auth/AuthorityState) (now i64) (clock-status i64))
+    -> (? NfcTapResult)
+    (let ((code (live-cut-code st a now)))
+      (if (fx= code 0) nil
+        (plain (cut st nil now) code (NFC-EFFECT-RF-OFF) clock-status))))
+
+  ;; True for the environment events that must cut the field whatever the clock says.
+  (def- cutoff-event? ((kind i64)) -> bool
+    (or (and (fx>= kind 1) (fx<= kind 7)) (fx= kind 12)))
+
+  ;; True for an event that only clears one latch and can never raise the field by itself.
+  (def- positive-event? ((kind i64)) -> bool
+    (and (fx>= kind 8) (fx<= kind 11)))
+
+  ;; State with one environment latch changed. Lock, focus and cancel have no latch of their own:
+  ;; the live authority decides the first two on the next grant, and the pending step fences all.
+  (def- apply-latch ((st NfcTapState) (kind i64)) -> NfcTapState
+    (cond
+      ((fx= kind 3) (nfctapstate-with-display-on st nil))
+      ((fx= kind 4) (nfctapstate-with-airplane st t))
+      ((fx= kind 5) (nfctapstate-with-enabled st nil))
+      ((fx= kind 7) (nfctapstate-with-fault st t))
+      ((fx= kind 8) (nfctapstate-with-display-on st t))
+      ((fx= kind 9) (nfctapstate-with-airplane st nil))
+      ((fx= kind 10) (nfctapstate-with-enabled st t))
+      ((fx= kind 11) (nfctapstate-with-fault st nil))
+      (t st)))
+
+  ;; Apply one display, radio, setting, focus or fault event. Cutoffs always emit RF-OFF and wipe
+  ;; the session, also on a bad reading; clearing a latch needs a good reading and raises nothing.
+  (def nfc-environment ((st NfcTapState) (a auth/AuthorityState) (kind i64)
+                        (sec int) (nsec int)) -> NfcTapResult
+    (if (not (or (cutoff-event? kind) (positive-event? kind)))
+      (plain st (NFC-ERR-BAD-EVENT) (NFC-EFFECT-NONE) -1)
+      (let* ((r (observe st sec nsec))
+             (s1 (with-clock st r))
+             (cs (cb/clockstep-status r)))
+        (cond
+          ((cutoff-event? kind)
+           (plain (cut (apply-latch s1 kind) nil -1) (NFC-OK) (NFC-EFFECT-RF-OFF) cs))
+          ((not (fx= cs (cb/CLOCK-OK))) (bad-clock st r))
+          (t (let ((dead (reap s1 a (cb/clockstep-ms r) cs)))
+               (if (not (null dead)) dead
+                 (plain (apply-latch s1 kind) (NFC-OK) (NFC-EFFECT-NONE) cs))))))))
+
+  ;; Let time pass. A tick ends an expired, locked or out-of-epoch session and otherwise does
+  ;; nothing, so the service can poll deadlines without inventing a presentation.
+  (def nfc-tick ((st NfcTapState) (a auth/AuthorityState) (sec int) (nsec int)) -> NfcTapResult
+    (let* ((r (observe st sec nsec)) (s1 (with-clock st r)) (cs (cb/clockstep-status r)))
+      (if (not (fx= cs (cb/CLOCK-OK)))
+        (bad-clock st r)
+        (let ((dead (reap s1 a (cb/clockstep-ms r) cs)))
+          (if (not (null dead)) dead (plain s1 (NFC-OK) (NFC-EFFECT-NONE) cs))))))
+
+  ;; First reason a new session is refused, or NFC-OK. Fences outrank identity, and identity and
+  ;; payment confirmation outrank whether the radio itself happens to be free.
+  (def- admission-code ((st NfcTapState) (a auth/AuthorityState) (app str) (now i64)
+                        (payment bool) (confirmed bool)) -> i64
+    (cond
+      ((auth/lock-fenced? a) (NFC-ERR-LOCKED))
+      ((not (nfctapstate-enabled st)) (NFC-ERR-DISABLED))
+      ((not (nfctapstate-display-on st)) (NFC-ERR-DISPLAY-OFF))
+      ((nfctapstate-airplane st) (NFC-ERR-AIRPLANE))
+      ((nfctapstate-fault st) (NFC-ERR-FAULT))
+      ((not (and (auth/auth-valid-focus-app? app)
+                 (equal app (auth/authoritystate-foreground-app a))))
+       (NFC-ERR-BACKGROUND))
+      ((and payment (not confirmed)) (NFC-ERR-NO-CONFIRMATION))
+      ((not (fx= (nfctapstate-mode st) 0)) (NFC-ERR-BUSY))
+      ((fx> (nfctapstate-pending-step st) 0) (NFC-ERR-TEARDOWN-PENDING))
+      ((and (fx>= (nfctapstate-last-tap-ms st) 0)
+            (fx< (fx- now (nfctapstate-last-tap-ms st)) (NFC-TAP-COOLDOWN-MS)))
+       (NFC-ERR-COOLDOWN))
+      (t (NFC-OK))))
+
+  ;; Start a granted session under a fresh step, with a fresh token only for a payment.
+  (def- grant ((st NfcTapState) (a auth/AuthorityState) (app str) (now i64) (payment bool)
+               (clock-status i64)) -> NfcTapResult
+    (let* ((step (nfctapstate-next-step st))
+           (token (if payment (nfctapstate-next-token st) 0))
+           (s1 (make-NfcTapState (nfctapstate-clock st) (nfctapstate-enabled st)
+                 (nfctapstate-display-on st) (nfctapstate-airplane st) (nfctapstate-fault st)
+                 (if payment (NFC-MODE-HCE) (NFC-MODE-POLLING)) app
+                 (auth/authoritystate-session-epoch a) (auth/authoritystate-focus-epoch a)
+                 now step 0 (fx+ step 1) token
+                 (if payment (fx+ token 1) (nfctapstate-next-token st))
+                 (nfctapstate-last-tap-ms st))))
+      (make-NfcTapResult s1 (NFC-OK) (NFC-EFFECT-RF-ON) step token app nil clock-status)))
+
+  ;; Shared admission path. A fence refusal repeats RF-OFF so the service cannot mistake a stale
+  ;; field for a grant; identity and radio-state refusals issue no command at all.
+  (def- request ((st NfcTapState) (a auth/AuthorityState) (app str) (sec int) (nsec int)
+                 (payment bool) (confirmed bool)) -> NfcTapResult
+    (let* ((r (observe st sec nsec)) (s1 (with-clock st r)) (cs (cb/clockstep-status r))
+           (now (cb/clockstep-ms r)) (dead (if (fx= cs (cb/CLOCK-OK)) (reap s1 a now cs) nil)))
+      (cond
+        ((not (fx= cs (cb/CLOCK-OK))) (bad-clock st r))
+        ((not (null dead)) dead)
+        (t (let ((code (admission-code s1 a app now payment confirmed)))
+             (cond
+               ((fx= code 0) (grant s1 a app now payment cs))
+               ((and (fx>= code 2) (fx<= code 6))
+                (plain s1 code (NFC-EFFECT-RF-OFF) cs))
+               (t (plain s1 code (NFC-EFFECT-NONE) cs))))))))
+
+  ;; Ask for one foreground reader session. The setting alone never starts polling.
+  (def nfc-request-polling ((st NfcTapState) (a auth/AuthorityState) (app str)
+                            (sec int) (nsec int)) -> NfcTapResult
+    (request st a app sec nsec nil nil))
+
+  ;; Turn an explicit system payment-sheet confirmation into one HCE token and step. Transit gets
+  ;; no exception: a locked sheet cannot reach this grant because the live authority fence wins.
+  (def nfc-confirm-payment ((st NfcTapState) (a auth/AuthorityState) (app str)
+                            (user-confirmed bool) (sec int) (nsec int)) -> NfcTapResult
+    (request st a app sec nsec t user-confirmed))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Strict NDEF text
+  ;; ---------------------------------------------------------------------------
+
+  ;; True for an ASCII letter.
+  (def- alpha? ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+
+  ;; True for an ASCII digit.
+  (def- digit? ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; Walk a language tag, refusing a double hyphen and anything but letters, digits and hyphens.
+  (def- language-loop ((s str) (i i64) (n i64) (hyphen bool)) -> bool
+    (if (fx>= i n)
+      (not hyphen)
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 45) (and (not hyphen) (language-loop s (fx+ i 1) n t)))
+          ((or (alpha? b) (digit? b)) (language-loop s (fx+ i 1) n nil))
+          (t nil)))))
+
+  ;; Short language tag such as en or zh-Hant. It names text, so it needs no wider grammar.
+  (def- language? ((s str)) -> bool
+    (and (fx>= (len s) 1) (fx<= (len s) 16) (alpha? (byte s 0))
+         (language-loop s 1 (len s) nil)))
+
+  ;; True for one UTF-8 continuation byte.
+  (def- cont? ((b i64)) -> bool
+    (and (fx>= b 128) (fx<= b 191)))
+
+  ;; Code point of a checked-shape UTF-8 sequence of len bytes at i.
+  (def- utf8-cp ((s str) (i i64) (len i64)) -> i64
+    (cond
+      ((fx= len 1) (byte s i))
+      ((fx= len 2) (fxor (fxshl (fxand (byte s i) 31) 6) (fxand (byte s (fx+ i 1)) 63)))
+      ((fx= len 3)
+       (fxor (fxshl (fxand (byte s i) 15) 12)
+             (fxor (fxshl (fxand (byte s (fx+ i 1)) 63) 6) (fxand (byte s (fx+ i 2)) 63))))
+      (t (fxor (fxshl (fxand (byte s i) 7) 18)
+               (fxor (fxshl (fxand (byte s (fx+ i 1)) 63) 12)
+                     (fxor (fxshl (fxand (byte s (fx+ i 2)) 63) 6)
+                           (fxand (byte s (fx+ i 3)) 63)))))))
+
+  ;; True when a code point is display text, since a tag must not be able to rearrange what the
+  ;; foreground app shows around it. Out go the C0 and C1 controls and DEL, every Unicode
+  ;; Bidi_Control code point (U+061C, U+200E, U+200F, U+202A..U+202E and U+2066..U+2069), the line
+  ;; and paragraph separators, surrogates, the byte order mark and the non-characters
+  ;; (U+FDD0..U+FDEF, plus U+xFFFE and U+xFFFF in every plane).
+  (def- safe-cp? ((cp i64)) -> bool
+    (and (fx>= cp 32) (not (fx= cp 127)) (not (and (fx>= cp 128) (fx<= cp 159)))
+         (not (fx= cp 1564))
+         (not (and (fx>= cp 8206) (fx<= cp 8207)))
+         (not (or (fx= cp 8232) (fx= cp 8233)))
+         (not (and (fx>= cp 8234) (fx<= cp 8238)))
+         (not (and (fx>= cp 8294) (fx<= cp 8297)))
+         (not (and (fx>= cp 55296) (fx<= cp 57343)))
+         (not (and (fx>= cp 64976) (fx<= cp 65007)))
+         (fx< (fxand cp 65535) 65534)
+         (not (fx= cp 65279))))
+
+  ;; Length of the UTF-8 sequence a lead byte promises, or 0 for a byte that can start none.
+  (def- utf8-len ((b i64)) -> i64
+    (cond
+      ((fx< b 128) 1)
+      ((and (fx>= b 194) (fx<= b 223)) 2)
+      ((and (fx>= b 224) (fx<= b 239)) 3)
+      ((and (fx>= b 240) (fx<= b 244)) 4)
+      (t 0)))
+
+  ;; Smallest code point a sequence of this length may spell, which refuses overlong forms.
+  (def- utf8-min ((len i64)) -> i64
+    (cond ((fx= len 2) 128) ((fx= len 3) 2048) ((fx= len 4) 65536) (t 0)))
+
+  ;; True when every promised continuation byte is present and shaped like one.
+  (def- conts? ((s str) (i i64) (end i64) (n i64)) -> bool
+    (cond
+      ((fx> end n) nil)
+      ((fx>= i end) t)
+      (t (and (cont? (byte s i)) (conts? s (fx+ i 1) end n)))))
+
+  ;; Next index after one safe UTF-8 character, or -1. Values past Unicode die here, and safe-cp?
+  ;; refuses surrogates along with everything else a display must not receive.
+  (def- utf8-next ((s str) (i i64) (n i64)) -> i64
+    (let ((len (utf8-len (byte s i))))
+      (if (or (fx= len 0) (not (conts? s (fx+ i 1) (fx+ i len) n)))
+        -1
+        (let ((cp (utf8-cp s i len)))
+          (if (and (fx>= cp (utf8-min len)) (fx<= cp 1114111) (safe-cp? cp))
+            (fx+ i len)
+            -1)))))
+
+  ;; True when the whole string is safe UTF-8 display text.
+  (def- text-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((next (utf8-next s i n)))
+        (and (fx> next i) (text-loop s next n)))))
+
+  ;; Decode a well-known text payload: UTF-8 only, a checked language and safe nonempty text.
+  (def- text-record ((p str)) -> (? NfcNdefRecord)
+    (if (fx< (len p) 3)
+      nil
+      (let* ((status (byte p 0)) (lang-len (fxand status 63)))
+        (if (or (not (fx= (fxand status 192) 0)) (fx< lang-len 1)
+                (fx>= (fx+ 1 lang-len) (len p)))
+          nil
+          (let ((lang (sub p 1 (fx+ 1 lang-len))) (text (sub p (fx+ 1 lang-len) (len p))))
+            (if (and (language? lang) (text-loop text 0 (len text)))
+              (make-NfcNdefRecord (NFC-RECORD-TEXT) lang text)
+              nil))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Strict https URI
+  ;; ---------------------------------------------------------------------------
+
+  ;; True for a byte allowed anywhere in the URI before percent escapes are checked.
+  (def- uri-byte? ((b i64)) -> bool
+    (and (fx>= b 33) (fx<= b 126)
+         (not (or (fx= b 34) (fx= b 60) (fx= b 62) (fx= b 92) (fx= b 94) (fx= b 96)
+                  (fx= b 123) (fx= b 124) (fx= b 125)))))
+
+  ;; True for a hexadecimal digit in a percent escape.
+  (def- hex? ((b i64)) -> bool
+    (or (digit? b) (and (fx>= b 65) (fx<= b 70)) (and (fx>= b 97) (fx<= b 102))))
+
+  ;; Walk the URI bytes, requiring every percent to introduce exactly two hex digits.
+  (def- uri-bytes? ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (uri-byte? (byte s i))) nil)
+      ((fx= (byte s i) 37)
+       (and (fx< (fx+ i 2) n) (hex? (byte s (fx+ i 1))) (hex? (byte s (fx+ i 2)))
+            (uri-bytes? s (fx+ i 3) n)))
+      (t (uri-bytes? s (fx+ i 1) n))))
+
+  ;; Index where the authority ends: the first slash, question mark or hash, else the end.
+  (def- authority-end ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (fx= (byte s i) 47) (fx= (byte s i) 63) (fx= (byte s i) 35))
+      i
+      (authority-end s (fx+ i 1) n)))
+
+  ;; Index of b in s[i..n), counting matches so a second colon is visible, or -1 with its count.
+  (def- find-byte ((s str) (b i64) (i i64) (n i64) (found i64) (hits i64)) -> (vec i64)
+    (cond
+      ((fx>= i n) (vec found hits))
+      ((fx= (byte s i) b) (find-byte s b (fx+ i 1) n i (fx+ hits 1)))
+      (t (find-byte s b (fx+ i 1) n found hits))))
+
+  ;; Walk DNS-style labels. A label needs a letter or digit at both ends, and dots may not repeat.
+  (def- host-loop ((s str) (i i64) (n i64) (label i64) (hyphen bool)) -> bool
+    (if (fx>= i n)
+      (and (fx> label 0) (not hyphen))
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 46)
+           (and (fx> label 0) (not hyphen) (host-loop s (fx+ i 1) n 0 nil)))
+          ((fx= b 45)
+           (and (fx> label 0) (host-loop s (fx+ i 1) n (fx+ label 1) t)))
+          ((or (alpha? b) (digit? b))
+           (host-loop s (fx+ i 1) n (fx+ label 1) nil))
+          (t nil)))))
+
+  ;; Value of a digit string already known to hold only digits.
+  (def- digits-value ((s str) (i i64) (n i64) (v i64)) -> i64
+    (if (fx>= i n) v (digits-value s (fx+ i 1) n (fx+ (fx* v 10) (fx- (byte s i) 48)))))
+
+  ;; True when every byte is a digit.
+  (def- digits? ((s str) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (digit? (byte s i)) (digits? s (fx+ i 1) n))))
+
+  ;; Optional port: ordinary decimal, no leading zero, and a port a client could really dial.
+  (def- port? ((s str)) -> bool
+    (and (fx>= (len s) 1) (fx<= (len s) 5) (digits? s 0 (len s))
+         (or (fx= (len s) 1) (not (fx= (byte s 0) 48)))
+         (fx>= (digits-value s 0 (len s) 0) 1)
+         (fx<= (digits-value s 0 (len s) 0) 65535)))
+
+  ;; Authority check. Userinfo, percent hosts, brackets and odd ports have no place on a tag.
+  (def- authority? ((s str)) -> bool
+    (let* ((colon (find-byte s 58 0 (len s) -1 0)) (ats (find-byte s 64 0 (len s) -1 0)))
+      (and (fx= (at ats 1) 0) (fx<= (at colon 1) 1)
+           (if (fx= (at colon 1) 0)
+             (host-loop s 0 (len s) 0 nil)
+             (and (host-loop (sub s 0 (at colon 0)) 0 (at colon 0) 0 nil)
+                  (port? (sub s (fx+ (at colon 0) 1) (len s))))))))
+
+  ;; Whole https check on the expanded URI, scheme letters included in their exact case.
+  (def- https? ((s str)) -> bool
+    (and (fx> (len s) 8) (equal (sub s 0 8) "https://") (uri-bytes? s 8 (len s))
+         (authority? (sub s 8 (authority-end s 8 (len s))))))
+
+  ;; Decode a well-known URI payload. Only no prefix, https://www. and https:// may select it, so
+  ;; http, telephone, mail and every other NDEF prefix code die before the expanded check runs.
+  (def- uri-record ((p str)) -> (? NfcNdefRecord)
+    (if (fx< (len p) 2)
+      nil
+      (let* ((code (byte p 0))
+             (prefix (cond ((fx= code 0) "") ((fx= code 2) "https://www.")
+                           ((fx= code 4) "https://") (t " ")))
+             (uri (cat prefix (sub p 1 (len p)))))
+        (if (https? uri) (make-NfcNdefRecord (NFC-RECORD-URI) "" uri) nil))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. NDEF wire parser
+  ;; ---------------------------------------------------------------------------
+
+  ;; One raw record after its framing checked out, or ok nil. Payload stays bytes until a decoder
+  ;; for its exact type accepts it.
+  (struct RawNdef (ok bool) (next i64) (type i64) (payload str) (me bool))
+
+  ;; Framing refusal, with no fields a caller could use by accident.
+  (def- raw-bad () -> RawNdef (make-RawNdef nil 0 0 "" nil))
+
+  ;; Big-endian 32-bit payload length of a long record.
+  (def- be32 ((s str) (i i64)) -> i64
+    (fxor (fxshl (byte s i) 24)
+          (fxor (fxshl (byte s (fx+ i 1)) 16)
+                (fxor (fxshl (byte s (fx+ i 2)) 8) (byte s (fx+ i 3))))))
+
+  ;; Check one record's framing at i, within the payload bytes the message still has. The budget
+  ;; is spent before the payload is even sliced out, so no decoder runs on bytes past the ceiling.
+  ;; Chunked records, ids, every TNF but well-known and every type but T or U are refused too,
+  ;; which leaves no MIME or external type to smuggle an intent in.
+  (def- raw-record ((s str) (i i64) (n i64) (first bool) (budget i64)) -> RawNdef
+    (if (fx> (fx+ i 2) n)
+      (raw-bad)
+      (let* ((h (byte s i)) (type-len (byte s (fx+ i 1)))
+             (sr (not (fx= (fxand h 16) 0)))
+             (len-at (fx+ i 2)) (after-len (fx+ len-at (if sr 1 4))))
+        (if (or (not (fx= (fxand h 128) (if first 128 0)))
+                (not (fx= (fxand h 32) 0)) (not (fx= (fxand h 8) 0))
+                (not (fx= (fxand h 7) 1)) (not (fx= type-len 1)) (fx> after-len n))
+          (raw-bad)
+          (let* ((payload-len (if sr (byte s len-at) (be32 s len-at)))
+                 (type-at after-len) (payload-at (fx+ type-at 1))
+                 (end (fx+ payload-at payload-len)))
+            (if (or (fx> payload-len budget) (fx> payload-at n) (fx> end n)
+                    (not (or (fx= (byte s type-at) 84) (fx= (byte s type-at) 85))))
+              (raw-bad)
+              (make-RawNdef t end (byte s type-at) (sub s payload-at end)
+                            (not (fx= (fxand h 64) 0)))))))))
+
+  ;; Parse records from i, or return nil. A valid message has at least one record, so nil can only
+  ;; mean refusal. The end mark must land exactly on the last byte, with nothing trailing it.
+  (def- parse-loop ((s str) (i i64) (n i64) (count i64) (payload-bytes i64))
+    -> (list NfcNdefRecord)
+    (if (fx>= count (NFC-MAX-NDEF-RECORDS))
+      nil
+      (let ((raw (raw-record s i n (fx= count 0)
+                             (fx- (NFC-MAX-NDEF-PAYLOAD-BYTES) payload-bytes))))
+        (if (not (rawndef-ok raw))
+          nil
+          (let* ((total (fx+ payload-bytes (len (rawndef-payload raw))))
+                 (record (if (fx= (rawndef-type raw) 84)
+                           (text-record (rawndef-payload raw))
+                           (uri-record (rawndef-payload raw)))))
+            (cond
+              ((null record) nil)
+              ((rawndef-me raw) (if (fx= (rawndef-next raw) n) (list record) nil))
+              ((fx>= (rawndef-next raw) n) nil)
+              (t (let ((rest (parse-loop s (rawndef-next raw) n (fx+ count 1) total)))
+                   (if (null rest) nil (cons record rest))))))))))
+
+  ;; Whole tag message, or nil for an empty tag and for every framing or content refusal.
+  (def- parse-ndef ((s str)) -> (list NfcNdefRecord)
+    (if (fx= (len s) 0) nil (parse-loop s 0 (len s) 0 0)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Presentations and confirmed teardown
+  ;; ---------------------------------------------------------------------------
+
+  ;; End the session after any presentation attempt. A wrong token, a background recipient or a bad
+  ;; tag gets no second try in the same field, and the cooldown covers the next one too.
+  (def- presented ((st NfcTapState) (now i64) (code i64) (clock-status i64)) -> NfcTapResult
+    (plain (cut st t now) code (NFC-EFFECT-RF-OFF) clock-status))
+
+  ;; Admit one HCE tap for the proposed recipient. Success consumes the token as it cuts the field,
+  ;; so the same token, terminal or app cannot replay it.
+  (def nfc-hce-tap ((st NfcTapState) (a auth/AuthorityState) (app str) (token i64)
+                    (sec int) (nsec int)) -> NfcTapResult
+    (let* ((r (observe st sec nsec)) (s1 (with-clock st r)) (cs (cb/clockstep-status r))
+           (now (cb/clockstep-ms r)) (dead (if (fx= cs (cb/CLOCK-OK)) (reap s1 a now cs) nil)))
+      (cond
+        ((not (fx= cs (cb/CLOCK-OK))) (bad-clock st r))
+        ((not (null dead)) dead)
+        ((fx= (nfctapstate-mode s1) 0) (plain s1 (NFC-ERR-NO-SESSION) (NFC-EFFECT-NONE) cs))
+        ((not (fx= (nfctapstate-mode s1) (NFC-MODE-HCE)))
+         (presented s1 now (NFC-ERR-NO-SESSION) cs))
+        ((not (equal app (nfctapstate-owner s1))) (presented s1 now (NFC-ERR-BACKGROUND) cs))
+        ((not (fx= token (nfctapstate-token-id s1))) (presented s1 now (NFC-ERR-TOKEN) cs))
+        (t (let ((s2 (cut s1 t now)))
+             (make-NfcTapResult s2 (NFC-OK) (NFC-EFFECT-RF-OFF)
+               (nfctapstate-pending-step s2) token app nil cs))))))
+
+  ;; Dispatch one tag to the proposed recipient, which must still be the polling owner. The raw
+  ;; bytes never appear in the result; only sanitized text and https records do.
+  (def nfc-tag ((st NfcTapState) (a auth/AuthorityState) (app str) (raw str)
+                (sec int) (nsec int)) -> NfcTapResult
+    (let* ((r (observe st sec nsec)) (s1 (with-clock st r)) (cs (cb/clockstep-status r))
+           (now (cb/clockstep-ms r)) (dead (if (fx= cs (cb/CLOCK-OK)) (reap s1 a now cs) nil)))
+      (cond
+        ((not (fx= cs (cb/CLOCK-OK))) (bad-clock st r))
+        ((not (null dead)) dead)
+        ((fx= (nfctapstate-mode s1) 0) (plain s1 (NFC-ERR-NO-SESSION) (NFC-EFFECT-NONE) cs))
+        ((not (fx= (nfctapstate-mode s1) (NFC-MODE-POLLING)))
+         (presented s1 now (NFC-ERR-NO-SESSION) cs))
+        ((not (equal app (nfctapstate-owner s1))) (presented s1 now (NFC-ERR-BACKGROUND) cs))
+        (t (let ((records (parse-ndef raw)))
+             (if (null records)
+               (presented s1 now (NFC-ERR-NDEF) cs)
+               (let ((s2 (cut s1 t now)))
+                 (make-NfcTapResult s2 (NFC-OK) (NFC-EFFECT-RF-OFF)
+                   (nfctapstate-pending-step s2) 0 app records cs))))))))
+
+  ;; Confirm that the controller turned the field off for one pending step. Any other step is stale
+  ;; or a duplicate and is ignored; confirmation alone grants nothing and waives no cooldown.
+  (def nfc-confirm-field-off ((st NfcTapState) (a auth/AuthorityState) (step i64)
+                              (sec int) (nsec int)) -> NfcTapResult
+    (let* ((r (observe st sec nsec)) (s1 (with-clock st r)) (cs (cb/clockstep-status r))
+           (now (cb/clockstep-ms r)) (dead (if (fx= cs (cb/CLOCK-OK)) (reap s1 a now cs) nil)))
+      (cond
+        ((not (fx= cs (cb/CLOCK-OK))) (bad-clock st r))
+        ((not (null dead)) dead)
+        ((and (fx> (nfctapstate-pending-step s1) 0)
+              (fx= step (nfctapstate-pending-step s1)))
+         (make-NfcTapResult (nfctapstate-with-pending-step s1 0) (NFC-OK) (NFC-EFFECT-NONE)
+           step 0 "" nil cs))
+        (t (plain s1 (NFC-ERR-STALE-STEP) (NFC-EFFECT-NONE) cs))))))

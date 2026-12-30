@@ -488,6 +488,13 @@ P5 has not run. `hal/linux/virtio_rng_entropy_policy.aln` is a pure Backend B bo
 it is not yet wired into `core/keychain.aln` or `core/authority.aln`.
 The design below describes the target.
 
+`hal/linux/nfc_tap_privacy_policy.aln` is an unwired pure Backend B policy, and no NFC service calls it yet. It owns NFC
+RF polling, HCE tap-to-pay admission and NDEF tag sanitization, and the future service keeps the Linux rfkill switches
+itself. The policy keeps the field off whenever the live authority is lock-fenced, the display is not fully on, airplane mode is
+active or the setting is off, so transit gets no lock-screen exception. A confirmed payment gets one token for at most 30
+seconds on `CLOCK_BOOTTIME`, and every session ends in a step whose field-off teardown the future service must confirm
+before another grant. Tag bytes that aren't strict well-known text or https records don't reach an app.
+
 - Our `init` is PID 1. It mounts the minimum, opens devices, and starts each role with only the descriptors it needs.
 - **Display:** DRM/KMS atomic modesetting with dumb buffers, through `ioctl`. No Mesa, no Wayland.
 - **Touch:** `/dev/input/event*` with multitouch protocol B, set to the monotonic clock.
