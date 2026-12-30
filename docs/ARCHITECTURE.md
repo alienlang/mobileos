@@ -719,6 +719,17 @@ use it:
 
 It is host-tested only: no compositor program feeds it events and ticks yet.
 
+P5 has not run. `hal/linux/power_supply_thermal_throttle_policy.aln` is a pure safety policy only; no live sysfs
+caller is wired yet. A confirmed stuck charger or any hard-off reading latches a shutdown that every later result
+keeps re-emitting until the host explicitly confirms actuation, so a bad clock, a stale epoch or another fault can
+never drop it. Emergency-call grace is non-renewable within one low-battery episode, expires on watchdog ticks, and
+fails safe to shutdown whenever its clock, authority or confirmation cannot be trusted. Grace ends only on real
+recovery (5 percent and 3450 mV), never on a 1 mV wobble, and fresh trusted charging above the hard floor pauses
+expiry while retained allowance still bites when discharge resumes. A locked phone never charges
+and never receives grace, even for an emergency call: grace opened before a lock is revoked with shutdown. JEITA
+restore needs consecutive in-band samples on distinct trusted timestamps, and authority watermarks never move
+backwards, even across refusals, while safety latches are checked before refusals.
+
 `hal/linux/backup_transfer_policy.aln` is an unwired, pure Backend B policy for encrypted local and USB backup
 and verified restore. The policy owns backup and restore admission plus the atomic staging state machine, and
 performs no I/O or cryptography. The `usb_gadget_policy` name is reserved for the physical USB data role, while

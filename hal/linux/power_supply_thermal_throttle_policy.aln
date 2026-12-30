@@ -1,0 +1,1230 @@
+;;; hal/linux/power_supply_thermal_throttle_policy.aln -- Linux power-supply and thermal-throttle safety policy.
+;;; Pure integer policy (millivolts, milliamps, millidegrees C, percent) over raw CLOCK_BOOTTIME readings and
+;;; authority epochs. Authority fences (record, lock fence, epoch) are checked before the clock step is judged,
+;;; and only CLOCK-BOOTTIME with CLOCK-OK advances time. Safety emergencies act fail-closed even when the clock
+;;; or the authority snapshot is not healthy.
+;;;
+;;; JEITA envelope: below 0 C or at or above 45 C is a hard charge cutoff, 0 to 10 C and 40 to below 45 C is derated
+;;; to 500 mA with hysteresis, and 55 C battery or 85 C SoC latches a thermal emergency with lock-fence shutdown.
+;;; Meltdown at 60 C battery or 95 C SoC also cuts power at once. There is no thermal grace: an emergency call
+;;; never defers a thermal, overvoltage or stuck shutdown, and a locked phone never receives grace at all.
+;;; Overvoltage above 4450 mV battery or 21000 mV bus, critical low charge, stale or missing sensors, and a stuck
+;;; charger all fail closed. Boot starts with the limit at zero until the first valid sensor sample proves the path.
+;;; A confirmed stuck charger or any hard-off reading latches a shutdown that is never lost to a later fault or
+;;; refusal: every result re-emits unacknowledged protective effects, and only an explicit host actuation
+;;; confirmation clears them. Emergency-call grace is non-renewable within one low-battery episode, expires on
+;;; watchdog ticks, and is revoked with shutdown whenever its clock, authority or confirmation cannot be trusted.
+;;; Grace ends only on real recovery (5 percent and 3450 mV, strictly above entry), never on a 1 mV wobble, and a
+;;; fresh trusted charge above the hard floor pauses expiry while retained allowance still bites when discharge resumes.
+;;; JEITA restore needs consecutive in-band samples on distinct trusted timestamps, and authority watermarks never
+;;; move backwards, even across refusals, while safety latches are checked before refusals. A stuck charger needs two
+;;; consecutive still-charging samples on distinct trusted times, so one locked-frame latency cannot power off the
+;;; phone; a locked phone never charges. A valid hard-off on charge is a deliberate fail-closed shutdown and the
+;;; recovery owner is the PMIC or bootloader precharge outside this policy.
+;;; No live sysfs caller is wired yet.
+;;;
+;;; 100% pure (--caps none): the caller makes the clock and sysfs calls. Bounded state only, saturating counters.
+
+(module hal.linux.power_supply_thermal_throttle_policy
+  (export
+    STALE-MS TEMP-MIN-VALID-MC TEMP-MAX-VALID-MC
+    BATT-COLD-CUTOFF-MC BATT-DERATE-HIGH-MC BATT-DERATE-HOT-MIN-MC BATT-CUTOFF-HOT-MC
+    BATT-EMERG-MC SOC-EMERG-MC BATT-MELTDOWN-MC SOC-MELTDOWN-MC
+    BATT-DERATE-RESTORE-COLD-MC BATT-DERATE-RESTORE-HOT-MC
+    BATT-CUTOFF-RESTORE-COLD-MC BATT-CUTOFF-RESTORE-HOT-MC
+    GRACE-MAX-MS CUTOFF-DWELL-SAMPLES DERATE-DWELL-SAMPLES
+    V-BAT-OVERVOLT-MV V-BUS-OVERVOLT-MV V-CRIT-MV V-GRACE-MV V-HARD-OFF-MV V-LOW-RECOVERY-MV
+    SOC-MIN-PCT SOC-MAX-PCT SOC-CRIT-PCT SOC-GRACE-PCT SOC-HARD-OFF-PCT SOC-LOW-RECOVERY-PCT
+    DERATED-MAX-MA FULL-MAX-MA MAX-MA
+    EFFECT-NONE EFFECT-DISABLE-CHARGER EFFECT-LOCK-FENCE-SHUTDOWN EFFECT-HARD-POWER-OFF
+    EFFECT-DISCONNECT-INPUT EFFECT-FLUSH-STORAGE
+    FAULT-NONE FAULT-OVERVOLTAGE FAULT-SENSOR-LOST FAULT-CHARGER-STUCK
+    FAULT-THERMAL-EMERGENCY FAULT-CRITICAL-LOW
+    POLICY-OK POLICY-ERR-WRONG-CLOCK POLICY-ERR-BAD-CLOCK POLICY-ERR-STALE
+    POLICY-ERR-EPOCH POLICY-ERR-INVALID POLICY-ERR-AUTH POLICY-STATUS-COUNT
+    Telemetry make-telemetry telemetry-p
+    telemetry-batt-mc telemetry-soc-mc telemetry-vbat-mv telemetry-vbus-mv
+    telemetry-soc-pct telemetry-charging telemetry-requested-ma
+    telemetry-sensor-ok telemetry-still-charging
+    PowerSupplyState make-powersupplystate powersupplystate-p
+    powersupplystate-clock powersupplystate-last-good-ms powersupplystate-batt-mc
+    powersupplystate-soc-mc powersupplystate-vbat-mv powersupplystate-vbus-mv
+    powersupplystate-soc-pct powersupplystate-charging powersupplystate-derated
+    powersupplystate-fault-mask powersupplystate-max-charge-ma powersupplystate-epoch
+    powersupplystate-cutoff-issued powersupplystate-telemetry-count
+    powersupplystate-emergency-count powersupplystate-counts
+    powersupplystate-grace-start-ms powersupplystate-cutoff-latch
+    powersupplystate-cutoff-dwell powersupplystate-derate-dwell
+    powersupplystate-pending-effects powersupplystate-seen-focus-epoch
+    powersupplystate-seen-barrier-gen powersupplystate-restore-last-ms powersupplystate-stuck-count
+    powersupplystate-stuck-last-ms
+    PolicyResult make-policyresult policyresult-p
+    policyresult-state policyresult-status policyresult-effects
+    policyresult-fault-mask policyresult-max-charge-ma
+    policy-init policy-hash
+    policy-fault? policy-effects? policy-count
+    policy-acknowledge-effects policy-telemetry policy-tick)
+
+  (import core.amhal :as amhal)
+  (import core.authority :as auth)
+  (import hal.linux.clock_base :as cb)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants
+  ;; ---------------------------------------------------------------------------
+
+  ;; Telemetry older than this is stale and fails closed to a charge cutoff.
+  (def STALE-MS () -> i64 10000)
+  ;; Lowest valid thermistor reading in milli-Celsius (-40 C).
+  (def TEMP-MIN-VALID-MC () -> i64 -40000)
+  ;; Highest valid thermistor reading in milli-Celsius (150 C).
+  (def TEMP-MAX-VALID-MC () -> i64 150000)
+  ;; Battery below this is a JEITA hard cutoff (0 C).
+  (def BATT-COLD-CUTOFF-MC () -> i64 0)
+  ;; Battery below this is cold derate (10 C).
+  (def BATT-DERATE-HIGH-MC () -> i64 10000)
+  ;; Battery at or above this is hot derate (40 C).
+  (def BATT-DERATE-HOT-MIN-MC () -> i64 40000)
+  ;; Battery at or above this is a JEITA hard cutoff (45 C).
+  (def BATT-CUTOFF-HOT-MC () -> i64 45000)
+  ;; Battery at or above this latches the thermal emergency (55 C).
+  (def BATT-EMERG-MC () -> i64 55000)
+  ;; SoC at or above this latches the thermal emergency (85 C).
+  (def SOC-EMERG-MC () -> i64 85000)
+  ;; Battery at or above this is hard meltdown (60 C).
+  (def BATT-MELTDOWN-MC () -> i64 60000)
+  ;; SoC at or above this is hard meltdown (95 C).
+  (def SOC-MELTDOWN-MC () -> i64 95000)
+  ;; Cold derate clears only at or above this (11 C, 1 C past the edge).
+  (def BATT-DERATE-RESTORE-COLD-MC () -> i64 11000)
+  ;; Hot derate clears only at or below this (39 C, 1 C past the edge).
+  (def BATT-DERATE-RESTORE-HOT-MC () -> i64 39000)
+  ;; Cold JEITA cutoff clears only at or above this (1 C, 1 C past the edge).
+  (def BATT-CUTOFF-RESTORE-COLD-MC () -> i64 1000)
+  ;; Hot JEITA cutoff clears only at or below this (44 C, 1 C past the edge).
+  (def BATT-CUTOFF-RESTORE-HOT-MC () -> i64 44000)
+  ;; Longest emergency-call grace, in milliseconds. The call grace never extends past this.
+  (def GRACE-MAX-MS () -> i64 30000)
+  ;; Consecutive in-band samples needed to clear a latched JEITA cutoff.
+  (def CUTOFF-DWELL-SAMPLES () -> i64 2)
+  ;; Consecutive in-band samples needed to clear derate back to full rate.
+  (def DERATE-DWELL-SAMPLES () -> i64 2)
+  ;; Battery above this is overvoltage (4450 mV).
+  (def V-BAT-OVERVOLT-MV () -> i64 4450)
+  ;; Bus above this is overvoltage (21000 mV, USB-PD 20 V plus 5 percent).
+  (def V-BUS-OVERVOLT-MV () -> i64 21000)
+  ;; Battery at or below this is critical low while discharging (3300 mV).
+  (def V-CRIT-MV () -> i64 3300)
+  ;; Emergency-call grace floor (3200 mV).
+  (def V-GRACE-MV () -> i64 3200)
+  ;; Unconditional power-off floor (3100 mV).
+  (def V-HARD-OFF-MV () -> i64 3100)
+  ;; Grace ends only at or above this (3450 mV, strictly above the 3300 mV entry).
+  (def V-LOW-RECOVERY-MV () -> i64 3450)
+  ;; Lowest valid state of charge in percent.
+  (def SOC-MIN-PCT () -> i64 0)
+  ;; Highest valid state of charge in percent.
+  (def SOC-MAX-PCT () -> i64 100)
+  ;; State of charge at or below this is critical low (2 percent).
+  (def SOC-CRIT-PCT () -> i64 2)
+  ;; Emergency-call grace level (1 percent).
+  (def SOC-GRACE-PCT () -> i64 1)
+  ;; Unconditional power-off level (0 percent).
+  (def SOC-HARD-OFF-PCT () -> i64 0)
+  ;; Grace ends only at or above this (5 percent, strictly above the 2 percent entry).
+  (def SOC-LOW-RECOVERY-PCT () -> i64 5)
+  ;; Derated charge limit in milliamps (500 mA).
+  (def DERATED-MAX-MA () -> i64 500)
+  ;; Full charge limit in milliamps (2000 mA).
+  (def FULL-MAX-MA () -> i64 2000)
+  ;; Largest charge limit the policy ever returns (2000 mA).
+  (def MAX-MA () -> i64 2000)
+
+  ;; Effect bit: no action.
+  (def EFFECT-NONE () -> i64 0)
+  ;; Effect bit: disable the charger and set the limit to zero.
+  (def EFFECT-DISABLE-CHARGER () -> i64 1)
+  ;; Effect bit: fence the authority and shut down in an orderly way.
+  (def EFFECT-LOCK-FENCE-SHUTDOWN () -> i64 2)
+  ;; Effect bit: cut power at once.
+  (def EFFECT-HARD-POWER-OFF () -> i64 4)
+  ;; Effect bit: disconnect the charger input path.
+  (def EFFECT-DISCONNECT-INPUT () -> i64 8)
+  ;; Effect bit: flush storage before shutdown.
+  (def EFFECT-FLUSH-STORAGE () -> i64 16)
+
+  ;; Fault bit: no fault.
+  (def FAULT-NONE () -> i64 0)
+  ;; Fault bit: overvoltage latched until a clean readback.
+  (def FAULT-OVERVOLTAGE () -> i64 1)
+  ;; Fault bit: sensor lost, stale, missing or out of range.
+  (def FAULT-SENSOR-LOST () -> i64 2)
+  ;; Fault bit: charger still reports charging after a cutoff.
+  (def FAULT-CHARGER-STUCK () -> i64 4)
+  ;; Fault bit: thermal emergency latched.
+  (def FAULT-THERMAL-EMERGENCY () -> i64 8)
+  ;; Fault bit: critical low charge latched.
+  (def FAULT-CRITICAL-LOW () -> i64 16)
+
+  ;; Status: accepted.
+  (def POLICY-OK () -> i64 0)
+  ;; Status: the clock id is not CLOCK_BOOTTIME.
+  (def POLICY-ERR-WRONG-CLOCK () -> i64 1)
+  ;; Status: the clock reading is not CLOCK-OK.
+  (def POLICY-ERR-BAD-CLOCK () -> i64 2)
+  ;; Status: the last good sample is older than STALE-MS.
+  (def POLICY-ERR-STALE () -> i64 3)
+  ;; Status: the authority epoch went back.
+  (def POLICY-ERR-EPOCH () -> i64 4)
+  ;; Status: telemetry is outside its valid range.
+  (def POLICY-ERR-INVALID () -> i64 5)
+  ;; Status: the authority state is not a record.
+  (def POLICY-ERR-AUTH () -> i64 6)
+  ;; Number of status codes, and so of diagnostic counters.
+  (def POLICY-STATUS-COUNT () -> i64 7)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Records
+  ;; ---------------------------------------------------------------------------
+
+  ;; One hardware sample. sensor-ok is false when the battery thermistor is missing or unreadable.
+  ;; still-charging is the charger readback after a disable request.
+  (struct Telemetry
+    (batt-mc i64)
+    (soc-mc i64)
+    (vbat-mv i64)
+    (vbus-mv i64)
+    (soc-pct i64)
+    (charging bool)
+    (requested-ma i64)
+    (sensor-ok bool)
+    (still-charging bool))
+
+  ;; Bounded policy state. last-good-ms is -1 before the first CLOCK-OK sample. counts holds one
+  ;; saturating counter per status code; slot POLICY-OK stays 0. grace-start-ms is -1 when no
+  ;; emergency-call grace episode is in progress; it is kept while the battery stays critical, so
+  ;; toggling the call flag inside one episode can never restart the 30 second window.
+  ;; cutoff-latch holds a JEITA cutoff until consecutive in-band samples on distinct trusted times pass.
+  ;; pending-effects holds the protective effects the host has not confirmed yet; shutdown bits stay until
+  ;; an explicit actuation confirmation, while a lone inhibit bit clears once the state is healthy again.
+  ;; epoch, seen-focus-epoch and seen-barrier-gen are monotonic watermarks, never moved back even by refusals.
+  ;; restore-last-ms is the last distinct trusted timestamp counted toward JEITA or derate restoration.
+  (struct PowerSupplyState
+    (clock cb/ClockBase)
+    (last-good-ms i64)
+    (batt-mc i64)
+    (soc-mc i64)
+    (vbat-mv i64)
+    (vbus-mv i64)
+    (soc-pct i64)
+    (charging bool)
+    (derated bool)
+    (fault-mask i64)
+    (max-charge-ma i64)
+    (epoch i64)
+    (cutoff-issued bool)
+    (telemetry-count i64)
+    (emergency-count i64)
+    (counts (vec i64))
+    (grace-start-ms i64)
+    (cutoff-latch bool)
+    (cutoff-dwell i64)
+    (derate-dwell i64)
+    (pending-effects i64)
+    (seen-focus-epoch i64)
+    (seen-barrier-gen i64)
+    (restore-last-ms i64)
+    (stuck-count i64)
+    (stuck-last-ms i64))
+
+  ;; Result of one call: new state, status code, effect mask, fault mask and charge limit.
+  (struct PolicyResult
+    (state PowerSupplyState)
+    (status i64)
+    (effects i64)
+    (fault-mask i64)
+    (max-charge-ma i64))
+
+  ;; State before any clock reading. The limit starts at zero so charging stays off until proven safe.
+  (def policy-init () -> PowerSupplyState
+    (make-PowerSupplyState (cb/clock-base-init) -1 0 0 0 0 0 nil nil 0 0 0 nil 0 0
+                           (vec 0 0 0 0 0 0 0) -1 nil 0 0 0 0 0 -1 0 -1))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Small pure helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; The smaller of two fixnums.
+  (def- mini ((a i64) (b i64)) -> i64
+    (if (fx< a b) a b))
+
+  ;; Keep a charge limit inside 0 to MAX-MA.
+  (def- clamp-ma ((v i64)) -> i64
+    (cond ((fx< v 0) 0) ((fx> v (MAX-MA)) (MAX-MA)) (t v)))
+
+  ;; Add one to a counter without wrapping, stopping at the AMHAL limit.
+  (def- sat-inc ((n i64)) -> i64
+    (if (fx>= n (amhal/U56-MAX)) n (fx+ n 1)))
+
+  ;; Count one status. Slot POLICY-OK stays 0.
+  (def- bump ((st PowerSupplyState) (status i64)) -> PowerSupplyState
+    (if (fx= status (POLICY-OK)) st
+      (powersupplystate-with-counts st
+        (vec-set (powersupplystate-counts st) status
+                 (sat-inc (at (powersupplystate-counts st) status))))))
+
+  ;; How often `status` occurred, or -1 for an unknown status code.
+  (def policy-count ((st PowerSupplyState) (status i64)) -> i64
+    (if (or (fx< status 0) (fx>= status (POLICY-STATUS-COUNT))) -1
+      (at (powersupplystate-counts st) status)))
+
+  ;; True when bit is set in mask.
+  (def- bit? ((mask i64) (bit i64)) -> bool
+    (fx> (fxand mask bit) 0))
+
+  ;; True when fault bit is latched in st.
+  (def policy-fault? ((st PowerSupplyState) (fault i64)) -> bool
+    (bit? (powersupplystate-fault-mask st) fault))
+
+  ;; True when effect bit is set in effects.
+  (def policy-effects? ((effects i64) (effect i64)) -> bool
+    (bit? effects effect))
+
+  ;; True when t is usable: sensor present, both temperatures in range, voltages non-negative, charge valid.
+  (def- valid-sample? ((t Telemetry)) -> bool
+    (and (telemetry-sensor-ok t)
+         (fx>= (telemetry-batt-mc t) (TEMP-MIN-VALID-MC))
+         (fx<= (telemetry-batt-mc t) (TEMP-MAX-VALID-MC))
+         (fx>= (telemetry-soc-mc t) (TEMP-MIN-VALID-MC))
+         (fx<= (telemetry-soc-mc t) (TEMP-MAX-VALID-MC))
+         (fx>= (telemetry-vbat-mv t) 0)
+         (fx>= (telemetry-vbus-mv t) 0)
+         (fx>= (telemetry-soc-pct t) (SOC-MIN-PCT))
+         (fx<= (telemetry-soc-pct t) (SOC-MAX-PCT))))
+
+  ;; True when the battery temperature is a hard JEITA cutoff.
+  (def- jeita-cutoff? ((batt-mc i64)) -> bool
+    (or (fx< batt-mc (BATT-COLD-CUTOFF-MC)) (fx>= batt-mc (BATT-CUTOFF-HOT-MC))))
+
+  ;; True when the battery temperature is in a derate zone.
+  (def- derate-zone? ((batt-mc i64)) -> bool
+    (or (and (fx>= batt-mc (BATT-COLD-CUTOFF-MC)) (fx< batt-mc (BATT-DERATE-HIGH-MC)))
+        (and (fx>= batt-mc (BATT-DERATE-HOT-MIN-MC)) (fx< batt-mc (BATT-CUTOFF-HOT-MC)))))
+
+  ;; Derate entry and exit dwell are computed by next-derate-flag below.
+
+  ;; True when a derated state sits inside the restore band and can dwell back to full rate.
+  (def- derate-exit-band? ((derated bool) (batt-mc i64)) -> bool
+    (and derated
+         (not (jeita-cutoff? batt-mc))
+         (not (derate-zone? batt-mc))
+         (fx>= batt-mc (BATT-DERATE-RESTORE-COLD-MC))
+         (fx<= batt-mc (BATT-DERATE-RESTORE-HOT-MC))))
+
+  ;; True when the battery sits inside the JEITA cutoff restore band.
+  (def- cutoff-inside? ((batt-mc i64)) -> bool
+    (and (fx>= batt-mc (BATT-CUTOFF-RESTORE-COLD-MC))
+         (fx<= batt-mc (BATT-CUTOFF-RESTORE-HOT-MC))))
+
+  ;; True when no emergency-call grace window is open.
+  (def- grace-closed? ((st PowerSupplyState)) -> bool
+    (fx< (powersupplystate-grace-start-ms st) 0))
+
+  ;; True when the open grace window has run past GRACE-MAX-MS at now-ms.
+  (def- grace-expired? ((st PowerSupplyState) (now-ms i64)) -> bool
+    (and (not (grace-closed? st)) (fx> (fx- now-ms (powersupplystate-grace-start-ms st)) (GRACE-MAX-MS))))
+
+  ;; True when either temperature latches the thermal emergency.
+  (def- thermal-emerg? ((batt-mc i64) (soc-mc i64)) -> bool
+    (or (fx>= batt-mc (BATT-EMERG-MC)) (fx>= soc-mc (SOC-EMERG-MC))))
+
+  ;; True when either temperature is at hard meltdown.
+  (def- meltdown? ((batt-mc i64) (soc-mc i64)) -> bool
+    (or (fx>= batt-mc (BATT-MELTDOWN-MC)) (fx>= soc-mc (SOC-MELTDOWN-MC))))
+
+  ;; True when either voltage is overvoltage.
+  (def- overvoltage? ((vbat-mv i64) (vbus-mv i64)) -> bool
+    (or (fx> vbat-mv (V-BAT-OVERVOLT-MV)) (fx> vbus-mv (V-BUS-OVERVOLT-MV))))
+
+  ;; True when the sample is critical low while discharging.
+  (def- critical-low? ((soc-pct i64) (vbat-mv i64) (charging bool)) -> bool
+    (and (not charging)
+         (or (fx<= soc-pct (SOC-CRIT-PCT)) (fx<= vbat-mv (V-CRIT-MV)))))
+
+  ;; True at the unconditional power-off floor.
+  (def- hard-off? ((soc-pct i64) (vbat-mv i64)) -> bool
+    (or (fx<= soc-pct (SOC-HARD-OFF-PCT)) (fx<= vbat-mv (V-HARD-OFF-MV))))
+
+  ;; True inside the emergency-call grace band: any critical low above the hard
+  ;; floor (2 percent or 3300 mV), so a normal drain from 3 percent reaches grace.
+  (def- grace-band? ((soc-pct i64) (vbat-mv i64)) -> bool
+    (and (not (hard-off? soc-pct vbat-mv))
+         (or (and (fx> soc-pct (SOC-HARD-OFF-PCT)) (fx<= soc-pct (SOC-CRIT-PCT)))
+             (and (fx> vbat-mv (V-HARD-OFF-MV)) (fx<= vbat-mv (V-CRIT-MV))))))
+
+  ;; True when charge is low in the state of charge or voltage, ignoring the charger state.
+  (def- low-charge? ((soc-pct i64) (vbat-mv i64)) -> bool
+    (or (fx<= soc-pct (SOC-CRIT-PCT)) (fx<= vbat-mv (V-CRIT-MV))))
+
+  ;; True when the voltage channel alone is valid (non-negative millivolts).
+  ;; A thermistor or charge-percent fault never invalidates this channel.
+  (def- vbat-valid? ((t Telemetry)) -> bool
+    (fx>= (telemetry-vbat-mv t) 0))
+
+  ;; True when the charge-percent channel alone is valid (0 to 100 percent).
+  ;; A thermistor or voltage fault never invalidates this channel.
+  (def- pct-valid? ((t Telemetry)) -> bool
+    (and (fx>= (telemetry-soc-pct t) (SOC-MIN-PCT)) (fx<= (telemetry-soc-pct t) (SOC-MAX-PCT))))
+
+  ;; True at the unconditional power-off floor on any channel that is itself valid,
+  ;; checked channel by channel so a missing thermistor or a bad charge percent can
+  ;; never suppress a valid 3100 mV floor or a valid 0 percent floor.
+  (def- valid-hard-off? ((t Telemetry)) -> bool
+    (or (and (vbat-valid? t) (fx<= (telemetry-vbat-mv t) (V-HARD-OFF-MV)))
+        (and (pct-valid? t) (fx<= (telemetry-soc-pct t) (SOC-HARD-OFF-PCT)))))
+
+  ;; True for a valid critical low while discharging or a valid hard-off reading on charge.
+  (def- critish? ((t Telemetry)) -> bool
+    (and (valid-sample? t)
+         (or (critical-low? (telemetry-soc-pct t) (telemetry-vbat-mv t) (telemetry-charging t))
+             (hard-off? (telemetry-soc-pct t) (telemetry-vbat-mv t)))))
+
+  ;; Effects for a thermal emergency: fence and shut down, plus hard power-off at meltdown.
+  (def- emerg-effects ((batt-mc i64) (soc-mc i64)) -> i64
+    (fxor (EFFECT-DISABLE-CHARGER)
+          (fxor (EFFECT-LOCK-FENCE-SHUTDOWN)
+                (if (meltdown? batt-mc soc-mc) (EFFECT-HARD-POWER-OFF) (EFFECT-NONE)))))
+
+  ;; Effects for critical low: fence, flush and shut down, plus hard power-off at the floor.
+  (def- critical-effects ((soc-pct i64) (vbat-mv i64)) -> i64
+    (fxor (EFFECT-DISABLE-CHARGER)
+          (fxor (EFFECT-LOCK-FENCE-SHUTDOWN)
+                (fxor (EFFECT-FLUSH-STORAGE)
+                      (if (hard-off? soc-pct vbat-mv) (EFFECT-HARD-POWER-OFF) (EFFECT-NONE))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. State rebuilds
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build a result from a next state.
+  (def- result ((st PowerSupplyState) (status i64) (effects i64)) -> PolicyResult
+    (make-PolicyResult st status effects (powersupplystate-fault-mask st)
+                       (powersupplystate-max-charge-ma st)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Canonical hash
+  ;; ---------------------------------------------------------------------------
+
+  ;; Canonical 56-bit hash over the whole bounded state for parity checks.
+  (def policy-hash ((st PowerSupplyState)) -> i64
+    (let* ((c (powersupplystate-counts st))
+           (canon (cat "MOS-BATT-3|"
+                       (str (powersupplystate-last-good-ms st)) "|"
+                       (str (powersupplystate-batt-mc st)) "|"
+                       (str (powersupplystate-soc-mc st)) "|"
+                       (str (powersupplystate-vbat-mv st)) "|"
+                       (str (powersupplystate-vbus-mv st)) "|"
+                       (str (powersupplystate-soc-pct st)) "|"
+                       (if (powersupplystate-charging st) "1" "0") "|"
+                       (if (powersupplystate-derated st) "1" "0") "|"
+                       (str (powersupplystate-fault-mask st)) "|"
+                       (str (powersupplystate-max-charge-ma st)) "|"
+                       (str (powersupplystate-epoch st)) "|"
+                       (if (powersupplystate-cutoff-issued st) "1" "0") "|"
+                       (str (powersupplystate-telemetry-count st)) "|"
+                       (str (powersupplystate-emergency-count st)) "|"
+                       (str (powersupplystate-grace-start-ms st)) "|"
+                       (if (powersupplystate-cutoff-latch st) "1" "0") "|"
+                       (str (powersupplystate-cutoff-dwell st)) "|"
+                       (str (powersupplystate-derate-dwell st)) "|"
+                       (str (powersupplystate-pending-effects st)) "|"
+                       (str (powersupplystate-seen-focus-epoch st)) "|"
+                       (str (powersupplystate-seen-barrier-gen st)) "|"
+                       (str (powersupplystate-restore-last-ms st)) "|"
+                       (str (at c 0)) "," (str (at c 1)) "," (str (at c 2)) ","
+                       (str (at c 3)) "," (str (at c 4)) "," (str (at c 5)) ","
+                       (str (at c 6)) "|"
+                       (str (cb/clockbase-uptime-ms (powersupplystate-clock st))) "|"
+                       (str (cb/clockbase-base-ms (powersupplystate-clock st))) "|"
+                       (str (cb/clockbase-clock-id (powersupplystate-clock st))) "|"
+                       (str (powersupplystate-stuck-count st)) "|" (str (powersupplystate-stuck-last-ms st)))))
+      (amhal/str-fnv1a-56 canon)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Clock and authority gates
+  ;; ---------------------------------------------------------------------------
+
+  ;; Feed one CLOCK_BOOTTIME reading. Returns the observe step, or nil when the id is not BOOTTIME.
+  (def- observe ((st PowerSupplyState) (clock-id i64) (sec int) (nsec int)) -> (? cb/ClockStep)
+    (if (fx= clock-id (cb/CLOCK-BOOTTIME))
+      (cb/clock-base-observe (powersupplystate-clock st) clock-id sec nsec)
+      nil))
+
+  ;; True when the authority record is a record and is not lock-fenced.
+  ;; A bad record, a locked phone and a pending revocation all fail this fence. A locked phone
+  ;; never charges; this deliberate limit-zero while fenced is the fail-closed authority rule.
+  (def- fence-ok? ((auth-st auth/AuthorityState)) -> bool
+    (and (auth/authoritystate-p auth-st) (not (auth/lock-fenced? auth-st))))
+
+  ;; True when the authority record carries forward-only session, focus and barrier watermarks.
+  (def- epoch-ok? ((st PowerSupplyState) (auth-st auth/AuthorityState)) -> bool
+    (if (auth/authoritystate-p auth-st)
+      (and (fx>= (auth/authoritystate-session-epoch auth-st) (powersupplystate-epoch st))
+           (fx>= (auth/authoritystate-focus-epoch auth-st) (powersupplystate-seen-focus-epoch st))
+           (fx>= (auth/authoritystate-barrier-gen auth-st) (powersupplystate-seen-barrier-gen st)))
+      nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Telemetry policy helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when a stale gap opens at now-ms (a gap of exactly STALE-MS is still fresh).
+  (def- stale? ((last-good i64) (now-ms i64)) -> bool
+    (and (fx>= last-good 0) (fx> (fx- now-ms last-good) (STALE-MS))))
+
+  ;; True when no valid sample has ever stamped last-good-ms.
+  (def- no-good-yet? ((last-good i64)) -> bool
+    (fx< last-good 0))
+
+  ;; True when a tick must latch sensor-lost: no good sample yet, or the gap is stale.
+  (def- tick-stale? ((last-good i64) (now-ms i64)) -> bool
+    (or (no-good-yet? last-good) (stale? last-good now-ms)))
+
+  ;; True when a clean sample clears the overvoltage latch.
+  (def- overvoltage-clear? ((t Telemetry)) -> bool
+    (and (valid-sample? t) (not (overvoltage? (telemetry-vbat-mv t) (telemetry-vbus-mv t)))))
+
+  ;; True when a clean sample clears the sensor-lost latch.
+  (def- sensor-clear? ((t Telemetry)) -> bool
+    (valid-sample? t))
+
+  ;; True when a sample clears the critical-low latch.
+  (def- critical-clear? ((t Telemetry)) -> bool
+    (and (valid-sample? t) (not (critish? t))))
+
+  ;; Latch bits that never clear here.
+  (def- sticky-bits ((mask i64)) -> i64
+    (fxand mask (fxor (FAULT-THERMAL-EMERGENCY) (FAULT-CHARGER-STUCK))))
+
+  ;; Keep the overvoltage bit only when the sample does not clear it.
+  (def- keep-overvoltage ((mask i64) (t Telemetry)) -> i64
+    (if (overvoltage-clear? t) (FAULT-NONE) (fxand mask (FAULT-OVERVOLTAGE))))
+
+  ;; Keep the sensor bit only when the sample does not clear it and was not stale.
+  (def- keep-sensor ((mask i64) (t Telemetry) (was-stale bool)) -> i64
+    (if (and (not was-stale) (sensor-clear? t)) (FAULT-NONE) (fxand mask (FAULT-SENSOR-LOST))))
+
+  ;; Keep the critical bit only when the sample does not clear it.
+  (def- keep-critical ((mask i64) (t Telemetry)) -> i64
+    (if (critical-clear? t) (FAULT-NONE) (fxand mask (FAULT-CRITICAL-LOW))))
+
+  ;; Fault mask after clearing latches on one clean sample.
+  (def- cleared-mask ((mask i64) (t Telemetry) (was-stale bool)) -> i64
+    (fxor (sticky-bits mask)
+          (fxor (keep-overvoltage mask t)
+                (fxor (keep-sensor mask t was-stale) (keep-critical mask t)))))
+
+  ;; Fault mask after latching the sample's fresh faults on top of the cleared mask.
+  (def- latched-mask ((mask i64) (t Telemetry) (was-stale bool)) -> i64
+    (fxor (cleared-mask mask t was-stale)
+          (fxor (if (overvoltage? (telemetry-vbat-mv t) (telemetry-vbus-mv t)) (FAULT-OVERVOLTAGE) (FAULT-NONE))
+                (fxor (if (or (not (valid-sample? t)) was-stale) (FAULT-SENSOR-LOST) (FAULT-NONE))
+                      (fxor (if (thermal-emerg? (telemetry-batt-mc t) (telemetry-soc-mc t)) (FAULT-THERMAL-EMERGENCY) (FAULT-NONE))
+                            (if (critish? t) (FAULT-CRITICAL-LOW) (FAULT-NONE)))))))
+
+  ;; True when a cutoff was issued and hardware still reports charging on a distinct
+  ;; trusted timestamp (CLOCK-OK and later than the last counted readback), so one
+  ;; fast double read or one wrong-clock pair can never confirm the shutdown.
+  (def- stuck-observed? ((st PowerSupplyState) (t Telemetry) (clock-ok bool) (now-ms i64)) -> bool
+    (and (powersupplystate-cutoff-issued st) (telemetry-still-charging t)
+         clock-ok (fx> now-ms (powersupplystate-stuck-last-ms st))))
+
+  ;; True when the stuck readback is confirmed on a second consecutive sample.
+  (def- stuck-confirmed? ((st PowerSupplyState) (t Telemetry) (clock-ok bool) (now-ms i64)) -> bool
+    (and (stuck-observed? st t clock-ok now-ms) (fx>= (powersupplystate-stuck-count st) 1)))
+
+  ;; Next stuck confirmation count: two consecutive observations on distinct trusted
+  ;; times latch the shutdown. A not-still sample breaks the run; a still sample at
+  ;; the same stamp or on an untrusted clock neither advances nor breaks it.
+  (def- next-stuck-count ((st PowerSupplyState) (t Telemetry) (clock-ok bool) (now-ms i64)) -> i64
+    (cond ((not (telemetry-still-charging t)) 0)
+          ((stuck-observed? st t clock-ok now-ms)
+           (if (fx>= (powersupplystate-stuck-count st) 2) 2 (fx+ (powersupplystate-stuck-count st) 1)))
+          (t (powersupplystate-stuck-count st))))
+
+  ;; Next stuck stamp: the now time counts only when it advanced the confirmation.
+  (def- next-stuck-last ((st PowerSupplyState) (t Telemetry) (clock-ok bool) (now-ms i64)) -> i64
+    (cond ((not (telemetry-still-charging t)) -1)
+          ((stuck-observed? st t clock-ok now-ms) now-ms)
+          (t (powersupplystate-stuck-last-ms st))))
+
+  ;; Derated for the next state across an emergency, invalid or stale sample: the
+  ;; sample can enter derate when it sits in a derate zone, but it can never clear
+  ;; a latched derate on its own. Exit always needs in-band dwelled samples.
+  (def- kept-derated ((st PowerSupplyState) (t Telemetry)) -> bool
+    (if (derate-zone? (telemetry-batt-mc t)) (not nil) (powersupplystate-derated st)))
+
+  ;; True when any fault bit forces a zero limit.
+  (def- faulted? ((mask i64)) -> bool
+    (fx> (fxand mask 31) 0))
+
+  ;; Charge limit for one sample under a fault mask and derate flag.
+  (def- limit-for ((mask i64) (derated bool) (requested-ma i64)) -> i64
+    (cond ((faulted? mask) 0)
+          (derated (mini (DERATED-MAX-MA) (clamp-ma requested-ma)))
+          (t (clamp-ma requested-ma))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7b. Pending protective effects and authority watermarks
+  ;; ---------------------------------------------------------------------------
+
+  ;; Clear one power-of-two effect bit from a mask, leaving every other bit alone.
+  (def- clear-bit ((v i64) (bit i64)) -> i64
+    (if (fx> (fxand v bit) 0) (fx- v bit) v))
+
+  ;; Monotonic maximum of two fixnums.
+  (def- maxi ((a i64) (b i64)) -> i64
+    (if (fx> a b) a b))
+
+  ;; Advance every watermark to the observed authority values, never back.
+  ;; Refusals advance the watermarks too, so a regressed reading stays refused.
+  (def- with-watermarks ((st PowerSupplyState) (auth-st auth/AuthorityState)) -> PowerSupplyState
+    (if (auth/authoritystate-p auth-st)
+      (powersupplystate-with-seen-barrier-gen
+        (powersupplystate-with-seen-focus-epoch
+          (powersupplystate-with-epoch st (maxi (powersupplystate-epoch st) (auth/authoritystate-session-epoch auth-st)))
+          (maxi (powersupplystate-seen-focus-epoch st) (auth/authoritystate-focus-epoch auth-st)))
+        (maxi (powersupplystate-seen-barrier-gen st) (auth/authoritystate-barrier-gen auth-st)))
+      st))
+
+  ;; True when the next state is fully healthy: no fault, no JEITA latch, charge restored.
+  (def- healthy? ((st PowerSupplyState)) -> bool
+    (and (fx= (powersupplystate-fault-mask st) 0)
+         (not (powersupplystate-cutoff-latch st))
+         (fx> (powersupplystate-max-charge-ma st) 0)))
+
+  ;; Pending effects after one step: the union of what was pending and what the step issued,
+  ;; minus a lone inhibit bit once the state is fully healthy again. Shutdown bits stay until
+  ;; an explicit host confirmation drops them, so a stuck or hard-off shutdown is never lost.
+  (def- next-pending ((pre PowerSupplyState) (next PowerSupplyState) (issued i64)) -> i64
+    (let ((joined (fxor (powersupplystate-pending-effects pre) issued)))
+      (if (and (healthy? next) (fx= joined (EFFECT-DISABLE-CHARGER))) (EFFECT-NONE) joined)))
+
+  ;; Wrap one branch result: re-emit every pending effect, remember freshly issued ones,
+  ;; and advance the watermarks. No branch can drop a pending shutdown by being refused.
+  (def- post-step ((pre PowerSupplyState) (r PolicyResult) (auth-st auth/AuthorityState)) -> PolicyResult
+    (let* ((issued (policyresult-effects r))
+           (emitted (fxor issued (powersupplystate-pending-effects pre)))
+           (next (policyresult-state r))
+           (kept0 (powersupplystate-with-pending-effects next (next-pending pre next issued)))
+           (forced (or (fx> (fxand (powersupplystate-pending-effects kept0) 30) 0)
+                       (fx> (fxand emitted 1) 0)))
+           (kept
+             (if forced
+               (powersupplystate-with-cutoff-issued (powersupplystate-with-max-charge-ma kept0 0) t)
+               kept0)))
+      (make-PolicyResult (with-watermarks kept auth-st) (policyresult-status r) emitted
+                         (powersupplystate-fault-mask kept) (powersupplystate-max-charge-ma kept))))
+
+  ;; Host confirms it performed the given effects; drop exactly those bits from pending.
+  ;; The fault latches stay set, and the charge limit stays at zero until a verified recovery.
+  (def policy-acknowledge-effects ((st PowerSupplyState) (effects i64)) -> PowerSupplyState
+    (let* ((pend (powersupplystate-pending-effects st))
+           (ack (fxand effects 31))
+           (s1 (if (fx> (fxand ack (EFFECT-DISABLE-CHARGER)) 0) (clear-bit pend (EFFECT-DISABLE-CHARGER)) pend))
+           (s2 (if (fx> (fxand ack (EFFECT-LOCK-FENCE-SHUTDOWN)) 0) (clear-bit s1 (EFFECT-LOCK-FENCE-SHUTDOWN)) s1))
+           (s3 (if (fx> (fxand ack (EFFECT-HARD-POWER-OFF)) 0) (clear-bit s2 (EFFECT-HARD-POWER-OFF)) s2))
+           (s4 (if (fx> (fxand ack (EFFECT-DISCONNECT-INPUT)) 0) (clear-bit s3 (EFFECT-DISCONNECT-INPUT)) s3))
+           (s5 (if (fx> (fxand ack (EFFECT-FLUSH-STORAGE)) 0) (clear-bit s4 (EFFECT-FLUSH-STORAGE)) s4)))
+      (powersupplystate-with-pending-effects st s5)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. Telemetry branch helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Copy the clock onto st, or keep st when the clock is not healthy.
+  (def- clocked ((st PowerSupplyState) (clk cb/ClockBase) (clock-ok bool)) -> PowerSupplyState
+    (if clock-ok
+      (powersupplystate-with-clock st clk)
+      st))
+
+  ;; Stamp last-good-ms after a healthy clock on a valid sensor sample, else keep the stored value.
+  ;; Invalid and out-of-range samples never advance freshness, so they cannot mask a stale gap.
+  (def- stamped ((st PowerSupplyState) (now-ms i64) (clock-ok bool) (valid bool)) -> PowerSupplyState
+    (if (and clock-ok valid) (powersupplystate-with-last-good-ms st now-ms) st))
+
+  ;; Copy sample values onto st.
+  (def- sampled ((st PowerSupplyState) (t Telemetry)) -> PowerSupplyState
+    (powersupplystate-with-charging
+      (powersupplystate-with-soc-pct
+        (powersupplystate-with-vbus-mv
+          (powersupplystate-with-vbat-mv
+            (powersupplystate-with-soc-mc
+              (powersupplystate-with-batt-mc st (telemetry-batt-mc t))
+              (telemetry-soc-mc t))
+            (telemetry-vbat-mv t))
+          (telemetry-vbus-mv t))
+        (telemetry-soc-pct t))
+      (telemetry-charging t)))
+
+  ;; Store the authority epoch forward when the clock and the record are healthy and forward.
+  (def- with-epoch ((st PowerSupplyState) (auth-st auth/AuthorityState) (clock-ok bool)) -> PowerSupplyState
+    (if (and clock-ok (auth/authoritystate-p auth-st)
+             (fx>= (auth/authoritystate-session-epoch auth-st) (powersupplystate-epoch st)))
+      (powersupplystate-with-epoch st (auth/authoritystate-session-epoch auth-st))
+      st))
+
+  ;; True when a valid sample proves real recovery above the low entry: at or
+  ;; above 5 percent and at or above 3450 mV, on a fresh timestamp with no
+  ;; unresolved still-charging readback. Any still-charging while a cutoff was
+  ;; issued is unresolved, including a duplicate timestamp that stuck-observed?
+  ;; misses because the stamp did not advance, so it never proves recovery.
+  ;; A fault sample -- overvoltage on either voltage, a thermal emergency, a
+  ;; JEITA cutoff, a stale gap, or a stuck readback -- never proves recovery,
+  ;; so one fault spike cannot clear the grace window and defer the shutdown
+  ;; past its deadline. A 3300 to 3301 mV wobble or a 3 to 4 percent flicker
+  ;; can never meet both floors, so it never reopens grace either.
+  (def- grace-recovered? ((pre PowerSupplyState) (tlm Telemetry) (was-stale bool) (stuck-obs bool)) -> bool
+    (and (valid-sample? tlm)
+         (not (overvoltage? (telemetry-vbat-mv tlm) (telemetry-vbus-mv tlm)))
+         (not (thermal-emerg? (telemetry-batt-mc tlm) (telemetry-soc-mc tlm)))
+         (not (jeita-cutoff? (telemetry-batt-mc tlm)))
+         (not was-stale)
+         (not (or stuck-obs (and (powersupplystate-cutoff-issued pre) (telemetry-still-charging tlm))))
+         (fx>= (telemetry-soc-pct tlm) (SOC-LOW-RECOVERY-PCT))
+         (fx>= (telemetry-vbat-mv tlm) (V-LOW-RECOVERY-MV))))
+
+  ;; Grace episode for the next state, judged from the new sample alone. An invalid
+  ;; sample, a fault sample, a low-charge sample, and every intermediate sample keep
+  ;; the episode whether charging or discharging: a charger blip cancels the shutdown
+  ;; while charging but never forgets the consumed allowance, so grace is
+  ;; non-renewable inside one low episode. Only a valid fresh fault-free sample at the
+  ;; recovery floors closes it. A latched fault alone never keeps it, so an
+  ;; acknowledged shutdown cannot linger into a later healthy tick.
+  (def- grace-episode-open? ((pre PowerSupplyState) (tlm Telemetry) (was-stale bool) (stuck-obs bool)) -> bool
+    (not (grace-recovered? pre tlm was-stale stuck-obs)))
+
+  ;; Grace start for the next state. A charger blip, a fault sample or an invalid
+  ;; sample inside one low episode never restarts the window: the first start stays.
+  (def- grace-next-start ((pre PowerSupplyState) (tlm Telemetry) (was-stale bool) (stuck-obs bool)) -> i64
+    (if (grace-episode-open? pre tlm was-stale stuck-obs)
+      (powersupplystate-grace-start-ms pre)
+      -1))
+
+  ;; Stamp one emergency sample: sticky mask, zero limit, cutoff issued, counts, sample and epoch.
+  ;; The grace window survives a critical sample, and last-good advances only on a valid sensor sample.
+  ;; Restoration dwells reset so no non-consecutive in-band samples can clear a latch.
+  (def- emergency-state ((base PowerSupplyState) (tlm Telemetry) (mask i64) (auth-st auth/AuthorityState)
+                        (clock-ok bool) (now-ms i64)) -> PowerSupplyState
+    (let* ((gs-stale (and clock-ok (stale? (powersupplystate-last-good-ms base) now-ms)))
+           (gs-stuck (stuck-observed? base tlm clock-ok now-ms))
+           (latch (if (jeita-cutoff? (telemetry-batt-mc tlm)) t (powersupplystate-cutoff-latch base)))
+           (rlast (if (and clock-ok (or (jeita-cutoff? (telemetry-batt-mc tlm)) (derate-zone? (telemetry-batt-mc tlm)))
+                            (fx> now-ms (powersupplystate-restore-last-ms base)))
+                      now-ms (powersupplystate-restore-last-ms base)))
+           (s1 (powersupplystate-with-cutoff-dwell
+                 (powersupplystate-with-derate-dwell
+                   (powersupplystate-with-stuck-count
+                     (powersupplystate-with-stuck-last-ms
+                       (powersupplystate-with-restore-last-ms
+                         (stamped (sampled (with-epoch base auth-st clock-ok) tlm) now-ms clock-ok (valid-sample? tlm))
+                         rlast)
+                       (next-stuck-last base tlm clock-ok now-ms))
+                     (next-stuck-count base tlm clock-ok now-ms))
+                   0)
+                 0)))
+      (powersupplystate-with-emergency-count
+        (powersupplystate-with-telemetry-count
+          (powersupplystate-with-cutoff-issued
+            (powersupplystate-with-max-charge-ma
+              (powersupplystate-with-fault-mask
+                (powersupplystate-with-derated
+                  (powersupplystate-with-grace-start-ms
+                    (powersupplystate-with-cutoff-latch s1 latch)
+                    (grace-next-start base tlm gs-stale gs-stuck))
+                  (kept-derated base tlm))
+                mask)
+              0)
+            t)
+          (sat-inc (powersupplystate-telemetry-count base)))
+        (sat-inc (powersupplystate-emergency-count base)))))
+
+  ;; Gate fault with authority fences first: record and lock fence, then clock, then epoch.
+  (def- gate-fault ((fence-ok bool) (clock-ok bool) (epoch-ok bool)) -> i64
+    (cond ((not fence-ok) (POLICY-ERR-AUTH))
+          ((not clock-ok) (POLICY-ERR-BAD-CLOCK))
+          ((not epoch-ok) (POLICY-ERR-EPOCH))
+          (t (POLICY-OK))))
+
+  ;; Gate fault that distinguishes a wrong clock id from a bad BOOTTIME reading.
+  (def- gate-fault-w ((fence-ok bool) (clock-ok bool) (epoch-ok bool) (wrong bool)) -> i64
+    (cond ((not fence-ok) (POLICY-ERR-AUTH))
+          (wrong (POLICY-ERR-WRONG-CLOCK))
+          ((not clock-ok) (POLICY-ERR-BAD-CLOCK))
+          ((not epoch-ok) (POLICY-ERR-EPOCH))
+          (t (POLICY-OK))))
+
+  ;; Thermal-emergency result. Always acts, even when the gate reports a fault.
+  ;; A critical low beside a thermal emergency unions its shutdown instead of losing it.
+  (def- thermal-result ((st PowerSupplyState) (tlm Telemetry) (mask i64) (auth-st auth/AuthorityState)
+                       (clk cb/ClockBase) (clock-ok bool) (now-ms i64) (stuck bool) (wrong bool)) -> PolicyResult
+    (let* ((base (clocked st clk clock-ok))
+           (latched (fxor mask (FAULT-THERMAL-EMERGENCY)))
+           (both (if stuck (fxor latched (FAULT-CHARGER-STUCK)) latched))
+           (both2 (if (critish? tlm) (fxor both (FAULT-CRITICAL-LOW)) both))
+           (next (emergency-state base tlm both2 auth-st clock-ok now-ms))
+           (fault (gate-fault-w (fence-ok? auth-st) clock-ok (epoch-ok? st auth-st) wrong))
+           (base-eff (emerg-effects (telemetry-batt-mc tlm) (telemetry-soc-mc tlm)))
+           (crit-eff (if (critish? tlm) (critical-effects (telemetry-soc-pct tlm) (telemetry-vbat-mv tlm)) (EFFECT-NONE)))
+           (stuck-eff (if stuck (fxor (EFFECT-DISCONNECT-INPUT) (EFFECT-HARD-POWER-OFF)) (EFFECT-NONE)))
+           (effects (fxor (fxor base-eff crit-eff) stuck-eff))
+           (st2 (if (fx= fault (POLICY-OK)) next (bump next fault))))
+      (result st2 fault effects)))
+
+  ;; Overvoltage result. Always acts, even when the gate reports a fault.
+  ;; A critical low or thermal emergency beside overvoltage unions its shutdown.
+  (def- overvoltage-result ((st PowerSupplyState) (tlm Telemetry) (mask i64) (auth-st auth/AuthorityState)
+                           (clk cb/ClockBase) (clock-ok bool) (now-ms i64) (stuck bool) (wrong bool)) -> PolicyResult
+    (let* ((base (clocked st clk clock-ok))
+           (latched (fxor mask (FAULT-OVERVOLTAGE)))
+           (both (if stuck (fxor latched (FAULT-CHARGER-STUCK)) latched))
+           (both2 (if (critish? tlm) (fxor both (FAULT-CRITICAL-LOW)) both))
+           (both3 (if (thermal-emerg? (telemetry-batt-mc tlm) (telemetry-soc-mc tlm)) (fxor both2 (FAULT-THERMAL-EMERGENCY)) both2))
+           (next (emergency-state base tlm both3 auth-st clock-ok now-ms))
+           (fault (gate-fault-w (fence-ok? auth-st) clock-ok (epoch-ok? st auth-st) wrong))
+           (therm-eff (if (thermal-emerg? (telemetry-batt-mc tlm) (telemetry-soc-mc tlm)) (emerg-effects (telemetry-batt-mc tlm) (telemetry-soc-mc tlm)) (EFFECT-NONE)))
+           (crit-eff (if (critish? tlm) (critical-effects (telemetry-soc-pct tlm) (telemetry-vbat-mv tlm)) (EFFECT-NONE)))
+           (stuck-eff (if stuck (fxor (EFFECT-DISCONNECT-INPUT) (EFFECT-HARD-POWER-OFF)) (EFFECT-NONE)))
+           (effects (fxor (fxor (EFFECT-DISABLE-CHARGER) therm-eff) (fxor crit-eff stuck-eff)))
+           (st2 (if (fx= fault (POLICY-OK)) next (bump next fault))))
+      (result st2 fault effects)))
+
+  ;; Sensor-lost emergencies act through invalid-result, stale-result and closed-result below.
+
+  ;; Critical-low shutdown result. Always acts, even when the gate reports a fault.
+  ;; A thermal or overvoltage fault beside it unions its shutdown instead of losing it.
+  (def- critical-result ((st PowerSupplyState) (tlm Telemetry) (mask i64) (auth-st auth/AuthorityState)
+                        (clk cb/ClockBase) (clock-ok bool) (now-ms i64) (stuck bool) (wrong bool)) -> PolicyResult
+    (let* ((base (clocked st clk clock-ok))
+           (both (if stuck (fxor (fxor mask (FAULT-CRITICAL-LOW)) (FAULT-CHARGER-STUCK)) (fxor mask (FAULT-CRITICAL-LOW))))
+           (both2 (if (thermal-emerg? (telemetry-batt-mc tlm) (telemetry-soc-mc tlm)) (fxor both (FAULT-THERMAL-EMERGENCY)) both))
+           (both3 (if (overvoltage? (telemetry-vbat-mv tlm) (telemetry-vbus-mv tlm)) (fxor both2 (FAULT-OVERVOLTAGE)) both2))
+           (next (emergency-state base tlm both3 auth-st clock-ok now-ms))
+           (fault (gate-fault-w (fence-ok? auth-st) clock-ok (epoch-ok? st auth-st) wrong))
+           (therm-eff (if (thermal-emerg? (telemetry-batt-mc tlm) (telemetry-soc-mc tlm)) (emerg-effects (telemetry-batt-mc tlm) (telemetry-soc-mc tlm)) (EFFECT-NONE)))
+           (crit-eff (critical-effects (telemetry-soc-pct tlm) (telemetry-vbat-mv tlm)))
+           (stuck-eff (if stuck (fxor (EFFECT-DISCONNECT-INPUT) (EFFECT-HARD-POWER-OFF)) (EFFECT-NONE)))
+           (effects (fxor (fxor crit-eff therm-eff) stuck-eff))
+           (st2 (if (fx= fault (POLICY-OK)) next (bump next fault))))
+      (result st2 fault effects)))
+
+  ;; Fail-closed refusal: keep the last sample, zero the limit, mark the cutoff, count the status.
+  ;; An open grace episode survives a refusal so its expiry still shuts down; dwells reset.
+  ;; A refusal whose readback is not still-charging breaks a stuck run; a watchdog tick
+  ;; (no readback at all) leaves the run alone, since ticks are not samples.
+  (def- closed-result ((st PowerSupplyState) (clk cb/ClockBase) (clock-ok bool)
+                      (status i64) (was-still bool)) -> PolicyResult
+    (let* ((keep-grace (powersupplystate-grace-start-ms st))
+           (base (powersupplystate-with-grace-start-ms (clocked st clk clock-ok) keep-grace))
+           (dw (powersupplystate-with-cutoff-dwell
+                 (powersupplystate-with-derate-dwell base 0)
+                 0))
+           (closed (powersupplystate-with-cutoff-issued
+                     (powersupplystate-with-max-charge-ma dw 0) t))
+           (kept-stuck (if was-still closed
+                         (powersupplystate-with-stuck-last-ms (powersupplystate-with-stuck-count closed 0) -1)))
+           (counted (bump kept-stuck status)))
+      (result counted status (EFFECT-DISABLE-CHARGER))))
+
+  ;; Next cutoff latch after one valid sample. Entry is immediate; exit needs the band,
+  ;; the dwell, and distinct trusted timestamps, so a repeat stamp cannot clear the latch.
+  (def- next-cutoff-latch ((latch bool) (dwell i64) (last i64) (batt-mc i64) (now-ms i64)) -> bool
+    (cond
+      ((jeita-cutoff? batt-mc) t)
+      (latch
+       (if (and (cutoff-inside? batt-mc) (fx> now-ms last))
+         (fx< (fx+ dwell 1) (CUTOFF-DWELL-SAMPLES))
+         t))
+      (t nil)))
+
+  ;; Next cutoff dwell after one valid sample: consecutive in-band samples while latched,
+  ;; counted only on a trusted timestamp later than the last counted one.
+  (def- next-cutoff-dwell ((latch bool) (dwell i64) (last i64) (batt-mc i64) (now-ms i64)) -> i64
+    (cond ((jeita-cutoff? batt-mc) 0)
+          (latch (if (cutoff-inside? batt-mc)
+                     (if (fx> now-ms last)
+                       (if (fx>= (fx+ dwell 1) (CUTOFF-DWELL-SAMPLES)) 0 (fx+ dwell 1))
+                       dwell)
+                     0))
+          (t 0)))
+
+  ;; Derated with exit dwell: entry is immediate; exit needs the band for DERATE-DWELL-SAMPLES
+  ;; distinct trusted timestamps, like the JEITA cutoff. A JEITA cutoff preserves
+  ;; the derate flag, so recovery at 39.9 C or 10.5 C still dwells back to full.
+  (def- next-derate-flag ((der bool) (dwell i64) (last i64) (batt-mc i64) (now-ms i64)) -> bool
+    (cond ((jeita-cutoff? batt-mc) der)
+          ((derate-zone? batt-mc) t)
+          ((derate-exit-band? der batt-mc)
+           (if (fx> now-ms last)
+             (fx< (fx+ dwell 1) (DERATE-DWELL-SAMPLES))
+             t))
+          (t der)))
+
+  ;; Next derate dwell after one valid sample: consecutive in-band samples while derated,
+  ;; counted only on a trusted timestamp later than the last counted one.
+  (def- next-derate-dwell ((der bool) (dwell i64) (last i64) (batt-mc i64) (now-ms i64)) -> i64
+    (cond ((jeita-cutoff? batt-mc) 0)
+          ((derate-zone? batt-mc) 0)
+          ((derate-exit-band? der batt-mc)
+           (if (fx> now-ms last)
+             (if (fx>= (fx+ dwell 1) (DERATE-DWELL-SAMPLES)) 0 (fx+ dwell 1))
+             dwell))
+          (t 0)))
+
+  ;; Next restore stamp: the now time counts when the sample is in a restore band,
+  ;; at a cutoff, or on derate entry, so a same-stamp exit sample cannot dwell in.
+  (def- next-restore-last ((last i64) (der bool) (batt-mc i64) (now-ms i64)) -> i64
+    (if (or (jeita-cutoff? batt-mc) (derate-zone? batt-mc) (cutoff-inside? batt-mc) (derate-exit-band? der batt-mc))
+      (if (fx> now-ms last) now-ms last)
+      last))
+
+  ;; Grace result: a normal sample inside the bounded emergency-call window.
+  ;; The window opens on the first grace sample and closes on call end, expiry or shutdown.
+  (def- grace-result ((st PowerSupplyState) (tlm Telemetry) (mask i64) (auth-st auth/AuthorityState)
+                     (clk cb/ClockBase) (now-ms i64)) -> PolicyResult
+    (let* ((r (normal-result st tlm mask auth-st clk now-ms))
+           (start (if (grace-closed? st) now-ms (powersupplystate-grace-start-ms st)))
+           (next (powersupplystate-with-grace-start-ms (policyresult-state r) start)))
+      (make-PolicyResult next (policyresult-status r) (policyresult-effects r)
+                         (policyresult-fault-mask r) (policyresult-max-charge-ma r))))
+
+  ;; Normal sample: freshness, derate, limits and latch clearing. Caller guarantees a healthy gate.
+  ;; The JEITA cutoff and derate both dwell before restoring, and only on distinct trusted timestamps,
+  ;; so jitter and a repeated stamp cannot oscillate or fast-clear the limit. A duplicate-stamp
+  ;; still-charging readback neither advances nor breaks stuck evidence and never grants charge.
+  (def- normal-result ((st PowerSupplyState) (tlm Telemetry) (mask i64) (auth-st auth/AuthorityState)
+                      (clk cb/ClockBase) (now-ms i64)) -> PolicyResult
+    (let* ((gs-stale (stale? (powersupplystate-last-good-ms st) now-ms))
+           (gs-stuck (stuck-observed? st tlm t now-ms))
+           (with-clock (powersupplystate-with-clock st clk))
+           (batt (telemetry-batt-mc tlm))
+           (last (powersupplystate-restore-last-ms st))
+           (latch (next-cutoff-latch (powersupplystate-cutoff-latch st) (powersupplystate-cutoff-dwell st) last batt now-ms))
+           (cdwell (next-cutoff-dwell (powersupplystate-cutoff-latch st) (powersupplystate-cutoff-dwell st) last batt now-ms))
+           (derated (next-derate-flag (powersupplystate-derated st) (powersupplystate-derate-dwell st) last batt now-ms))
+           (ddwell (next-derate-dwell (powersupplystate-derated st) (powersupplystate-derate-dwell st) last batt now-ms))
+           (rlast (next-restore-last last (powersupplystate-derated st) batt now-ms))
+           (preserve (and (powersupplystate-cutoff-issued st) (telemetry-still-charging tlm)))
+           (limit0 (if latch 0 (limit-for mask derated (telemetry-requested-ma tlm))))
+           (limit (if preserve 0 limit0))
+           (cutoff (if (or preserve latch) t (fx= limit 0)))
+           (effects (if cutoff (EFFECT-DISABLE-CHARGER) (EFFECT-NONE)))
+           (stage (stamped (sampled (with-epoch with-clock auth-st t) tlm) now-ms t t))
+           (stage2 (powersupplystate-with-stuck-count
+                     (powersupplystate-with-stuck-last-ms
+                       (powersupplystate-with-grace-start-ms
+                         (powersupplystate-with-restore-last-ms stage rlast)
+                         (grace-next-start st tlm gs-stale gs-stuck))
+                       (next-stuck-last st tlm t now-ms))
+                     (next-stuck-count st tlm t now-ms)))
+           (next (powersupplystate-with-emergency-count
+                   (powersupplystate-with-telemetry-count
+                     (powersupplystate-with-cutoff-issued
+                       (powersupplystate-with-max-charge-ma
+                         (powersupplystate-with-fault-mask
+                           (powersupplystate-with-derated
+                             (powersupplystate-with-cutoff-latch
+                               (powersupplystate-with-cutoff-dwell
+                                 (powersupplystate-with-derate-dwell stage2 ddwell)
+                                 cdwell)
+                               latch)
+                             derated)
+                           mask)
+                         limit)
+                       cutoff)
+                     (sat-inc (powersupplystate-telemetry-count st)))
+                   (powersupplystate-emergency-count st))))
+      (result next (POLICY-OK) effects)))
+
+  ;; Stuck-charger result: hardware still reports charging after a cutoff.
+  ;; Needs two consecutive still-charging samples; the first only disables the charger.
+  ;; The stuck shutdown latch stays until an explicit verified recovery outside this policy.
+  (def- stuck-force-result ((st PowerSupplyState) (tlm Telemetry) (mask i64) (auth-st auth/AuthorityState)
+                           (clk cb/ClockBase) (clock-ok bool) (now-ms i64) (wrong bool)) -> PolicyResult
+    (let* ((base (clocked st clk clock-ok))
+           (confirmed (stuck-confirmed? st tlm clock-ok now-ms))
+           (mask2 (if confirmed (fxor mask (FAULT-CHARGER-STUCK)) mask))
+           (next (emergency-state base tlm mask2 auth-st clock-ok now-ms))
+           (fault (gate-fault-w (fence-ok? auth-st) clock-ok (epoch-ok? st auth-st) wrong))
+           (effects (if confirmed (fxor (fxor (EFFECT-DISABLE-CHARGER) (EFFECT-DISCONNECT-INPUT)) (EFFECT-HARD-POWER-OFF)) (EFFECT-DISABLE-CHARGER)))
+           (st2 (if (fx= fault (POLICY-OK)) next (bump next fault))))
+      (result st2 fault effects)))
+
+  ;; Invalid-sample result: latch sensor-lost, count INVALID, and cut the charger.
+  ;; last-good is frozen so the invalid sample cannot mask the stale gap. Dwells reset and an
+  ;; open grace episode survives so the window cannot be renewed inside one low episode.
+  (def- invalid-result ((st PowerSupplyState) (tlm Telemetry) (mask i64) (auth-st auth/AuthorityState)
+                       (clk cb/ClockBase) (now-ms i64)) -> PolicyResult
+    (let* ((gs-stale (stale? (powersupplystate-last-good-ms st) now-ms))
+           (gs-stuck (stuck-observed? st tlm t now-ms))
+           (with-clock (powersupplystate-with-clock st clk))
+           (latch (if (jeita-cutoff? (telemetry-batt-mc tlm)) t (powersupplystate-cutoff-latch st)))
+           (rlast (if (and (or (jeita-cutoff? (telemetry-batt-mc tlm)) (derate-zone? (telemetry-batt-mc tlm)))
+                            (fx> now-ms (powersupplystate-restore-last-ms st)))
+                      now-ms (powersupplystate-restore-last-ms st)))
+           (stage (stamped (sampled (with-epoch with-clock auth-st t) tlm) now-ms t (valid-sample? tlm)))
+           (stage2 (powersupplystate-with-cutoff-dwell
+                     (powersupplystate-with-derate-dwell
+                       (powersupplystate-with-stuck-count
+                         (powersupplystate-with-stuck-last-ms
+                           (powersupplystate-with-restore-last-ms
+                             (powersupplystate-with-grace-start-ms stage (grace-next-start st tlm gs-stale gs-stuck))
+                             rlast)
+                           (next-stuck-last st tlm t now-ms))
+                         (next-stuck-count st tlm t now-ms))
+                       0)
+                     0))
+           (next (powersupplystate-with-emergency-count
+                   (powersupplystate-with-telemetry-count
+                     (powersupplystate-with-cutoff-issued
+                       (powersupplystate-with-max-charge-ma
+                         (powersupplystate-with-fault-mask
+                           (powersupplystate-with-derated
+                             (powersupplystate-with-cutoff-latch stage2 latch)
+                             (kept-derated st tlm))
+                           (fxor mask (FAULT-SENSOR-LOST)))
+                         0)
+                       t)
+                     (sat-inc (powersupplystate-telemetry-count st)))
+                   (sat-inc (powersupplystate-emergency-count st))))
+           (counted (bump next (POLICY-ERR-INVALID))))
+      (result counted (POLICY-ERR-INVALID) (EFFECT-DISABLE-CHARGER))))
+
+  ;; Stale-gap result: latch sensor-lost, count STALE, and cut the charger.
+  ;; The fresh valid sample stamps last-good, so the next sample can clear the latch. Dwells
+  ;; reset and an open grace episode survives so its expiry still shuts down later.
+  (def- stale-result ((st PowerSupplyState) (tlm Telemetry) (mask i64) (auth-st auth/AuthorityState)
+                     (clk cb/ClockBase) (now-ms i64)) -> PolicyResult
+    (let* ((gs-stale (stale? (powersupplystate-last-good-ms st) now-ms))
+           (gs-stuck (stuck-observed? st tlm t now-ms))
+           (with-clock (powersupplystate-with-clock st clk))
+           (latch (if (jeita-cutoff? (telemetry-batt-mc tlm)) t (powersupplystate-cutoff-latch st)))
+           (rlast (if (and (or (jeita-cutoff? (telemetry-batt-mc tlm)) (derate-zone? (telemetry-batt-mc tlm)))
+                            (fx> now-ms (powersupplystate-restore-last-ms st)))
+                      now-ms (powersupplystate-restore-last-ms st)))
+           (stage (stamped (sampled (with-epoch with-clock auth-st t) tlm) now-ms t t))
+           (stage2 (powersupplystate-with-cutoff-dwell
+                     (powersupplystate-with-derate-dwell
+                       (powersupplystate-with-stuck-count
+                         (powersupplystate-with-stuck-last-ms
+                           (powersupplystate-with-restore-last-ms
+                             (powersupplystate-with-grace-start-ms stage (grace-next-start st tlm gs-stale gs-stuck))
+                             rlast)
+                           (next-stuck-last st tlm t now-ms))
+                         (next-stuck-count st tlm t now-ms))
+                       0)
+                     0))
+           (next (powersupplystate-with-emergency-count
+                   (powersupplystate-with-telemetry-count
+                     (powersupplystate-with-cutoff-issued
+                       (powersupplystate-with-max-charge-ma
+                         (powersupplystate-with-fault-mask
+                           (powersupplystate-with-derated
+                             (powersupplystate-with-cutoff-latch stage2 latch)
+                             (kept-derated st tlm))
+                           (fxor mask (FAULT-SENSOR-LOST)))
+                         0)
+                       t)
+                     (sat-inc (powersupplystate-telemetry-count st)))
+                   (sat-inc (powersupplystate-emergency-count st))))
+           (counted (bump next (POLICY-ERR-STALE))))
+      (result counted (POLICY-ERR-STALE) (EFFECT-DISABLE-CHARGER))))
+
+  ;; Grace revoked by an untrusted sample: a telemetry call whose clock or authority
+  ;; cannot be trusted while grace is open shuts down exactly like the watchdog does,
+  ;; with the critical shutdown unioned beside any fresh thermal, overvoltage or stuck
+  ;; fault. Latched faults are never cleared by an untrusted sample, freshness never
+  ;; advances, and only a per-channel-valid hard floor powers off at once. The grace
+  ;; start is kept, so no later sample can renew the window inside this low episode.
+  (def- grace-shutdown-result ((st PowerSupplyState) (tlm Telemetry) (mask i64) (auth-st auth/AuthorityState)
+                              (clk cb/ClockBase) (clock-ok bool) (now-ms i64)
+                              (stuck bool) (wrong bool)) -> PolicyResult
+    (let* ((base (clocked st clk clock-ok))
+           (pre-mask (powersupplystate-fault-mask st))
+           (union (fxor (FAULT-CRITICAL-LOW)
+                        (fxor (if stuck (FAULT-CHARGER-STUCK) (FAULT-NONE))
+                              (fxor (if (thermal-emerg? (telemetry-batt-mc tlm) (telemetry-soc-mc tlm)) (FAULT-THERMAL-EMERGENCY) (FAULT-NONE))
+                                    (if (overvoltage? (telemetry-vbat-mv tlm) (telemetry-vbus-mv tlm)) (FAULT-OVERVOLTAGE) (FAULT-NONE))))))
+           (both (fxor pre-mask union))
+           (next0 (emergency-state base tlm both auth-st clock-ok now-ms))
+           (next (powersupplystate-with-last-good-ms (powersupplystate-with-grace-start-ms next0 (powersupplystate-grace-start-ms st)) (powersupplystate-last-good-ms st)))
+           (fault (gate-fault-w (fence-ok? auth-st) clock-ok (epoch-ok? st auth-st) wrong))
+           (therm-eff (if (thermal-emerg? (telemetry-batt-mc tlm) (telemetry-soc-mc tlm)) (emerg-effects (telemetry-batt-mc tlm) (telemetry-soc-mc tlm)) (EFFECT-NONE)))
+           (crit-eff (fxor (EFFECT-DISABLE-CHARGER) (fxor (EFFECT-LOCK-FENCE-SHUTDOWN) (fxor (EFFECT-FLUSH-STORAGE) (if (valid-hard-off? tlm) (EFFECT-HARD-POWER-OFF) (EFFECT-NONE))))))
+           (over-eff (if (overvoltage? (telemetry-vbat-mv tlm) (telemetry-vbus-mv tlm)) (EFFECT-DISABLE-CHARGER) (EFFECT-NONE)))
+           (stuck-eff (if stuck (fxor (EFFECT-DISCONNECT-INPUT) (EFFECT-HARD-POWER-OFF)) (EFFECT-NONE)))
+           (effects (fxor (fxor crit-eff therm-eff) (fxor over-eff stuck-eff)))
+           (st2 (if (fx= fault (POLICY-OK)) next (bump next fault))))
+      (result st2 fault effects)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 9. Telemetry entry point
+  ;; ---------------------------------------------------------------------------
+
+  ;; Ingest one hardware sample. Safety emergencies ignore a bad clock and a regressed epoch and act at once.
+  ;; Normal charging is fenced by the authority before the clock is judged, so a bad clock cannot mask a lock.
+  ;; A stuck charger and any valid hard-off reading are emergencies too, checked before every refusal,
+  ;; so a bad clock, a stale epoch or an invalid sample can never silence their protective shutdown.
+  ;; Emergency-call grace fails safe: whenever it cannot be established on a trusted clock and authority,
+  ;; the call defers nothing and the protective shutdown applies at once. No untrusted sample ever proves
+  ;; recovery: a locked, wrong-clock or regressed-epoch charging reading still revokes grace with shutdown.
+  (def policy-telemetry ((st PowerSupplyState) (clock-id i64) (sec int) (nsec int)
+                         (auth-st auth/AuthorityState) (emergency-call? bool)
+                         (tlm Telemetry)) -> PolicyResult
+    (let* ((step (observe st clock-id sec nsec))
+           (clock-ok (if (null step) nil (fx= (cb/clockstep-status step) (cb/CLOCK-OK))))
+           (now-ms (if (null step) -1 (cb/clockstep-ms step)))
+           (clk (if (null step) (powersupplystate-clock st) (cb/clockstep-state step)))
+           (fence-ok (fence-ok? auth-st))
+           (epoch-ok (epoch-ok? st auth-st))
+           (stuck (stuck-confirmed? st tlm clock-ok now-ms))
+           (stuck-obs (stuck-observed? st tlm clock-ok now-ms))
+           (was-stale (and clock-ok (stale? (powersupplystate-last-good-ms st) now-ms)))
+           (mask (latched-mask (powersupplystate-fault-mask st) tlm was-stale))
+           (still (telemetry-still-charging tlm))
+           (grace-open (not (grace-closed? st)))
+           (gate-ok (and fence-ok clock-ok epoch-ok))
+           (pre-mask (powersupplystate-fault-mask st))
+           (safe-mask (if gate-ok mask pre-mask)))
+      (post-step st
+        (cond ((and grace-open (not gate-ok))
+               (grace-shutdown-result st tlm safe-mask auth-st clk clock-ok now-ms stuck (null step)))
+              ((valid-hard-off? tlm)
+               (critical-result st tlm safe-mask auth-st clk clock-ok now-ms stuck (null step)))
+              ((thermal-emerg? (telemetry-batt-mc tlm) (telemetry-soc-mc tlm))
+               (thermal-result st tlm safe-mask auth-st clk clock-ok now-ms stuck (null step)))
+              ((overvoltage? (telemetry-vbat-mv tlm) (telemetry-vbus-mv tlm))
+               (overvoltage-result st tlm safe-mask auth-st clk clock-ok now-ms stuck (null step)))
+              ((and (critical-low? (telemetry-soc-pct tlm) (telemetry-vbat-mv tlm) (telemetry-charging tlm))
+                    (not stuck) (valid-sample? tlm) (not was-stale)
+                    emergency-call? (grace-band? (telemetry-soc-pct tlm) (telemetry-vbat-mv tlm))
+                    (not (policy-fault? st (FAULT-CRITICAL-LOW)))
+                    (not (grace-expired? st now-ms)))
+               (let ((gate (gate-fault fence-ok clock-ok epoch-ok)))
+                 (if (fx= gate (POLICY-OK))
+                   (grace-result st tlm (fxand mask 15) auth-st clk now-ms)
+                   (critical-result st tlm safe-mask auth-st clk clock-ok now-ms stuck (null step)))))
+              ((and (valid-sample? tlm) (critical-low? (telemetry-soc-pct tlm) (telemetry-vbat-mv tlm) (telemetry-charging tlm)))
+               (critical-result st tlm safe-mask auth-st clk clock-ok now-ms stuck (null step)))
+              (stuck-obs (stuck-force-result st tlm safe-mask auth-st clk clock-ok now-ms (null step)))
+              ((not (valid-sample? tlm))
+               (let ((gate (gate-fault-w fence-ok clock-ok epoch-ok (null step))))
+                 (if (fx= gate (POLICY-OK))
+                   (invalid-result st tlm mask auth-st clk now-ms)
+                   (closed-result st clk clock-ok gate still))))
+              ((not fence-ok) (closed-result st clk clock-ok (POLICY-ERR-AUTH) still))
+              ((not clock-ok)
+               (closed-result st clk clock-ok
+                              (if (null step) (POLICY-ERR-WRONG-CLOCK) (POLICY-ERR-BAD-CLOCK)) still))
+              ((not epoch-ok) (closed-result st clk clock-ok (POLICY-ERR-EPOCH) still))
+              (was-stale (stale-result st tlm mask auth-st clk now-ms))
+              (t (normal-result st tlm mask auth-st clk now-ms)))
+        auth-st)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 10. Tick watchdog
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when stored state pauses grace expiry: fresh trusted charging above
+  ;; the hard floor with no fault, no JEITA latch and a positive limit.
+  ;; Retained grace is allowance accounting, not a shutdown, while the charger
+  ;; is provably safe; any fault, latch or stale gap unpauses it at once.
+  (def- charging-paused? ((st PowerSupplyState) (now-ms i64)) -> bool
+    (and (powersupplystate-charging st)
+         (fx= (powersupplystate-fault-mask st) 0)
+         (not (powersupplystate-cutoff-latch st))
+         (fx> (powersupplystate-max-charge-ma st) 0)
+         (not (hard-off? (powersupplystate-soc-pct st) (powersupplystate-vbat-mv st)))
+         (not (tick-stale? (powersupplystate-last-good-ms st) now-ms))))
+
+  ;; Shutdown when an open grace window can no longer be trusted or has run out.
+  ;; A tick with no usable clock cannot prove the grace is still valid, so it shuts down.
+  (def- grace-tick-result ((st PowerSupplyState) (clk cb/ClockBase) (clock-ok bool)
+                           (auth-st auth/AuthorityState) (wrong bool)) -> PolicyResult
+    (let* ((base (clocked st clk clock-ok))
+           (dw (powersupplystate-with-cutoff-dwell
+                 (powersupplystate-with-derate-dwell base 0)
+                 0))
+           (next (powersupplystate-with-emergency-count
+                   (powersupplystate-with-cutoff-issued
+                     (powersupplystate-with-max-charge-ma
+                       (powersupplystate-with-fault-mask dw
+                         (fxor (powersupplystate-fault-mask dw) (FAULT-CRITICAL-LOW)))
+                       0)
+                     t)
+                   (sat-inc (powersupplystate-emergency-count base))))
+           (fault (gate-fault-w (fence-ok? auth-st) clock-ok (epoch-ok? st auth-st) wrong))
+           ;; Only a valid stored snapshot can prove the hard floor: an invalid
+           ;; reading stored earlier (for example -1 mV) expires orderly (19),
+           ;; never as an immediate hard power-off (23).
+           (stored-hard (and (fx>= (powersupplystate-vbat-mv st) 0)
+                             (fx>= (powersupplystate-soc-pct st) 0)
+                             (fx<= (powersupplystate-soc-pct st) 100)
+                             (hard-off? (powersupplystate-soc-pct st) (powersupplystate-vbat-mv st))))
+           (effects (fxor (fxor (EFFECT-DISABLE-CHARGER) (EFFECT-LOCK-FENCE-SHUTDOWN))
+                          (fxor (EFFECT-FLUSH-STORAGE) (if stored-hard (EFFECT-HARD-POWER-OFF) (EFFECT-NONE)))))
+           (counted (if (fx= fault (POLICY-OK)) next (bump next fault))))
+      (result counted fault effects)))
+
+  ;; Advance time without a new sample. A stale gap latches sensor-lost and cuts the charger.
+  ;; With no good sample yet the tick already fails closed, so boot cannot grant charge on silence.
+  ;; A watchdog tick also enforces the emergency-call grace: an expired or untrusted window
+  ;; shuts down at once, even with no new sensor sample to judge it by.
+  (def policy-tick ((st PowerSupplyState) (clock-id i64) (sec int) (nsec int)
+                    (auth-st auth/AuthorityState)) -> PolicyResult
+    (let* ((step (observe st clock-id sec nsec))
+           (clock-ok (if (null step) nil (fx= (cb/clockstep-status step) (cb/CLOCK-OK))))
+           (now-ms (if (null step) -1 (cb/clockstep-ms step)))
+           (clk (if (null step) (powersupplystate-clock st) (cb/clockstep-state step)))
+           (fence-ok (fence-ok? auth-st))
+           (epoch-ok (epoch-ok? st auth-st)))
+      (post-step st
+        (cond ((and (not (grace-closed? st))
+                   (or (not clock-ok) (not fence-ok) (not epoch-ok)
+                       (and (grace-expired? st now-ms) (not (charging-paused? st now-ms)))))
+               (grace-tick-result st clk clock-ok auth-st (null step)))
+              ((not fence-ok) (closed-result st clk clock-ok (POLICY-ERR-AUTH) t))
+              ((not clock-ok)
+               (closed-result st clk clock-ok
+                              (if (null step) (POLICY-ERR-WRONG-CLOCK) (POLICY-ERR-BAD-CLOCK)) t))
+              ((not epoch-ok) (closed-result st clk clock-ok (POLICY-ERR-EPOCH) t))
+              ((tick-stale? (powersupplystate-last-good-ms st) now-ms)
+             (let* ((with-clock (powersupplystate-with-clock st clk))
+                    (mask (fxor (powersupplystate-fault-mask st) (FAULT-SENSOR-LOST)))
+                    (stale-st (powersupplystate-with-emergency-count
+                                (powersupplystate-with-cutoff-issued
+                                  (powersupplystate-with-max-charge-ma
+                                    (powersupplystate-with-fault-mask
+                                      (powersupplystate-with-cutoff-dwell
+                                        (powersupplystate-with-derate-dwell
+                                          (powersupplystate-with-epoch with-clock (auth/authoritystate-session-epoch auth-st))
+                                          0)
+                                        0)
+                                      mask)
+                                    0)
+                                  t)
+                                (sat-inc (powersupplystate-emergency-count with-clock))))
+                    (counted (bump stale-st (POLICY-ERR-STALE))))
+               (result counted (POLICY-ERR-STALE) (EFFECT-DISABLE-CHARGER))))
+            (t (let* ((with-clock (powersupplystate-with-clock st clk))
+                      (epoch-st (powersupplystate-with-epoch with-clock (auth/authoritystate-session-epoch auth-st)))
+                      ;; A zero limit with no fault, no latch and nothing pending is
+                      ;; only the one-step delay after a lone inhibit cleared. A tick
+                      ;; never re-arms it, or charging would lock out forever.
+                      (blocked (and (fx= (powersupplystate-max-charge-ma epoch-st) 0)
+                                    (or (fx> (fxand (powersupplystate-fault-mask epoch-st) 31) 0)
+                                        (powersupplystate-cutoff-latch epoch-st)
+                                        (fx> (powersupplystate-pending-effects epoch-st) 0)))))
+                 (result epoch-st (POLICY-OK)
+                         (if blocked (EFFECT-DISABLE-CHARGER) (EFFECT-NONE))))))
+        auth-st))))

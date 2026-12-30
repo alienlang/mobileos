@@ -1,0 +1,2294 @@
+#!/usr/bin/env alien-run
+;;; tests/linux/test_power_supply_thermal_throttle_policy.aln -- Tests for the hal/linux/power_supply_thermal_throttle_policy.aln safety policy.
+;;; 1. Pinned constants and predicate boundaries with literal expectations (no policy constant feeds an expectation).
+;;; 2. Authority fences first, then CLOCK_BOOTTIME and CLOCK-OK binding, plus emergency action on a bad clock or a regressed epoch.
+;;; 3. JEITA envelope with cutoff and derate dwell, overvoltage, critical low with bounded grace, freshness and charger readback.
+;;; 4. A seeded oracle walk that re-derives every result from literals and a normative precedence table, and pins one digest.
+;;; 5. R3 safety invariants independent of the walk: stuck and hard-off retention through refusals, pending effects
+;;;    until host confirmation, non-renewable grace enforced on ticks, distinct-time JEITA restore, monotonic watermarks.
+;;; Output has no host data, so x86-64 and AArch64 runs must print the same bytes.
+
+(import os.consent_state :as cs)
+(import core.amhal :as amhal)
+(import core.authority :as auth)
+(import hal.linux.clock_base :as cb)
+(import hal.linux.power_supply_thermal_throttle_policy :as pol)
+
+;; Print one result line and return 0 on pass or 1 on failure.
+(def- check ((label str) (ok bool)) -> i64 !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") label))
+    (if ok 0 1)))
+
+;; One table row: what it shows, the result and the expected result.
+(struct Row (name str) (got i64) (want i64))
+
+;; Print each wrong row and return how many there are.
+(def- bad-rows ((rows (list Row)) (bad i64)) -> i64 !io
+  (if (null rows) bad
+    (let* ((r (car rows)) (ok (fx= (row-got r) (row-want r))))
+      (if ok nil
+        (print (cat "[FAIL]   " (row-name r) ": got " (str (row-got r)) ", want " (str (row-want r)))))
+      (bad-rows (cdr rows) (if ok bad (fx+ bad 1))))))
+
+;; Check a whole table as one named test.
+(def- table ((label str) (rows (list Row))) -> i64 !io
+  (check (cat label " (" (str (len rows)) " cases)") (fx= (bad-rows rows 0) 0)))
+
+;; 1 for true and 0 for false.
+(def- b01 ((v bool)) -> i64 (if v 1 0))
+
+;; ---------------------------------------------------------------------------
+;; Fixtures: anchored boottime and a fresh authority
+;; ---------------------------------------------------------------------------
+
+;; Boot origin of the fixtures in milliseconds.
+(def- base-ms () -> i64 5000000)
+
+;; Seconds of the fixture reading `rel` ms after the origin.
+(def- rel-sec ((rel i64)) -> i64 (/ (fx+ (base-ms) rel) 1000))
+
+;; Nanoseconds of the fixture reading `rel` ms after the origin.
+(def- rel-nsec ((rel i64)) -> i64 (fx* (mod (fx+ (base-ms) rel) 1000) 1000000))
+
+;; Unlock a through the trusted display: lock frame, PIN, neutral frame. Keeps the session epoch.
+(def- unlock ((a0 auth/AuthorityState) (t i64) (q i64)) -> auth/AuthorityState
+  (let* ((sa (auth/authoritystate-scanout a0))
+         (a1 (auth/auth-on-lock-frame-presented a0 (cs/scanoutauthority-fence-gen sa)
+                                                (cs/scanoutauthority-scanout-gen sa) t q))
+         (a2 (auth/authresult-state (auth/auth-verify-pin (auth/auth-advance-trusted-ms a1 (fx+ t 100))
+                                                          "9876" (fx+ t 100))))
+         (sb (auth/authoritystate-scanout a2)))
+    (auth/auth-on-neutral-frame-presented a2 (cs/scanoutauthority-handoff-token sb)
+                                          (cs/scanoutauthority-scanout-gen sb) (fx+ t 150) (fx+ q 1))))
+
+;; Locked fresh authority at epoch 1. Used for fence and emergency tests.
+(def- locked0 () -> auth/AuthorityState (auth/auth-init "9876"))
+
+;; Fresh unlocked authority at epoch 1. Normal charging needs this fence.
+(def- auth0 () -> auth/AuthorityState (unlock (locked0) 400 1))
+
+;; Unlocked authority at epoch 2 after one restart.
+(def- auth1 () -> auth/AuthorityState (unlock (auth/auth-restart (locked0) 1000) 450 2))
+
+;; Unlocked authority at epoch 3 after two restarts.
+(def- auth2 () -> auth/AuthorityState (unlock (auth/auth-restart (auth/auth-restart (locked0) 1000) 2000) 500 3))
+
+;; Locked authority at epoch 2 after one restart. Used for emergency-with-epoch tests.
+(def- locked1 () -> auth/AuthorityState (auth/auth-restart (locked0) 1000))
+
+;; Build a telemetry sample with the given hardware values.
+(def- tl ((batt i64) (soc-mc i64) (vbat i64) (vbus i64) (soc i64) (chg bool)
+          (req i64) (ok bool) (still bool)) -> pol/Telemetry
+  (pol/make-telemetry batt soc-mc vbat vbus soc chg req ok still))
+
+;; Nominal telemetry: 25 C battery, 30 C SoC, 4000 mV, 5000 mV bus, 50 percent, charging, 1000 mA request.
+(def- nominal () -> pol/Telemetry
+  (tl 25000 30000 4000 5000 50 t 1000 t nil))
+
+;; Feed one sample at relative time `rel` with BOOTTIME and the given authority and call flag.
+(def- feed ((st pol/PowerSupplyState) (rel i64) (a auth/AuthorityState)
+           (call bool) (t pol/Telemetry)) -> pol/PolicyResult
+  (pol/policy-telemetry st (cb/CLOCK-BOOTTIME) (rel-sec rel) (rel-nsec rel) a call t))
+
+;; Feed one sample with an explicit clock id.
+(def- feed-id ((st pol/PowerSupplyState) (id i64) (rel i64) (a auth/AuthorityState)
+              (call bool) (t pol/Telemetry)) -> pol/PolicyResult
+  (pol/policy-telemetry st id (rel-sec rel) (rel-nsec rel) a call t))
+
+;; State after one accepted nominal sample at the origin.
+(def- clean-state () -> pol/PowerSupplyState
+  (pol/policyresult-state (feed (pol/policy-init) 0 (auth0) nil (nominal))))
+
+;; Fresh anchored state with `n` nominal samples `step` ms apart from the origin.
+(def- warm ((n i64) (step i64)) -> pol/PowerSupplyState
+  (if (fx<= n 0) (pol/policy-init)
+    (pol/policyresult-state
+      (feed (warm (fx- n 1) step) (fx* (fx- n 1) step) (auth0) nil (nominal)))))
+
+;; Next state of a result.
+(def- nst ((r pol/PolicyResult)) -> pol/PowerSupplyState (pol/policyresult-state r))
+
+;; ---------------------------------------------------------------------------
+;; 1. Constants pinned against literals
+;; ---------------------------------------------------------------------------
+
+;; Every exported constant equals its literal value.
+(def- test-constants () -> i64 !io
+  (table "constants pinned against literals"
+    (list (make-Row "STALE-MS" (pol/STALE-MS) 10000)
+          (make-Row "TEMP-MIN-VALID-MC" (pol/TEMP-MIN-VALID-MC) -40000)
+          (make-Row "TEMP-MAX-VALID-MC" (pol/TEMP-MAX-VALID-MC) 150000)
+          (make-Row "BATT-COLD-CUTOFF-MC" (pol/BATT-COLD-CUTOFF-MC) 0)
+          (make-Row "BATT-DERATE-HIGH-MC" (pol/BATT-DERATE-HIGH-MC) 10000)
+          (make-Row "BATT-DERATE-HOT-MIN-MC" (pol/BATT-DERATE-HOT-MIN-MC) 40000)
+          (make-Row "BATT-CUTOFF-HOT-MC" (pol/BATT-CUTOFF-HOT-MC) 45000)
+          (make-Row "BATT-EMERG-MC" (pol/BATT-EMERG-MC) 55000)
+          (make-Row "SOC-EMERG-MC" (pol/SOC-EMERG-MC) 85000)
+          (make-Row "BATT-MELTDOWN-MC" (pol/BATT-MELTDOWN-MC) 60000)
+          (make-Row "SOC-MELTDOWN-MC" (pol/SOC-MELTDOWN-MC) 95000)
+          (make-Row "BATT-DERATE-RESTORE-COLD-MC" (pol/BATT-DERATE-RESTORE-COLD-MC) 11000)
+          (make-Row "BATT-DERATE-RESTORE-HOT-MC" (pol/BATT-DERATE-RESTORE-HOT-MC) 39000)
+          (make-Row "BATT-CUTOFF-RESTORE-COLD-MC" (pol/BATT-CUTOFF-RESTORE-COLD-MC) 1000)
+          (make-Row "BATT-CUTOFF-RESTORE-HOT-MC" (pol/BATT-CUTOFF-RESTORE-HOT-MC) 44000)
+          (make-Row "GRACE-MAX-MS" (pol/GRACE-MAX-MS) 30000)
+          (make-Row "CUTOFF-DWELL-SAMPLES" (pol/CUTOFF-DWELL-SAMPLES) 2)
+          (make-Row "DERATE-DWELL-SAMPLES" (pol/DERATE-DWELL-SAMPLES) 2)
+          (make-Row "V-BAT-OVERVOLT-MV" (pol/V-BAT-OVERVOLT-MV) 4450)
+          (make-Row "V-BUS-OVERVOLT-MV" (pol/V-BUS-OVERVOLT-MV) 21000)
+          (make-Row "V-CRIT-MV" (pol/V-CRIT-MV) 3300)
+          (make-Row "V-GRACE-MV" (pol/V-GRACE-MV) 3200)
+          (make-Row "V-HARD-OFF-MV" (pol/V-HARD-OFF-MV) 3100)
+          (make-Row "V-LOW-RECOVERY-MV" (pol/V-LOW-RECOVERY-MV) 3450)
+          (make-Row "SOC-MIN-PCT" (pol/SOC-MIN-PCT) 0)
+          (make-Row "SOC-MAX-PCT" (pol/SOC-MAX-PCT) 100)
+          (make-Row "SOC-CRIT-PCT" (pol/SOC-CRIT-PCT) 2)
+          (make-Row "SOC-GRACE-PCT" (pol/SOC-GRACE-PCT) 1)
+          (make-Row "SOC-HARD-OFF-PCT" (pol/SOC-HARD-OFF-PCT) 0)
+          (make-Row "SOC-LOW-RECOVERY-PCT" (pol/SOC-LOW-RECOVERY-PCT) 5)
+          (make-Row "DERATED-MAX-MA" (pol/DERATED-MAX-MA) 500)
+          (make-Row "FULL-MAX-MA" (pol/FULL-MAX-MA) 2000)
+          (make-Row "MAX-MA" (pol/MAX-MA) 2000)
+          (make-Row "EFFECT-NONE" (pol/EFFECT-NONE) 0)
+          (make-Row "EFFECT-DISABLE-CHARGER" (pol/EFFECT-DISABLE-CHARGER) 1)
+          (make-Row "EFFECT-LOCK-FENCE-SHUTDOWN" (pol/EFFECT-LOCK-FENCE-SHUTDOWN) 2)
+          (make-Row "EFFECT-HARD-POWER-OFF" (pol/EFFECT-HARD-POWER-OFF) 4)
+          (make-Row "EFFECT-DISCONNECT-INPUT" (pol/EFFECT-DISCONNECT-INPUT) 8)
+          (make-Row "EFFECT-FLUSH-STORAGE" (pol/EFFECT-FLUSH-STORAGE) 16)
+          (make-Row "FAULT-NONE" (pol/FAULT-NONE) 0)
+          (make-Row "FAULT-OVERVOLTAGE" (pol/FAULT-OVERVOLTAGE) 1)
+          (make-Row "FAULT-SENSOR-LOST" (pol/FAULT-SENSOR-LOST) 2)
+          (make-Row "FAULT-CHARGER-STUCK" (pol/FAULT-CHARGER-STUCK) 4)
+          (make-Row "FAULT-THERMAL-EMERGENCY" (pol/FAULT-THERMAL-EMERGENCY) 8)
+          (make-Row "FAULT-CRITICAL-LOW" (pol/FAULT-CRITICAL-LOW) 16)
+          (make-Row "POLICY-OK" (pol/POLICY-OK) 0)
+          (make-Row "POLICY-ERR-WRONG-CLOCK" (pol/POLICY-ERR-WRONG-CLOCK) 1)
+          (make-Row "POLICY-ERR-BAD-CLOCK" (pol/POLICY-ERR-BAD-CLOCK) 2)
+          (make-Row "POLICY-ERR-STALE" (pol/POLICY-ERR-STALE) 3)
+          (make-Row "POLICY-ERR-EPOCH" (pol/POLICY-ERR-EPOCH) 4)
+          (make-Row "POLICY-ERR-INVALID" (pol/POLICY-ERR-INVALID) 5)
+          (make-Row "POLICY-ERR-AUTH" (pol/POLICY-ERR-AUTH) 6)
+          (make-Row "POLICY-STATUS-COUNT" (pol/POLICY-STATUS-COUNT) 7))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Clock binding and emergency immediacy
+;; ---------------------------------------------------------------------------
+
+;; A CLOCK_MONOTONIC reading is refused with WRONG-CLOCK and fails closed.
+(def- test-wrong-clock () -> i64 !io
+  (let* ((r1 (feed-id (warm 1 1000) (cb/CLOCK-MONOTONIC) 2000 (auth0) nil (nominal)))
+         (s1 (nst r1)))
+    (check "CLOCK_MONOTONIC refused with WRONG-CLOCK, zero limit, no freshness advance"
+           (and (fx= (pol/policyresult-status r1) 1)
+                (fx= (pol/policyresult-max-charge-ma r1) 0)
+                (fx= (pol/policyresult-effects r1) 1)
+                (fx= (pol/powersupplystate-telemetry-count s1) 1)
+                (fx= (pol/powersupplystate-last-good-ms s1) 0)
+                (fx= (pol/policy-count s1 1) 1)))))
+
+;; A BOOTTIME reading with bad parts is refused with BAD-CLOCK.
+(def- test-bad-clock () -> i64 !io
+  (let* ((st (warm 1 1000))
+         (bad (pol/policy-telemetry st (cb/CLOCK-BOOTTIME) 5001 1000000000 (auth0) nil (nominal)))
+         (bad2 (pol/policy-telemetry st (cb/CLOCK-BOOTTIME) -1 0 (auth0) nil (nominal))))
+    (check "out-of-range BOOTTIME readings refused with BAD-CLOCK and fail closed"
+           (and (fx= (pol/policyresult-status bad) 2)
+                (fx= (pol/policyresult-effects bad) 1)
+                (fx= (pol/policyresult-status bad2) 2)
+                (fx= (pol/policyresult-max-charge-ma bad2) 0)))))
+
+;; A regressed clock (CLAMPED) is refused with BAD-CLOCK, not CLOCK-OK.
+(def- test-clamped-clock () -> i64 !io
+  (let* ((st (warm 2 1000))
+         (back (pol/policy-telemetry st (cb/CLOCK-BOOTTIME) (rel-sec 0) (rel-nsec 0) (auth0) nil (nominal))))
+    (check "regressed BOOTTIME reading refused with BAD-CLOCK, not CLOCK-OK"
+           (and (fx= (pol/policyresult-status back) 2)
+                (fx= (pol/policyresult-status back) (pol/POLICY-ERR-BAD-CLOCK))
+                (not (fx= (pol/policyresult-status back) 0))))))
+
+;; A thermal emergency on a wrong clock still fences and shuts down.
+(def- test-emergency-wrong-clock () -> i64 !io
+  (let* ((r (feed-id (warm 1 1000) (cb/CLOCK-MONOTONIC) 2000 (auth0) nil
+                     (tl 56000 30000 4000 5000 50 t 1000 t nil)))
+         (s (nst r)))
+    (check "thermal emergency on CLOCK_MONOTONIC still latches, disables and fences"
+           (and (fx= (pol/policyresult-effects r) 3)
+                (fx= (pol/policyresult-fault-mask r) 8)
+                (fx= (pol/policyresult-max-charge-ma r) 0)
+                (fx= (pol/policyresult-status r) 1)
+                (fx= (pol/powersupplystate-fault-mask s) 8)))))
+
+;; An overvoltage sample on a regressed clock still cuts the charger.
+(def- test-emergency-bad-clock () -> i64 !io
+  (let* ((st (warm 2 1000))
+         (r (pol/policy-telemetry st (cb/CLOCK-BOOTTIME) (rel-sec 0) (rel-nsec 0)
+                                  (auth0) nil (tl 25000 30000 4501 5000 50 t 1000 t nil))))
+    (check "overvoltage on a regressed clock still cuts the charger"
+           (and (fx= (pol/policyresult-effects r) 1)
+                (pol/policy-fault? (nst r) 1)
+                (fx= (pol/policyresult-max-charge-ma r) 0)))))
+
+;; ---------------------------------------------------------------------------
+;; 3. JEITA envelope and hysteresis
+;; ---------------------------------------------------------------------------
+
+;; Limits at the JEITA edges: cutoff below 0 and at 45, derate just inside.
+(def- test-jeita-edges () -> i64 !io
+  (table "JEITA edges: cutoff at -1 and 45000, derate at 0..9999 and 40000..44999"
+    (list (make-Row "-1 cutoff" (pol/policyresult-max-charge-ma (feed (warm 1 1000) 2000 (auth0) nil (tl -1 30000 4000 5000 50 t 1000 t nil))) 0)
+          (make-Row "0 derate" (pol/policyresult-max-charge-ma (feed (warm 1 1000) 2000 (auth0) nil (tl 0 30000 4000 5000 50 t 1000 t nil))) 500)
+          (make-Row "9999 derate" (pol/policyresult-max-charge-ma (feed (warm 1 1000) 2000 (auth0) nil (tl 9999 30000 4000 5000 50 t 1000 t nil))) 500)
+          (make-Row "10000 full" (pol/policyresult-max-charge-ma (feed (warm 1 1000) 2000 (auth0) nil (tl 10000 30000 4000 5000 50 t 1000 t nil))) 1000)
+          (make-Row "39999 full" (pol/policyresult-max-charge-ma (feed (warm 1 1000) 2000 (auth0) nil (tl 39999 30000 4000 5000 50 t 1000 t nil))) 1000)
+          (make-Row "40000 derate" (pol/policyresult-max-charge-ma (feed (warm 1 1000) 2000 (auth0) nil (tl 40000 30000 4000 5000 50 t 1000 t nil))) 500)
+          (make-Row "44999 derate" (pol/policyresult-max-charge-ma (feed (warm 1 1000) 2000 (auth0) nil (tl 44999 30000 4000 5000 50 t 1000 t nil))) 500)
+          (make-Row "45000 cutoff" (pol/policyresult-max-charge-ma (feed (warm 1 1000) 2000 (auth0) nil (tl 45000 30000 4000 5000 50 t 1000 t nil))) 0)
+          (make-Row "-1 disables" (pol/policyresult-effects (feed (warm 1 1000) 2000 (auth0) nil (tl -1 30000 4000 5000 50 t 1000 t nil))) 1)
+          (make-Row "45000 disables" (pol/policyresult-effects (feed (warm 1 1000) 2000 (auth0) nil (tl 45000 30000 4000 5000 50 t 1000 t nil))) 1)
+          (make-Row "derate no fault" (pol/policyresult-fault-mask (feed (warm 1 1000) 2000 (auth0) nil (tl 5000 30000 4000 5000 50 t 1000 t nil))) 0))))
+
+;; Requested current is capped at the derated 500 mA and at the full 2000 mA.
+(def- test-request-caps () -> i64 !io
+  (table "requested amps capped by derate and by full rate"
+    (list (make-Row "derate 300" (pol/policyresult-max-charge-ma (feed (warm 1 1000) 2000 (auth0) nil (tl 5000 30000 4000 5000 50 t 300 t nil))) 300)
+          (make-Row "derate 500" (pol/policyresult-max-charge-ma (feed (warm 1 1000) 2000 (auth0) nil (tl 5000 30000 4000 5000 50 t 500 t nil))) 500)
+          (make-Row "derate 501 capped" (pol/policyresult-max-charge-ma (feed (warm 1 1000) 2000 (auth0) nil (tl 5000 30000 4000 5000 50 t 501 t nil))) 500)
+          (make-Row "derate 1000 capped" (pol/policyresult-max-charge-ma (feed (warm 1 1000) 2000 (auth0) nil (tl 5000 30000 4000 5000 50 t 1000 t nil))) 500)
+          (make-Row "full 2000" (pol/policyresult-max-charge-ma (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 4000 5000 50 t 2000 t nil))) 2000)
+          (make-Row "full 2001 capped" (pol/policyresult-max-charge-ma (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 4000 5000 50 t 2001 t nil))) 2000)
+          (make-Row "full 9999 capped" (pol/policyresult-max-charge-ma (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 4000 5000 50 t 9999 t nil))) 2000)
+          (make-Row "negative request is zero" (pol/policyresult-max-charge-ma (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 4000 5000 50 t -5 t nil))) 0))))
+
+;; Cold hysteresis holds derate at 10999 and restores at 11000 with two dwelled samples.
+(def- test-cold-hysteresis () -> i64 !io
+  (let* ((d (nst (feed (warm 1 1000) 2000 (auth0) nil (tl 5000 30000 4000 5000 50 t 1000 t nil))))
+         (e (feed d 3000 (auth0) nil (tl 10999 30000 4000 5000 50 t 1000 t nil)))
+         (e2 (feed (nst e) 4000 (auth0) nil (tl 10999 30000 4000 5000 50 t 1000 t nil)))
+         (f1 (feed d 3000 (auth0) nil (tl 11000 30000 4000 5000 50 t 1000 t nil)))
+         (f2 (feed (nst f1) 4000 (auth0) nil (tl 11000 30000 4000 5000 50 t 1000 t nil))))
+    (check "cold hysteresis holds derate at 10999 and restores at 11000"
+           (and (fx= (b01 (pol/powersupplystate-derated d)) 1)
+                (fx= (pol/policyresult-max-charge-ma e) 500)
+                (fx= (pol/policyresult-max-charge-ma e2) 500)
+                (fx= (pol/policyresult-max-charge-ma f1) 500)
+                (fx= (pol/policyresult-max-charge-ma f2) 1000)
+                (fx= (b01 (pol/powersupplystate-derated (nst f2))) 0)))))
+
+;; Hot hysteresis holds derate at 39001 and restores at 39000 with two dwelled samples.
+(def- test-hot-hysteresis () -> i64 !io
+  (let* ((d (nst (feed (warm 1 1000) 2000 (auth0) nil (tl 41000 30000 4000 5000 50 t 1000 t nil))))
+         (e (feed d 3000 (auth0) nil (tl 39001 30000 4000 5000 50 t 1000 t nil)))
+         (e2 (feed (nst e) 4000 (auth0) nil (tl 39001 30000 4000 5000 50 t 1000 t nil)))
+         (f1 (feed d 3000 (auth0) nil (tl 39000 30000 4000 5000 50 t 1000 t nil)))
+         (f2 (feed (nst f1) 4000 (auth0) nil (tl 39000 30000 4000 5000 50 t 1000 t nil))))
+    (check "hot hysteresis holds derate at 39001 and restores at 39000"
+           (and (fx= (b01 (pol/powersupplystate-derated d)) 1)
+                (fx= (pol/policyresult-max-charge-ma e) 500)
+                (fx= (pol/policyresult-max-charge-ma e2) 500)
+                (fx= (pol/policyresult-max-charge-ma f1) 500)
+                (fx= (pol/policyresult-max-charge-ma f2) 1000)))))
+
+;; Thermal latch edges: 54999 passes, 55000 and SoC 84999/85000 latch.
+(def- test-thermal-edges () -> i64 !io
+  (table "thermal emergency edges 54999/55000 battery and 84999/85000 SoC"
+    (list (make-Row "batt 54999 no latch" (pol/policyresult-fault-mask (feed (warm 1 1000) 2000 (auth0) nil (tl 54999 30000 4000 5000 50 t 1000 t nil))) 0)
+          (make-Row "batt 55000 latch" (pol/policyresult-fault-mask (feed (warm 1 1000) 2000 (auth0) nil (tl 55000 30000 4000 5000 50 t 1000 t nil))) 8)
+          (make-Row "soc 84999 no latch" (pol/policyresult-fault-mask (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 84999 4000 5000 50 t 1000 t nil))) 0)
+          (make-Row "soc 85000 latch" (pol/policyresult-fault-mask (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 85000 4000 5000 50 t 1000 t nil))) 8)
+          (make-Row "latch disables" (pol/policyresult-effects (feed (warm 1 1000) 2000 (auth0) nil (tl 55000 30000 4000 5000 50 t 1000 t nil))) 3)
+          (make-Row "latch limit zero" (pol/policyresult-max-charge-ma (feed (warm 1 1000) 2000 (auth0) nil (tl 55000 30000 4000 5000 50 t 1000 t nil))) 0))))
+
+;; Meltdown edges: 59999 fences only, 60000 and SoC 94999/95000 add hard power-off.
+(def- test-meltdown-edges () -> i64 !io
+  (table "meltdown edges 59999/60000 battery and 94999/95000 SoC"
+    (list (make-Row "batt 59999 fence" (pol/policyresult-effects (feed (warm 1 1000) 2000 (auth0) nil (tl 59999 30000 4000 5000 50 t 1000 t nil))) 3)
+          (make-Row "batt 60000 hard" (pol/policyresult-effects (feed (warm 1 1000) 2000 (auth0) nil (tl 60000 30000 4000 5000 50 t 1000 t nil))) 7)
+          (make-Row "soc 94999 fence" (pol/policyresult-effects (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 94999 4000 5000 50 t 1000 t nil))) 3)
+          (make-Row "soc 95000 hard" (pol/policyresult-effects (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 95000 4000 5000 50 t 1000 t nil))) 7))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Overvoltage, critical low, freshness and readback
+;; ---------------------------------------------------------------------------
+
+;; Overvoltage edges and latch clearing on a clean readback.
+(def- test-overvoltage () -> i64 !io
+  (let* ((ok4450 (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 4450 5000 50 t 1000 t nil)))
+         (ov4451 (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 4451 5000 50 t 1000 t nil)))
+         (ok21000 (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 4000 21000 50 t 1000 t nil)))
+         (ov21001 (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 4000 21001 50 t 1000 t nil)))
+         (latched (nst ov4451))
+         (cleared (feed latched 3000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t nil)))
+         (recovered (feed (nst cleared) 4000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t nil))))
+    (check "overvoltage above 4450 and 21000 latches and clears on clean readback"
+           (and (fx= (pol/policyresult-fault-mask ok4450) 0)
+                (fx= (pol/policyresult-fault-mask ov4451) 1)
+                (fx= (pol/policyresult-effects ov4451) 1)
+                (fx= (pol/policyresult-fault-mask ok21000) 0)
+                (fx= (pol/policyresult-fault-mask ov21001) 1)
+                (fx= (pol/policyresult-fault-mask cleared) 0)
+                (fx= (pol/policyresult-max-charge-ma cleared) 0)
+                (fx= (pol/policyresult-max-charge-ma recovered) 1000)))))
+
+;; Critical low triggers while discharging only.
+(def- test-critical-trigger () -> i64 !io
+  (table "critical low at soc 2 and 3300 while discharging, not while charging"
+    (list (make-Row "soc 2 discharging" (pol/policyresult-fault-mask (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 4000 5000 2 nil 1000 t nil))) 16)
+          (make-Row "soc 3 no fault" (pol/policyresult-fault-mask (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 4000 5000 3 nil 1000 t nil))) 0)
+          (make-Row "3300 discharging" (pol/policyresult-fault-mask (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 3300 5000 50 nil 1000 t nil))) 16)
+          (make-Row "3301 no fault" (pol/policyresult-fault-mask (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 3301 5000 50 nil 1000 t nil))) 0)
+          (make-Row "soc 2 charging ok" (pol/policyresult-fault-mask (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 4000 5000 2 t 1000 t nil))) 0)
+          (make-Row "3300 charging ok" (pol/policyresult-fault-mask (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 3300 5000 50 t 1000 t nil))) 0)
+          (make-Row "critical effects 19" (pol/policyresult-effects (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 3300 5000 50 nil 1000 t nil))) 19)
+          (make-Row "hard effects 23" (pol/policyresult-effects (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 3100 5000 50 nil 1000 t nil))) 23))))
+
+;; Emergency-call grace defers at 1 percent and 3200 mV but not at 0 percent or 3100 mV.
+(def- test-critical-grace () -> i64 !io
+  (let* ((g1 (feed (warm 1 1000) 2000 (auth0) t (tl 25000 30000 4000 5000 1 nil 1000 t nil)))
+         (n1 (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 4000 5000 1 nil 1000 t nil)))
+         (g2 (feed (warm 1 1000) 2000 (auth0) t (tl 25000 30000 3200 5000 50 nil 1000 t nil)))
+         (n2 (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 3200 5000 50 nil 1000 t nil)))
+         (h1 (feed (warm 1 1000) 2000 (auth0) t (tl 25000 30000 4000 5000 0 nil 1000 t nil)))
+         (h2 (feed (warm 1 1000) 2000 (auth0) t (tl 25000 30000 3100 5000 50 nil 1000 t nil))))
+    (check "grace defers at 1 pct and 3200 mV, hard-off at 0 pct and 3100 mV even with a call"
+           (and (fx= (pol/policyresult-fault-mask g1) 0)
+                (fx= (pol/policyresult-fault-mask n1) 16)
+                (fx= (pol/policyresult-fault-mask g2) 0)
+                (fx= (pol/policyresult-fault-mask n2) 16)
+                (fx= (pol/policyresult-effects h1) 23)
+                (fx= (pol/policyresult-effects h2) 23)
+                (fx= (pol/policyresult-fault-mask h1) 16)))))
+
+;; Missing thermistor and out-of-range temperatures fail closed.
+(def- test-sensor-lost () -> i64 !io
+  (table "sensor lost on missing thermistor and on out-of-range temperatures"
+    (list (make-Row "missing" (pol/policyresult-fault-mask (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 nil nil))) 2)
+          (make-Row "missing status" (pol/policyresult-status (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 nil nil))) 5)
+          (make-Row "batt -40001" (pol/policyresult-fault-mask (feed (warm 1 1000) 2000 (auth0) nil (tl -40001 30000 4000 5000 50 t 1000 t nil))) 2)
+          (make-Row "batt -40000" (pol/policyresult-fault-mask (feed (warm 1 1000) 2000 (auth0) nil (tl -40000 30000 4000 5000 50 t 1000 t nil))) 0)
+          (make-Row "batt 150001" (pol/policyresult-fault-mask (feed (warm 1 1000) 2000 (auth0) nil (tl 150001 30000 4000 5000 50 t 1000 t nil))) 10)
+          (make-Row "batt 150000" (pol/policyresult-fault-mask (feed (warm 1 1000) 2000 (auth0) nil (tl 150000 30000 4000 5000 50 t 1000 t nil))) 8)
+          (make-Row "soc -40001" (pol/policyresult-fault-mask (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 -40001 4000 5000 50 t 1000 t nil))) 2)
+          (make-Row "soc 150001" (pol/policyresult-fault-mask (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 150001 4000 5000 50 t 1000 t nil))) 10)
+          (make-Row "missing disables" (pol/policyresult-effects (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 nil nil))) 1)
+          (make-Row "missing limit zero" (pol/policyresult-max-charge-ma (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 nil nil))) 0))))
+
+;; Invalid charge and negative voltages are refused with INVALID.
+(def- test-invalid () -> i64 !io
+  (table "invalid charge and negative voltages refused with INVALID"
+    (list (make-Row "soc -1" (pol/policyresult-status (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 4000 5000 -1 t 1000 t nil))) 5)
+          (make-Row "soc 101" (pol/policyresult-status (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 4000 5000 101 t 1000 t nil))) 5)
+          (make-Row "soc 100 ok" (pol/policyresult-status (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 4000 5000 100 t 1000 t nil))) 0)
+          (make-Row "soc 0 charging ok" (pol/policyresult-status (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 4000 5000 0 t 1000 t nil))) 0)
+          (make-Row "vbat -1" (pol/policyresult-status (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 -1 5000 50 t 1000 t nil))) 5)
+          (make-Row "vbat 0 charging ok" (pol/policyresult-status (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 0 5000 50 t 1000 t nil))) 0)
+          (make-Row "vbus -1" (pol/policyresult-status (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 4000 -1 50 t 1000 t nil))) 5)
+          (make-Row "invalid fault 2" (pol/policyresult-fault-mask (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 4000 5000 101 t 1000 t nil))) 2)
+          (make-Row "invalid disables" (pol/policyresult-effects (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 4000 5000 101 t 1000 t nil))) 1))))
+
+;; Stale gaps: 10000 ms is fresh, 10001 ms latches sensor-lost.
+(def- test-stale-telemetry () -> i64 !io
+  (let* ((st (warm 1 1000))
+         (fresh (feed st 10000 (auth0) nil (nominal)))
+         (stale (feed st 10001 (auth0) nil (nominal))))
+    (check "gap of 10000 ms is fresh and 10001 ms latches sensor-lost"
+           (and (fx= (pol/policyresult-status fresh) 0)
+                (fx= (pol/policyresult-fault-mask fresh) 0)
+                (fx= (pol/policyresult-status stale) 3)
+                (fx= (pol/policyresult-fault-mask stale) 2)
+                (fx= (pol/policyresult-effects stale) 1)
+                (fx= (pol/policyresult-max-charge-ma stale) 0)))))
+
+;; The tick watchdog applies the same stale rule without a new sample.
+(def- test-stale-tick () -> i64 !io
+  (let* ((st (warm 1 1000))
+         (fresh (pol/policy-tick st (cb/CLOCK-BOOTTIME) (rel-sec 10000) (rel-nsec 10000) (auth0)))
+         (stale (pol/policy-tick st (cb/CLOCK-BOOTTIME) (rel-sec 10001) (rel-nsec 10001) (auth0))))
+    (check "tick: 10000 ms fresh, 10001 ms latches sensor-lost"
+           (and (fx= (pol/policyresult-status fresh) 0)
+                (fx= (pol/policyresult-status stale) 3)
+                (fx= (pol/policyresult-fault-mask stale) 2)
+                (fx= (pol/policyresult-max-charge-ma stale) 0)))))
+
+;; A charger that still reports charging needs two samples before the stuck shutdown.
+(def- test-charger-stuck () -> i64 !io
+  (let* ((cut (nst (feed (warm 1 1000) 2000 (auth0) nil (tl -1 30000 4000 5000 50 t 1000 t nil))))
+         (first (feed cut 3000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t t)))
+         (stuck (feed (nst first) 4000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t t)))
+         (still (feed cut 3000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t nil)))
+         (mid (feed (nst still) 4000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t nil)))
+         (ok (feed (nst mid) 5000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t nil))))
+    (check "charger still charging after a cutoff latches stuck and cuts power"
+           (and (fx= (pol/policyresult-fault-mask first) 0)
+                (fx= (pol/policyresult-effects first) 1)
+                (fx= (pol/policyresult-fault-mask stuck) 4)
+                (fx= (pol/policyresult-effects stuck) 13)
+                (fx= (pol/policyresult-max-charge-ma stuck) 0)
+                (fx= (pol/policyresult-max-charge-ma still) 0)
+                (fx= (pol/policyresult-fault-mask ok) 0)
+                (fx= (pol/policyresult-max-charge-ma ok) 1000)))))
+
+;; Authority epochs must be forward-only; a regression fails closed.
+(def- test-epoch () -> i64 !io
+  (let* ((st (nst (feed (pol/policy-init) 0 (auth1) nil (nominal))))
+         (fwd (feed st 1000 (auth2) nil (nominal)))
+         (reg (feed st 1000 (auth0) nil (nominal)))
+         (same (feed st 1000 (auth1) nil (nominal))))
+    (check "authority epoch forward and equal pass, regression is EPOCH and fails closed"
+           (and (fx= (auth/authoritystate-session-epoch (auth0)) 1)
+                (fx= (auth/authoritystate-session-epoch (auth1)) 2)
+                (fx= (auth/authoritystate-session-epoch (auth2)) 3)
+                (fx= (pol/policyresult-status fwd) 0)
+                (fx= (pol/powersupplystate-epoch (nst fwd)) 3)
+                (fx= (pol/policyresult-status same) 0)
+                (fx= (pol/policyresult-status reg) 4)
+                (fx= (pol/policyresult-max-charge-ma reg) 0)
+                (fx= (pol/policyresult-effects reg) 1)
+                (fx= (pol/powersupplystate-epoch (nst reg)) 2)))))
+
+;; An epoch regression does not block a safety emergency.
+(def- test-epoch-emergency () -> i64 !io
+  (let* ((st (nst (feed (pol/policy-init) 0 (auth1) nil (nominal))))
+         (r (feed st 1000 (auth0) nil (tl 56000 30000 4000 5000 50 t 1000 t nil))))
+    (check "thermal emergency acts even with a regressed authority epoch"
+           (and (fx= (pol/policyresult-fault-mask r) 8)
+                (fx= (pol/policyresult-effects r) 3)
+                (fx= (pol/powersupplystate-epoch (nst r)) 2)))))
+
+;; Counters are saturating and slot zero stays zero.
+(def- test-counters () -> i64 !io
+  (let* ((st (warm 1 1000))
+         (w (feed-id st (cb/CLOCK-MONOTONIC) 2000 (auth0) nil (nominal)))
+         (b (pol/policy-telemetry st (cb/CLOCK-BOOTTIME) 5001 1000000000 (auth0) nil (nominal)))
+         (s (nst w)))
+    (check "diagnostic counters count once per refusal and slot zero stays zero"
+           (and (fx= (pol/policy-count s 0) 0)
+                (fx= (pol/policy-count s 1) 1)
+                (fx= (pol/policy-count s 2) 0)
+                (fx= (pol/policy-count (nst b) 2) 1)
+                (fx= (pol/policy-count s -1) -1)
+                (fx= (pol/policy-count s 7) -1)
+                (fx= (pol/powersupplystate-telemetry-count (clean-state)) 1)
+                (fx= (pol/powersupplystate-emergency-count (nst (feed (warm 1 1000) 2000 (auth0) nil (tl 56000 30000 4000 5000 50 t 1000 t nil)))) 1)))))
+
+;; The hash is stable for the same state and changes with the state.
+(def- test-hash () -> i64 !io
+  (let* ((a (clean-state))
+         (b (clean-state))
+         (c (nst (feed a 1000 (auth0) nil (nominal)))))
+    (check "hash is deterministic and state-sensitive"
+           (and (fx= (pol/policy-hash a) (pol/policy-hash b))
+                (not (fx= (pol/policy-hash a) (pol/policy-hash c)))))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Seeded oracle walk
+;; ---------------------------------------------------------------------------
+
+;; Oracle latch state kept only from literals. pending and rlast model the retention
+;; and distinct-time rules; slast is the last distinct trusted stuck stamp.
+(struct Oracle (last-good i64) (derated bool) (mask i64) (cutoff bool)
+              (tcnt i64) (ecnt i64) (latch bool) (cdwell i64) (ddwell i64)
+              (gstart i64) (pend i64) (rlast i64) (stuckc i64) (slast i64))
+
+;; Oracle result of one step: next state, status, effects and limit.
+(struct OracleOut (next Oracle) (status i64) (effects i64) (limit i64))
+
+;; Oracle validity from literals (SoC bus fixed at 30000 and 5000 by the generator).
+(def- o-valid ((batt i64) (vbat i64) (soc i64) (ok bool)) -> bool
+  (and ok (fx>= batt -40000) (fx<= batt 150000) (fx>= vbat 0) (fx>= soc 0) (fx<= soc 100)))
+
+;; Oracle JEITA cutoff from literals.
+(def- o-cutoff ((batt i64)) -> bool
+  (or (fx< batt 0) (fx>= batt 45000)))
+
+;; Oracle derate zone from literals.
+(def- o-zone ((batt i64)) -> bool
+  (or (and (fx>= batt 0) (fx< batt 10000)) (and (fx>= batt 40000) (fx< batt 45000))))
+
+;; Oracle derate exit band from literals.
+(def- o-exit-band ((der bool) (batt i64)) -> bool
+  (and der (not (o-cutoff batt)) (not (o-zone batt))
+       (fx>= batt 11000) (fx<= batt 39000)))
+
+;; Oracle next derate flag with dwell from literals, counted only on distinct later timestamps.
+;; A JEITA cutoff preserves derate, so recovery still dwells back to full.
+(def- o-der-flag ((der bool) (dw i64) (last i64) (batt i64) (now i64)) -> bool
+  (cond ((o-cutoff batt) der)
+        ((o-zone batt) t)
+        ((o-exit-band der batt)
+         (if (fx> now last) (fx< (fx+ dw 1) 2) t))
+        (t der)))
+
+;; Oracle next derate dwell from literals, counted only on distinct later timestamps.
+(def- o-der-dwell ((der bool) (dw i64) (last i64) (batt i64) (now i64)) -> i64
+  (cond ((o-cutoff batt) 0)
+        ((o-zone batt) 0)
+        ((o-exit-band der batt)
+         (if (fx> now last) (if (fx>= (fx+ dw 1) 2) 0 (fx+ dw 1)) dw))
+        (t 0)))
+
+;; Oracle cutoff restore band from literals.
+(def- o-inside ((batt i64)) -> bool
+  (and (fx>= batt 1000) (fx<= batt 44000)))
+
+;; Oracle next cutoff latch with dwell from literals, counted only on distinct later timestamps.
+(def- o-latch-flag ((lat bool) (dw i64) (last i64) (batt i64) (now i64)) -> bool
+  (cond
+    ((o-cutoff batt) t)
+    (lat
+     (if (and (o-inside batt) (fx> now last))
+       (fx< (fx+ dw 1) 2)
+       t))
+    (t nil)))
+
+;; Oracle next cutoff dwell from literals, counted only on distinct later timestamps.
+(def- o-latch-dwell ((lat bool) (dw i64) (last i64) (batt i64) (now i64)) -> i64
+  (cond ((o-cutoff batt) 0)
+        (lat (if (o-inside batt)
+                 (if (fx> now last) (if (fx>= (fx+ dw 1) 2) 0 (fx+ dw 1)) dw)
+                 0))
+        (t 0)))
+
+;; Oracle next restore stamp: an in-band sample stamps now only when it is later than the last stamp.
+;; Derate entry stamps too, so a same-stamp exit sample cannot dwell in.
+(def- o-rlast ((last i64) (der bool) (batt i64) (now i64)) -> i64
+  (if (or (o-cutoff batt) (o-zone batt) (o-inside batt) (o-exit-band der batt))
+    (if (fx> now last) now last)
+    last))
+
+;; Oracle thermal and meltdown from literals.
+(def- o-thermal ((batt i64) (soc-mc i64)) -> bool
+  (or (fx>= batt 55000) (fx>= soc-mc 85000)))
+
+;; Oracle melt from literals.
+(def- o-melt ((batt i64) (soc-mc i64)) -> bool
+  (or (fx>= batt 60000) (fx>= soc-mc 95000)))
+
+;; Oracle overvoltage from literals (bus fixed at 5000).
+(def- o-over ((vbat i64)) -> bool (fx> vbat 4450))
+
+;; Oracle critical low from literals.
+(def- o-crit ((soc i64) (vbat i64) (chg bool)) -> bool
+  (and (not chg) (or (fx<= soc 2) (fx<= vbat 3300))))
+
+;; Oracle hard floor from literals, channel by channel: a valid voltage or a valid
+;; percent alone trips it, so unrelated sensor faults cannot suppress it.
+(def- o-hard ((soc i64) (vbat i64)) -> bool
+  (or (and (fx>= vbat 0) (fx<= vbat 3100)) (and (fx>= soc 0) (fx<= soc 100) (fx<= soc 0))))
+
+;; Oracle grace band from literals: any critical low above the hard floor (2/3300),
+;; so a normal drain from 3 percent reaches grace, like the policy.
+(def- o-grace ((soc i64) (vbat i64)) -> bool
+  (and (not (o-hard soc vbat))
+       (or (and (fx> soc 0) (fx<= soc 2)) (and (fx> vbat 3100) (fx<= vbat 3300)))))
+
+;; Oracle clamped request from literals.
+(def- o-clamp ((v i64)) -> i64
+  (cond ((fx< v 0) 0) ((fx> v 2000) 2000) (t v)))
+
+;; Oracle critical presence from literals: a valid critical low or a valid hard-off reading.
+(def- o-critish ((soc i64) (vbat i64) (chg bool) (vald bool)) -> bool
+  (and vald (or (o-crit soc vbat chg) (o-hard soc vbat))))
+
+;; Oracle cleared latch mask from literals.
+(def- o-cleared ((mask i64) (batt i64) (vbat i64) (soc i64) (ok bool)
+                 (chg bool) (stale bool)) -> i64
+  (let* ((vald (o-valid batt vbat soc ok))
+         (over-clear (and vald (not (o-over vbat))))
+         (crit-clear (and vald (not (o-critish soc vbat chg vald))))
+         (keep-ov (if over-clear 0 (fxand mask 1)))
+         (keep-se (if (and (not stale) vald) 0 (fxand mask 2)))
+         (keep-cr (if crit-clear 0 (fxand mask 16))))
+    (fxor (fxand mask 12) (fxor keep-ov (fxor keep-se keep-cr)))))
+
+;; Oracle latched mask from literals.
+(def- o-latched ((mask i64) (batt i64) (soc-mc i64) (vbat i64) (soc i64) (ok bool)
+                 (chg bool) (stale bool)) -> i64
+  (fxor (o-cleared mask batt vbat soc ok chg stale)
+        (fxor (if (o-over vbat) 1 0)
+              (fxor (if (or (not (o-valid batt vbat soc ok)) stale) 2 0)
+                    (fxor (if (o-thermal batt soc-mc) 8 0)
+                          (if (o-critish soc vbat chg (o-valid batt vbat soc ok)) 16 0))))))
+
+;; Oracle faulted limit from literals.
+(def- o-limit ((mask i64) (der bool) (req i64)) -> i64
+  (cond ((fx> (fxand mask 31) 0) 0)
+        (der (if (fx< (o-clamp req) 500) (o-clamp req) 500))
+        (t (o-clamp req))))
+
+;; Oracle critical effects from literals.
+(def- o-crit-eff ((soc i64) (vbat i64)) -> i64
+  (fxor 1 (fxor 2 (fxor 16 (if (o-hard soc vbat) 4 0)))))
+
+;; Normative precedence shared by the oracle and the policy (reordering either side cannot move a check):
+;; valid hard-off, thermal, overvoltage, grace with valid fresh telemetry, crit, stuck, invalid, stale, normal.
+;; Every emergency unions its shutdown; grace defers without a confirmed stuck and with trusted data.
+;; The walk only drives a healthy clock and authority, so the oracle's latched mask is the policy's
+;; effective mask there; untrusted latch preservation is pinned by directed tests, not by this walk.
+;; Next oracle outcome for one healthy-clock sample at `now`, derived from literals and the table above.
+(def- o-therm-eff ((batt i64) (soc-mc i64)) -> i64
+  (fxor 3 (if (o-melt batt soc-mc) 4 0)))
+
+;; Oracle effects for one emergency with unions from literals.
+(def- o-union-eff ((batt i64) (soc-mc i64) (vbat i64) (soc i64) (critish bool) (stuck bool)) -> i64
+  (let* ((therm (if (o-thermal batt soc-mc) (o-therm-eff batt soc-mc) 0))
+         (crit (if critish (o-crit-eff soc vbat) 0))
+         (stuck-eff (if stuck 13 0)))
+    (fxor (fxor therm crit) stuck-eff)))
+
+;; Oracle episode open from literals: an invalid sample, a fault sample --
+;; overvoltage, thermal emergency, JEITA cutoff, stale gap or an unresolved
+;; still-charging readback while a cutoff was issued -- or any sample under
+;; the recovery floors (5 percent, 3450 mV), charging or discharging.
+;; An unresolved still includes a duplicate timestamp that a distinct-time
+;; observation misses. Only a valid fresh fault-free sample at or above
+;; both floors closes it, so a charger blip, a fault spike and a 1 mV wobble
+;; never forget the consumed allowance (non-renewable, like the policy).
+;; The walk fixes the bus at 5000 mV, so o-over on the battery voltage is the
+;; whole overvoltage test there; bus overvoltage is pinned by directed tests.
+(def- o-episode ((soc i64) (vbat i64) (vald bool) (stale bool) (obs bool)
+                 (over bool) (therm bool) (cut bool)) -> bool
+  (or (not vald) stale obs over therm cut (fx< soc 5) (fx< vbat 3450)))
+
+;; Oracle post-step forcing from literals: a pending shutdown bit (mask 30) or an
+;; emitted disable forces the limit to zero and marks the cutoff as issued.
+(def- o-forced ((pre-pend i64) (issued i64) (joined i64) (lim0 i64)) -> i64
+  (if (or (fx> (fxand joined 30) 0) (fx> (fxand (fxor issued pre-pend) 1) 0)) 0 lim0))
+
+;; Next oracle outcome for one healthy-clock sample at `now`.
+(def- o-step ((o Oracle) (batt i64) (soc-mc i64) (vbat i64) (soc i64) (chg bool)
+              (req i64) (ok bool) (still bool) (call bool) (now i64)) -> OracleOut
+  (let* ((stale (and (fx>= (oracle-last-good o) 0) (fx> (fx- now (oracle-last-good o)) 10000)))
+         (mask (o-latched (oracle-mask o) batt soc-mc vbat soc ok chg stale))
+         (obs (and (oracle-cutoff o) still (fx> now (oracle-slast o))))
+         (unres (or obs (and (oracle-cutoff o) still)))
+         (stuck (and obs (fx>= (oracle-stuckc o) 1)))
+         (stuckc2 (if still
+                    (if obs (if (fx>= (oracle-stuckc o) 2) 2 (fx+ (oracle-stuckc o) 1)) (oracle-stuckc o))
+                    0))
+         (slast2 (if still (if obs now (oracle-slast o)) -1))
+         (vald (o-valid batt vbat soc ok))
+         (fresh (if vald now (oracle-last-good o)))
+         (rlast (oracle-rlast o))
+         (erlast (if (and (or (o-cutoff batt) (o-zone batt)) (fx> now rlast)) now rlast))
+         (eder (if (o-zone batt) t (oracle-derated o)))
+         (lat2 (o-latch-flag (oracle-latch o) (oracle-cdwell o) rlast batt now))
+         (cdw2 (o-latch-dwell (oracle-latch o) (oracle-cdwell o) rlast batt now))
+         (der2 (o-der-flag (oracle-derated o) (oracle-ddwell o) rlast batt now))
+         (ddw2 (o-der-dwell (oracle-derated o) (oracle-ddwell o) rlast batt now))
+         (gstart (oracle-gstart o))
+         (gexp (and (fx>= gstart 0) (fx> (fx- now gstart) 30000)))
+         (critish (o-critish soc vbat chg vald))
+         (hard (o-hard soc vbat))
+         (therm (o-thermal batt soc-mc))
+         (over (o-over vbat))
+         (defer (and (o-crit soc vbat chg) (not stuck) vald (not stale)
+                     call (o-grace soc vbat) (fx= (fxand (oracle-mask o) 16) 0) (not gexp))))
+    (cond
+      (hard
+       (let* ((mask2 (fxor mask (fxor 16 (if stuck 4 0))))
+              (neff (fxor (o-crit-eff soc vbat)
+                          (fxor (if therm (o-therm-eff batt soc-mc) 0)
+                                (if stuck 13 0))))
+              (pend3 (fxor (oracle-pend o) neff))
+              (gstart2 (if (o-episode soc vbat vald stale unres over therm (o-cutoff batt)) gstart -1)))
+         (make-OracleOut (make-Oracle fresh eder mask2 t (fx+ (oracle-tcnt o) 1) (fx+ (oracle-ecnt o) 1)
+                                      (if (o-cutoff batt) t (oracle-latch o)) 0 0 gstart2 pend3 erlast stuckc2 slast2)
+                         0 (fxor neff (oracle-pend o)) 0)))
+      (therm
+       (let* ((mask2 (fxor mask (if stuck 4 0)))
+              (neff (o-union-eff batt soc-mc vbat soc critish stuck))
+              (pend3 (fxor (oracle-pend o) neff))
+              (gstart2 (if (o-episode soc vbat vald stale unres over therm (o-cutoff batt)) gstart -1)))
+         (make-OracleOut (make-Oracle fresh eder mask2 t (fx+ (oracle-tcnt o) 1) (fx+ (oracle-ecnt o) 1)
+                                      (if (o-cutoff batt) t (oracle-latch o)) 0 0 gstart2 pend3 erlast stuckc2 slast2)
+                         0 (fxor neff (oracle-pend o)) 0)))
+      (over
+       (let* ((mask2 (fxor mask (if stuck 4 0)))
+              (neff (fxor 1 (o-union-eff batt soc-mc vbat soc critish stuck)))
+              (pend3 (fxor (oracle-pend o) neff))
+              (gstart2 (if (o-episode soc vbat vald stale unres over therm (o-cutoff batt)) gstart -1)))
+         (make-OracleOut (make-Oracle fresh eder mask2 t (fx+ (oracle-tcnt o) 1) (fx+ (oracle-ecnt o) 1)
+                                      (if (o-cutoff batt) t (oracle-latch o)) 0 0 gstart2 pend3 erlast stuckc2 slast2)
+                         0 (fxor neff (oracle-pend o)) 0)))
+      (defer
+       (let* ((preserve (and (oracle-cutoff o) still (not obs)))
+              (limb (if lat2 0 (o-limit (fxand mask 15) der2 req)))
+              (lim0 (if preserve 0 limb))
+              (issued (if (or preserve (fx= lim0 0)) 1 0))
+              (joined (fxor (oracle-pend o) issued))
+              (lim (o-forced (oracle-pend o) issued joined lim0))
+              (pend (if (and (fx= joined 1) (fx= (fxand mask 15) 0) (not lat2) (fx> lim0 0) (not preserve)) 0 joined)))
+         (make-OracleOut (make-Oracle fresh der2 (fxand mask 15) (if preserve t (fx= lim 0))
+                                      (fx+ (oracle-tcnt o) 1) (oracle-ecnt o) lat2 cdw2 ddw2
+                                      (if (fx< gstart 0) now gstart) pend (o-rlast rlast (oracle-derated o) batt now) stuckc2 slast2)
+                         0 (fxor issued (oracle-pend o)) lim)))
+      ((and vald (o-crit soc vbat chg))
+       (let* ((mask2 (fxor mask (if stuck 4 0)))
+              (neff (o-union-eff batt soc-mc vbat soc t stuck))
+              (pend3 (fxor (oracle-pend o) neff))
+              (gstart2 (if (o-episode soc vbat vald stale unres over therm (o-cutoff batt)) gstart -1)))
+         (make-OracleOut (make-Oracle fresh eder mask2 t (fx+ (oracle-tcnt o) 1) (fx+ (oracle-ecnt o) 1)
+                                      (if (o-cutoff batt) t (oracle-latch o)) 0 0 gstart2 pend3 erlast stuckc2 slast2)
+                         0 (fxor neff (oracle-pend o)) 0)))
+      (obs
+       (let* ((mask2 (if stuck (fxor mask 4) mask))
+              (neff (if stuck 13 1))
+              (pend3 (fxor (oracle-pend o) neff))
+              (gstart2 (if (o-episode soc vbat vald stale unres over therm (o-cutoff batt)) gstart -1)))
+         (make-OracleOut (make-Oracle fresh eder mask2 t (fx+ (oracle-tcnt o) 1) (fx+ (oracle-ecnt o) 1)
+                                      (if (o-cutoff batt) t (oracle-latch o)) 0 0 gstart2 pend3 erlast stuckc2 slast2)
+                         0 (fxor neff (oracle-pend o)) 0)))
+      (vald
+       (if stale
+         (let* ((pend3 (fxor (oracle-pend o) 1))
+                (gstart2 (if (o-episode soc vbat vald stale unres over therm (o-cutoff batt)) gstart -1)))
+           (make-OracleOut (make-Oracle fresh eder mask t (fx+ (oracle-tcnt o) 1) (fx+ (oracle-ecnt o) 1)
+                                        (if (o-cutoff batt) t (oracle-latch o)) 0 0 gstart2 pend3 erlast stuckc2 slast2)
+                           3 (fxor 1 (oracle-pend o)) 0))
+         (let* ((preserve (and (oracle-cutoff o) still))
+                (limb (if lat2 0 (o-limit mask der2 req)))
+                (lim0 (if preserve 0 limb))
+                (issued (if (or preserve lat2 (fx= lim0 0)) 1 0))
+                (joined (fxor (oracle-pend o) issued))
+                (lim (o-forced (oracle-pend o) issued joined lim0))
+                (pend (if (and (fx= joined 1) (fx= mask 0) (not lat2) (fx> lim0 0) (not preserve)) 0 joined))
+                (gstart2 (if (o-episode soc vbat vald stale unres over therm (o-cutoff batt)) gstart -1)))
+           (make-OracleOut (make-Oracle fresh der2 mask (fx= lim 0)
+                                        (fx+ (oracle-tcnt o) 1) (oracle-ecnt o) lat2 cdw2 ddw2 gstart2 pend
+                                        (o-rlast rlast (oracle-derated o) batt now) stuckc2 slast2)
+                           0 (fxor issued (oracle-pend o)) lim))))
+      (t
+       (let* ((pend3 (fxor (oracle-pend o) 1))
+              (gstart2 (if (o-episode soc vbat vald stale unres over therm (o-cutoff batt)) gstart -1)))
+         (make-OracleOut (make-Oracle fresh eder mask t (fx+ (oracle-tcnt o) 1) (fx+ (oracle-ecnt o) 1)
+                                      (if (o-cutoff batt) t (oracle-latch o)) 0 0 gstart2 pend3 erlast stuckc2 slast2)
+                         5 (fxor 1 (oracle-pend o)) 0))))))
+
+;; Next xorshift32 state (three full shifts: 13, 17, 5).
+(def- rnd ((x i64)) -> i64
+  (let* ((a (fxxor x (fxshl x 13)))
+         (b (fxxor a (fxshr a 17)))
+         (c (fxxor b (fxshl b 5))))
+    c))
+
+;; Pick v in 0..n-1 from x.
+(def- pick ((x i64) (n i64)) -> i64 (fxmod x n))
+
+;; SoC temperature of one generated step: mostly nominal, rare thermal or meltdown.
+;; Thermal is rare so the walk keeps positive limits before the sticky latch lands.
+(def- gen-soc-mc ((x i64)) -> i64
+  (let ((k (pick x 100)))
+    (cond ((fx< k 97) 30000) ((fx= k 97) 86000) (t 96000))))
+
+;; Battery temperature of one generated step: nominal, derate and cutoff excursions.
+(def- gen-batt ((x i64)) -> i64
+  (let ((k (pick x 10)))
+    (cond ((fx< k 5) (fx+ 20000 (pick x 15000)))
+          ((fx= k 5) (fx+ 0 (pick x 10000)))
+          ((fx= k 6) (fx+ 40000 (pick x 5000)))
+          ((fx= k 7) (fx+ 44000 (pick x 2000)))
+          ((fx= k 8) -1)
+          (t (fx+ 10000 (pick x 29000))))))
+
+;; Voltage of one generated step: nominal with low and hard-floor excursions.
+(def- gen-vbat ((x i64)) -> i64
+  (let ((k (pick x 10)))
+    (cond ((fx< k 5) (fx+ 3000 (pick x 2000)))
+          ((fx= k 5) (fx+ 3100 (pick x 200)))
+          ((fx= k 6) (fx+ 3200 (pick x 101)))
+          ((fx= k 7) 3100)
+          ((fx= k 8) 3300)
+          (t 4000))))
+
+;; Charge percent of one generated step: nominal with grace and critical excursions.
+(def- gen-soc ((x i64)) -> i64
+  (let ((k (pick x 10)))
+    (cond ((fx< k 4) (pick x 101))
+          ((fx= k 4) 0)
+          ((fx= k 5) 1)
+          ((fx= k 6) 2)
+          (t (fx+ 3 (pick x 98))))))
+
+;; Charge request of one generated step.
+(def- gen-req ((x i64)) -> i64
+  (let ((k (pick x 3)))
+    (cond ((fx= k 0) 300) ((fx= k 1) 1000) (t 2000))))
+
+;; Walk accumulator: mismatches, the chained digest, and coverage counters.
+(struct Walk (bad i64) (digest str) (grace i64) (cutoff i64) (limpos i64) (stuckn i64) (dupms i64))
+
+;; Digest input of one step.
+(def- seen-text ((status i64) (effects i64) (mask i64) (limit i64)) -> str
+  (cat (str status) "," (str effects) "," (str mask) "," (str limit) "\n"))
+
+;; Run n random steps and compare each with the literals oracle.
+(def- walk ((st pol/PowerSupplyState) (o Oracle) (x i64) (now i64) (base i64) (n i64)
+           (acc Walk)) -> Walk !io
+  (if (fx<= n 0) acc
+    (let* ((x1 (rnd x)) (x2 (rnd x1)) (x3 (rnd x2)) (x4 (rnd x3)) (x5 (rnd x4))
+           (batt (gen-batt x1))
+           (soc-mc (gen-soc-mc x2))
+           (vbat (gen-vbat x3))
+           (soc (gen-soc x4))
+           (chg (fx< (pick x5 10) 4))
+           (ok (fx< (pick x1 10) 8))
+           (still (fx< (pick x2 5) 1))
+           (call (fx< (pick x4 10) 6))
+           (req (gen-req x5))
+           (gap (let ((g (pick x3 20))) (cond ((fx= g 0) 0) ((fx= g 1) 10001) (t 1000))))
+           (now2 (fx+ now gap))
+           (base2 (if (fx< base 0) now2 base))
+           (tlm (tl batt soc-mc vbat 5000 soc chg req ok still))
+           (r (feed st now2 (auth0) call tlm))
+           (out (o-step o batt soc-mc vbat soc chg req ok still call (fx- now2 base2)))
+           (want-st (pol/policyresult-state r))
+           (ograce (fx>= (oracle-gstart (oracleout-next out)) 0))
+           (ocut (oracle-latch (oracleout-next out)))
+           (same (and (fx= (pol/policyresult-status r) (oracleout-status out))
+                      (fx= (pol/policyresult-effects r) (oracleout-effects out))))
+           (same2 (and (fx= (pol/policyresult-fault-mask r) (oracle-mask (oracleout-next out)))
+                       (fx= (pol/policyresult-max-charge-ma r) (oracleout-limit out))
+                       (fx= (pol/powersupplystate-telemetry-count want-st) (oracle-tcnt (oracleout-next out)))
+                       (fx= (pol/powersupplystate-emergency-count want-st) (oracle-ecnt (oracleout-next out)))
+                       (fx= (pol/powersupplystate-grace-start-ms want-st) (oracle-gstart (oracleout-next out)))
+                       (fx= (b01 (pol/powersupplystate-cutoff-latch want-st)) (b01 ocut))))
+           (got (seen-text (pol/policyresult-status r) (pol/policyresult-effects r)
+                           (pol/policyresult-fault-mask r) (pol/policyresult-max-charge-ma r)))
+           (dig (amhal/sha256-hex (cat (walk-digest acc) got)))
+           (opos (fx> (oracleout-limit out) 0))
+           (ostk (fx>= (oracle-stuckc (oracleout-next out)) 2))
+           (odup (fx= gap 0)))
+      (if (and same same2)
+        (walk want-st (oracleout-next out) x5 now2 base2 (fx- n 1)
+              (make-Walk (walk-bad acc) dig (fx+ (walk-grace acc) (b01 ograce)) (fx+ (walk-cutoff acc) (b01 ocut))
+                         (fx+ (walk-limpos acc) (b01 opos)) (fx+ (walk-stuckn acc) (b01 ostk))
+                         (fx+ (walk-dupms acc) (b01 odup))))
+        (progn
+          (print (cat "[FAIL]   oracle batt=" (str batt) " vbat=" (str vbat) " soc=" (str soc)))
+          (walk want-st (oracleout-next out) x5 now2 base2 (fx- n 1)
+                (make-Walk (fx+ (walk-bad acc) 1) dig (fx+ (walk-grace acc) (b01 ograce)) (fx+ (walk-cutoff acc) (b01 ocut))
+                           (fx+ (walk-limpos acc) (b01 opos)) (fx+ (walk-stuckn acc) (b01 ostk))
+                           (fx+ (walk-dupms acc) (b01 odup)))))))))
+
+;; Run one walk per seed from a 3-sample nominal warmup, so positive limits and
+;; grace exits are exercised before the first pending shutdown forces zero.
+
+(def- walks ((seeds (list i64)) (acc Walk)) -> Walk !io
+  (if (null seeds) acc
+    (walks (cdr seeds)
+           (walk (warm 3 1000) (make-Oracle 2000 nil 0 nil 3 0 nil 0 0 -1 0 2000 0 -1) (car seeds) 2000 0 200 acc))))
+
+;; Digest of all oracle steps. Both architectures must reproduce it.
+(def- golden () -> str "a2f403c49ca6eb5ccb7bea364297c3b1b8bca6cc3065e3a7230e4c3fb58f0df8")
+
+;; 3 walks of 200 steps against the literals oracle, reaching grace and cutoff.
+;; The 3 nominal warmup steps already reach positive limits, hence the initial 3.
+(def- test-oracle () -> i64 !io
+  (let ((r (walks (list 3735928559 305419896 2654435769) (make-Walk 0 "MOS-BATT-ORACLE|" 0 0 3 0 0))))
+    (print (cat "[INFO] oracle digest " (walk-digest r)))
+    (print (cat "[INFO] oracle coverage grace=" (str (walk-grace r)) " cutoff=" (str (walk-cutoff r))
+                " limpos=" (str (walk-limpos r)) " stuck=" (str (walk-stuckn r)) " dupms=" (str (walk-dupms r))))
+    (+ (check "oracle: 600 steps agree with the literals oracle" (fx= (walk-bad r) 0))
+       (check "oracle: walk reaches emergency-call grace" (fx> (walk-grace r) 0))
+       (check "oracle: walk reaches the JEITA cutoff latch" (fx> (walk-cutoff r) 0))
+       (check "oracle: walk reaches positive charge limits" (fx> (walk-limpos r) 0))
+       (check "oracle: walk reaches confirmed stuck" (fx> (walk-stuckn r) 0))
+       (check "oracle: walk reaches duplicate timestamps" (fx> (walk-dupms r) 0))
+       (check "oracle: digest equals the pinned value" (equal (walk-digest r) (golden))))))
+
+;; ---------------------------------------------------------------------------
+;; 6. R2 closures: boot window, freshness, stuck latch, fences, grace bound, clock
+;; ---------------------------------------------------------------------------
+
+;; Boot window: a tick before the first valid sample fails closed and latches.
+(def- test-boot-window () -> i64 !io
+  (let* ((init (pol/policy-init))
+         (tick (pol/policy-tick init (cb/CLOCK-BOOTTIME) (rel-sec 0) (rel-nsec 0) (auth0)))
+         (bad-first (feed init 0 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 nil nil)))
+         (good-first (feed init 0 (auth0) nil (nominal))))
+    (check "boot tick and missing first sample fail closed; first valid sample recovers"
+           (and (fx= (pol/powersupplystate-max-charge-ma init) 0)
+                (fx= (pol/policyresult-status tick) 3)
+                (fx= (pol/policyresult-fault-mask tick) 2)
+                (fx= (pol/policyresult-max-charge-ma tick) 0)
+                (fx= (pol/powersupplystate-last-good-ms (nst tick)) -1)
+                (fx= (pol/policyresult-status bad-first) 5)
+                (fx= (pol/powersupplystate-last-good-ms (nst bad-first)) -1)
+                (fx= (pol/policyresult-status good-first) 0)
+                (fx= (pol/policyresult-max-charge-ma good-first) 1000)))))
+
+;; Freshness freeze: invalid samples never advance last-good; recovery needs fresh evidence.
+(def- test-freshness-freeze () -> i64 !io
+  (let* ((st (warm 1 1000))
+         (inv (feed st 5000 (auth0) nil (tl 25000 30000 4000 5000 -1 t 1000 t nil)))
+         (after-inv (nst inv))
+         (late (feed after-inv 15001 (auth0) nil (nominal)))
+         (recovered (feed (nst late) 16000 (auth0) nil (nominal)))
+         (next (feed (nst recovered) 17000 (auth0) nil (nominal))))
+    (check "invalid sample freezes last-good; gap stays latched until fresh valid evidence"
+           (and (fx= (pol/powersupplystate-last-good-ms after-inv) 0)
+                (fx= (pol/policyresult-fault-mask inv) 2)
+                (fx= (pol/policyresult-status late) 3)
+                (fx= (pol/powersupplystate-last-good-ms (nst late)) 15001)
+                (fx= (pol/policyresult-fault-mask recovered) 0)
+                (fx= (pol/policyresult-max-charge-ma recovered) 0)
+                (fx= (pol/policyresult-max-charge-ma next) 1000)))))
+
+;; Stuck latch: stuck shutdown never clears on later normal readings.
+(def- test-stuck-latch () -> i64 !io
+  (let* ((cut (nst (feed (warm 1 1000) 2000 (auth0) nil (tl -1 30000 4000 5000 50 t 1000 t nil))))
+         (first (feed cut 3000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t t)))
+         (stuck (feed (nst first) 4000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t t)))
+         (s1 (nst stuck))
+         (n1 (feed s1 4000 (auth0) nil (nominal)))
+         (n2 (feed (nst n1) 5000 (auth0) nil (nominal)))
+         (n3 (feed (nst n2) 6000 (auth0) nil (nominal))))
+    (check "stuck shutdown latch stays set through normal readings"
+           (and (fx= (pol/policyresult-fault-mask stuck) 4)
+                (fx= (pol/policyresult-fault-mask n1) 4)
+                (fx= (pol/policyresult-fault-mask n2) 4)
+                (fx= (pol/policyresult-fault-mask n3) 4)
+                (fx= (pol/policyresult-max-charge-ma n3) 0)))))
+
+;; Stuck beside thermal: both latches set and power cut at once.
+(def- test-stuck-thermal () -> i64 !io
+  (let* ((cut (nst (feed (warm 1 1000) 2000 (auth0) nil (tl 45000 30000 4000 5000 50 t 1000 t nil))))
+         (first (feed cut 3000 (auth0) nil (tl 56000 30000 4000 5000 50 t 1000 t t)))
+         (r (feed (nst first) 4000 (auth0) nil (tl 56000 30000 4000 5000 50 t 1000 t t))))
+    (check "stuck charger beside thermal latches the shutdown pair and cuts power"
+           (and (fx= (pol/policyresult-fault-mask r) 12)
+                (fx= (pol/policyresult-effects r) 15)
+                (fx= (pol/policyresult-max-charge-ma r) 0)))))
+
+;; Fence before clock: a locked phone fails closed, but emergencies still act.
+(def- test-fence-before-clock () -> i64 !io
+  (let* ((st (warm 1 1000))
+         (locked-ok (feed st 2000 (locked0) nil (nominal)))
+         (locked-bad-clock (feed-id st (cb/CLOCK-MONOTONIC) 2000 (locked0) nil (nominal)))
+         (locked-thermal (feed st 2000 (locked0) nil (tl 56000 30000 4000 5000 50 t 1000 t nil))))
+    (check "lock fence fails closed before the clock; thermal still fences and shuts down"
+           (and (fx= (pol/policyresult-status locked-ok) 6)
+                (fx= (pol/policyresult-effects locked-ok) 1)
+                (fx= (pol/policyresult-max-charge-ma locked-ok) 0)
+                (fx= (pol/policyresult-status locked-bad-clock) 6)
+                (fx= (pol/policyresult-effects locked-thermal) 3)
+                (fx= (pol/policyresult-fault-mask locked-thermal) 8)))))
+
+;; Grace bound: 30 seconds defers, then shuts down; call end shuts down but the episode keeps its start.
+(def- test-grace-bound () -> i64 !io
+  (let* ((st (warm 1 1000))
+         (g1 (feed st 2000 (auth0) t (tl 25000 30000 4000 5000 1 nil 1000 t nil)))
+         (g2 (feed (nst g1) 12000 (auth0) t (tl 25000 30000 4000 5000 1 nil 1000 t nil)))
+         (g3 (feed (nst g2) 22000 (auth0) t (tl 25000 30000 4000 5000 1 nil 1000 t nil)))
+         (edge (feed (nst g3) 32000 (auth0) t (tl 25000 30000 4000 5000 1 nil 1000 t nil)))
+         (past (feed (nst edge) 32001 (auth0) t (tl 25000 30000 4000 5000 1 nil 1000 t nil)))
+         (ended (feed (nst g3) 23000 (auth0) nil (tl 25000 30000 4000 5000 1 nil 1000 t nil))))
+    (check "grace defers inside 30 seconds and shuts down after it; call end keeps the episode start"
+           (and (fx= (pol/policyresult-fault-mask g1) 0)
+                (fx= (pol/policyresult-fault-mask g2) 0)
+                (fx= (pol/policyresult-fault-mask g3) 0)
+                (fx= (pol/powersupplystate-grace-start-ms (nst g1)) 2000)
+                (fx= (pol/policyresult-fault-mask edge) 0)
+                (fx= (pol/policyresult-fault-mask past) 16)
+                (fx= (pol/policyresult-fault-mask ended) 16)
+                (fx= (pol/powersupplystate-grace-start-ms (nst ended)) 2000)))))
+
+;; Clock discipline: negative parts and backward jumps fail closed without moving freshness or grace.
+(def- test-clock-discipline () -> i64 !io
+  (let* ((st (warm 2 1000))
+         (neg (pol/policy-telemetry st (cb/CLOCK-BOOTTIME) -1 0 (auth0) nil (nominal)))
+         (back (pol/policy-telemetry st (cb/CLOCK-BOOTTIME) (rel-sec 0) (rel-nsec 0) (auth0) nil (nominal))))
+    (check "negative and backward clock readings fail closed without corrupting freshness"
+           (and (fx= (pol/policyresult-status neg) 2)
+                (fx= (pol/powersupplystate-last-good-ms (nst neg)) 1000)
+                (fx= (pol/policyresult-status back) 2)
+                (fx= (pol/powersupplystate-last-good-ms (nst back)) 1000)
+                (fx= (pol/powersupplystate-grace-start-ms (nst back)) -1)))))
+
+;; Hysteresis dwell: cutoff and derate need two in-band samples before restoring.
+(def- test-hysteresis-dwell () -> i64 !io
+  (let* ((cut (nst (feed (warm 1 1000) 2000 (auth0) nil (tl 45000 30000 4000 5000 50 t 1000 t nil))))
+         (one (feed cut 3000 (auth0) nil (tl 43999 30000 4000 5000 50 t 1000 t nil)))
+         (two (feed (nst one) 4000 (auth0) nil (tl 43999 30000 4000 5000 50 t 1000 t nil)))
+         (three (feed (nst two) 5000 (auth0) nil (tl 43999 30000 4000 5000 50 t 1000 t nil)))
+         (der (nst (feed (warm 1 1000) 2000 (auth0) nil (tl 41000 30000 4000 5000 50 t 1000 t nil))))
+         (d1 (feed der 3000 (auth0) nil (tl 39000 30000 4000 5000 50 t 1000 t nil)))
+         (d2 (feed (nst d1) 4000 (auth0) nil (tl 39000 30000 4000 5000 50 t 1000 t nil))))
+    (check "cutoff and derate hold through the first in-band sample and restore on the second"
+           (and (fx= (pol/policyresult-max-charge-ma one) 0)
+                (fx= (pol/policyresult-max-charge-ma two) 0)
+                (fx= (pol/policyresult-max-charge-ma three) 500)
+                (fx= (pol/policyresult-max-charge-ma d1) 500)
+                (fx= (pol/policyresult-max-charge-ma d2) 1000)))))
+
+;; ---------------------------------------------------------------------------
+;; 7. R3 safety invariants (independent of the oracle walk)
+;; ---------------------------------------------------------------------------
+
+;; Stuck charger plus a bad clock or an invalid sample must still demand the shutdown pair.
+;; The pending effects stay on every later step until the host confirms actuation.
+(def- test-r3-stuck-bad-clock () -> i64 !io
+  (let* ((cut (nst (feed (warm 1 1000) 2000 (auth0) nil (tl -1 30000 4000 5000 50 t 1000 t nil))))
+         (first (feed cut 3000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t t)))
+         (stuck (feed (nst first) 4000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t t)))
+         (s1 (nst stuck))
+         (wrong (feed-id s1 (cb/CLOCK-MONOTONIC) 4000 (auth0) nil (nominal)))
+         (inv (feed s1 4000 (auth0) nil (tl 25000 30000 4000 5000 -1 t 1000 t nil)))
+         (acked (pol/policy-acknowledge-effects s1 13))
+         (after (feed acked 5000 (auth0) nil (nominal))))
+    (check "stuck shutdown survives bad clock and invalid samples; only host ack drops the pending bits"
+           (and (fx= (pol/policyresult-fault-mask stuck) 4)
+                (fx= (pol/policyresult-effects stuck) 13)
+                (fx= (pol/powersupplystate-pending-effects s1) 13)
+                (fx= (pol/policyresult-status wrong) 1)
+                (fx= (pol/policyresult-effects wrong) 13)
+                (fx= (pol/policyresult-fault-mask wrong) 4)
+                (pol/policy-effects? (pol/policyresult-effects inv) 4)
+                (pol/policy-effects? (pol/policyresult-effects inv) 8)
+                (pol/policy-effects? (pol/policyresult-effects inv) 1)
+                (fx= (pol/powersupplystate-pending-effects acked) 0)
+                (pol/policy-fault? acked 4)
+                (fx= (pol/policyresult-max-charge-ma after) 0)
+                (fx= (pol/policyresult-fault-mask after) 4)
+                (fx= (pol/policyresult-effects after) 1)))))
+
+;; A hard-off reading keeps its shutdown through clock and lock refusals.
+(def- test-r3-hardoff-retained () -> i64 !io
+  (let* ((hard (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 4000 5000 0 nil 1000 t nil)))
+         (s1 (nst hard))
+         (wrong (feed-id s1 (cb/CLOCK-MONOTONIC) 3000 (auth0) nil (nominal)))
+         (locked (feed s1 3000 (locked0) nil (nominal))))
+    (check "hard-off shutdown is retained on wrong-clock and lock-fenced calls"
+           (and (pol/policy-fault? s1 16)
+                (pol/policy-effects? (pol/policyresult-effects hard) 2)
+                (pol/policy-effects? (pol/policyresult-effects hard) 4)
+                (pol/policy-effects? (pol/policyresult-effects wrong) 2)
+                (pol/policy-effects? (pol/policyresult-effects wrong) 4)
+                (pol/policy-effects? (pol/policyresult-effects locked) 2)
+                (pol/policy-effects? (pol/policyresult-effects locked) 4)))))
+
+;; Toggling the emergency call inside one episode cannot restart its 30 second window.
+(def- test-r3-grace-nonrenew-toggle () -> i64 !io
+  (let* ((g1 (feed (warm 1 1000) 2000 (auth0) t (tl 25000 30000 4000 5000 1 nil 1000 t nil)))
+         (off (feed (nst g1) 3000 (auth0) nil (tl 25000 30000 4000 5000 1 nil 1000 t nil)))
+         (on (feed (nst off) 33000 (auth0) t (tl 25000 30000 4000 5000 1 nil 1000 t nil))))
+    (check "grace window is non-renewable: call toggle keeps the first start and expiry still shuts down"
+           (and (fx= (pol/powersupplystate-grace-start-ms (nst g1)) 2000)
+                (fx= (pol/policyresult-fault-mask off) 16)
+                (fx= (pol/powersupplystate-grace-start-ms (nst off)) 2000)
+                (pol/policy-fault? (nst on) 16)
+                (fx= (pol/powersupplystate-grace-start-ms (nst on)) 2000)))))
+
+;; A watchdog tick alone expires the grace window, and an untrusted tick clock shuts down too.
+(def- test-r3-grace-tick-expiry () -> i64 !io
+  (let* ((g1 (feed (warm 1 1000) 2000 (auth0) t (tl 25000 30000 4000 5000 1 nil 1000 t nil)))
+         (s1 (nst g1))
+         (expired (pol/policy-tick s1 (cb/CLOCK-BOOTTIME) (rel-sec 32001) (rel-nsec 32001) (auth0)))
+         (fresh-tick (pol/policy-tick s1 (cb/CLOCK-BOOTTIME) (rel-sec 10000) (rel-nsec 10000) (auth0)))
+         (bad-tick (pol/policy-tick s1 (cb/CLOCK-MONOTONIC) (rel-sec 5000) (rel-nsec 5000) (auth0))))
+    (check "grace expiry is enforced on watchdog ticks, including ticks with no usable clock"
+           (and (fx= (pol/policyresult-status fresh-tick) 0)
+                (pol/policy-fault? (nst expired) 16)
+                (pol/policy-effects? (pol/policyresult-effects expired) 2)
+                (fx= (pol/policyresult-max-charge-ma expired) 0)
+                (pol/policy-fault? (nst bad-tick) 16)
+                (pol/policy-effects? (pol/policyresult-effects bad-tick) 2)))))
+
+;; Grace that cannot be established on an untrusted clock fails safe to the protective shutdown.
+(def- test-r3-grace-failsafe () -> i64 !io
+  (let* ((bad (pol/policy-telemetry (warm 1 1000) (cb/CLOCK-BOOTTIME) 5001 1000000000
+                                    (auth0) t (tl 25000 30000 4000 5000 1 nil 1000 t nil)))
+         (locked (feed (warm 1 1000) 2000 (locked0) t (tl 25000 30000 4000 5000 1 nil 1000 t nil))))
+    (check "grace on a bad clock or a locked phone fails safe to shutdown"
+           (and (pol/policy-fault? (nst bad) 16)
+                (pol/policy-effects? (pol/policyresult-effects bad) 2)
+                (pol/policy-fault? (nst locked) 16)
+                (pol/policy-effects? (pol/policyresult-effects locked) 2)))))
+
+;; JEITA restore needs two in-band samples on distinct timestamps, never a repeated stamp.
+(def- test-r3-jeita-distinct () -> i64 !io
+  (let* ((cut (nst (feed (warm 1 1000) 2000 (auth0) nil (tl 45000 30000 4000 5000 50 t 1000 t nil))))
+         (same1 (feed cut 3000 (auth0) nil (tl 43999 30000 4000 5000 50 t 1000 t nil)))
+         (same2 (feed (nst same1) 3000 (auth0) nil (tl 43999 30000 4000 5000 50 t 1000 t nil)))
+         (next (feed (nst same2) 4000 (auth0) nil (tl 43999 30000 4000 5000 50 t 1000 t nil)))
+         (done (feed (nst next) 5000 (auth0) nil (tl 43999 30000 4000 5000 50 t 1000 t nil))))
+    (check "cutoff holds through a repeated timestamp and restores on the second distinct sample"
+           (and (fx= (pol/policyresult-max-charge-ma same1) 0)
+                (fx= (pol/policyresult-max-charge-ma same2) 0)
+                (fx= (pol/powersupplystate-cutoff-dwell (nst same2)) 1)
+                (fx= (pol/policyresult-max-charge-ma next) 0)
+                (fx= (pol/powersupplystate-cutoff-dwell (nst next)) 0)
+                (fx= (pol/policyresult-max-charge-ma done) 500)
+                (fx= (pol/powersupplystate-cutoff-dwell (nst done)) 0)))))
+
+;; Authority watermarks never move backwards, even across refused calls.
+(def- test-r3-watermarks () -> i64 !io
+  (let* ((s1 (nst (feed (pol/policy-init) 0 (auth0) nil (nominal))))
+         (s2 (nst (feed s1 1000 (auth1) nil (nominal))))
+         (reg (feed s2 2000 (auth0) nil (nominal)))
+         (again (feed (nst reg) 3000 (auth0) nil (nominal)))
+         (fwd (feed (nst reg) 2000 (auth2) nil (nominal))))
+    (check "watermarks stay monotonic across refusals: a regressed epoch stays refused"
+           (and (fx= (pol/powersupplystate-epoch s1) 1)
+                (fx= (pol/powersupplystate-epoch s2) 2)
+                (fx= (pol/policyresult-status reg) 4)
+                (fx= (pol/powersupplystate-epoch (nst reg)) 2)
+                (fx= (pol/policyresult-status again) 4)
+                (fx= (pol/powersupplystate-epoch (nst again)) 2)
+                (fx<= (pol/powersupplystate-seen-focus-epoch s1) (pol/powersupplystate-seen-focus-epoch s2))
+                (fx<= (pol/powersupplystate-seen-focus-epoch s2) (pol/powersupplystate-seen-focus-epoch (nst reg)))
+                (fx<= (pol/powersupplystate-seen-focus-epoch (nst reg)) (pol/powersupplystate-seen-focus-epoch (nst again)))
+                (fx<= (pol/powersupplystate-seen-barrier-gen s1) (pol/powersupplystate-seen-barrier-gen s2))
+                (fx<= (pol/powersupplystate-seen-barrier-gen s2) (pol/powersupplystate-seen-barrier-gen (nst reg)))
+                (fx= (pol/powersupplystate-epoch (nst fwd)) 3)))))
+
+;; Unconfirmed protective effects are re-emitted on the next healthy tick until the host confirms.
+(def- test-r3-pending-until-confirm () -> i64 !io
+  (let* ((therm (feed (warm 1 1000) 2000 (auth0) nil (tl 56000 30000 4000 5000 50 t 1000 t nil)))
+         (tick (pol/policy-tick (nst therm) (cb/CLOCK-BOOTTIME) (rel-sec 3000) (rel-nsec 3000) (auth0)))
+         (acked (pol/policy-acknowledge-effects (nst therm) 3))
+         (tick2 (pol/policy-tick acked (cb/CLOCK-BOOTTIME) (rel-sec 3000) (rel-nsec 3000) (auth0))))
+    (check "thermal shutdown is re-emitted on the next tick until the host confirms it"
+           (and (fx= (pol/powersupplystate-pending-effects (nst therm)) 3)
+                (fx= (pol/policyresult-effects tick) 3)
+                (fx= (pol/powersupplystate-pending-effects acked) 0)
+                (fx= (pol/policyresult-effects tick2) 1)
+                (pol/policy-fault? acked 8)
+                (fx= (pol/policyresult-max-charge-ma tick2) 0)))))
+
+;; ---------------------------------------------------------------------------
+;; 8. R4 closures: one directed regression per R3 finding (independent of the walk)
+;; ---------------------------------------------------------------------------
+
+;; R4 C1 (ack mask): confirming none or only the charger bit keeps the shutdown pending.
+(def- test-r4-ack-partial () -> i64 !io
+  (let* ((hard (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 4000 5000 0 nil 1000 t nil)))
+         (s1 (nst hard))
+         (ack0 (pol/policy-acknowledge-effects s1 0))
+         (ack1 (pol/policy-acknowledge-effects s1 1))
+         (ack2 (pol/policy-acknowledge-effects s1 2))
+         (tick0 (pol/policy-tick ack0 (cb/CLOCK-BOOTTIME) (rel-sec 3000) (rel-nsec 3000) (auth0))))
+    (check "R4 ack clears only the confirmed bits and keeps the shutdown pending"
+           (and (fx= (pol/powersupplystate-pending-effects s1) 23)
+                (fx= (pol/powersupplystate-pending-effects ack0) 23)
+                (fx= (pol/powersupplystate-pending-effects ack1) 22)
+                (fx= (pol/powersupplystate-pending-effects ack2) 21)
+                (pol/policy-effects? (pol/policyresult-effects tick0) 4)
+                (pol/policy-effects? (pol/policyresult-effects tick0) 2)))))
+
+;; R4 (hard-off unions): a valid hard-off keeps power-off beside overvoltage or thermal.
+(def- test-r4-hardoff-union () -> i64 !io
+  (let* ((ov (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 3100 21001 0 nil 1000 t nil)))
+         (th (feed (warm 1 1000) 2000 (auth0) nil (tl 56000 30000 3100 5000 0 nil 1000 t nil)))
+         (chg (feed (warm 1 1000) 2000 (auth0) nil (tl 56000 30000 3100 5000 0 t 1000 t nil))))
+    (check "R4 valid hard-off unions its shutdown beside overvoltage and thermal"
+           (and (pol/policy-effects? (pol/policyresult-effects ov) 4)
+                (pol/policy-effects? (pol/policyresult-effects ov) 2)
+                (pol/policy-fault? (nst ov) 16)
+                (pol/policy-effects? (pol/policyresult-effects th) 4)
+                (pol/policy-effects? (pol/policyresult-effects th) 16)
+                (pol/policy-fault? (nst th) 16)
+                (pol/policy-fault? (nst th) 8)
+                (pol/policy-fault? (nst chg) 16)
+                (pol/policy-effects? (pol/policyresult-effects chg) 4)))))
+
+;; R4 (stale tick keeps grace): a stale tick inside grace cannot erase its expiry.
+(def- test-r4-grace-stale-tick () -> i64 !io
+  (let* ((g1 (feed (warm 1 1000) 2000 (auth0) t (tl 25000 30000 4000 5000 1 nil 1000 t nil)))
+         (s1 (nst g1))
+         (stale-tick (pol/policy-tick s1 (cb/CLOCK-BOOTTIME) (rel-sec 12001) (rel-nsec 12001) (auth0)))
+         (s2 (nst stale-tick))
+         (expiry (pol/policy-tick s2 (cb/CLOCK-BOOTTIME) (rel-sec 32001) (rel-nsec 32001) (auth0)))
+         (renew (feed (nst expiry) 33000 (auth0) t (tl 25000 30000 4000 5000 1 nil 1000 t nil))))
+    (check "R4 stale watchdog tick keeps the grace start and expiry shuts down"
+           (and (fx= (pol/powersupplystate-grace-start-ms s1) 2000)
+                (fx= (pol/powersupplystate-grace-start-ms s2) 2000)
+                (pol/policy-fault? (nst expiry) 16)
+                (pol/policy-effects? (pol/policyresult-effects expiry) 2)
+                (fx= (pol/powersupplystate-grace-start-ms (nst renew)) 2000)
+                (pol/policy-fault? (nst renew) 16)))))
+
+;; R4 (grace needs trusted telemetry): a missing thermistor or stale gap cannot defer.
+(def- test-r4-grace-invalid () -> i64 !io
+  (let* ((inv (feed (warm 1 1000) 2000 (auth0) t (tl 25000 30000 4000 5000 1 nil 1000 nil nil)))
+         (stale (feed (warm 1 1000) 12001 (auth0) t (tl 25000 30000 4000 5000 1 nil 1000 t nil)))
+         (gap (feed (warm 1 1000) 2000 (auth0) t (tl 25000 30000 4000 5000 1 nil 1000 t nil)))
+         (before (pol/powersupplystate-last-good-ms (warm 1 1000))))
+    (check "R4 grace admits only valid fresh telemetry and fails safe"
+           (and (fx= (pol/policyresult-status inv) 5)
+                (pol/policy-fault? (nst inv) 2)
+                (not (pol/policy-fault? (nst inv) 16))
+                (fx= (pol/policyresult-status stale) 0)
+                (pol/policy-fault? (nst stale) 16)
+                (pol/policy-fault? (nst stale) 2)
+                (fx= (pol/policyresult-fault-mask gap) 0)
+                (fx= before 0)))))
+
+;; R4 (invalid low is not a hard-off): an out-of-range low voltage is INVALID, not 23.
+(def- test-r4-invalid-hardoff () -> i64 !io
+  (let* ((bad (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 -1 5000 50 nil 1000 t nil)))
+         (chg (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 -1 5000 50 t 1000 t nil))))
+    (check "R4 invalid discharging low voltage is INVALID and not a hard-off"
+           (and (fx= (pol/policyresult-status bad) 5)
+                (fx= (pol/policyresult-fault-mask bad) 2)
+                (not (pol/policy-effects? (pol/policyresult-effects bad) 4))
+                (fx= (pol/policyresult-status chg) 5)))))
+
+;; R4 (derate restores only inside the band, with dwell): margin holds, band dwells.
+(def- test-r4-derate-band () -> i64 !io
+  (let* ((d (nst (feed (warm 1 1000) 2000 (auth0) nil (tl 5000 30000 4000 5000 50 t 1000 t nil))))
+         (m1 (feed d 3000 (auth0) nil (tl 10999 30000 4000 5000 50 t 1000 t nil)))
+         (m2 (feed (nst m1) 4000 (auth0) nil (tl 10999 30000 4000 5000 50 t 1000 t nil)))
+         (b1 (feed d 3000 (auth0) nil (tl 11000 30000 4000 5000 50 t 1000 t nil)))
+         (b2 (feed (nst b1) 4000 (auth0) nil (tl 11000 30000 4000 5000 50 t 1000 t nil)))
+         (h (nst (feed (warm 1 1000) 2000 (auth0) nil (tl 41000 30000 4000 5000 50 t 1000 t nil))))
+         (h1 (feed h 3000 (auth0) nil (tl 39001 30000 4000 5000 50 t 1000 t nil)))
+         (h2 (feed (nst h1) 4000 (auth0) nil (tl 39001 30000 4000 5000 50 t 1000 t nil)))
+         (h3 (feed h 3000 (auth0) nil (tl 39000 30000 4000 5000 50 t 1000 t nil)))
+         (h4 (feed (nst h3) 4000 (auth0) nil (tl 39000 30000 4000 5000 50 t 1000 t nil))))
+    (check "R4 derate holds inside the margin and dwells inside the restore band"
+           (and (fx= (pol/policyresult-max-charge-ma m1) 500)
+                (fx= (pol/policyresult-max-charge-ma m2) 500)
+                (fx= (pol/policyresult-max-charge-ma b1) 500)
+                (fx= (pol/policyresult-max-charge-ma b2) 1000)
+                (fx= (pol/policyresult-max-charge-ma h1) 500)
+                (fx= (pol/policyresult-max-charge-ma h2) 500)
+                (fx= (pol/policyresult-max-charge-ma h3) 500)
+                (fx= (pol/policyresult-max-charge-ma h4) 1000)))))
+
+;; R4 (refused samples reset dwell): an invalid sample breaks the consecutive run.
+(def- test-r4-dwell-reset () -> i64 !io
+  (let* ((cut (nst (feed (warm 1 1000) 2000 (auth0) nil (tl 45000 30000 4000 5000 50 t 1000 t nil))))
+         (one (feed cut 3000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t nil)))
+         (inv (feed (nst one) 4000 (auth0) nil (tl 45000 30000 4000 5000 50 t 1000 nil nil)))
+         (two (feed (nst inv) 5000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t nil)))
+         (three (feed (nst two) 6000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t nil))))
+    (check "R4 an invalid sample resets cutoff dwell so restore needs consecutive samples"
+           (and (fx= (pol/policyresult-status inv) 5)
+                (fx= (pol/powersupplystate-cutoff-dwell (nst inv)) 0)
+                (fx= (pol/policyresult-max-charge-ma two) 0)
+                (fx= (pol/policyresult-max-charge-ma three) 0)
+                (fx= (pol/policyresult-fault-mask three) 0)
+                (pol/policy-fault? (nst inv) 2)))))
+
+;; R4 (focus and barrier watermarks fence stale snapshots).
+(def- test-r4-watermarks-focus () -> i64 !io
+  (let* ((a0 (auth0))
+         (a1 (auth/auth-focus-change a0 "app.notes" 600 1))
+         (s1 (nst (feed (pol/policy-init) 0 a1 nil (nominal))))
+         (stale (feed s1 1000 a0 nil (nominal))))
+    (check "R4 a stale focus snapshot is fenced and a focus change advances the watermark"
+           (and (fx> (auth/authoritystate-focus-epoch a1) (auth/authoritystate-focus-epoch a0))
+                (fx= (pol/policyresult-status stale) 4)
+                (fx= (pol/policyresult-max-charge-ma stale) 0)
+                (fx= (pol/policyresult-effects stale) 1)
+                (fx>= (pol/powersupplystate-seen-focus-epoch s1) (auth/authoritystate-focus-epoch a1))))))
+
+;; R4 (pending forces the limit closed): an unconfirmed shutdown keeps the limit at zero.
+(def- test-r4-pending-limit () -> i64 !io
+  (let* ((hard (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 4000 5000 0 nil 1000 t nil)))
+         (s1 (nst hard))
+         (rec (feed s1 3000 (auth0) nil (nominal)))
+         (acked (pol/policy-acknowledge-effects s1 23))
+         (next (feed acked 4000 (auth0) nil (nominal))))
+    (check "R4 an unconfirmed shutdown keeps the charge limit at zero"
+           (and (fx= (pol/powersupplystate-pending-effects s1) 23)
+                (fx= (pol/policyresult-effects rec) 23)
+                (fx= (pol/policyresult-max-charge-ma rec) 0)
+                (fx= (pol/policyresult-fault-mask rec) 0)
+                (fx= (pol/powersupplystate-pending-effects acked) 0)
+                (fx= (pol/policyresult-max-charge-ma next) 1000)))))
+
+;; R5 (grace ends on recovery, survives blips and invalid samples).
+;; A charger blip at 1 percent cancels the shutdown but never forgets the allowance;
+;; only healthy charge above the low thresholds closes grace. An invalid sample keeps it.
+(def- test-r4-grace-blip () -> i64 !io
+  (let* ((g1 (feed (warm 1 1000) 2000 (auth0) t (tl 25000 30000 4000 5000 1 nil 1000 t nil)))
+         (s1 (nst g1))
+         (blip (feed s1 11000 (auth0) t (tl 25000 30000 4000 5000 1 t 1000 t nil)))
+         (inv (feed s1 12000 (auth0) t (tl 25000 30000 4000 5000 101 nil 1000 t nil)))
+         (s2 (nst inv))
+         (expiry (pol/policy-tick s1 (cb/CLOCK-BOOTTIME) (rel-sec 32001) (rel-nsec 32001) (auth0))))
+    (check "R5 a blip keeps grace, an invalid sample keeps it, and expiry still shuts down"
+           (and (fx= (pol/powersupplystate-grace-start-ms s1) 2000)
+                (fx= (pol/powersupplystate-grace-start-ms (nst blip)) 2000)
+                (fx= (pol/powersupplystate-grace-start-ms s2) 2000)
+                (pol/policy-fault? (nst expiry) 16)
+                (pol/policy-effects? (pol/policyresult-effects expiry) 2)))))
+
+;; R4 (emergency resets dwell and keeps the latch): overvoltage cannot clear JEITA.
+(def- test-r4-emergency-dwell () -> i64 !io
+  (let* ((cut (nst (feed (warm 1 1000) 2000 (auth0) nil (tl 45000 30000 4000 5000 50 t 1000 t nil))))
+         (one (feed cut 3000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t nil)))
+         (ov (feed (nst one) 4000 (auth0) nil (tl 25000 30000 4501 5000 50 t 1000 t nil)))
+         (two (feed (nst ov) 5000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t nil))))
+    (check "R4 an overvoltage sample resets cutoff dwell and keeps the latch"
+           (and (fx= (pol/policyresult-fault-mask ov) 1)
+                (fx= (pol/powersupplystate-cutoff-dwell (nst ov)) 0)
+                (fx= (pol/policyresult-max-charge-ma two) 0)
+                (fx= (pol/policyresult-fault-mask two) 0)
+                (fx= (pol/powersupplystate-cutoff-dwell (nst two)) 1)))))
+
+;; R4 (tick refusals are counted and ordered fence, clock, epoch).
+(def- test-r4-tick-fault () -> i64 !io
+  (let* ((g1 (feed (warm 1 1000) 2000 (auth0) t (tl 25000 30000 4000 5000 1 nil 1000 t nil)))
+         (s1 (nst g1))
+         (locked (pol/policy-tick s1 (cb/CLOCK-BOOTTIME) (rel-sec 5000) (rel-nsec 5000) (locked0)))
+         (wrong (pol/policy-tick s1 (cb/CLOCK-MONOTONIC) (rel-sec 5000) (rel-nsec 5000) (auth0)))
+         (epoch-st (nst (feed (nst g1) 1000 (auth1) nil (tl 25000 30000 4000 5000 1 nil 1000 t nil))))
+         (epoch (pol/policy-tick epoch-st (cb/CLOCK-BOOTTIME) (rel-sec 5000) (rel-nsec 5000) (auth0))))
+    (check "R4 a grace tick reports its gate fault and counts it"
+           (and (fx= (pol/policyresult-status locked) 6)
+                (pol/policy-fault? (nst locked) 16)
+                (pol/policy-effects? (pol/policyresult-effects locked) 2)
+                (fx= (pol/policyresult-status wrong) 1)
+                (fx= (pol/policy-count (nst locked) 6) 1)
+                (fx= (pol/policy-count (nst wrong) 1) 1)
+                (fx= (pol/policyresult-status epoch) 4)
+                (pol/policy-effects? (pol/policyresult-effects epoch) 2)))))
+
+;; R4 (stuck needs two samples and never powers off on one locked latency).
+(def- test-r4-stuck-settle () -> i64 !io
+  (let* ((cut (nst (feed (warm 1 1000) 2000 (auth0) nil (tl -1 30000 4000 5000 50 t 1000 t nil))))
+         (first (feed cut 3000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t t)))
+         (second (feed (nst first) 4000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t t)))
+         (locked-cut (nst (feed (warm 1 1000) 2000 (locked0) nil (nominal))))
+         (one-ms (feed locked-cut 2001 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t t))))
+    (check "R4 one still-charging sample only disables, the second latches the shutdown"
+           (and (fx= (pol/policyresult-fault-mask first) 0)
+                (fx= (pol/policyresult-effects first) 1)
+                (fx= (pol/policyresult-fault-mask second) 4)
+                (fx= (pol/policyresult-effects second) 13)
+                (fx= (pol/policyresult-fault-mask one-ms) 0)
+                (fx= (pol/policyresult-effects one-ms) 1)))))
+
+;; R4 (a drained phone on charge fails closed; recovery is outside this policy).
+(def- test-r4-charging-hardoff () -> i64 !io
+  (let* ((r (feed (pol/policy-init) 0 (auth0) nil (tl 25000 30000 4000 5000 0 t 1000 t nil)))
+         (v (feed (pol/policy-init) 0 (auth0) nil (tl 25000 30000 0 5000 50 t 1000 t nil))))
+    (check "R4 a valid hard-off on charge fails closed with the shutdown pending"
+           (and (fx= (pol/policyresult-fault-mask r) 16)
+                (fx= (pol/policyresult-effects r) 23)
+                (fx= (pol/policyresult-max-charge-ma r) 0)
+                (fx= (pol/policyresult-fault-mask v) 16)
+                (fx= (pol/policyresult-effects v) 23)))))
+
+;; R4 (the hash covers the clock anchor and the first restore stamp is fresh).
+(def- test-r4-hash-restore () -> i64 !io
+  (let* ((a (clean-state))
+         (b (clean-state))
+         (c (nst (feed a 1000 (auth0) nil (nominal))))
+         (cut (nst (feed (warm 1 1000) 2000 (auth0) nil (tl 45000 30000 4000 5000 50 t 1000 t nil))))
+         (same (feed cut 2000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t nil)))
+         (next (feed (nst same) 2001 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t nil))))
+    (check "R4 the hash is anchor-sensitive and restore needs a later timestamp"
+           (and (fx= (pol/policy-hash a) (pol/policy-hash b))
+                (not (fx= (pol/policy-hash a) (pol/policy-hash c)))
+                (fx= (pol/powersupplystate-cutoff-dwell (nst same)) 0)
+                (fx= (pol/powersupplystate-cutoff-dwell (nst next)) 1)))))
+
+;; ---------------------------------------------------------------------------
+;; 9. R5 closures: one directed regression per R4 finding (independent of the walk)
+;; ---------------------------------------------------------------------------
+
+;; R5 (watchdog recovery): a tick between recovery samples must not lock charging out.
+(def- test-r5-tick-recovery () -> i64 !io
+  (let* ((closed (feed (warm 1 1000) 2000 (locked0) nil (nominal)))
+         (rec1 (feed (nst closed) 3000 (auth0) nil (nominal)))
+         (tick1 (pol/policy-tick (nst rec1) (cb/CLOCK-BOOTTIME) (rel-sec 3500) (rel-nsec 3500) (auth0)))
+         (rec2 (feed (nst tick1) 4000 (auth0) nil (nominal)))
+         (tick0 (pol/policy-tick (pol/policy-init) (cb/CLOCK-BOOTTIME) (rel-sec 0) (rel-nsec 0) (auth0)))
+         (b1 (feed (nst tick0) 0 (auth0) nil (nominal)))
+         (bt (pol/policy-tick (nst b1) (cb/CLOCK-BOOTTIME) (rel-sec 500) (rel-nsec 500) (auth0)))
+         (b2 (feed (nst bt) 1000 (auth0) nil (nominal))))
+    (check "R5 a tick between recovery samples cannot lock charging out"
+           (and (fx= (pol/policyresult-max-charge-ma rec1) 0)
+                (fx= (pol/policyresult-effects tick1) 0)
+                (fx= (pol/policyresult-max-charge-ma rec2) 1000)
+                (fx= (pol/policyresult-effects rec2) 0)
+                (fx= (pol/policyresult-effects bt) 0)
+                (fx= (pol/policyresult-max-charge-ma b2) 1000)))))
+
+;; R5 (grace ends on the charger): sustained charging cancels grace; ticks stay quiet.
+(def- test-r5-grace-charging () -> i64 !io
+  (let* ((g1 (feed (warm 1 1000) 2000 (auth0) t (tl 25000 30000 4000 5000 1 nil 1000 t nil)))
+         (s (feed (nst g1) 11000 (auth0) t (tl 25000 30000 4000 5000 50 t 1000 t nil)))
+         (s2 (feed (nst s) 21000 (auth0) t (tl 25000 30000 4000 5000 50 t 1000 t nil)))
+         (tick (pol/policy-tick (nst s2) (cb/CLOCK-BOOTTIME) (rel-sec 31000) (rel-nsec 31000) (auth0)))
+         (off (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 4000 5000 1 nil 1000 t nil)))
+         (acked (pol/policy-acknowledge-effects (nst off) 19))
+         (rec (feed acked 10000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t nil)))
+         (tick2 (pol/policy-tick (nst rec) (cb/CLOCK-BOOTTIME) (rel-sec 10100) (rel-nsec 10100) (auth0))))
+    (check "R5 plugging in the charger cancels grace; a recovered tick stays quiet"
+           (and (fx= (pol/powersupplystate-grace-start-ms (nst s)) -1)
+                (fx= (pol/policyresult-status tick) 0)
+                (fx= (pol/policyresult-max-charge-ma tick) 1000)
+                (fx= (pol/policyresult-fault-mask rec) 0)
+                (fx= (pol/powersupplystate-grace-start-ms (nst rec)) -1)
+                (fx= (pol/policyresult-status tick2) 0)
+                (fx= (pol/policyresult-fault-mask tick2) 0)
+                (fx= (pol/policyresult-max-charge-ma tick2) 1000)))))
+
+;; R5 (untrusted samples revoke grace with shutdown, never erase it).
+;; Recovery needs a trusted clock and authority above the low thresholds: a
+;; locked or low charging sample still revokes, exactly like the watchdog.
+(def- test-r5-grace-untrusted () -> i64 !io
+  (let* ((g1 (feed (warm 1 1000) 2000 (auth0) t (tl 25000 30000 4000 5000 1 nil 1000 t nil)))
+         (s1 (nst g1))
+         (wrong-ov (feed-id s1 (cb/CLOCK-MONOTONIC) 10000 (auth0) nil (tl 25000 30000 4000 22000 50 nil 1000 t nil)))
+         (s2 (nst wrong-ov))
+         (locked-nom (feed s1 10000 (locked0) nil (nominal)))
+         (locked-low (feed s1 11000 (locked0) nil (tl 25000 30000 4000 5000 1 nil 1000 t nil)))
+         (again (feed s2 11000 (auth0) t (tl 25000 30000 4000 5000 1 nil 1000 t nil))))
+    (check "R5 an untrusted sample revokes open grace with shutdown and keeps its start"
+           (and (pol/policy-fault? s2 16)
+                (pol/policy-effects? (pol/policyresult-effects wrong-ov) 2)
+                (fx= (pol/powersupplystate-grace-start-ms s2) 2000)
+                (fx= (pol/policyresult-effects locked-nom) 19)
+                (fx= (pol/policyresult-status locked-nom) 6)
+                (pol/policy-fault? (nst locked-nom) 16)
+                (fx= (pol/powersupplystate-grace-start-ms (nst locked-nom)) 2000)
+                (pol/policy-fault? (nst locked-low) 16)
+                (pol/policy-effects? (pol/policyresult-effects locked-low) 2)
+                (pol/policy-fault? (nst again) 16)))))
+
+;; R5 (invalid low is orderly, never a hard power-off at expiry).
+(def- test-r5-invalid-expiry () -> i64 !io
+  (let* ((g1 (feed (warm 1 1000) 2000 (auth0) t (tl 25000 30000 4000 5000 1 nil 1000 t nil)))
+         (inv (feed (nst g1) 10000 (auth0) nil (tl 25000 30000 -1 5000 50 nil 1000 t nil)))
+         (tick (pol/policy-tick (nst inv) (cb/CLOCK-BOOTTIME) (rel-sec 32001) (rel-nsec 32001) (auth0))))
+    (check "R5 an invalid -1 mV at grace expiry is orderly shutdown, not hard power-off"
+           (and (fx= (pol/policyresult-status inv) 5)
+                (fx= (pol/policyresult-effects tick) 19)
+                (not (pol/policy-effects? (pol/policyresult-effects tick) 4))))))
+
+;; R5 (the hard floor is per-channel): sensor faults cannot suppress it.
+(def- test-r5-hard-floor-independent () -> i64 !io
+  (let* ((v-miss (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 3100 5000 50 nil 1000 nil nil)))
+         (s-miss (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 4000 5000 0 nil 1000 nil nil)))
+         (v-bad (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 3100 5000 101 nil 1000 t nil))))
+    (check "R5 a valid 3100 mV or 0 percent still powers off with other channels bad"
+           (and (pol/policy-effects? (pol/policyresult-effects v-miss) 4)
+                (pol/policy-effects? (pol/policyresult-effects v-miss) 2)
+                (pol/policy-fault? (nst v-miss) 16)
+                (pol/policy-effects? (pol/policyresult-effects s-miss) 4)
+                (pol/policy-fault? (nst s-miss) 16)
+                (pol/policy-effects? (pol/policyresult-effects v-bad) 4)
+                (pol/policy-fault? (nst v-bad) 16)))))
+
+;; R5 (derate survives faults): emergencies can enter it, never clear it.
+(def- test-r5-derate-survives () -> i64 !io
+  (let* ((d (nst (feed (warm 1 1000) 2000 (auth0) nil (tl 41000 30000 4000 5000 50 t 1000 t nil))))
+         (ov (feed d 3000 (auth0) nil (tl 25000 30000 4000 22000 50 t 1000 t nil)))
+         (c1 (feed (nst ov) 4000 (auth0) nil (tl 39900 30000 4000 5000 50 t 1000 t nil)))
+         (c2 (feed (nst c1) 5000 (auth0) nil (tl 39900 30000 4000 5000 50 t 1000 t nil)))
+         (c3 (feed (nst c2) 6000 (auth0) nil (tl 39900 30000 4000 5000 50 t 1000 t nil)))
+         (inv (feed d 3000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 nil nil)))
+         (i1 (feed (nst inv) 4000 (auth0) nil (tl 39900 30000 4000 5000 50 t 1000 t nil))))
+    (check "R5 overvoltage and invalid samples cannot clear derate without the band dwell"
+           (and (fx= (b01 (pol/powersupplystate-derated (nst ov))) 1)
+                (fx= (pol/policyresult-max-charge-ma c1) 0)
+                (fx= (pol/policyresult-max-charge-ma c2) 500)
+                (fx= (pol/policyresult-max-charge-ma c3) 500)
+                (fx= (b01 (pol/powersupplystate-derated (nst c3))) 1)
+                (fx= (b01 (pol/powersupplystate-derated (nst inv))) 1)
+                (fx= (pol/policyresult-max-charge-ma i1) 0)
+                (fx= (b01 (pol/powersupplystate-derated (nst i1))) 1)))))
+
+;; R5 (stuck needs distinct trusted times, consecutively).
+(def- test-r5-stuck-distinct () -> i64 !io
+  (let* ((cut (nst (feed (warm 1 1000) 2000 (auth0) nil (tl -1 30000 4000 5000 50 t 1000 t nil))))
+         (a1 (feed cut 3000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t t)))
+         (dup (feed (nst a1) 3000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t t)))
+         (w1 (feed-id cut (cb/CLOCK-MONOTONIC) 3000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t t)))
+         (w2 (feed-id (nst w1) (cb/CLOCK-MONOTONIC) 4000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t t)))
+         (n1 (feed cut 3000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t t)))
+         (brk (feed (nst n1) 4000 (locked0) nil (tl 25000 30000 4000 5000 50 t 1000 t nil)))
+         (n2 (feed (nst brk) 5000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t t)))
+         (n3 (feed (nst n2) 6000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t t))))
+    (check "R5 duplicate stamps, wrong clocks and breaks cannot confirm a stuck charger"
+           (and (fx= (pol/policyresult-fault-mask dup) 0)
+                (fx= (pol/policyresult-effects dup) 1)
+                (fx= (pol/policyresult-fault-mask w2) 0)
+                (fx= (pol/policyresult-fault-mask n2) 0)
+                (fx= (pol/policyresult-fault-mask n3) 4)
+                (fx= (pol/policyresult-effects n3) 13)))))
+
+;; R5 (forced-zero marks the cutoff): stuck detection survives the recovery step.
+(def- test-r5-cutoff-issued () -> i64 !io
+  (let* ((hard (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 4000 5000 0 nil 1000 t nil)))
+         (rec (feed (nst hard) 3000 (auth0) nil (nominal)))
+         (s1 (feed (nst rec) 4000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t t)))
+         (s2 (feed (nst s1) 5000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t t))))
+    (check "R5 a pending shutdown keeps cutoff-issued so stuck detection still fires"
+           (and (fx= (b01 (pol/powersupplystate-cutoff-issued (nst rec))) 1)
+                (fx= (pol/policyresult-fault-mask s2) 4)
+                (pol/policy-effects? (pol/policyresult-effects s2) 8)))))
+
+;; R5 (an acknowledged shutdown stays down): no re-grace inside the episode.
+(def- test-r5-no-regrace-after-ack () -> i64 !io
+  (let* ((off (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 4000 5000 1 nil 1000 t nil)))
+         (acked (pol/policy-acknowledge-effects (nst off) 19))
+         (again (feed acked 10000 (auth0) t (tl 25000 30000 4000 5000 1 nil 1000 t nil))))
+    (check "R5 a call after an acknowledged shutdown cannot strip critical-low"
+           (and (pol/policy-fault? acked 16)
+                (pol/policy-fault? (nst again) 16)
+                (pol/policy-effects? (pol/policyresult-effects again) 2)
+                (fx= (pol/policyresult-max-charge-ma again) 0)))))
+
+;; R5 (coherency): barrier regression, shutdown-pending limit, dwell resets, latch.
+(def- test-r5-coherency () -> i64 !io
+  (let* ((bar-a (unlock (auth/auth-lock-immediate (auth0) nil 600) 700 2))
+         (bar-b (unlock (auth/auth-restart (locked0) 1000) 800 2))
+         (s1 (nst (feed (pol/policy-init) 0 bar-a nil (nominal))))
+         (reg (feed s1 1000 bar-b nil (nominal)))
+         (hard (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 4000 5000 0 nil 1000 t nil)))
+         (ack-dis (pol/policy-acknowledge-effects (nst hard) 1))
+         (rec (feed ack-dis 3000 (auth0) nil (nominal)))
+         (cut (nst (feed (warm 1 1000) 2000 (auth0) nil (tl 45000 30000 4000 5000 50 t 1000 t nil))))
+         (one (feed cut 3000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t nil)))
+         (closed (feed (nst one) 4000 (locked0) nil (nominal)))
+         (two (feed (nst closed) 5000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t nil)))
+         (ovcut (feed (warm 1 1000) 2000 (auth0) nil (tl 45000 30000 4501 5000 50 t 1000 t nil)))
+         (der (nst (feed (warm 1 1000) 2000 (auth0) nil (tl 41000 30000 4000 5000 50 t 1000 t nil))))
+         (dr1 (feed der 3000 (auth0) nil (tl 39000 30000 4000 5000 50 t 1000 t nil)))
+         (dr2 (feed (nst dr1) 3000 (auth0) nil (tl 39000 30000 4000 5000 50 t 1000 t nil)))
+         (dr3 (feed (nst dr2) 4000 (auth0) nil (tl 39000 30000 4000 5000 50 t 1000 t nil)))
+         (g1 (feed (warm 1 1000) 2000 (auth0) t (tl 25000 30000 4000 5000 1 nil 1000 t nil)))
+         (g-stuck (feed (warm 1 1000) 2000 (auth0) nil (tl -1 30000 4000 5000 50 t 1000 t nil)))
+         (g1s (feed (nst g-stuck) 3000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t t)))
+         (epoch-st (nst (feed (pol/policy-init) 0 (auth1) nil (nominal))))
+         (epoch-t (pol/policy-tick epoch-st (cb/CLOCK-BOOTTIME) (rel-sec 1000) (rel-nsec 1000) (auth0)))
+         (cut2 (nst (feed (warm 1 1000) 2000 (auth0) nil (tl -1 30000 4000 5000 50 t 1000 t nil))))
+         (rs1 (feed cut2 3000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t t)))
+         (rs2 (feed (nst rs1) 4000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t t)))
+         (wrong-stuck (feed-id (nst rs1) (cb/CLOCK-MONOTONIC) 4000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t t)))
+         (warm-a (clean-state))
+         (tick-a (pol/policy-tick warm-a (cb/CLOCK-BOOTTIME) (rel-sec 5000) (rel-nsec 5000) (auth0))))
+    (check "R5 barrier fenced, pending limit holds, dwells reset, latch sets, hash moves"
+           (and (fx> (auth/authoritystate-barrier-gen bar-a) (auth/authoritystate-barrier-gen bar-b))
+                (fx= (auth/authoritystate-session-epoch bar-a) (auth/authoritystate-session-epoch bar-b))
+                (fx= (pol/policyresult-status reg) 4)
+                (fx= (pol/policyresult-max-charge-ma rec) 0)
+                (pol/policy-effects? (pol/policyresult-effects rec) 2)
+                (not (pol/policy-effects? (pol/policyresult-effects rec) 1))
+                (fx= (pol/policyresult-max-charge-ma two) 0)
+                (fx= (pol/powersupplystate-cutoff-dwell (nst two)) 1)
+                (fx= (b01 (pol/powersupplystate-cutoff-latch (nst two))) 1)
+                (fx= (b01 (pol/powersupplystate-cutoff-latch (nst ovcut))) 1)
+                (fx= (pol/policyresult-max-charge-ma dr1) 500)
+                (fx= (pol/policyresult-max-charge-ma dr2) 500)
+                (fx= (pol/policyresult-max-charge-ma dr3) 1000)
+                (fx= (pol/policyresult-status epoch-t) 4)
+                (fx= (pol/policyresult-fault-mask wrong-stuck) 0)
+                (not (fx= (pol/policy-hash warm-a) (pol/policy-hash (nst tick-a))))
+                (fx= (pol/policyresult-fault-mask g1) 0)
+                (fx= (pol/policyresult-fault-mask g1s) 0)))))
+
+;; R5 (invalid stuck evidence counts as stuck): it cannot pose as normal.
+;; The charger readback is independent of the thermistor, so it routes to the
+;; stuck path with sensor-lost kept, never to a charging normal result.
+(def- test-r5-stuck-invalid () -> i64 !io
+  (let* ((cut (nst (feed (warm 1 1000) 2000 (auth0) nil (tl -1 30000 4000 5000 50 t 1000 t nil))))
+         (r (feed cut 3000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 nil t))))
+    (check "R5 an invalid still-charging readback counts as stuck, never as normal"
+           (and (fx= (pol/policyresult-max-charge-ma r) 0)
+                (pol/policy-fault? (nst r) 2)))))
+
+;; R5 (stuck confirms across refusals): a regressed epoch cannot silence it.
+(def- test-r5-stuck-refusal () -> i64 !io
+  (let* ((cut (nst (feed (warm 1 1000) 2000 (auth0) nil (tl -1 30000 4000 5000 50 t 1000 t nil))))
+         (one (feed cut 3000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t t)))
+         (s-epoch (nst (feed (pol/policy-init) 0 (auth1) nil (nominal))))
+         (mid (nst (feed s-epoch 3000 (auth1) nil (tl -1 30000 4000 5000 50 t 1000 t nil))))
+         (p1 (feed mid 4000 (auth1) nil (tl 25000 30000 4000 5000 50 t 1000 t t)))
+         (p2 (feed (nst p1) 5000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t t))))
+    (check "R5 a stuck readback on a regressed epoch still latches the shutdown"
+           (and (fx= (pol/policyresult-fault-mask one) 0)
+                (fx= (pol/policyresult-fault-mask p2) 4)
+                (fx= (pol/policyresult-effects p2) 13)))))
+
+;; R5 (restore stamps from emergencies): a same-stamp sample cannot dwell in.
+(def- test-r5-emergency-restore () -> i64 !io
+  (let* ((ov (feed (warm 1 1000) 2000 (auth0) nil (tl 45000 30000 4501 5000 50 t 1000 t nil)))
+         (same (feed (nst ov) 2000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t nil)))
+         (next (feed (nst same) 2001 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t nil))))
+    (check "R5 an emergency cutoff stamps restore time so a same-stamp sample holds"
+           (and (fx= (b01 (pol/powersupplystate-cutoff-latch (nst ov))) 1)
+                (fx= (pol/powersupplystate-cutoff-dwell (nst same)) 0)
+                (fx= (pol/powersupplystate-cutoff-dwell (nst next)) 1)))))
+
+;; ---------------------------------------------------------------------------
+;; 10. R6 closures: one directed regression per R5 finding (independent of the walk)
+;; ---------------------------------------------------------------------------
+
+;; R6 (H1): a missing thermistor never silences a confirmed stuck shutdown.
+;; Two distinct still samples at 3000 and 4000 latch 13 even with sensor-ok=nil,
+;; with another channel invalid, or while the phone is locked.
+(def- test-r6-stuck-missing-thermistor () -> i64 !io
+  (let* ((cut (nst (feed (warm 1 1000) 2000 (auth0) nil (tl -1 30000 4000 5000 50 t 1000 t nil))))
+         (s1 (feed cut 3000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 nil t)))
+         (s2 (feed (nst s1) 4000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 nil t)))
+         (s3 (feed (nst s2) 5000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 nil t)))
+         (cut-i (nst (feed (warm 1 1000) 2000 (auth0) nil (tl -1 30000 4000 5000 50 t 1000 t nil))))
+         (v1 (feed cut-i 3000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t t)))
+         (v2 (feed (nst v1) 4000 (auth0) nil (tl 25000 30000 4000 5000 -1 t 1000 t t)))
+         (cut-l (nst (feed (warm 1 1000) 2000 (locked0) nil (nominal))))
+         (l1 (feed cut-l 3000 (locked0) nil (tl 25000 30000 4000 5000 50 t 1000 t t)))
+         (l2 (feed (nst l1) 4000 (locked0) nil (tl 25000 30000 4000 5000 50 t 1000 t t))))
+    (check "R6 missing thermistor, bad percent, and locked phones still latch the stuck shutdown"
+           (and (fx= (pol/policyresult-fault-mask s2) 6)
+                (fx= (pol/policyresult-effects s2) 13)
+                (pol/policy-fault? (nst s3) 4)
+                (fx= (pol/powersupplystate-stuck-count (nst s3)) 2)
+                (pol/policy-fault? (nst v2) 4)
+                (pol/policy-effects? (pol/policyresult-effects v2) 8)
+                (fx= (pol/policyresult-fault-mask l2) 4)
+                (fx= (pol/policyresult-effects l2) 13)))))
+
+;; R6 (H2): a duplicate stamp preserves stuck evidence and never grants charge.
+;; Still at 3000, 3000, 4000 confirms at 4000; a locked acked duplicate keeps cutoff.
+(def- test-r6-stuck-duplicate () -> i64 !io
+  (let* ((cut (nst (feed (warm 1 1000) 2000 (auth0) nil (tl 46000 30000 4000 5000 50 t 1000 t nil))))
+         (a1 (feed cut 3000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t t)))
+         (dup (feed (nst a1) 3000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t t)))
+         (a2 (feed (nst dup) 4000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t t)))
+         (cut-l (nst (feed (warm 1 1000) 2000 (locked0) nil (nominal))))
+         (b1 (feed cut-l 3000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t t)))
+         (acked (pol/policy-acknowledge-effects (nst b1) 1))
+         (b2 (feed acked 3000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t t))))
+    (check "R6 duplicate stamps preserve the stuck count and never re-enable charging"
+           (and (fx= (pol/powersupplystate-stuck-count (nst a1)) 1)
+                (fx= (pol/powersupplystate-stuck-count (nst dup)) 1)
+                (fx= (pol/powersupplystate-stuck-last-ms (nst dup)) 3000)
+                (fx= (pol/policyresult-fault-mask a2) 4)
+                (fx= (pol/policyresult-effects a2) 13)
+                (fx= (pol/policyresult-max-charge-ma b2) 0)
+                (fx= (b01 (pol/powersupplystate-cutoff-issued (nst b2))) 1)
+                (fx= (pol/powersupplystate-stuck-count (nst b2)) 1)))))
+
+;; R6 (H3): grace revocation on invalid negative readings is orderly, never 23.
+(def- test-r6-grace-invalid-hard () -> i64 !io
+  (let* ((g1 (feed (warm 1 1000) 2000 (auth0) t (tl 25000 30000 4000 5000 1 nil 1000 t nil)))
+         (s1 (nst g1))
+         (a (feed s1 5000 (locked0) nil (tl 25000 30000 -1 5000 50 nil 1000 t nil)))
+         (b (feed-id s1 (cb/CLOCK-MONOTONIC) 5000 (auth0) nil (tl 25000 30000 4000 5000 -1 nil 1000 t nil)))
+         (c (feed s1 5000 (locked0) nil (tl 25000 30000 4000 5000 -1 nil 1000 t nil))))
+    (check "R6 grace revoked on -1 mV or -1 percent is 19, never hard power-off"
+           (and (fx= (pol/policyresult-effects a) 19)
+                (fx= (pol/policyresult-effects b) 19)
+                (fx= (pol/policyresult-effects c) 19)
+                (not (pol/policy-effects? (pol/policyresult-effects a) 4))))))
+
+;; R6 (H4): a charging blip renews nothing: expiry still shuts down at the first start.
+;; The blip itself cancels the shutdown (limit 1000) but never the allowance.
+;; A blip while charging is disabled (cold cutoff, overvoltage) also keeps it.
+(def- test-r6-blip-nonrenew () -> i64 !io
+  (let* ((g1 (feed (warm 1 1000) 2000 (auth0) t (tl 25000 30000 3200 5000 1 nil 1000 t nil)))
+         (s1 (nst g1))
+         (d1 (feed s1 11000 (auth0) t (tl 25000 30000 3200 5000 1 nil 1000 t nil)))
+         (blip (feed (nst d1) 12000 (auth0) t (tl 25000 30000 3200 5000 1 t 1000 t nil)))
+         (d2 (feed (nst blip) 13000 (auth0) t (tl 25000 30000 3200 5000 1 nil 1000 t nil)))
+         (d3 (feed (nst d2) 22000 (auth0) t (tl 25000 30000 3200 5000 1 nil 1000 t nil)))
+         (tick (pol/policy-tick (nst d3) (cb/CLOCK-BOOTTIME) (rel-sec 33000) (rel-nsec 33000) (auth0)))
+         (cold (feed s1 11000 (auth0) t (tl -1 30000 3200 5000 1 t 1000 t nil)))
+         (ov (feed s1 11000 (auth0) t (tl 25000 30000 3200 22000 1 t 1000 t nil))))
+    (check "R6 charging blips keep the grace start; tick at 33000 shuts down"
+           (and (fx= (pol/powersupplystate-grace-start-ms s1) 2000)
+                (fx= (pol/powersupplystate-grace-start-ms (nst blip)) 2000)
+                (fx= (pol/policyresult-max-charge-ma blip) 1000)
+                (pol/policy-fault? (nst tick) 16)
+                (pol/policy-effects? (pol/policyresult-effects tick) 2)
+                (fx= (pol/powersupplystate-grace-start-ms (nst cold)) 2000)
+                (fx= (pol/powersupplystate-grace-start-ms (nst ov)) 2000)))))
+
+;; R6 (M5): untrusted grace calls never clear latches nor advance freshness.
+;; Faults latched inside grace (overvoltage and sensor-lost both at low charge)
+;; survive a discharging revocation, and last-good never advances on the refusal.
+(def- test-r6-grace-mask-freshness () -> i64 !io
+  (let* ((g0 (feed (warm 1 1000) 2000 (auth0) t (tl 25000 30000 4000 5000 1 nil 1000 t nil)))
+         (ov (feed (nst g0) 3000 (auth0) nil (tl 25000 30000 4501 5000 1 nil 1000 t nil)))
+         (inv (feed (nst ov) 4000 (auth0) nil (tl 25000 30000 4000 5000 -1 nil 1000 t nil)))
+         (s1 (nst inv))
+         (mc (feed-id s1 (cb/CLOCK-MONOTONIC) 10000 (auth0) nil (tl 25000 30000 4000 5000 1 nil 1000 t nil)))
+         (lg (feed s1 13000 (locked0) nil (tl 25000 30000 4000 5000 1 nil 1000 t nil))))
+    (check "R6 untrusted grace keeps latched overvoltage and sensor faults, freshness frozen"
+           (and (fx> (fxand (pol/policyresult-fault-mask inv) 3) 0)
+                (fx= (pol/powersupplystate-grace-start-ms s1) 2000)
+                (pol/policy-fault? (nst mc) 16)
+                (fx= (pol/policyresult-status mc) 1)
+                (pol/policy-fault? (nst mc) 1)
+                (pol/policy-fault? (nst mc) 2)
+                (fx= (pol/policyresult-effects mc) 19)
+                (fx= (pol/powersupplystate-last-good-ms (nst lg)) 3000)
+                (pol/policy-fault? (nst lg) 16)))))
+
+;; R6 (M6): derate survives a JEITA cutoff without reaching the restore threshold.
+;; Hot 41 to 46 to 39.9 and cold 5 to -1 to 10.5 both hold 500 mA, never 2000.
+(def- test-r6-derate-cutoff () -> i64 !io
+  (let* ((h1 (nst (feed (warm 1 1000) 2000 (auth0) nil (tl 41000 30000 4000 5000 50 t 1000 t nil))))
+         (h2 (feed h1 3000 (auth0) nil (tl 46000 30000 4000 5000 50 t 1000 t nil)))
+         (h3 (feed (nst h2) 4000 (auth0) nil (tl 39900 30000 4000 5000 50 t 1000 t nil)))
+         (h4 (feed (nst h3) 5000 (auth0) nil (tl 39900 30000 4000 5000 50 t 1000 t nil)))
+         (h5 (feed (nst h4) 6000 (auth0) nil (tl 39900 30000 4000 5000 50 t 1000 t nil)))
+         (c1 (nst (feed (warm 1 1000) 2000 (auth0) nil (tl 5000 30000 4000 5000 50 t 1000 t nil))))
+         (c2 (feed c1 3000 (auth0) nil (tl -1 30000 4000 5000 50 t 1000 t nil)))
+         (c3 (feed (nst c2) 4000 (auth0) nil (tl 10500 30000 4000 5000 50 t 1000 t nil)))
+         (c4 (feed (nst c3) 5000 (auth0) nil (tl 10500 30000 4000 5000 50 t 1000 t nil)))
+         (c5 (feed (nst c4) 6000 (auth0) nil (tl 10500 30000 4000 5000 50 t 1000 t nil)))
+         (entry (feed (warm 1 1000) 2000 (auth0) nil (tl 41000 30000 4501 5000 50 t 1000 t nil))))
+    (check "R6 derate survives cutoffs at 39.9 and 10.5 and enters via emergencies"
+           (and (fx= (pol/policyresult-max-charge-ma h5) 500)
+                (fx= (b01 (pol/powersupplystate-derated (nst h5))) 1)
+                (fx= (pol/policyresult-max-charge-ma c5) 500)
+                (fx= (b01 (pol/powersupplystate-derated (nst c5))) 1)
+                (fx= (b01 (pol/powersupplystate-derated (nst entry))) 1)))))
+
+;; R6 (M5): grace is reachable on a normal drain: 2 percent and 3250 mV both defer.
+(def- test-r6-grace-drain () -> i64 !io
+  (let* ((a (feed (warm 1 1000) 2000 (auth0) t (tl 25000 30000 4000 5000 2 nil 1000 t nil)))
+         (b (feed (warm 1 1000) 2000 (auth0) t (tl 25000 30000 4000 5000 1 nil 1000 t nil)))
+         (c (feed (warm 1 1000) 2000 (auth0) t (tl 25000 30000 3250 5000 50 nil 1000 t nil)))
+         (d (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 4000 5000 2 nil 1000 t nil))))
+    (check "R6 a call at 2 percent and 3250 mV opens grace instead of shutting down"
+           (and (fx= (pol/policyresult-fault-mask a) 0)
+                (fx= (pol/powersupplystate-grace-start-ms (nst a)) 2000)
+                (fx= (pol/policyresult-fault-mask b) 0)
+                (fx= (pol/policyresult-fault-mask c) 0)
+                (fx= (pol/policyresult-fault-mask d) 16)))))
+
+;; R6 (L2): one unconfirmed still readback during a call never emits 19.
+(def- test-r6-still-call () -> i64 !io
+  (let* ((cut (nst (feed (warm 1 1000) 2000 (auth0) nil (tl 46000 30000 4000 5000 50 t 1000 t nil))))
+         (g1 (feed cut 3000 (auth0) t (tl 25000 30000 4000 5000 1 nil 1000 t nil)))
+         (s1 (nst g1))
+         (still1 (feed s1 4000 (auth0) t (tl 25000 30000 4000 5000 1 nil 1000 t t))))
+    (check "R6 one still sample during a call disables once, never shuts down"
+           (and (fx= (pol/policyresult-fault-mask g1) 0)
+                (fx= (pol/policyresult-effects still1) 1)
+                (not (pol/policy-fault? (nst still1) 16))
+                (fx= (pol/policyresult-max-charge-ma still1) 0)))))
+
+;; R6 (M2/L4 mutants): a locked charge revokes open grace; stale and tick keep derate.
+;; A tick on a faulted or latched state blocks, while a healthy tick stays quiet.
+(def- test-r6-locked-charge () -> i64 !io
+  (let* ((g1 (feed (warm 1 1000) 2000 (auth0) t (tl 25000 30000 4000 5000 1 nil 1000 t nil)))
+         (s1 (nst g1))
+         (locked (feed s1 10000 (locked0) nil (nominal)))
+         (d (nst (feed (warm 1 1000) 2000 (auth0) nil (tl 41000 30000 4000 5000 50 t 1000 t nil))))
+         (stale (feed d 12001 (auth0) nil (nominal)))
+         (therm (feed (warm 1 1000) 2000 (auth0) nil (tl 56000 30000 4000 5000 50 t 1000 t nil)))
+         (tick-fault (pol/policy-tick (nst therm) (cb/CLOCK-BOOTTIME) (rel-sec 3000) (rel-nsec 3000) (auth0)))
+         (clean2 (nst (feed (warm 1 1000) 2000 (auth0) nil (nominal))))
+         (tick-ok (pol/policy-tick clean2 (cb/CLOCK-BOOTTIME) (rel-sec 3000) (rel-nsec 3000) (auth0))))
+    (check "R6 a locked charge revokes grace; stale keeps derate; faulted ticks block"
+           (and (fx= (pol/policyresult-effects locked) 19)
+                (fx= (pol/policyresult-status locked) 6)
+                (pol/policy-fault? (nst locked) 16)
+                (fx= (b01 (pol/powersupplystate-derated (nst stale))) 1)
+                (fx= (pol/policyresult-effects tick-fault) 3)
+                (pol/policy-effects? (pol/policyresult-effects tick-fault) 2)
+                (fx= (pol/policyresult-effects tick-ok) 0)))))
+
+;; R6 (tick faults): a non-grace tick refuses clock and lock faults, never OK.
+(def- test-r6-tick-fault () -> i64 !io
+  (let* ((st (warm 1 1000))
+         (wrong (pol/policy-tick st (cb/CLOCK-MONOTONIC) (rel-sec 5000) (rel-nsec 5000) (auth0)))
+         (locked (pol/policy-tick st (cb/CLOCK-BOOTTIME) (rel-sec 5000) (rel-nsec 5000) (locked0))))
+    (check "R6 non-grace ticks report WRONG-CLOCK and AUTH instead of OK"
+           (and (fx= (pol/policyresult-status wrong) 1)
+                (fx= (pol/policyresult-effects wrong) 1)
+                (fx= (pol/policyresult-status locked) 6)
+                (fx= (pol/policyresult-effects locked) 1)))))
+
+;; R6 (M22/M26/M27): clamped clocks never advance stuck; invalid and stale stamp restore.
+(def- test-r6-clamped-restore () -> i64 !io
+  (let* ((cut (nst (feed (warm 2 1000) 2000 (auth0) nil (tl -1 30000 4000 5000 50 t 1000 t nil))))
+         (clamp (pol/policy-telemetry cut (cb/CLOCK-BOOTTIME) (rel-sec 0) (rel-nsec 0) (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t t)))
+         (inv-cut (feed (warm 1 1000) 2000 (auth0) nil (tl 45000 30000 4000 5000 50 t 1000 nil nil)))
+         (same-i (feed (nst inv-cut) 2000 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t nil)))
+         (next-i (feed (nst same-i) 2001 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t nil)))
+         (stale-cut (feed (warm 1 1000) 12001 (auth0) nil (tl 45000 30000 4000 5000 50 t 1000 t nil)))
+         (same-s (feed (nst stale-cut) 12001 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t nil)))
+         (next-s (feed (nst same-s) 12002 (auth0) nil (tl 25000 30000 4000 5000 50 t 1000 t nil))))
+    (check "R6 a clamped stuck sample does not advance; invalid and stale stamp restore"
+           (and (fx= (pol/policyresult-status clamp) 2)
+                (fx= (pol/powersupplystate-stuck-count (nst clamp)) 0)
+                (fx= (pol/powersupplystate-cutoff-dwell (nst next-i)) 1)
+                (fx= (pol/powersupplystate-cutoff-dwell (nst next-s)) 1)))))
+
+;; R6 (grace epoch/tick mutants): a regressed epoch revokes sample grace and tick grace.
+(def- test-r6-grace-epoch () -> i64 !io
+  (let* ((g1 (feed (pol/policy-init) 0 (auth1) nil (nominal)))
+         (g2 (feed (nst g1) 1000 (auth1) t (tl 25000 30000 4000 5000 1 nil 1000 t nil)))
+         (s1 (nst g2))
+         (reg-sample (feed s1 2000 (auth0) t (tl 25000 30000 4000 5000 1 nil 1000 t nil)))
+         (reg-tick (pol/policy-tick s1 (cb/CLOCK-BOOTTIME) (rel-sec 2000) (rel-nsec 2000) (auth0))))
+    (check "R6 a regressed epoch revokes sample and tick grace"
+           (and (fx= (pol/powersupplystate-grace-start-ms s1) 1000)
+                (fx= (pol/policyresult-status reg-sample) 4)
+                (pol/policy-fault? (nst reg-sample) 16)
+                (fx= (pol/policyresult-status reg-tick) 4)
+                (pol/policy-effects? (pol/policyresult-effects reg-tick) 2)))))
+
+;; R6 (expiry hard bit + thermal union mutants): stored hard expiries are 23,
+;; thermal, overvoltage and stuck unions keep their bits through revocation.
+(def- test-r6-expiry-unions () -> i64 !io
+  (let* ((g1 (feed (warm 1 1000) 2000 (auth0) t (tl 25000 30000 4000 5000 1 nil 1000 t nil)))
+         (s1 (nst g1))
+         (hard (feed s1 3000 (auth0) nil (tl 25000 30000 3100 5000 50 nil 1000 t nil)))
+         (tick-hard (pol/policy-tick (nst hard) (cb/CLOCK-BOOTTIME) (rel-sec 32001) (rel-nsec 32001) (auth0)))
+         (therm (feed (warm 1 1000) 2000 (auth0) nil (tl 56000 30000 4000 5000 1 nil 1000 t nil)))
+         (grace-therm (feed s1 3000 (locked0) nil (tl 56000 30000 4000 5000 50 t 1000 t nil))))
+    (check "R6 stored hard expires as 23; thermal unions with crit and revocation"
+           (and (fx= (pol/policyresult-effects tick-hard) 23)
+                (pol/policy-effects? (pol/policyresult-effects therm) 16)
+                (pol/policy-effects? (pol/policyresult-effects therm) 2)
+                (pol/policy-fault? (nst grace-therm) 8)
+                (fx= (pol/policyresult-effects grace-therm) 19)))))
+
+;; R7 (H1): only a trusted warm charge proves recovery; every other untrusted
+;; charging sample revokes open grace with 19 and keeps the grace start.
+(def- test-r7-grace-recovery-trusted () -> i64 !io
+  (let* ((g1 (feed (warm 1 1000) 2000 (auth0) t (tl 25000 30000 4000 5000 1 nil 1000 t nil)))
+         (s1 (nst g1))
+         (lk-low (feed s1 5000 (locked0) nil (tl 25000 30000 3200 5000 1 t 1000 t nil)))
+         (lk-2pct (feed s1 5000 (locked0) nil (tl 25000 30000 3300 5000 2 t 1000 t nil)))
+         (mc-low (feed-id s1 (cb/CLOCK-MONOTONIC) 5000 (auth0) nil (tl 25000 30000 3200 5000 1 t 1000 t nil)))
+         (bc-low (pol/policy-telemetry s1 (cb/CLOCK-BOOTTIME) 5001 1000000000 (auth0) nil (tl 25000 30000 3200 5000 1 t 1000 t nil)))
+         (lk-nom (feed s1 10000 (locked0) nil (nominal)))
+         (mc-nom99 (feed-id s1 (cb/CLOCK-MONOTONIC) 99000 (auth0) nil (nominal)))
+         (mc-low99 (feed-id s1 (cb/CLOCK-MONOTONIC) 99000 (auth0) nil (tl 25000 30000 3200 5000 1 t 1000 t nil)))
+         (bc-nom (pol/policy-telemetry s1 (cb/CLOCK-BOOTTIME) 5001 1000000000 (auth0) nil (nominal)))
+         (tick-after (pol/policy-tick (nst lk-nom) (cb/CLOCK-BOOTTIME) (rel-sec 32001) (rel-nsec 32001) (auth0)))
+         (tick-locked (pol/policy-tick (nst lk-nom) (cb/CLOCK-BOOTTIME) (rel-sec 33000) (rel-nsec 33000) (locked0)))
+         (trusted (feed s1 5000 (auth0) t (nominal)))
+         (e1 (feed (pol/policy-init) 0 (auth1) nil (nominal)))
+         (e2 (feed (nst e1) 1000 (auth1) t (tl 25000 30000 4000 5000 1 nil 1000 t nil)))
+         (ep-low (feed (nst e2) 2000 (auth0) nil (tl 25000 30000 3200 5000 1 t 1000 t nil))))
+    (check "R7 low or untrusted charging never proves recovery; trusted warm charge does"
+           (and (fx= (pol/powersupplystate-grace-start-ms s1) 2000)
+                (fx= (pol/policyresult-effects lk-low) 19) (fx= (pol/policyresult-status lk-low) 6)
+                (fx= (pol/policyresult-fault-mask lk-low) 16)
+                (fx= (pol/powersupplystate-grace-start-ms (nst lk-low)) 2000)
+                (fx= (pol/policyresult-effects lk-2pct) 19) (fx= (pol/policyresult-status lk-2pct) 6)
+                (fx= (pol/policyresult-fault-mask lk-2pct) 16)
+                (fx= (pol/policyresult-effects mc-low) 19) (fx= (pol/policyresult-status mc-low) 1)
+                (fx= (pol/policyresult-fault-mask mc-low) 16)
+                (fx= (pol/policyresult-effects bc-low) 19) (fx= (pol/policyresult-status bc-low) 2)
+                (fx= (pol/policyresult-fault-mask bc-low) 16)
+                (fx= (pol/policyresult-effects lk-nom) 19) (fx= (pol/policyresult-status lk-nom) 6)
+                (fx= (pol/policyresult-fault-mask lk-nom) 16)
+                (fx= (pol/policyresult-effects mc-nom99) 19) (fx= (pol/policyresult-status mc-nom99) 1)
+                (fx= (pol/policyresult-effects mc-low99) 19)
+                (fx= (pol/policyresult-effects bc-nom) 19) (fx= (pol/policyresult-status bc-nom) 2)
+                (fx= (pol/policyresult-effects tick-after) 19)
+                (fx= (pol/policyresult-effects tick-locked) 19)
+                (fx= (pol/policyresult-effects trusted) 0)
+                (fx= (pol/policyresult-max-charge-ma trusted) 1000)
+                (fx= (pol/powersupplystate-grace-start-ms (nst trusted)) -1)
+                (fx= (pol/policyresult-effects ep-low) 19) (fx= (pol/policyresult-status ep-low) 4)
+                (fx= (pol/policyresult-fault-mask ep-low) 16)))))
+
+;; R7 (M2): an untrusted emergency or stuck call never clears latched faults.
+;; Overvoltage and sensor latches survive locked, wrong-clock and epoch calls.
+(def- test-r7-untrusted-latch-preserve () -> i64 !io
+  (let* ((ov1 (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 4451 5000 50 t 1000 t nil)))
+         (s-ov (nst ov1))
+         (still1 (feed s-ov 3000 (locked0) nil (tl 25000 30000 4000 5000 50 t 1000 t t)))
+         (still2 (feed (nst still1) 4000 (locked0) nil (tl 25000 30000 4000 5000 50 t 1000 t t)))
+         (therm-mc (feed-id s-ov (cb/CLOCK-MONOTONIC) 3000 (auth0) nil (tl 56000 30000 4000 5000 50 t 1000 t nil)))
+         (crit-lk (feed s-ov 3000 (locked0) nil (tl 25000 30000 4000 5000 1 nil 1000 t nil)))
+         (inv1 (feed (warm 1 1000) 2000 (auth0) nil (tl 25000 30000 4000 5000 -1 t 1000 t nil)))
+         (s-sl (nst inv1))
+         (hard-lk (feed s-sl 3000 (locked0) nil (tl 25000 30000 3100 5000 50 t 1000 t nil)))
+         (ov-lk (feed s-sl 3000 (locked0) nil (tl 25000 30000 4451 5000 50 t 1000 t nil)))
+         (e1 (feed (pol/policy-init) 0 (auth1) nil (nominal)))
+         (ov-e (feed (nst e1) 1000 (auth1) nil (tl 25000 30000 4451 5000 50 t 1000 t nil)))
+         (hard-reg (feed (nst ov-e) 2000 (auth0) nil (tl 25000 30000 3100 5000 50 t 1000 t nil))))
+    (check "R7 untrusted emergencies and stuck calls keep latched overvoltage and sensor faults"
+           (and (fx= (pol/policyresult-fault-mask ov1) 1)
+                (fx= (pol/policyresult-fault-mask still1) 1)
+                (fx= (pol/policyresult-effects still1) 1) (fx= (pol/policyresult-status still1) 6)
+                (fx= (pol/policyresult-fault-mask still2) 5)
+                (fx= (pol/policyresult-effects still2) 13)
+                (fx= (pol/policyresult-fault-mask therm-mc) 9)
+                (fx= (pol/policyresult-effects therm-mc) 3) (fx= (pol/policyresult-status therm-mc) 1)
+                (fx= (pol/policyresult-fault-mask crit-lk) 17)
+                (fx= (pol/policyresult-effects crit-lk) 19) (fx= (pol/policyresult-status crit-lk) 6)
+                (fx= (pol/policyresult-fault-mask inv1) 2)
+                (fx= (pol/policyresult-fault-mask hard-lk) 18)
+                (fx= (pol/policyresult-effects hard-lk) 23) (fx= (pol/policyresult-status hard-lk) 6)
+                (fx= (pol/policyresult-fault-mask ov-lk) 3)
+                (fx= (pol/policyresult-effects ov-lk) 1)
+                (fx= (pol/policyresult-fault-mask hard-reg) 17)
+                (fx= (pol/policyresult-effects hard-reg) 23) (fx= (pol/policyresult-status hard-reg) 4)))))
+
+;; R8 (H1): retained grace pauses while trusted charging is safe, then bites on discharge.
+(def- test-r8-charging-pause () -> i64 !io
+  (let* ((g1 (feed (warm 1 1000) 2000 (auth0) t (tl 25000 30000 3200 5000 1 nil 1000 t nil)))
+         (s1 (nst g1))
+         (d1 (feed s1 11000 (auth0) t (tl 25000 30000 3200 5000 1 nil 1000 t nil)))
+         (c1 (feed (nst d1) 12000 (auth0) t (tl 25000 30000 3200 5000 1 t 1000 t nil)))
+         (c2 (feed (nst c1) 20000 (auth0) t (tl 25000 30000 3200 5000 1 t 1000 t nil)))
+         (c3 (feed (nst c2) 29000 (auth0) t (tl 25000 30000 3200 5000 1 t 1000 t nil)))
+         (c4 (feed (nst c3) 33000 (auth0) t (tl 25000 30000 3200 5000 1 t 1000 t nil)))
+         (tick (pol/policy-tick (nst c4) (cb/CLOCK-BOOTTIME) (rel-sec 33000) (rel-nsec 33000) (auth0)))
+         (tick2 (pol/policy-tick (nst tick) (cb/CLOCK-BOOTTIME) (rel-sec 34000) (rel-nsec 34001) (auth0)))
+         (g2 (feed (warm 1 1000) 2000 (auth0) t (tl 25000 30000 4000 5000 2 nil 1000 t nil)))
+         (h1 (feed (nst g2) 11000 (auth0) t (tl 25000 30000 4000 5000 2 t 1000 t nil)))
+         (h2 (feed (nst h1) 21000 (auth0) t (tl 25000 30000 4000 5000 2 t 1000 t nil)))
+         (h3 (feed (nst h2) 31000 (auth0) t (tl 25000 30000 4000 5000 2 t 1000 t nil)))
+         (tick-h (pol/policy-tick (nst h3) (cb/CLOCK-BOOTTIME) (rel-sec 32000) (rel-nsec 32000) (auth0)))
+         (g3 (feed (warm 1 1000) 2000 (auth0) t (tl 25000 30000 3200 5000 1 nil 1000 t nil)))
+         (e1 (feed (nst g3) 11000 (auth0) nil (tl 25000 30000 3200 5000 1 t 1000 t nil)))
+         (e2 (feed (nst e1) 20000 (auth0) nil (tl 25000 30000 3200 5000 1 t 1000 t nil)))
+         (e3 (feed (nst e2) 25000 (auth0) nil (tl 25000 30000 3200 5000 1 t 1000 t nil)))
+         (tick-e (pol/policy-tick (nst e3) (cb/CLOCK-BOOTTIME) (rel-sec 32000) (rel-nsec 32001) (auth0)))
+         (back (feed (nst tick) 34000 (auth0) t (tl 25000 30000 3200 5000 1 nil 1000 t nil))))
+    (check "R8 charging past grace expiry stays alive; discharge after it shuts down"
+           (and (fx= (pol/powersupplystate-grace-start-ms s1) 2000)
+                (fx= (pol/policyresult-effects c4) 0)
+                (fx= (pol/policyresult-fault-mask c4) 0)
+                (fx= (pol/policyresult-max-charge-ma c4) 1000)
+                (fx= (pol/powersupplystate-grace-start-ms (nst c4)) 2000)
+                (fx= (pol/policyresult-status tick) 0)
+                (fx= (pol/policyresult-effects tick) 0)
+                (fx= (pol/policyresult-max-charge-ma tick) 1000)
+                (fx= (pol/powersupplystate-grace-start-ms (nst tick)) 2000)
+                (fx= (pol/policyresult-status tick2) 0)
+                (fx= (pol/policyresult-effects tick2) 0)
+                (fx= (pol/powersupplystate-grace-start-ms (nst h3)) 2000)
+                (fx= (pol/policyresult-status tick-h) 0)
+                (fx= (pol/policyresult-effects tick-h) 0)
+                (fx= (pol/policyresult-max-charge-ma tick-h) 1000)
+                (fx= (pol/policyresult-status tick-e) 0)
+                (fx= (pol/policyresult-effects tick-e) 0)
+                (fx= (pol/policyresult-fault-mask back) 16)
+                (pol/policy-effects? (pol/policyresult-effects back) 2)))))
+
+;; R8 (M1): a 1 mV wobble never reopens grace; only 5 percent and 3450 mV close it.
+(def- test-r8-wobble-nonrenew () -> i64 !io
+  (let* ((g1 (feed (warm 1 1000) 2000 (auth0) t (tl 25000 30000 3300 5000 50 nil 1000 t nil)))
+         (s1 (nst g1))
+         (w1 (feed s1 3000 (auth0) t (tl 25000 30000 3301 5000 50 nil 1000 t nil)))
+         (w2 (feed (nst w1) 11000 (auth0) t (tl 25000 30000 3300 5000 50 nil 1000 t nil)))
+         (w3 (feed (nst w2) 21000 (auth0) t (tl 25000 30000 3301 5000 50 nil 1000 t nil)))
+         (w4 (feed (nst w3) 31000 (auth0) t (tl 25000 30000 3300 5000 50 nil 1000 t nil)))
+         (tick (pol/policy-tick (nst w4) (cb/CLOCK-BOOTTIME) (rel-sec 32001) (rel-nsec 32001) (auth0)))
+         (mid1 (feed s1 3000 (auth0) t (tl 25000 30000 3400 5000 4 nil 1000 t nil)))
+         (mid2 (feed s1 3000 (auth0) t (tl 25000 30000 3449 5000 5 nil 1000 t nil)))
+         (mid3 (feed s1 3000 (auth0) t (tl 25000 30000 3450 5000 4 nil 1000 t nil)))
+         (rec (feed s1 3000 (auth0) t (tl 25000 30000 3450 5000 5 nil 1000 t nil)))
+         (fresh (feed (nst rec) 4000 (auth0) t (tl 25000 30000 3200 5000 1 nil 1000 t nil))))
+    (check "R8 3300 to 3301 wobble keeps grace start 2000; 5 and 3450 clear and reopen fresh"
+           (and (fx= (pol/powersupplystate-grace-start-ms s1) 2000)
+                (fx= (pol/powersupplystate-grace-start-ms (nst w1)) 2000)
+                (fx= (pol/powersupplystate-grace-start-ms (nst w2)) 2000)
+                (fx= (pol/powersupplystate-grace-start-ms (nst w3)) 2000)
+                (fx= (pol/powersupplystate-grace-start-ms (nst w4)) 2000)
+                (pol/policy-fault? (nst tick) 16)
+                (pol/policy-effects? (pol/policyresult-effects tick) 2)
+                (fx= (pol/powersupplystate-grace-start-ms (nst mid1)) 2000)
+                (fx= (pol/powersupplystate-grace-start-ms (nst mid2)) 2000)
+                (fx= (pol/powersupplystate-grace-start-ms (nst mid3)) 2000)
+                (fx= (pol/powersupplystate-grace-start-ms (nst rec)) -1)
+                (fx= (pol/powersupplystate-grace-start-ms (nst fresh)) 4000)))))
+
+;; R8 (fail-closed): untrusted charging and gate faults never bypass grace.
+(def- test-r8-untrusted-still-closed () -> i64 !io
+  (let* ((g1 (feed (warm 1 1000) 2000 (auth0) t (tl 25000 30000 3200 5000 1 nil 1000 t nil)))
+         (s1 (nst g1))
+         (lk (feed s1 5000 (locked0) nil (nominal)))
+         (mc (feed-id s1 (cb/CLOCK-MONOTONIC) 5000 (auth0) nil (nominal)))
+         (bc (pol/policy-telemetry s1 (cb/CLOCK-BOOTTIME) 5001 1000000000 (auth0) nil (nominal)))
+         (chk (feed s1 11000 (auth0) t (tl 25000 30000 3200 5000 1 t 1000 t nil)))
+         (sch (nst chk))
+         (tick-lk (pol/policy-tick sch (cb/CLOCK-BOOTTIME) (rel-sec 32000) (rel-nsec 32000) (locked0)))
+         (tick-mc (pol/policy-tick sch (cb/CLOCK-MONOTONIC) (rel-sec 32000) (rel-nsec 32000) (auth0)))
+         (e1 (feed (pol/policy-init) 0 (auth1) nil (nominal)))
+         (e2 (feed (nst e1) 1000 (auth1) t (tl 25000 30000 3200 5000 1 nil 1000 t nil)))
+         (es (nst e2))
+         (ech (feed es 11000 (auth1) t (tl 25000 30000 3200 5000 1 t 1000 t nil)))
+         (tick-ep (pol/policy-tick (nst ech) (cb/CLOCK-BOOTTIME) (rel-sec 20000) (rel-nsec 20000) (auth0))))
+    (check "R8 untrusted samples and ticks still revoke retained grace with shutdown"
+           (and (fx= (pol/policyresult-effects lk) 19) (fx= (pol/policyresult-status lk) 6)
+                (fx= (pol/powersupplystate-grace-start-ms (nst lk)) 2000)
+                (fx= (pol/policyresult-effects mc) 19) (fx= (pol/policyresult-status mc) 1)
+                (fx= (pol/policyresult-effects bc) 19) (fx= (pol/policyresult-status bc) 2)
+                (fx= (pol/powersupplystate-grace-start-ms sch) 2000)
+                (fx= (pol/policyresult-effects tick-lk) 19) (fx= (pol/policyresult-status tick-lk) 6)
+                (pol/policy-fault? (nst tick-lk) 16)
+                (fx= (pol/policyresult-effects tick-mc) 19)
+                (fx= (pol/policyresult-status tick-ep) 4)
+                (pol/policy-effects? (pol/policyresult-effects tick-ep) 2)))))
+
+;; Open grace opened at 1000, then clean low call-sag refreshes at 2000,
+;; 10000, 19000 and 28000 (every gap below STALE-MS, so no stale latch) leave
+;; 3 s on the 31000 deadline. Every probe spikes at 29000. The refreshed
+;; state has grace 1000, no pending effects and no fault mask.
+(def- open-grace () -> pol/PowerSupplyState
+  (let* ((g1 (feed (warm 1 1000) 1000 (auth0) t (tl 25000 30000 3300 5000 50 nil 1000 t nil)))
+         (g2 (feed (nst g1) 2000 (auth0) t (tl 25000 30000 3300 5000 50 nil 1000 t nil)))
+         (g3 (feed (nst g2) 10000 (auth0) t (tl 25000 30000 3300 5000 50 nil 1000 t nil)))
+         (g4 (feed (nst g3) 19000 (auth0) t (tl 25000 30000 3300 5000 50 nil 1000 t nil))))
+    (nst (feed (nst g4) 28000 (auth0) t (tl 25000 30000 3300 5000 50 nil 1000 t nil)))))
+
+;; R9 (M1 single shots): no fault sample at or above 5 percent and 3450 mV
+;; proves recovery. Battery overvoltage, bus overvoltage, JEITA cold cutoff,
+;; a stuck observation and a stale gap all keep grace start 1000, never reset
+;; it to -1, and every one still shuts down with 19 on the 33000 tick.
+(def- test-r9-fault-spike-keeps-grace () -> i64 !io
+  (let* ((pre (open-grace))
+         (pre-tk (pol/policy-tick pre (cb/CLOCK-BOOTTIME) (rel-sec 30999) (rel-nsec 30999) (auth0)))
+         (ov (feed pre 29000 (auth0) t (tl 25000 30000 4451 5000 20 nil 1000 t nil)))
+         (bov (feed pre 29000 (auth0) t (tl 25000 30000 3450 21001 20 nil 1000 t nil)))
+         (jc (feed pre 29000 (auth0) t (tl -1 30000 3450 5000 5 nil 1000 t nil)))
+         (ov-tk (pol/policy-tick (nst ov) (cb/CLOCK-BOOTTIME) (rel-sec 33000) (rel-nsec 33000) (auth0)))
+         (bov-tk (pol/policy-tick (nst bov) (cb/CLOCK-BOOTTIME) (rel-sec 33000) (rel-nsec 33000) (auth0)))
+         (jc-tk (pol/policy-tick (nst jc) (cb/CLOCK-BOOTTIME) (rel-sec 33000) (rel-nsec 33000) (auth0)))
+         (cut (feed pre 28500 (auth0) t (tl 46000 30000 3450 5000 5 nil 1000 t nil)))
+         (stk (feed (nst cut) 29000 (auth0) t (tl 25000 30000 3450 5000 5 nil 1000 t t)))
+         (stk-tk (pol/policy-tick (nst stk) (cb/CLOCK-BOOTTIME) (rel-sec 33000) (rel-nsec 33000) (auth0)))
+         (st0 (feed (warm 1 1000) 2000 (auth0) t (tl 25000 30000 3300 5000 50 nil 1000 t nil)))
+         (st-tick (pol/policy-tick (nst st0) (cb/CLOCK-BOOTTIME) (rel-sec 28000) (rel-nsec 28000) (auth0)))
+         (stale (feed (nst st-tick) 29000 (auth0) t (tl 25000 30000 3450 5000 5 nil 1000 t nil)))
+         (stale-tk (pol/policy-tick (nst stale) (cb/CLOCK-BOOTTIME) (rel-sec 33000) (rel-nsec 33000) (auth0))))
+    (check "R9 fault spikes at the recovery floors keep grace 1000 and still shut down 19"
+      (and (fx= (pol/powersupplystate-grace-start-ms pre) 1000)
+           (fx= (pol/powersupplystate-pending-effects pre) 0)
+           (fx= (pol/powersupplystate-fault-mask pre) 0)
+           (fx= (pol/policyresult-effects pre-tk) 0)
+           (fx= (pol/powersupplystate-grace-start-ms (nst ov)) 1000)
+           (fx= (pol/powersupplystate-grace-start-ms (nst bov)) 1000)
+           (fx= (pol/powersupplystate-grace-start-ms (nst jc)) 1000)
+           (fx= (pol/policyresult-effects ov-tk) 19)
+           (fx= (pol/policyresult-effects bov-tk) 19)
+           (fx= (pol/policyresult-effects jc-tk) 19)
+           (pol/policy-fault? (nst ov-tk) 16)
+           (fx= (pol/powersupplystate-grace-start-ms (nst cut)) 1000)
+           (fx= (pol/powersupplystate-grace-start-ms (nst stk)) 1000)
+           (fx= (pol/policyresult-effects stk-tk) 19)
+           (pol/policy-fault? (nst stk-tk) 16)
+           (fx= (pol/policyresult-effects st-tick) 1)
+           (fx= (pol/powersupplystate-grace-start-ms (nst stale)) 2000)
+           (fx= (pol/policyresult-effects stale-tk) 19)
+           (pol/policy-fault? (nst stale-tk) 16)
+           (fx= (pol/policyresult-status stale-tk) 0)))))
+
+;; Spike-loop accumulator: post state, shutdown count, grace-reset count
+;; and first shutdown sample time (or -1).
+(struct Spike (pst pol/PowerSupplyState) (shuts i64) (resets i64) (first i64))
+
+;; Zero accumulator on a fresh open-grace window.
+(def- loop-zero () -> Spike (make-Spike (open-grace) 0 0 -1))
+
+;; One 1 s + 500 ms tick pair for the loop. Every 25th sample is the spike
+;; kind; the rest sag at 3300 mV on the live call with the judge latched out.
+(def- spike-sample ((i i64) (kind i64)) -> pol/Telemetry
+  (cond
+    ((not (fx= (fxmod (fx+ i 1) 25) 0))
+     (tl 25000 30000 3300 5000 50 nil 1000 t nil))
+    ((fx= kind 1) (tl 25000 30000 4451 5000 20 nil 1000 t nil))
+    ((fx= kind 2) (tl 25000 30000 3450 21001 20 nil 1000 t nil))
+    (t (tl -1 30000 3450 5000 5 nil 1000 t nil))))
+
+;; Run n loop samples forward from rel, counting shutdown outcomes and grace resets.
+;; A fault spike that resets the window renews grace and suppresses shutdown;
+;; with the fix the window survives and the loop shuts down past 31000.
+(def- spike-loop ((st pol/PowerSupplyState) (rel i64) (i i64) (kind i64) (n i64) (acc Spike)) -> Spike
+  (if (fx>= i n) acc
+    (let* ((gs-before (pol/powersupplystate-grace-start-ms st))
+           (r (feed st rel (auth0) t (spike-sample i kind)))
+           (tk (pol/policy-tick (nst r) (cb/CLOCK-BOOTTIME) (rel-sec (fx+ rel 500)) (rel-nsec (fx+ rel 500)) (auth0)))
+           (shut (or (pol/policy-effects? (pol/policyresult-effects r) 2)
+                      (pol/policy-effects? (pol/policyresult-effects tk) 2)))
+           (gs-after (pol/powersupplystate-grace-start-ms (nst tk)))
+           (reset (and (fx>= gs-before 0) (fx< gs-after 0)))
+           (first2 (if (and (fx< (spike-first acc) 0) shut) rel (spike-first acc))))
+      (spike-loop (nst tk) (fx+ rel 1000) (fx+ i 1) kind n
+                  (make-Spike (nst tk) (fx+ (spike-shuts acc) (b01 shut)) (fx+ (spike-resets acc) (b01 reset)) first2)))))
+
+;; R9 (M1 loops): spike every 25th sample during the call sag, forward
+;; from 29000. Without the fault exclusions each spike resets grace and
+;; shutdown never fires. With them the loop shuts down, never resets, and
+;; ends on the original 1000 (first shutdown at 31000).
+(def- test-r9-spike-loop-shutdown () -> i64 !io
+  (let* ((l0 (spike-loop (spike-pst (loop-zero)) 29000 0 0 120 (loop-zero)))
+         (l1 (spike-loop (spike-pst (loop-zero)) 29000 0 1 120 (loop-zero)))
+         (l2 (spike-loop (spike-pst (loop-zero)) 29000 0 2 120 (loop-zero)))
+         (l3 (spike-loop (spike-pst (loop-zero)) 29000 0 3 120 (loop-zero))))
+    (check "R9 periodic fault spikes never suppress grace shutdown"
+      (and (fx> (spike-shuts l0) 0) (fx= (spike-resets l0) 0)
+           (fx= (spike-first l0) 31000)
+           (fx= (pol/powersupplystate-grace-start-ms (spike-pst l0)) 1000)
+           (fx> (spike-shuts l1) 0) (fx= (spike-resets l1) 0)
+           (fx= (spike-first l1) 31000)
+           (fx= (pol/powersupplystate-grace-start-ms (spike-pst l1)) 1000)
+           (fx> (spike-shuts l2) 0) (fx= (spike-resets l2) 0)
+           (fx= (spike-first l2) 31000)
+           (fx= (pol/powersupplystate-grace-start-ms (spike-pst l2)) 1000)
+           (fx> (spike-shuts l3) 0) (fx= (spike-resets l3) 0)
+           (fx= (spike-first l3) 31000)
+           (fx= (pol/powersupplystate-grace-start-ms (spike-pst l3)) 1000)))))
+
+;; R9 (L3): grace expired and charging-paused, a stale watchdog tick still
+;; takes the shutdown path (effects 19), never the stale sensor-lost path
+;; (effects 1). The last good stamp is at 29000, the tick at 39500.
+(def- test-r9-stale-paused-tick () -> i64 !io
+  (let* ((g1 (feed (warm 1 1000) 2000 (auth0) t (tl 25000 30000 3200 5000 1 nil 1000 t nil)))
+         (c1 (feed (nst g1) 11000 (auth0) t (tl 25000 30000 3200 5000 1 t 1000 t nil)))
+         (c2 (feed (nst c1) 20000 (auth0) t (tl 25000 30000 3200 5000 1 t 1000 t nil)))
+         (c3 (feed (nst c2) 29000 (auth0) t (tl 25000 30000 3200 5000 1 t 1000 t nil)))
+         (tick (pol/policy-tick (nst c3) (cb/CLOCK-BOOTTIME) (rel-sec 39500) (rel-nsec 39500) (auth0))))
+    (check "R9 stale tick while charging-paused takes shutdown 19, never sensor-lost 1"
+      (and (fx= (pol/powersupplystate-grace-start-ms (nst c3)) 2000)
+           (fx= (pol/policyresult-effects c3) 0)
+           (fx= (pol/policyresult-status tick) 0)
+           (fx= (pol/policyresult-effects tick) 19)
+           (pol/policy-fault? (nst tick) 16)))))
+
+;; R10 (M1) entry sample that issues a cutoff: a zero request at 3300 mV,
+;; a JEITA cold cutoff, or an invalid sensor readback. Each still arms the
+;; unresolved still-charging path that the duplicate stamp exercises.
+(def- dup-entry ((kind i64)) -> pol/Telemetry
+  (cond
+    ((fx= kind 1) (tl -1 30000 3450 5000 20 nil 1000 t nil))
+    ((fx= kind 2) (tl 25000 30000 3450 5000 20 nil 1000 nil nil))
+    (t (tl 25000 30000 3300 5000 50 nil 0 t nil))))
+
+;; One still-charging readback at the recovery floors (3450 mV, 20 percent).
+(def- dup-still () -> pol/Telemetry (tl 25000 30000 3450 5000 20 nil 1000 t t))
+
+;; One discharging low sample that breaks a stuck run (3300 mV, 50 percent).
+(def- dup-dis () -> pol/Telemetry (tl 25000 30000 3300 5000 50 nil 1000 t nil))
+
+;; R10 (M1 single shots): a duplicate-timestamp still-charging readback while
+;; a cutoff is issued never proves recovery. After a zero request, a JEITA
+;; cutoff and an invalid sample, the first still at 29200 and the duplicate
+;; at 29200 keep grace 1000 with limit zero and a single stuck count, the
+;; 30000 discharge keeps it, and the 33000 tick still shuts down with 19.
+;; Reverting the unresolved check to distinct-time-only clears grace at the
+;; duplicate and fails every clause here.
+(def- test-r10-dup-single () -> i64 !io
+  (let* ((pre (open-grace))
+         (r0 (feed pre 29000 (auth0) t (dup-entry 0)))
+         (r1 (feed (nst r0) 29200 (auth0) t (dup-still)))
+         (r2 (feed (nst r1) 29200 (auth0) t (dup-still)))
+         (rd (feed (nst r2) 30000 (auth0) t (dup-dis)))
+         (rd-tk (pol/policy-tick (nst rd) (cb/CLOCK-BOOTTIME) (rel-sec 33000) (rel-nsec 33000) (auth0)))
+         (j0 (feed pre 29000 (auth0) t (dup-entry 1)))
+         (j1 (feed (nst j0) 29200 (auth0) t (dup-still)))
+         (j2 (feed (nst j1) 29200 (auth0) t (dup-still)))
+         (jd (feed (nst j2) 30000 (auth0) t (dup-dis)))
+         (jd-tk (pol/policy-tick (nst jd) (cb/CLOCK-BOOTTIME) (rel-sec 33000) (rel-nsec 33000) (auth0)))
+         (v0 (feed pre 29000 (auth0) t (dup-entry 2)))
+         (v1 (feed (nst v0) 29200 (auth0) t (dup-still)))
+         (v2 (feed (nst v1) 29200 (auth0) t (dup-still)))
+         (vd (feed (nst v2) 30000 (auth0) t (dup-dis)))
+         (vd-tk (pol/policy-tick (nst vd) (cb/CLOCK-BOOTTIME) (rel-sec 33000) (rel-nsec 33000) (auth0))))
+    (check "R10 duplicate still after req0 JEITA invalid keeps grace and shuts down"
+      (and (fx= (pol/powersupplystate-grace-start-ms (nst r0)) 1000)
+           (fx= (pol/powersupplystate-grace-start-ms (nst r1)) 1000)
+           (fx= (pol/powersupplystate-grace-start-ms (nst r2)) 1000)
+           (fx= (pol/policyresult-effects r2) 1)
+           (fx= (pol/policyresult-max-charge-ma r2) 0)
+           (pol/powersupplystate-cutoff-issued (nst r2))
+           (fx= (pol/powersupplystate-stuck-count (nst r2)) 1)
+           (fx= (pol/powersupplystate-grace-start-ms (nst rd)) 1000)
+           (fx= (pol/policyresult-effects rd-tk) 19)
+           (fx= (pol/powersupplystate-grace-start-ms (nst j0)) 1000)
+           (fx= (pol/powersupplystate-grace-start-ms (nst j1)) 1000)
+           (fx= (pol/powersupplystate-grace-start-ms (nst j2)) 1000)
+           (fx= (pol/powersupplystate-stuck-count (nst j2)) 1)
+           (fx= (pol/powersupplystate-grace-start-ms (nst jd)) 1000)
+           (fx= (pol/policyresult-effects jd-tk) 19)
+           (fx= (pol/powersupplystate-grace-start-ms (nst v0)) 1000)
+           (fx= (pol/powersupplystate-grace-start-ms (nst v1)) 1000)
+           (fx= (pol/powersupplystate-grace-start-ms (nst v2)) 1000)
+           (fx= (pol/powersupplystate-stuck-count (nst v2)) 1)
+           (fx= (pol/powersupplystate-grace-start-ms (nst vd)) 1000)
+           (fx= (pol/policyresult-effects vd-tk) 19)))))
+
+;; Run n duplicate-still iterations forward from rel: still, duplicate still
+;; and discharging break at one stamp, then a tick 500 ms later. The break
+;; resets the stuck count so no two distinct stills can confirm the shutdown.
+;; A duplicate that clears grace reopens a fresh window on the break and
+;; suppresses shutdown; keeping grace shuts down past 31000.
+(def- dup-loop ((st pol/PowerSupplyState) (rel i64) (i i64) (n i64) (acc Spike)) -> Spike
+  (if (fx>= i n) acc
+    (let* ((gs-before (pol/powersupplystate-grace-start-ms st))
+           (r1 (feed st rel (auth0) t (dup-still)))
+           (r2 (feed (nst r1) rel (auth0) t (dup-still)))
+           (d (feed (nst r2) rel (auth0) t (dup-dis)))
+           (tk (pol/policy-tick (nst d) (cb/CLOCK-BOOTTIME) (rel-sec (fx+ rel 500)) (rel-nsec (fx+ rel 500)) (auth0)))
+           (shut (or (pol/policy-effects? (pol/policyresult-effects r1) 2)
+                      (pol/policy-effects? (pol/policyresult-effects r2) 2)
+                      (pol/policy-effects? (pol/policyresult-effects d) 2)
+                      (pol/policy-effects? (pol/policyresult-effects tk) 2)))
+           (gs-dup (pol/powersupplystate-grace-start-ms (nst r2)))
+           (gs-after (pol/powersupplystate-grace-start-ms (nst tk)))
+           (reset (or (and (fx>= gs-before 0) (fx< gs-dup 0)) (and (fx>= gs-before 0) (fx< gs-after 0))))
+           (first2 (if (and (fx< (spike-first acc) 0) shut) rel (spike-first acc))))
+      (dup-loop (nst tk) (fx+ rel 1000) (fx+ i 1) n
+                (make-Spike (nst tk) (fx+ (spike-shuts acc) (b01 shut)) (fx+ (spike-resets acc) (b01 reset)) first2)))))
+
+;; R10 (M1 loops): 120 duplicate-still iterations after each cutoff entry.
+;; Each loop shuts down, never resets grace, and ends on the original 1000.
+;; Reverting the unresolved check to distinct-time-only clears grace on
+;; every duplicate, so each loop then fails on resets, first and final grace.
+(def- test-r10-dup-loop () -> i64 !io
+  (let* ((e0 (feed (open-grace) 29000 (auth0) t (dup-entry 0)))
+         (l0 (dup-loop (nst e0) 29000 0 120 (make-Spike (nst e0) 0 0 -1)))
+         (e1 (feed (open-grace) 29000 (auth0) t (dup-entry 1)))
+         (l1 (dup-loop (nst e1) 29000 0 120 (make-Spike (nst e1) 0 0 -1)))
+         (e2 (feed (open-grace) 29000 (auth0) t (dup-entry 2)))
+         (l2 (dup-loop (nst e2) 29000 0 120 (make-Spike (nst e2) 0 0 -1))))
+    (check "R10 duplicate-still loops keep grace and shut down"
+      (and (fx> (spike-shuts l0) 0) (fx= (spike-resets l0) 0)
+           (fx= (spike-first l0) 31000)
+           (fx= (pol/powersupplystate-grace-start-ms (spike-pst l0)) 1000)
+           (fx> (spike-shuts l1) 0) (fx= (spike-resets l1) 0)
+           (fx= (spike-first l1) 31000)
+           (fx= (pol/powersupplystate-grace-start-ms (spike-pst l1)) 1000)
+           (fx> (spike-shuts l2) 0) (fx= (spike-resets l2) 0)
+           (fx= (spike-first l2) 31000)
+           (fx= (pol/powersupplystate-grace-start-ms (spike-pst l2)) 1000)))))
+
+;; Run every test; exit nonzero on any failure.
+(def xa-cli-main () -> i64 !io
+  (let ((failures (+ (test-constants) (test-wrong-clock) (test-bad-clock) (test-clamped-clock)
+                     (test-emergency-wrong-clock) (test-emergency-bad-clock) (test-jeita-edges)
+                     (test-request-caps) (test-cold-hysteresis) (test-hot-hysteresis)
+                     (test-thermal-edges) (test-meltdown-edges) (test-overvoltage)
+                     (test-critical-trigger) (test-critical-grace) (test-sensor-lost)
+                     (test-invalid) (test-stale-telemetry) (test-stale-tick)
+                     (test-charger-stuck) (test-epoch) (test-epoch-emergency)
+                     (test-boot-window) (test-freshness-freeze) (test-stuck-latch)
+                     (test-stuck-thermal) (test-fence-before-clock) (test-grace-bound)
+                     (test-clock-discipline) (test-hysteresis-dwell)
+                     (test-counters) (test-hash) (test-oracle)
+                     (test-r3-stuck-bad-clock) (test-r3-hardoff-retained) (test-r3-grace-nonrenew-toggle)
+                     (test-r3-grace-tick-expiry) (test-r3-grace-failsafe) (test-r3-jeita-distinct)
+                     (test-r3-watermarks) (test-r3-pending-until-confirm)
+                     (test-r4-ack-partial) (test-r4-hardoff-union) (test-r4-grace-stale-tick)
+                     (test-r4-grace-invalid) (test-r4-invalid-hardoff) (test-r4-derate-band)
+                     (test-r4-dwell-reset) (test-r4-watermarks-focus) (test-r4-pending-limit)
+                     (test-r4-grace-blip) (test-r4-emergency-dwell) (test-r4-tick-fault)
+                     (test-r4-stuck-settle) (test-r4-charging-hardoff) (test-r4-hash-restore)
+                     (test-r5-tick-recovery) (test-r5-grace-charging) (test-r5-grace-untrusted)
+                     (test-r5-invalid-expiry) (test-r5-hard-floor-independent) (test-r5-derate-survives)
+                     (test-r5-stuck-distinct) (test-r5-cutoff-issued) (test-r5-no-regrace-after-ack)
+                     (test-r5-coherency) (test-r5-stuck-invalid) (test-r5-stuck-refusal)
+                     (test-r5-emergency-restore)
+                     (test-r6-stuck-missing-thermistor) (test-r6-stuck-duplicate)
+                     (test-r6-grace-invalid-hard) (test-r6-blip-nonrenew)
+                     (test-r6-grace-mask-freshness) (test-r6-derate-cutoff)
+                     (test-r6-grace-drain) (test-r6-still-call) (test-r6-locked-charge)
+                     (test-r6-tick-fault) (test-r6-clamped-restore) (test-r6-grace-epoch)
+                     (test-r6-expiry-unions)
+                     (test-r7-grace-recovery-trusted) (test-r7-untrusted-latch-preserve)
+                     (test-r8-charging-pause) (test-r8-wobble-nonrenew) (test-r8-untrusted-still-closed)
+                     (test-r9-fault-spike-keeps-grace) (test-r9-spike-loop-shutdown) (test-r9-stale-paused-tick) (test-r10-dup-single) (test-r10-dup-loop))))
+    (if (fx= failures 0) (progn (print "[PASS] test_power_supply_thermal_throttle_policy") 0)
+      (progn (print (cat "[FAIL] test_power_supply_thermal_throttle_policy: " (str failures) " failed")) 1))))
