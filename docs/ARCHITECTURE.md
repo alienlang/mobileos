@@ -704,6 +704,7 @@ state by name, and the phone stays locked until the owner can supply the real se
   verification, and the prompt UI stay with the caller, and no debug daemon runs yet.
 - **Modem and Wi-Fi:** ModemManager and NetworkManager as separate daemons over D-Bus. Optional, sandboxed, and not in
   Milestone 1.
+  `hal/linux/wifi_probe_privacy_policy.aln` already holds the pure Wi-Fi rules that daemon must obey: wildcard probes from a rotating random MAC, one stable MAC per saved SSID, and a WPA3/PMF floor that refuses downgrades. Joining is two steps: `wifi-join` authorizes only and `wifi-complete-join` enrolls or ratchets after the handshake. Scan records name their epoch, so a late callback cannot leak into the next listener's buffer. Policy state is volatile across a host restart; `wifi-init` starts empty.
 - **App sandbox:** separate mount, PID, IPC and network namespaces set up by PID 1, an unprivileged user id,
   `no_new_privs`, a seccomp allow-list that also blocks new namespaces, and cgroup limits on memory and process count.
   System roles are protected from the out-of-memory killer.
