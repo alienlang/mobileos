@@ -96,6 +96,8 @@ Most general modules in `core/` are adapters. Each one imports an upstream libra
 These `core/` modules import no `os.*` library:
 
 - `core/amhal.aln` is mobile-specific. `core/app_surface.aln` and `core/replay.aln` build on it and `core/raster.aln`.
+- `core/settings_schema_policy.aln` holds the schema and write rules for a closed 13-key brokered subset of the settings,
+  for a future settings broker that is not implemented yet.
 
 General modules that are still local are tracked for upstream migration. They are not precedent for adding new general
 OS libraries here.
