@@ -1,0 +1,885 @@
+;;; hal/linux/biometric_lockout_policy.aln -- Biometric unlock and strong-auth lockout policy (pure, --caps none).
+;;;
+;;; This module decides whether a fingerprint or face match from the Linux TEE sensor may count as an
+;;; authentication, and it charges every failed match to one counter shared by both sensor classes. It does
+;;; not unlock core.authority itself: that module has no biometric handoff, so the integration still needs
+;;; one, and the caller must never fake a PIN success to get around the gap. A BIO-OK here says only that
+;;; the biometric proof was good enough at that instant. Likewise, a fresh primary confirmation means a
+;;; recent PIN unlock, because core.authority cannot re-check a PIN on an unlocked device yet.
+;;;
+;;; Trust boundary. One trusted HAL role owns the BioState, the ClockBase and the AuthorityState, and it
+;;; passes every call the newest copies of all three. The module reads no clock and verifies no TEE message,
+;;; so the role has these duties:
+;;;   - It feeds raw CLOCK_BOOTTIME clock_gettime readings here and lets this module call clock-base-observe
+;;;     itself, rather than handing in a ClockStep that other code could have built. The module refuses
+;;;     CLOCK_MONOTONIC and every other clock before it observes anything, so suspended time always counts
+;;;     and a wrong clock can never anchor the ClockBase. ClockBase and ClockStep do export constructors,
+;;;     so the role must still never accept either one from a less trusted channel. A ClockBase that
+;;;     also times input needs its devices set to CLOCK_BOOTTIME as well.
+;;;   - It verifies the TEE channel (for example its MAC) before it builds a BioAssertion. match-ok is
+;;;     hardware-verified evidence, never a boolean that an app or a sensor driver may simply assert.
+;;;   - It draws nonces from a persistent, strictly increasing challenge counter. A nonce at or below the
+;;;     last issued one is refused, including after a reboot, so an old assertion can never become live again.
+;;;   - It serializes authority transitions through these calls. The policy ratchets the session, focus and
+;;;     barrier epochs that it has seen and refuses older snapshots, but a state machine cannot refuse a
+;;;     snapshot from before a lock that nobody ever showed it.
+;;;   - It calls bio-note-lock when the device locks. A lock that the policy only notices later has an
+;;;     unknown start, which the weak-sensor rules below treat far more strictly. A first note on an
+;;;     unlocked-to-locked transition never invents a start from its receipt time, because that would
+;;;     move the start forward and stretch the weak window. Only a lock the policy itself witnessed
+;;;     through a PIN failure is stamped. A repeated or late note while the policy already knows the
+;;;     device is locked never gives that lock a newer start. Repeated auth-lock-immediate calls bump
+;;;     the session epoch, so the policy keys this rule on its own lock tracking, never on that epoch.
+;;;   - For an out-of-band enrollment change, it reports the generation and both template counts from the
+;;;     verified TEE channel together. The policy has no trustworthy way to guess the new store.
+;;;
+;;; Rules:
+;;;   - Every admitting, verifying and tick call requires CLOCK_BOOTTIME and CLOCK-OK. A clamped, wrong
+;;;     or invalid reading, and a clock behind the last accepted time, all refuse with the policy
+;;;     untouched, so regressed time can never satisfy a cooldown, an expiry or a freshness window.
+;;;     Restrictive calls are
+;;;     the one exception: lockdown, faults, resets and reboots take no clock at all, and bio-note-lock
+;;;     still records the lock on a bad reading, though it then cannot trust the lock time.
+;;;   - Biometrics never bypass the primary PIN before first unlock, in lockdown, 72 hours after the last
+;;;     PIN unlock, behind a revocation barrier or a quarantine, or after the enrollment or the sensor
+;;;     changed. Intervals are half-open throughout: a proof that is exactly as old as its limit is stale.
+;;;   - A class-2 (weak) sensor also needs the PIN after 24 hours of continuous lock. When the lock start is
+;;;     unknown, the fallback is 4 hours since the last PIN unlock instead, because the device may have been
+;;;     locked for any part of that time. A first lock note never stamps the start, so a delayed note
+;;;     cannot push the 4 hour fallback forward. Only a witnessed lock has a known start. Keychain,
+;;;     backup and install prompts never accept class 2 at all.
+;;;   - An unlock needs more than the logical lock screen in front. The ScanoutAuthority must show that
+;;;     the trusted display backend latched a lock frame for the live fence and lock evidence generation,
+;;;     in the settled never-unlocked or locked state, at both challenge issue and verification.
+;;;   - Five consecutive failures lock biometrics for 30 seconds of CLOCK-OK boottime, and attempts
+;;;     during that window do not extend it. Twenty failures since the last PIN unlock, or a fourth timed
+;;;     lockout, lock biometrics permanently. Only a verified PIN unlock clears the cumulative count.
+;;;   - Challenges are single-use and live for 30 seconds. An assertion must repeat the exact nonce, boot
+;;;     session, enrollment generation, sensor class and purpose, and the authority epochs must not have
+;;;     moved. A stale, replayed or misbound assertion is refused and still counts as a failure, since the
+;;;     TEE channel is the only thing that may produce one.
+;;;   - Enrollment changes need a PIN unlock less than 60 seconds old on an unlocked, non-fenced device.
+;;;     Each change bumps the generation and drops the outstanding challenge. A newer out-of-band
+;;;     generation syncs its reported counts behind a sensor-changed latch, but only when it reaches
+;;;     the highest generation the policy has ever seen in a report. A report the policy cannot
+;;;     reconcile fails closed behind a tamper fault and an inventory-unreconciled latch while keeping
+;;;     the previous generation and counts as the baseline, so a later valid report can still sync.
+;;;     The inventory latch never clears by PIN or tamper clear, only by a readable complete report at
+;;;     the highest generation seen. An older complete replay never clears it. A reset at the U56-MAX
+;;;     ceiling moves the highest seen to U56-MAX + 1 and latches the inventory permanently, because no
+;;;     legal report can ever equal that floor; the PIN, a tamper clear and a reboot all keep it.
+;;;     An invalid boot configuration is a separate latch that no PIN, tamper clear, reset or reboot
+;;;     can revive. Only re-creating the policy can repair it.
+;;;
+;;; 100% pure (--caps none): the caller makes the clock, TEE and display calls.
+
+(module hal.linux.biometric_lockout_policy
+  (export
+    CLASS-3-STRONG CLASS-2-WEAK
+    PURPOSE-UNLOCK PURPOSE-KEYCHAIN PURPOSE-BACKUP-EXPORT PURPOSE-APP-INSTALL
+    LOCKOUT-NONE LOCKOUT-TIMED LOCKOUT-PERMANENT
+    PRIMARY-MAX-AGE-MS WEAK-LOCK-MAX-MS WEAK-FALLBACK-MAX-MS FRESH-PRIMARY-MS CHALLENGE-TTL-MS
+    MAX-CONSECUTIVE-FAILURES MAX-CUMULATIVE-FAILURES MAX-TIMED-LOCKOUTS TIMED-LOCKOUT-MS
+    MAX-TEMPLATES-PER-CLASS
+    BIO-OK BIO-ERR-CLOCK BIO-ERR-STALE-AUTHORITY BIO-ERR-INVALID BIO-ERR-BFU BIO-ERR-LOCKDOWN
+    BIO-ERR-FAULT BIO-ERR-SENSOR-CHANGED BIO-ERR-BARRIER BIO-ERR-QUARANTINE
+    BIO-ERR-PRIMARY-EXPIRED BIO-ERR-WEAK-IDLE BIO-ERR-WEAK-FALLBACK BIO-ERR-WEAK-CLASS
+    BIO-ERR-LOCKOUT-TIMED BIO-ERR-LOCKOUT-PERMANENT BIO-ERR-NOT-ENROLLED
+    BIO-ERR-NOT-LOCKED BIO-ERR-FENCED BIO-ERR-NOT-FOREGROUND BIO-ERR-NO-CHALLENGE
+    BIO-ERR-STALE-CHALLENGE BIO-ERR-ASSERTION BIO-ERR-MATCH BIO-ERR-PIN
+    BIO-ERR-FRESH-PRIMARY BIO-ERR-ENROLLMENT BIO-ERR-NO-LOCK-FRAME BIO-ERR-BOOT-CONFIG
+    BioState biostate-p
+    biostate-boot-session-id biostate-enrollment-gen biostate-class3-templates biostate-class2-templates
+    biostate-before-first-unlock biostate-lockdown biostate-tamper-fault biostate-boot-config-invalid
+    biostate-sensor-changed
+    biostate-last-primary-ms biostate-last-bio-success-ms biostate-locked-since-ms biostate-was-locked
+    biostate-consecutive-failures biostate-cumulative-failures biostate-timed-lockouts
+    biostate-lockout-until-ms biostate-permanent biostate-last-nonce biostate-challenge
+    biostate-seen-session-epoch biostate-seen-focus-epoch biostate-seen-barrier-gen biostate-last-now-ms
+    biostate-inventory-unreconciled biostate-highest-enrollment-gen
+    BioChallenge biochallenge-p
+    biochallenge-nonce biochallenge-boot-session-id biochallenge-enrollment-gen biochallenge-sensor-class
+    biochallenge-purpose biochallenge-app-id biochallenge-issued-ms biochallenge-session-epoch
+    biochallenge-focus-epoch biochallenge-barrier-gen
+    BioAssertion make-bioassertion bioassertion-p
+    bioassertion-nonce bioassertion-boot-session-id bioassertion-enrollment-gen bioassertion-sensor-class
+    bioassertion-purpose bioassertion-match-ok
+    BioResult bioresult-p
+    bioresult-code bioresult-detail bioresult-state bioresult-auth bioresult-clock bioresult-now-ms
+    bioresult-challenge
+    bio-init bio-lockout-mode
+    bio-begin-challenge bio-verify-assertion bio-verify-primary-pin bio-tick bio-note-lock
+    bio-arm-lockdown bio-note-sensor-reset bio-note-tamper-fault bio-note-enrollment-gen bio-reboot
+    bio-enroll-add bio-enroll-remove bio-clear-tamper-fault)
+
+  (import os.consent_state :as cs)
+  (import core.amhal :as amhal)
+  (import core.authority :as auth)
+  (import hal.linux.clock_base :as cb)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants
+  ;; ---------------------------------------------------------------------------
+
+  ;; Sensor class that may confirm sensitive prompts (strong spoof resistance, low false accept).
+  (def CLASS-3-STRONG () -> i64 3)
+  ;; Sensor class that may only unlock, and inside shorter windows.
+  (def CLASS-2-WEAK () -> i64 2)
+
+  ;; Purpose: unlock the lock screen.
+  (def PURPOSE-UNLOCK () -> i64 1)
+  ;; Purpose: decrypt keychain material.
+  (def PURPOSE-KEYCHAIN () -> i64 2)
+  ;; Purpose: export a backup.
+  (def PURPOSE-BACKUP-EXPORT () -> i64 3)
+  ;; Purpose: confirm an app install.
+  (def PURPOSE-APP-INSTALL () -> i64 4)
+
+  ;; Lockout mode: attempts may proceed.
+  (def LOCKOUT-NONE () -> i64 0)
+  ;; Lockout mode: attempts wait out TIMED-LOCKOUT-MS of CLOCK-OK time.
+  (def LOCKOUT-TIMED () -> i64 1)
+  ;; Lockout mode: only the primary PIN re-enables biometrics.
+  (def LOCKOUT-PERMANENT () -> i64 2)
+
+  ;; 72 hours. A PIN unlock this old no longer backs any biometric proof.
+  (def PRIMARY-MAX-AGE-MS () -> i64 259200000)
+  ;; 24 hours. A weak sensor may not end a continuous lock this long.
+  (def WEAK-LOCK-MAX-MS () -> i64 86400000)
+  ;; 4 hours. When the lock start is unknown, this much time since the PIN already stops a weak sensor.
+  (def WEAK-FALLBACK-MAX-MS () -> i64 14400000)
+  ;; How recent the PIN unlock must be for enrollment changes and clearing a tamper fault.
+  (def FRESH-PRIMARY-MS () -> i64 60000)
+  ;; How long a challenge stays answerable.
+  (def CHALLENGE-TTL-MS () -> i64 30000)
+
+  ;; Consecutive failures that start a timed lockout.
+  (def MAX-CONSECUTIVE-FAILURES () -> i64 5)
+  ;; Failures since the last PIN unlock that lock biometrics permanently.
+  (def MAX-CUMULATIVE-FAILURES () -> i64 20)
+  ;; Timed lockouts since the last PIN unlock that lock biometrics permanently.
+  (def MAX-TIMED-LOCKOUTS () -> i64 4)
+  ;; Length of a timed lockout, counted only on CLOCK-OK boottime, so suspend cannot stretch it.
+  (def TIMED-LOCKOUT-MS () -> i64 30000)
+  ;; Most templates one sensor class may hold.
+  (def MAX-TEMPLATES-PER-CLASS () -> i64 5)
+
+  ;; The call succeeded.
+  (def BIO-OK () -> i64 0)
+  ;; The reading was not CLOCK-OK, or the clock is behind the last accepted time. detail holds the status.
+  (def BIO-ERR-CLOCK () -> i64 1)
+  ;; The AuthorityState is older than one the policy already saw, or its trusted time leads this clock.
+  (def BIO-ERR-STALE-AUTHORITY () -> i64 2)
+  ;; The purpose, sensor class, app id or nonce is not a legal request.
+  (def BIO-ERR-INVALID () -> i64 3)
+  ;; No primary PIN unlock has happened since boot.
+  (def BIO-ERR-BFU () -> i64 4)
+  ;; The user armed lockdown, which only the primary PIN ends.
+  (def BIO-ERR-LOCKDOWN () -> i64 5)
+  ;; An anti-tamper fault is latched.
+  (def BIO-ERR-FAULT () -> i64 6)
+  ;; The enrollment or the TEE sensor changed since the last PIN unlock.
+  (def BIO-ERR-SENSOR-CHANGED () -> i64 7)
+  ;; A revocation barrier is pending, or a service teardown is still owed.
+  (def BIO-ERR-BARRIER () -> i64 8)
+  ;; A service, or the scanout itself, is quarantined.
+  (def BIO-ERR-QUARANTINE () -> i64 9)
+  ;; The last PIN unlock is at least 72 hours old.
+  (def BIO-ERR-PRIMARY-EXPIRED () -> i64 10)
+  ;; A weak sensor faced a continuous lock of at least 24 hours.
+  (def BIO-ERR-WEAK-IDLE () -> i64 11)
+  ;; A weak sensor faced an unknown lock start at least 4 hours after the PIN unlock.
+  (def BIO-ERR-WEAK-FALLBACK () -> i64 12)
+  ;; A sensitive prompt was offered a class-2 sensor.
+  (def BIO-ERR-WEAK-CLASS () -> i64 13)
+  ;; A timed lockout is running, or this failure just started one (detail then holds the failure code).
+  (def BIO-ERR-LOCKOUT-TIMED () -> i64 14)
+  ;; Biometrics are locked until the PIN, or this failure just locked them (detail as above).
+  (def BIO-ERR-LOCKOUT-PERMANENT () -> i64 15)
+  ;; The chosen sensor class holds no template.
+  (def BIO-ERR-NOT-ENROLLED () -> i64 16)
+  ;; An unlock was requested while the authority is not locked.
+  (def BIO-ERR-NOT-LOCKED () -> i64 17)
+  ;; The device is lock-fenced, so a sensitive prompt or an enrollment change cannot proceed.
+  (def BIO-ERR-FENCED () -> i64 18)
+  ;; The app that asked is not the foreground app (the lock screen, for unlock).
+  (def BIO-ERR-NOT-FOREGROUND () -> i64 19)
+  ;; An assertion arrived with no challenge outstanding, which is how a replay after use looks.
+  (def BIO-ERR-NO-CHALLENGE () -> i64 20)
+  ;; The challenge outlived its 30 seconds, or the authority epochs moved under it.
+  (def BIO-ERR-STALE-CHALLENGE () -> i64 21)
+  ;; The assertion does not repeat the exact challenge binding.
+  (def BIO-ERR-ASSERTION () -> i64 22)
+  ;; The binding was exact and the TEE reported no match.
+  (def BIO-ERR-MATCH () -> i64 23)
+  ;; core.authority refused the PIN. detail holds its AUTH-ERR code.
+  (def BIO-ERR-PIN () -> i64 24)
+  ;; The PIN unlock is not recent enough for this change.
+  (def BIO-ERR-FRESH-PRIMARY () -> i64 25)
+  ;; The enrollment change breaks the template count or the generation limit.
+  (def BIO-ERR-ENROLLMENT () -> i64 26)
+  ;; No attested lock frame has latched for the live fence and lock evidence generation.
+  (def BIO-ERR-NO-LOCK-FRAME () -> i64 27)
+  ;; The policy was created from an invalid boot configuration, which only re-creating it can repair.
+  (def BIO-ERR-BOOT-CONFIG () -> i64 28)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. State
+  ;; ---------------------------------------------------------------------------
+
+  ;; One outstanding, single-use challenge. The epochs frame the exact screen the user was looking at, so a
+  ;; focus change away and back still leaves the challenge stale. No constructor is exported.
+  (struct BioChallenge
+    (nonce i64)
+    (boot-session-id i64)
+    (enrollment-gen i64)
+    (sensor-class i64)
+    (purpose i64)
+    (app-id str)
+    (issued-ms i64)
+    (session-epoch i64)
+    (focus-epoch i64)
+    (barrier-gen i64))
+
+  ;; What the verified TEE channel reports for one challenge. The caller builds this only after it verified
+  ;; that channel, so match-ok means the hardware itself matched a template.
+  (struct BioAssertion
+    (nonce i64)
+    (boot-session-id i64)
+    (enrollment-gen i64)
+    (sensor-class i64)
+    (purpose i64)
+    (match-ok bool))
+
+  ;; Whole policy state. Failure counters cover both sensor classes together, since an attacker would
+  ;; otherwise just alternate sensors. Times are clock_base uptime; -1 means the event has not happened,
+  ;; and for locked-since-ms it also covers a lock whose start nobody witnessed. The inventory latch
+  ;; marks a store the policy could not reconcile. The highest generation seen in any report, even
+  ;; an unreadable one, bounds what may clear that latch: only a complete report at that generation
+  ;; or later counts. At the ceiling a reset moves it to U56-MAX + 1, the exhausted floor past every
+  ;; legal report, and the latch then can never clear. No constructor is exported.
+  (struct BioState
+    (boot-session-id i64)
+    (enrollment-gen i64)
+    (class3-templates i64)
+    (class2-templates i64)
+    (before-first-unlock bool)
+    (lockdown bool)
+    (tamper-fault bool)
+    (boot-config-invalid bool)
+    (sensor-changed bool)
+    (last-primary-ms i64)
+    (last-bio-success-ms i64)
+    (locked-since-ms i64)
+    (was-locked bool)
+    (consecutive-failures i64)
+    (cumulative-failures i64)
+    (timed-lockouts i64)
+    (lockout-until-ms i64)
+    (permanent bool)
+    (last-nonce i64)
+    (challenge (? BioChallenge))
+    (seen-session-epoch i64)
+    (seen-focus-epoch i64)
+    (seen-barrier-gen i64)
+    (last-now-ms i64)
+    (inventory-unreconciled bool)
+    (highest-enrollment-gen i64))
+
+  ;; Result of a clocked call: the three states the caller must keep, the accepted time (-1 when the clock
+  ;; refused), a detail code for clock and PIN refusals, and the new challenge when one was issued.
+  (struct BioResult
+    (code i64)
+    (detail i64)
+    (state BioState)
+    (auth auth/AuthorityState)
+    (clock cb/ClockBase)
+    (now-ms i64)
+    (challenge (? BioChallenge)))
+
+  ;; Counters after one failure, and the code the caller should see for it.
+  (struct Strike
+    (consecutive i64)
+    (cumulative i64)
+    (timed i64)
+    (permanent bool)
+    (code i64))
+
+  ;; A call that passed the clock and snapshot checks, or code saying why it did not.
+  (struct Ctx
+    (code i64)
+    (detail i64)
+    (state BioState)
+    (auth auth/AuthorityState)
+    (clock cb/ClockBase)
+    (now i64))
+
+  ;; True when n is a usable persistent id or generation.
+  (def- valid-id? ((n i64)) -> bool
+    (and (fx>= n 1) (fx<= n (amhal/U56-MAX))))
+
+  ;; True when n is a legal stored template count.
+  (def- valid-count? ((n i64)) -> bool
+    (and (fx>= n 0) (fx<= n (MAX-TEMPLATES-PER-CLASS))))
+
+  ;; Policy at the start of a boot, with the templates the TEE already holds. It begins before first
+  ;; unlock, so nothing biometric counts until the PIN. A broken configuration (bad ids, impossible
+  ;; counts) starts empty under boot-config-invalid, not under the clearable tamper fault. That latch
+  ;; stays set for the life of the state, so a PIN and a tamper clear cannot turn a policy with dropped
+  ;; ids or counts into a usable one.
+  (def bio-init ((boot-session-id i64) (enrollment-gen i64) (class3 i64) (class2 i64)) -> BioState
+    (let ((ok (and (valid-id? boot-session-id) (valid-id? enrollment-gen)
+                   (valid-count? class3) (valid-count? class2))))
+      (make-BioState
+        (if (valid-id? boot-session-id) boot-session-id 0)
+        (if (valid-id? enrollment-gen) enrollment-gen 0)
+        (if ok class3 0) (if ok class2 0)
+        t nil nil (not ok) nil
+        -1 -1 -1 t
+        0 0 0 -1 nil 0 nil
+        0 0 0 -1 nil (if (valid-id? enrollment-gen) enrollment-gen 0))))
+
+  ;; Stored lockout mode. Time alone changes nothing here; only a CLOCK-OK call can end a timed lockout.
+  (def bio-lockout-mode ((st BioState)) -> i64
+    (cond ((biostate-permanent st) (LOCKOUT-PERMANENT))
+          ((fx>= (biostate-lockout-until-ms st) 0) (LOCKOUT-TIMED))
+          (t (LOCKOUT-NONE))))
+
+  ;; A result with no issued challenge, which is every outcome except a good bio-begin-challenge.
+  (def- result ((c Ctx) (code i64) (detail i64) (st BioState) (a auth/AuthorityState)) -> BioResult
+    (make-BioResult code detail st a (ctx-clock c) (ctx-now c) nil))
+
+  ;; The refusal a failed clock or snapshot check already decided.
+  (def- ctx-result ((c Ctx)) -> BioResult
+    (result c (ctx-code c) (ctx-detail c) (ctx-state c) (ctx-auth c)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Clock and authority snapshot admission
+  ;; ---------------------------------------------------------------------------
+
+  ;; The larger of two epochs, so a ratchet can move forward but never back.
+  (def- max-i64 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Ratchet the session, focus and barrier epochs of a into st, each on its own and forward only.
+  ;; Callers refuse a snapshot that is older in any epoch first, and taking the larger value here means
+  ;; no authority transition they then run can lower a ratchet either.
+  (def- ratchet-auth ((st BioState) (a auth/AuthorityState)) -> BioState
+    (let* ((s1 (biostate-with-seen-session-epoch
+                 st (max-i64 (biostate-seen-session-epoch st) (auth/authoritystate-session-epoch a))))
+           (s2 (biostate-with-seen-focus-epoch
+                 s1 (max-i64 (biostate-seen-focus-epoch st) (auth/authoritystate-focus-epoch a)))))
+      (biostate-with-seen-barrier-gen
+        s2 (max-i64 (biostate-seen-barrier-gen st) (auth/authoritystate-barrier-gen a)))))
+
+  ;; Ratchet the authority epochs into st and track the lock. Seeing the device unlocked ends the lock;
+  ;; seeing it locked after an unlock starts one whose start is unknown, since this call did not witness
+  ;; the locking. While it stays locked the start stands exactly as it was, known or unknown, or a
+  ;; repeated call could shorten a long lock. The session epoch cannot decide this, because locking an
+  ;; already locked authority bumps it.
+  (def- sync-auth ((st BioState) (a auth/AuthorityState)) -> BioState
+    (let* ((locked (auth/authoritystate-locked a))
+           (since (if (and locked (biostate-was-locked st)) (biostate-locked-since-ms st) -1)))
+      (biostate-with-locked-since-ms (biostate-with-was-locked (ratchet-auth st a) locked) since)))
+
+  ;; End a timed lockout that CLOCK-OK time has fully covered, and reset the consecutive count with it.
+  ;; The cumulative count and the lockout tally stay, because only the PIN forgives them.
+  (def- expire-lockout ((st BioState) (now i64)) -> BioState
+    (if (and (not (biostate-permanent st))
+             (fx>= (biostate-lockout-until-ms st) 0)
+             (fx>= now (biostate-lockout-until-ms st)))
+      (biostate-with-consecutive-failures (biostate-with-lockout-until-ms st -1) 0)
+      st))
+
+  ;; True when any epoch of a predates an authority the policy already saw. Trusted time is kept out of
+  ;; this on purpose: a genuine lock noted on a clock that is behind its own trusted time is a bad
+  ;; reading, not an old snapshot, and that lock still has to land.
+  (def- stale-epochs? ((st BioState) (a auth/AuthorityState)) -> bool
+    (or (fx< (auth/authoritystate-session-epoch a) (biostate-seen-session-epoch st))
+        (fx< (auth/authoritystate-focus-epoch a) (biostate-seen-focus-epoch st))
+        (fx< (auth/authoritystate-barrier-gen a) (biostate-seen-barrier-gen st))))
+
+  ;; True when a predates an authority the policy already saw, or its trusted time runs ahead of this clock.
+  (def- stale-authority? ((st BioState) (a auth/AuthorityState) (now i64)) -> bool
+    (or (stale-epochs? st a) (fx> (auth/authoritystate-latest-trusted-ms a) now)))
+
+  ;; Admit one raw clock reading for a call that may grant something. Only CLOCK_BOOTTIME counts, because
+  ;; CLOCK_MONOTONIC stops during suspend and would hold the 72 hour, 24 hour, 4 hour and 60 second
+  ;; windows open across sleep. The id is checked before clock-base-observe runs, since observing a
+  ;; monotonic reading first would anchor a fresh ClockBase to the wrong clock for good. This module then
+  ;; calls clock-base-observe itself and accepts nothing but CLOCK-OK at or after the last accepted time,
+  ;; so a clamped, invalid, wrong or simply different and younger clock can never satisfy a window. On
+  ;; success the policy has synced the authority, ended any finished timed lockout, and advanced the
+  ;; authority's trusted time.
+  (def- admit ((st BioState) (a auth/AuthorityState) (clock cb/ClockBase) (clock-id i64)
+               (sec int) (nsec int)) -> Ctx
+    (if (not (fx= clock-id (cb/CLOCK-BOOTTIME)))
+      (make-Ctx (BIO-ERR-CLOCK) (cb/CLOCK-ERR-WRONG-CLOCK) st a clock -1)
+      (let* ((step (cb/clock-base-observe clock clock-id sec nsec))
+             (status (cb/clockstep-status step))
+             (clock1 (cb/clockstep-state step))
+             (now (cb/clockstep-ms step)))
+        (cond
+          ((not (fx= status (cb/CLOCK-OK)))
+           (make-Ctx (BIO-ERR-CLOCK) status st a clock1 -1))
+          ((fx< now (biostate-last-now-ms st))
+           (make-Ctx (BIO-ERR-CLOCK) status st a clock1 -1))
+          ((stale-authority? st a now)
+           (make-Ctx (BIO-ERR-STALE-AUTHORITY) 0 st a clock1 now))
+          (t (make-Ctx (BIO-OK) 0
+                       (expire-lockout (biostate-with-last-now-ms (sync-auth st a) now) now)
+                       (auth/auth-advance-trusted-ms a now) clock1 now))))))
+
+  ;; True while a revocation is outstanding in any form.
+  (def- barrier? ((a auth/AuthorityState)) -> bool
+    (or (auth/authoritystate-revocation-pending a)
+        (not (null (auth/authoritystate-pending-services a)))
+        (not (null (auth/authoritystate-teardown-owed a)))))
+
+  ;; True while any service, or the scanout authority itself, is quarantined.
+  (def- quarantined? ((a auth/AuthorityState)) -> bool
+    (or (not (null (auth/authoritystate-quarantined-services a)))
+        (cs/os-consent-quarantined-p (auth/authoritystate-scanout a))))
+
+  ;; Why no biometric proof may count right now, whatever it is for, or BIO-OK. Primary-credential
+  ;; supremacy comes first, then the authority fences, then the lockouts and the 72 hour limit.
+  (def- global-code ((st BioState) (a auth/AuthorityState) (now i64)) -> i64
+    (cond ((biostate-boot-config-invalid st) (BIO-ERR-BOOT-CONFIG))
+          ((biostate-before-first-unlock st) (BIO-ERR-BFU))
+          ((biostate-lockdown st) (BIO-ERR-LOCKDOWN))
+          ((biostate-tamper-fault st) (BIO-ERR-FAULT))
+          ((biostate-inventory-unreconciled st) (BIO-ERR-FAULT))
+          ((biostate-sensor-changed st) (BIO-ERR-SENSOR-CHANGED))
+          ((barrier? a) (BIO-ERR-BARRIER))
+          ((quarantined? a) (BIO-ERR-QUARANTINE))
+          ((biostate-permanent st) (BIO-ERR-LOCKOUT-PERMANENT))
+          ((fx>= (biostate-lockout-until-ms st) 0) (BIO-ERR-LOCKOUT-TIMED))
+          ((or (fx< (biostate-last-primary-ms st) 0)
+               (fx>= (fx- now (biostate-last-primary-ms st)) (PRIMARY-MAX-AGE-MS)))
+           (BIO-ERR-PRIMARY-EXPIRED))
+          (t (BIO-OK))))
+
+  ;; True when purpose is one of the four known purposes.
+  (def- valid-purpose? ((p i64)) -> bool
+    (and (fx>= p (PURPOSE-UNLOCK)) (fx<= p (PURPOSE-APP-INSTALL))))
+
+  ;; True when class is a real sensor class. Anything else is refused, not rounded down to weak.
+  (def- valid-class? ((c i64)) -> bool
+    (or (fx= c (CLASS-3-STRONG)) (fx= c (CLASS-2-WEAK))))
+
+  ;; Templates the class holds.
+  (def- templates ((st BioState) (c i64)) -> i64
+    (if (fx= c (CLASS-3-STRONG)) (biostate-class3-templates st) (biostate-class2-templates st)))
+
+  ;; True when the display backend has attested the lock frame for this exact lock. This mirrors what
+  ;; the upstream unlock handoff itself requires, and it adds the latched fence: the scanout must have
+  ;; settled in never-unlocked (0) or locked (2), the latched lock evidence generation and lock frame
+  ;; fence must both name the live generations, and the display must be neither framed read-only nor
+  ;; quarantined. Locking (3) with the logical lock screen in front is not enough, since the old app
+  ;; frame may still be the one on the panel. auth-scanout-needs-lock-latch? alone would not do either,
+  ;; because its negation also covers the unlocked and unlocking states.
+  (def- lock-frame-latched? ((a auth/AuthorityState)) -> bool
+    (let* ((sa (auth/authoritystate-scanout a)) (ls (cs/scanoutauthority-lock-state sa))
+           (ev (cs/scanoutauthority-lock-evidence-gen sa)) (fence (cs/scanoutauthority-fence-gen sa)))
+      (and (or (fx= ls 0) (fx= ls 2))
+           (fx> ev 0) (fx= (cs/scanoutauthority-latched-lock-ev-gen sa) ev)
+           (fx> fence 0) (fx= (cs/scanoutauthority-lock-frame-latched-fence sa) fence)
+           (not (cs/scanoutauthority-framed-ro sa)) (not (cs/os-consent-quarantined-p sa)))))
+
+  ;; Why this class may not serve this purpose for this app on this screen, or BIO-OK. Unlock needs a
+  ;; latched lock frame with the lock screen in front; sensitive prompts need the opposite, an unlocked
+  ;; non-fenced device with the asking app in the foreground, and they never take the weak class.
+  (def- admission-code ((st BioState) (a auth/AuthorityState) (now i64) (purpose i64)
+                        (c i64) (app-id str)) -> i64
+    (let ((g (global-code st a now)))
+      (cond
+        ((not (fx= g (BIO-OK))) g)
+        ((and (not (fx= purpose (PURPOSE-UNLOCK))) (fx= c (CLASS-2-WEAK))) (BIO-ERR-WEAK-CLASS))
+        ((and (fx= purpose (PURPOSE-UNLOCK)) (not (auth/authoritystate-locked a))) (BIO-ERR-NOT-LOCKED))
+        ((and (fx= purpose (PURPOSE-UNLOCK)) (not (lock-frame-latched? a))) (BIO-ERR-NO-LOCK-FRAME))
+        ((and (not (fx= purpose (PURPOSE-UNLOCK))) (auth/lock-fenced? a)) (BIO-ERR-FENCED))
+        ((not (equal app-id (auth/authoritystate-foreground-app a))) (BIO-ERR-NOT-FOREGROUND))
+        ((fx<= (templates st c) 0) (BIO-ERR-NOT-ENROLLED))
+        ((and (fx= c (CLASS-2-WEAK)) (fx>= (biostate-locked-since-ms st) 0)
+              (fx>= (fx- now (biostate-locked-since-ms st)) (WEAK-LOCK-MAX-MS)))
+         (BIO-ERR-WEAK-IDLE))
+        ((and (fx= c (CLASS-2-WEAK)) (fx< (biostate-locked-since-ms st) 0)
+              (fx>= (fx- now (biostate-last-primary-ms st)) (WEAK-FALLBACK-MAX-MS)))
+         (BIO-ERR-WEAK-FALLBACK))
+        (t (BIO-OK)))))
+
+  ;; True when app-id could ever ask for purpose: the lock screen for unlock, otherwise a real focus app.
+  (def- valid-app? ((purpose i64) (app-id str)) -> bool
+    (if (fx= purpose (PURPOSE-UNLOCK))
+      (equal app-id "lockscreen")
+      (auth/auth-valid-focus-app? app-id)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Challenges and assertions
+  ;; ---------------------------------------------------------------------------
+
+  ;; Issue the single outstanding challenge, replacing any earlier one so only the newest nonce is live.
+  ;; The nonce must beat every nonce this policy has ever issued. A refused request leaves the earlier
+  ;; challenge in place, which is safe because verification rechecks every gate on this screen anyway.
+  (def bio-begin-challenge ((st BioState) (a auth/AuthorityState) (clock cb/ClockBase) (clock-id i64)
+                            (sec int) (nsec int) (purpose i64) (c i64) (app-id str)
+                            (nonce i64)) -> BioResult
+    (let ((x (admit st a clock clock-id sec nsec)))
+      (if (not (fx= (ctx-code x) (BIO-OK))) (ctx-result x)
+        (let* ((s1 (ctx-state x)) (a1 (ctx-auth x)) (now (ctx-now x))
+               (bad (or (not (valid-purpose? purpose)) (not (valid-class? c))
+                        (not (valid-app? purpose app-id))
+                        (not (valid-id? nonce)) (fx<= nonce (biostate-last-nonce s1))))
+               (code (if bad (BIO-ERR-INVALID) (admission-code s1 a1 now purpose c app-id))))
+          (if (not (fx= code (BIO-OK))) (result x code 0 s1 a1)
+            (let* ((ch (make-BioChallenge nonce (biostate-boot-session-id s1)
+                                          (biostate-enrollment-gen s1) c purpose app-id now
+                                          (auth/authoritystate-session-epoch a1)
+                                          (auth/authoritystate-focus-epoch a1)
+                                          (auth/authoritystate-barrier-gen a1)))
+                   (s2 (biostate-with-challenge (biostate-with-last-nonce s1 nonce) ch)))
+              (make-BioResult (BIO-OK) 0 s2 a1 (ctx-clock x) now ch)))))))
+
+  ;; Charge one failed assertion. The challenge is spent either way, the fifth consecutive failure starts
+  ;; the timed lockout, and the twentieth since the PIN (or a fourth timed lockout) locks biometrics for
+  ;; good. The Strike also carries the code the caller should see: a failure that engages a
+  ;; lockout reports the lockout, with the failure itself in detail.
+  (def- strike ((st BioState) (code i64)) -> Strike
+    (let* ((consec (fx+ (biostate-consecutive-failures st) 1))
+           (cumul (fx+ (biostate-cumulative-failures st) 1))
+           (timed (if (fx>= consec (MAX-CONSECUTIVE-FAILURES)) (fx+ (biostate-timed-lockouts st) 1)
+                    (biostate-timed-lockouts st)))
+           (perm (or (fx>= cumul (MAX-CUMULATIVE-FAILURES)) (fx>= timed (MAX-TIMED-LOCKOUTS)))))
+      (make-Strike consec cumul timed perm
+           (cond (perm (BIO-ERR-LOCKOUT-PERMANENT))
+                 ((fx>= consec (MAX-CONSECUTIVE-FAILURES)) (BIO-ERR-LOCKOUT-TIMED))
+                 (t code)))))
+
+  ;; Apply the strike that `strike` computed, spending the challenge.
+  (def- struck ((x Ctx) (code i64)) -> BioResult
+    (let* ((st (ctx-state x)) (now (ctx-now x)) (v (strike st code))
+           (perm (strike-permanent v))
+           (until (cond (perm -1)
+                        ((fx>= (strike-consecutive v) (MAX-CONSECUTIVE-FAILURES)) (fx+ now (TIMED-LOCKOUT-MS)))
+                        (t -1)))
+           (s1 (biostate-with-challenge st nil))
+           (s2 (biostate-with-consecutive-failures s1 (strike-consecutive v)))
+           (s3 (biostate-with-cumulative-failures s2 (strike-cumulative v)))
+           (s4 (biostate-with-timed-lockouts s3 (strike-timed v)))
+           (s5 (biostate-with-permanent (biostate-with-lockout-until-ms s4 until) perm)))
+      (result x (strike-code v) (if (fx= (strike-code v) code) 0 code) s5 (ctx-auth x))))
+
+  ;; True when the assertion repeats every field of the challenge binding.
+  (def- bound? ((ch BioChallenge) (as BioAssertion)) -> bool
+    (and (fx= (bioassertion-nonce as) (biochallenge-nonce ch))
+         (fx= (bioassertion-boot-session-id as) (biochallenge-boot-session-id ch))
+         (fx= (bioassertion-enrollment-gen as) (biochallenge-enrollment-gen ch))
+         (fx= (bioassertion-sensor-class as) (biochallenge-sensor-class ch))
+         (fx= (bioassertion-purpose as) (biochallenge-purpose ch))))
+
+  ;; Judge one TEE assertion. Every admission gate runs again on the current screen first, so a lockdown,
+  ;; a barrier or an expiry that arrived after the challenge still refuses it without charging a strike
+  ;; for what is really a policy decision. A clock refusal changes nothing at all. Everything the TEE
+  ;; itself got wrong does count: no challenge, a stale one, a broken binding or no match. A good match
+  ;; spends the challenge and clears the consecutive count, but never the cumulative one.
+  (def bio-verify-assertion ((st BioState) (a auth/AuthorityState) (clock cb/ClockBase) (clock-id i64)
+                             (sec int) (nsec int) (as BioAssertion)) -> BioResult
+    (let ((x (admit st a clock clock-id sec nsec)))
+      (if (not (fx= (ctx-code x) (BIO-OK))) (ctx-result x)
+        (let* ((s1 (ctx-state x)) (a1 (ctx-auth x)) (now (ctx-now x)) (ch (biostate-challenge s1)))
+          (if (null ch)
+            (let ((g (global-code s1 a1 now)))
+              (if (fx= g (BIO-OK)) (struck x (BIO-ERR-NO-CHALLENGE)) (result x g 0 s1 a1)))
+            (let ((code (admission-code s1 a1 now (biochallenge-purpose ch)
+                                        (biochallenge-sensor-class ch) (biochallenge-app-id ch))))
+              (cond
+                ((not (fx= code (BIO-OK)))
+                 (result x code 0 (biostate-with-challenge s1 nil) a1))
+                ((or (fx>= (fx- now (biochallenge-issued-ms ch)) (CHALLENGE-TTL-MS))
+                     (not (fx= (biochallenge-session-epoch ch) (auth/authoritystate-session-epoch a1)))
+                     (not (fx= (biochallenge-focus-epoch ch) (auth/authoritystate-focus-epoch a1)))
+                     (not (fx= (biochallenge-barrier-gen ch) (auth/authoritystate-barrier-gen a1))))
+                 (struck x (BIO-ERR-STALE-CHALLENGE)))
+                ((not (bound? ch as)) (struck x (BIO-ERR-ASSERTION)))
+                ((not (bioassertion-match-ok as)) (struck x (BIO-ERR-MATCH)))
+                (t (result x (BIO-OK) 0
+                           (biostate-with-last-bio-success-ms
+                             (biostate-with-consecutive-failures (biostate-with-challenge s1 nil) 0)
+                             now)
+                           a1)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Primary PIN, tick and lock
+  ;; ---------------------------------------------------------------------------
+
+  ;; State after the PIN proved the user: biometrics are fully re-enabled and the 72 hour window restarts.
+  ;; A tamper fault survives, because knowing the PIN says nothing about the sensor. An unreconciled
+  ;; inventory survives for the same reason. An invalid boot configuration survives for the same reason,
+  ;; and so do the nonce floor and the authority ratchets.
+  (def- primary-ok ((st BioState) (a auth/AuthorityState) (now i64)) -> BioState
+    (let* ((s1 (sync-auth st a))
+           (s2 (biostate-with-before-first-unlock s1 nil))
+           (s3 (biostate-with-lockdown s2 nil))
+           (s4 (biostate-with-sensor-changed s3 nil))
+           (s5 (biostate-with-last-primary-ms s4 now))
+           (s6 (biostate-with-consecutive-failures s5 0))
+           (s7 (biostate-with-cumulative-failures s6 0))
+           (s8 (biostate-with-timed-lockouts s7 0))
+           (s9 (biostate-with-lockout-until-ms s8 -1)))
+      (biostate-with-challenge (biostate-with-permanent s9 nil) nil)))
+
+  ;; Verify the primary PIN through core.authority on CLOCK-OK time, which this call also advances into the
+  ;; authority's trusted time, so its own retry lockout judges the same clock. A bad reading does not even
+  ;; look at the PIN. A wrong PIN locks an unlocked device inside core.authority; the policy witnessed
+  ;; that lock, so it records the time rather than treating the start as unknown.
+  (def bio-verify-primary-pin ((st BioState) (a auth/AuthorityState) (clock cb/ClockBase) (clock-id i64)
+                               (sec int) (nsec int) (candidate str)) -> BioResult
+    (let ((x (admit st a clock clock-id sec nsec)))
+      (if (not (fx= (ctx-code x) (BIO-OK))) (ctx-result x)
+        (let* ((s1 (ctx-state x)) (a1 (ctx-auth x)) (now (ctx-now x))
+               (r (auth/auth-verify-pin a1 candidate now))
+               (a2 (auth/authresult-state r))
+               (code (auth/authresult-code r)))
+          (if (fx= code (auth/AUTH-OK))
+            (result x (BIO-OK) 0 (primary-ok s1 a2 now) a2)
+            (let* ((s2 (sync-auth s1 a2))
+                   (witnessed (and (not (auth/authoritystate-locked a1))
+                                   (auth/authoritystate-locked a2)))
+                   (s3 (if witnessed (biostate-with-locked-since-ms s2 now) s2)))
+              (result x (BIO-ERR-PIN) code (biostate-with-challenge s3 nil) a2)))))))
+
+  ;; Let CLOCK-OK time do its housekeeping: sync the authority, end a finished timed lockout and drop a
+  ;; challenge that outlived its 30 seconds. No strike, because the TEE asserted nothing.
+  (def bio-tick ((st BioState) (a auth/AuthorityState) (clock cb/ClockBase) (clock-id i64)
+                 (sec int) (nsec int)) -> BioResult
+    (let ((x (admit st a clock clock-id sec nsec)))
+      (if (not (fx= (ctx-code x) (BIO-OK))) (ctx-result x)
+        (let* ((s1 (ctx-state x)) (ch (biostate-challenge s1))
+               (dead (and (not (null ch))
+                          (fx>= (fx- (ctx-now x) (biochallenge-issued-ms ch)) (CHALLENGE-TTL-MS)))))
+          (result x (BIO-OK) 0 (if dead (biostate-with-challenge s1 nil) s1) (ctx-auth x))))))
+
+  ;; Record that the device locked. Locking must never wait on a healthy clock, so a clamped, invalid,
+  ;; wrong-clock or behind reading still records the lock and spends the challenge. Two things then matter
+  ;; more than the missing time. First, the authority epochs ratchet forward on every lock note, good
+  ;; clock or bad, because otherwise an unlocked snapshot from before the lock would still look fresh
+  ;; and could erase it. Second, a first note on an unlocked-to-locked transition never stamps the
+  ;; start, because its receipt time is not the lock time. It stays unknown, so the strict 4 hour
+  ;; fallback from the last PIN governs and a delayed note can never stretch the weak window. A
+  ;; repeated note while the policy already knows the device is locked leaves the start exactly as it
+  ;; was, known or unknown, however far the session epoch has moved. A transition on a bad reading also
+  ;; stays unknown, which the weak-sensor 4 hour fallback then covers, and no later good reading can
+  ;; promote it to a known start. Only a lock witnessed through a PIN failure is stamped. A wrong clock
+  ;; is never observed, so a monotonic note cannot anchor a fresh ClockBase either. A locked snapshot
+  ;; that is older in any epoch is a different thing from a bad clock, so it is refused as stale before
+  ;; the clock is even observed, with the policy, its challenge and the clock all untouched. detail
+  ;; holds the clock status on a lock that lands, and a state that is not locked is refused.
+  (def bio-note-lock ((st BioState) (a auth/AuthorityState) (clock cb/ClockBase) (clock-id i64)
+                      (sec int) (nsec int)) -> BioResult
+    (cond
+      ((not (auth/authoritystate-locked a)) (make-BioResult (BIO-ERR-NOT-LOCKED) 0 st a clock -1 nil))
+      ((stale-epochs? st a) (make-BioResult (BIO-ERR-STALE-AUTHORITY) 0 st a clock -1 nil))
+      (t (let* ((boot? (fx= clock-id (cb/CLOCK-BOOTTIME)))
+             (step (if boot? (cb/clock-base-observe clock clock-id sec nsec)
+                     (cb/make-clockstep clock (cb/CLOCK-ERR-WRONG-CLOCK) -1)))
+             (status (cb/clockstep-status step))
+             (clock1 (cb/clockstep-state step))
+             (raw (cb/clockstep-ms step))
+             (ok (and boot? (fx= status (cb/CLOCK-OK)) (fx>= raw (biostate-last-now-ms st))
+                      (not (stale-authority? st a raw))))
+             (now (if ok raw -1))
+             (s0 (ratchet-auth st a))
+             (s1 (if ok (expire-lockout (biostate-with-last-now-ms s0 now) now) s0))
+             (since (if (biostate-was-locked st) (biostate-locked-since-ms st) -1))
+             (s2 (biostate-with-locked-since-ms (biostate-with-was-locked s1 t) since)))
+          (make-BioResult (BIO-OK) status (biostate-with-challenge s2 nil)
+                          (if ok (auth/auth-advance-trusted-ms a now) a) clock1 now nil)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Restrictive transitions, which never need a clock
+  ;; ---------------------------------------------------------------------------
+
+  ;; Arm lockdown from the power menu. Biometrics stay off until the primary PIN succeeds, however much
+  ;; time passes, so there is deliberately no clock in this call.
+  (def bio-arm-lockdown ((st BioState)) -> BioState
+    (biostate-with-challenge (biostate-with-lockdown st t) nil))
+
+  ;; The generation after a change, or 0 when it cannot move. It advances from the larger of the baseline
+  ;; and the highest generation seen, so every local advance strictly exceeds every generation the policy
+  ;; has ever seen, including a pre-reset report it could not reconcile. A baseline-only step could land
+  ;; below that floor and let a complete pre-reset replay look like the newest report. Once the larger
+  ;; side reaches U56-MAX the namespace is exhausted: no legal report generation can exceed it, so the
+  ;; next local change cannot mint a generation and this call reports 0.
+  (def- next-gen ((st BioState)) -> i64
+    (let ((m (max-i64 (biostate-enrollment-gen st) (biostate-highest-enrollment-gen st))))
+      (if (fx>= m (amhal/U56-MAX)) 0 (fx+ m 1))))
+
+  ;; The exhausted floor: U56-MAX + 1, one past every legal report generation (1..U56-MAX). A sensor
+  ;; reset at the ceiling latches the inventory by moving the highest seen here, because no later report
+  ;; can ever equal it, so the inventory latch can never clear by a replay (see the module rules).
+  (def- exhausted-highest () -> i64 (fx+ (amhal/U56-MAX) 1))
+
+  ;; The TEE sensor was reset: its templates are gone, the generation moves past every generation seen so
+  ;; old assertions are misbound and only a post-reset report can sync, and the PIN must come before any
+  ;; new enrollment can be trusted. At the ceiling it still erases the counts and latches the fault, but
+  ;; instead of standing still it moves the highest seen to the exhausted floor and latches the inventory,
+  ;; so a pre-reset report can never look current again. A plain reset never latches the inventory: its
+  ;; empty store is known, and the PIN alone re-enables enrollment.
+  (def bio-note-sensor-reset ((st BioState)) -> BioState
+    (let* ((g (next-gen st))
+           (s1 (biostate-with-class3-templates st 0))
+           (s2 (biostate-with-class2-templates s1 0))
+           (s3 (biostate-with-sensor-changed s2 t))
+           (s4 (if (fx= g 0)
+                 (biostate-with-highest-enrollment-gen
+                   (biostate-with-inventory-unreconciled (biostate-with-tamper-fault s3 t) t)
+                   (exhausted-highest))
+                 (biostate-with-enrollment-gen s3 g)))
+           (s5 (if (fx= g 0) s4
+                 (biostate-with-highest-enrollment-gen s4
+                   (max-i64 (biostate-highest-enrollment-gen st) g)))))
+      (biostate-with-challenge s5 nil)))
+
+  ;; Latch an anti-tamper fault. The templates stay, since the fault is about the sensor and not the store,
+  ;; but nothing biometric counts until the user clears it behind a fresh PIN.
+  (def bio-note-tamper-fault ((st BioState)) -> BioState
+    (biostate-with-challenge (biostate-with-tamper-fault st t) nil))
+
+  ;; A policy whose enrollment report could not be reconciled: a sensor change, a tamper fault and an
+  ;; unreconciled inventory, with the challenge dropped. The previous generation and template counts
+  ;; stay as the baseline, so an unreadable inventory fails closed without destroying them and a later
+  ;; valid report can still sync. The inventory latch never clears by PIN or tamper clear.
+  (def- unreconciled-enrollment ((st BioState)) -> BioState
+    (bio-note-tamper-fault (biostate-with-inventory-unreconciled (biostate-with-sensor-changed st t) t)))
+
+  ;; The TEE reports its enrollment generation together with both template counts, read over the verified
+  ;; channel as one snapshot. Every report with a legal id raises the highest generation seen, even
+  ;; an unreadable one, so an old replay can never look like the latest word. The same generation with
+  ;; the same counts is no news, but it does prove the inventory readable, so it clears the inventory
+  ;; latch only when that generation is the highest seen. A newer generation with legal counts means
+  ;; templates changed behind this policy, so the counts sync to the report, the inventory latch
+  ;; clears, and the PIN must come before biometrics count again; keeping the old counts would let the
+  ;; policy admit a class the TEE no longer holds, or refuse one it now does. A newer generation that
+  ;; falls short of the highest seen never syncs, so a complete report between the baseline and a
+  ;; later unreadable generation cannot clear the latch either. Everything else fails closed but keeps
+  ;; the previous generation and counts as the baseline: a newer generation whose counts are missing
+  ;; or impossible, the same generation claiming a different store, and an older or illegal generation,
+  ;; since each one means the sensor is lying, rolled back or only half readable. Those reports set
+  ;; the inventory latch, which refuses biometrics until a readable complete report at the highest
+  ;; generation seen arrives, so a PIN and a tamper clear alone cannot revive the stale counts and a
+  ;; replay of the old generation cannot look fresh. Once the highest seen is the exhausted floor,
+  ;; even a report at U56-MAX falls into this arm, because no legal generation can equal the floor.
+  (def bio-note-enrollment-gen ((st BioState) (g i64) (class3 i64) (class2 i64)) -> BioState
+    (let* ((prev (biostate-highest-enrollment-gen st))
+           (hi (if (valid-id? g) (max-i64 prev g) prev))
+           (base (biostate-with-highest-enrollment-gen st hi))
+           (same (and (valid-id? g) (fx= g (biostate-enrollment-gen st)) (fx= g hi)
+                      (fx= class3 (biostate-class3-templates st))
+                      (fx= class2 (biostate-class2-templates st))))
+           (sync (and (valid-id? g) (fx> g (biostate-enrollment-gen st)) (fx= g hi)
+                      (valid-count? class3) (valid-count? class2))))
+      (cond
+        (same (biostate-with-inventory-unreconciled base nil))
+        (sync (let* ((s1 (biostate-with-enrollment-gen base g))
+                     (s2 (biostate-with-class3-templates s1 class3))
+                     (s3 (biostate-with-class2-templates s2 class2)))
+                (biostate-with-challenge
+                  (biostate-with-sensor-changed (biostate-with-inventory-unreconciled s3 nil) t)
+                  nil)))
+        (t (unreconciled-enrollment base)))))
+
+  ;; Start a new boot under a strictly newer boot session. The device is before first unlock again, the
+  ;; clock and the authority epochs restart with the machine, and the failure counters, lockdown, fault,
+  ;; unreconciled inventory, invalid boot configuration, templates and nonce floor all persist. A new
+  ;; boot-session id does not
+  ;; repair a configuration whose ids or counts were dropped when the policy was created. A timed
+  ;; lockout cannot be carried across, because its deadline named the old boot's uptime, so it becomes
+  ;; permanent rather than being quietly forgiven; the PIN that first unlock requires clears it anyway.
+  ;; A boot id that does not move forward faults the sensor.
+  (def bio-reboot ((st BioState) (boot-session-id i64)) -> BioState
+    (let* ((good (and (valid-id? boot-session-id)
+                      (fx> boot-session-id (biostate-boot-session-id st))))
+           (s1 (biostate-with-boot-session-id st (if good boot-session-id (biostate-boot-session-id st))))
+           (s2 (biostate-with-tamper-fault s1 (or (biostate-tamper-fault st) (not good))))
+           (s3 (biostate-with-before-first-unlock s2 t))
+           (s4 (biostate-with-last-primary-ms s3 -1))
+           (s5 (biostate-with-last-bio-success-ms s4 -1))
+           (s6 (biostate-with-locked-since-ms (biostate-with-was-locked s5 t) -1))
+           (s7 (biostate-with-permanent s6 (or (biostate-permanent st)
+                                               (fx>= (biostate-lockout-until-ms st) 0))))
+           (s8 (biostate-with-lockout-until-ms s7 -1))
+           (s9 (biostate-with-seen-session-epoch s8 0))
+           (s10 (biostate-with-seen-focus-epoch s9 0))
+           (s11 (biostate-with-seen-barrier-gen s10 0)))
+      (biostate-with-challenge (biostate-with-last-now-ms s11 -1) nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Enrollment and fault clearing, behind a fresh primary PIN
+  ;; ---------------------------------------------------------------------------
+
+  ;; Why a guarded change cannot proceed, or BIO-OK. These calls deliberately skip the biometric lockouts
+  ;; and expiries: a user who just proved the PIN may repair enrollment, and that is the point. An
+  ;; invalid boot configuration still comes first, because no guarded change may repair or clear it.
+  (def- guarded-code ((st BioState) (a auth/AuthorityState) (now i64)) -> i64
+    (cond ((biostate-boot-config-invalid st) (BIO-ERR-BOOT-CONFIG))
+          ((biostate-before-first-unlock st) (BIO-ERR-BFU))
+          ((biostate-lockdown st) (BIO-ERR-LOCKDOWN))
+          ((barrier? a) (BIO-ERR-BARRIER))
+          ((quarantined? a) (BIO-ERR-QUARANTINE))
+          ((auth/lock-fenced? a) (BIO-ERR-FENCED))
+          ((or (fx< (biostate-last-primary-ms st) 0)
+               (fx>= (fx- now (biostate-last-primary-ms st)) (FRESH-PRIMARY-MS)))
+           (BIO-ERR-FRESH-PRIMARY))
+          (t (BIO-OK))))
+
+  ;; Add or remove one template of a class. The change bumps the generation past every generation seen
+  ;; and drops the challenge, so no assertion minted against the old template set can still be judged.
+  ;; It does not set sensor-changed, because this policy witnessed the change behind the PIN, but a
+  ;; latched sensor change, fault or unreconciled inventory has to be resolved first.
+  (def- enroll ((st BioState) (a auth/AuthorityState) (clock cb/ClockBase) (clock-id i64)
+                (sec int) (nsec int) (c i64) (delta i64)) -> BioResult
+    (let ((x (admit st a clock clock-id sec nsec)))
+      (if (not (fx= (ctx-code x) (BIO-OK))) (ctx-result x)
+        (let* ((s1 (ctx-state x)) (a1 (ctx-auth x)) (now (ctx-now x))
+               (g (guarded-code s1 a1 now))
+               (n (fx+ (templates s1 c) delta))
+               (code (cond ((not (valid-class? c)) (BIO-ERR-INVALID))
+                           ((not (fx= g (BIO-OK))) g)
+                           ((biostate-tamper-fault s1) (BIO-ERR-FAULT))
+                           ((biostate-inventory-unreconciled s1) (BIO-ERR-FAULT))
+                           ((biostate-sensor-changed s1) (BIO-ERR-SENSOR-CHANGED))
+                           ((or (not (valid-count? n)) (fx= (next-gen s1) 0)) (BIO-ERR-ENROLLMENT))
+                           (t (BIO-OK)))))
+          (if (not (fx= code (BIO-OK))) (result x code 0 s1 a1)
+            (let* ((s2 (if (fx= c (CLASS-3-STRONG)) (biostate-with-class3-templates s1 n)
+                         (biostate-with-class2-templates s1 n)))
+                   (s3 (biostate-with-enrollment-gen s2 (next-gen s1)))
+                   (s4 (biostate-with-highest-enrollment-gen s3
+                         (max-i64 (biostate-highest-enrollment-gen s1) (next-gen s1)))))
+              (result x (BIO-OK) 0 (biostate-with-challenge s4 nil) a1)))))))
+
+  ;; Enroll one more template of the class, behind a PIN unlock less than 60 seconds old.
+  (def bio-enroll-add ((st BioState) (a auth/AuthorityState) (clock cb/ClockBase) (clock-id i64)
+                       (sec int) (nsec int) (c i64)) -> BioResult
+    (enroll st a clock clock-id sec nsec c 1))
+
+  ;; Remove one template of the class, under exactly the same gate as adding one.
+  (def bio-enroll-remove ((st BioState) (a auth/AuthorityState) (clock cb/ClockBase) (clock-id i64)
+                          (sec int) (nsec int) (c i64)) -> BioResult
+    (enroll st a clock clock-id sec nsec c -1))
+
+  ;; Clear a tamper fault after the user inspected the sensor. It takes the same fresh PIN as enrollment.
+  ;; It clears the tamper fault and nothing else: it leaves the enrollment generation where it stands so
+  ;; a readable retry at the next generation still syncs, and it leaves the inventory latch set so a
+  ;; stale store is never revived. Guarded-code refuses an invalid boot configuration before this call
+  ;; gets anywhere near it, and the boot latch has no clearing path at all.
+  (def bio-clear-tamper-fault ((st BioState) (a auth/AuthorityState) (clock cb/ClockBase) (clock-id i64)
+                               (sec int) (nsec int)) -> BioResult
+    (let ((x (admit st a clock clock-id sec nsec)))
+      (if (not (fx= (ctx-code x) (BIO-OK))) (ctx-result x)
+        (let* ((s1 (ctx-state x)) (a1 (ctx-auth x))
+               (g (guarded-code s1 a1 (ctx-now x)))
+               (code (if (fx= g (BIO-OK)) (BIO-OK) g)))
+          (if (not (fx= code (BIO-OK))) (result x code 0 s1 a1)
+            (result x (BIO-OK) 0
+                    (biostate-with-challenge (biostate-with-tamper-fault s1 nil) nil)
+                    a1)))))))

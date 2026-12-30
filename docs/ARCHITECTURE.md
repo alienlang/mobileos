@@ -605,6 +605,7 @@ and wipes leftover staging before admitting new work, because a commit reply arr
 deadline can't say whether the rename landed. A durable rename stays final, while one that never became durable
 leaves an aborted restore whose staging gets wiped.
 
+P5 has not run. `hal/linux/biometric_lockout_policy.aln` is the pure (`--caps none`) biometric lockout policy over `core/authority.aln` and `hal/linux/clock_base.aln`; it judges TEE match assertions and lockouts on `CLOCK_BOOTTIME` only, and an unlock needs the display backend's latched lock frame, while the display handoff for a biometric unlock remains to be wired into the authority.
 The design below describes the target.
 
 `hal/linux/nfc_tap_privacy_policy.aln` is an unwired pure Backend B policy, and no NFC service calls it yet. It owns NFC
