@@ -973,7 +973,8 @@ contains an input-injection or screenshot-capture API.
   checks that a decode error leaves the state unchanged. Despite its name, `tests/test_p3_authority.aln` checks the
   lock, PIN entry, revocation and the shared lock rule.
 - **P4, tested:** `tests/test_p4_consent.aln` checks exact refusal codes and sweeps 24 adversarial event schedules.
-- **P5 and P6:** not implemented or run.
+- **P5, capture oracle only:** `hal/linux/p5_capture_oracle.aln` is the pure PPM P6 screendump normalizer, status-strip clock mask and 4-checkpoint oracle, verified by `tests/linux/test_p5_capture_oracle.aln` against real rendered 360 x 800 frames. It rejects malformed or wrong-length frames fail-closed and records only the four pinned MOS-P5-CAPTURE-V1 digests. Home carries an unmasked HH:MM:SS clock below the strip, so the two Home pins hold only for the fixed 2026-01-01 schedule; the two Notes pins do not depend on capture time. The older `tests/test_p5_boot_harness.aln` oracle uses `mobileos-p5-capture-v1` with stale fill `020617ff` and is not directly comparable. The live QEMU AArch64 stock-Linux PID 1 boot run itself remains unrun. P5 has not run.
+- **P6:** not implemented or run.
 - **P7, in-process harness tested; live execution open:** `apps/hostile_p7.aln` emits adversarial wires and
   forged-call inputs for the five attack classes, and `tests/workers/test_p7_isolation_harness.aln` runs them
   through the real broker, surface, authority, sandbox, net and shell modules in one process, on native,
