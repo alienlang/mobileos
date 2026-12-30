@@ -726,6 +726,9 @@ deadline can't say whether the rename landed. A durable rename stays final, whil
 leaves an aborted restore whose staging gets wiped.
 
 P5 has not run. `hal/linux/biometric_lockout_policy.aln` is the pure (`--caps none`) biometric lockout policy over `core/authority.aln` and `hal/linux/clock_base.aln`; it judges TEE match assertions and lockouts on `CLOCK_BOOTTIME` only, and an unlock needs the display backend's latched lock frame, while the display handoff for a biometric unlock remains to be wired into the authority.
+
+`hal/linux/bluetooth_gatt_privacy_policy.aln` is an unwired pure Bluetooth LE policy, and no Bluetooth service calls it yet. It owns RPA rotation, scan fences, LE Secure Connections pairing and tuple-scoped per-app GATT allowances, bound to `core/authority.aln` and CLOCK-OK time. Prompts bind to the exact live app and epochs and GATT scope; bonds only follow authenticated completion on the same link and generation; a failed confirmation or an abandoned pairing leaves its link in teardown supervision, a successful one keeps the authenticated link tracked until a session opens, an ack drops it when the controller link is gone, or a fence or revoke supervises it, and every admission reserves one teardown slot so cleanup never refuses.
+
 The design below describes the target.
 
 `hal/linux/nfc_tap_privacy_policy.aln` is an unwired pure Backend B policy, and no NFC service calls it yet. It owns NFC
