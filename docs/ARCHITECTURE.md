@@ -484,7 +484,8 @@ non-PID-1 process without `/proc` is not refused by this guard. Duty 10 (PID 1 o
 for the future real static PID-1 `/init` runtime. That production binary replaces the adapter with a real syscall
 adapter implementing the 10 safety obligations in `init_linux.aln` section 13. Host tests use a simulated
 system; missing system calls fail closed. Live device access and the P5 QEMU boot harness remain unverified.
-P5 has not run.
+P5 has not run. `hal/linux/virtio_rng_entropy_policy.aln` is a pure Backend B boot-entropy policy that nothing calls:
+it is not yet wired into `core/keychain.aln` or `core/authority.aln`.
 The design below describes the target.
 
 - Our `init` is PID 1. It mounts the minimum, opens devices, and starts each role with only the descriptors it needs.

@@ -1,0 +1,1133 @@
+#!/usr/bin/env alien-run
+;;; tests/linux/test_linux_virtio_rng_entropy_policy.aln -- Tests for hal/linux/virtio_rng_entropy_policy.aln, the
+;;; Backend B boot-entropy gate and /dev/hwrng health policy.
+;;; 1. Pinned limits, status names and purposes.
+;;; 2. entropy_avail and rng_current parsers: tables, every legal value, and mutated text against a second definition.
+;;; 3. Hardware sample health at each exact limit.
+;;; 4. Clean boot, each missing leg, quarantine, and recovery from a late kernel CRNG with a quarantined source.
+;;; 5. The readiness gate, both reseed limits, the two reseed steps and bad clocks, also with times from
+;;;    hal.linux.clock_base.
+;;; 6. A random walk of 3000 calls against a reference model that keeps history, plus pinned digests of all results.
+;;; Output has no host data, so x86-64 and AArch64 runs must print the same bytes.
+
+(import str :as s)
+(import core.amhal :as amhal)
+(import hal.linux.clock_base :as cb)
+(import hal.linux.virtio_rng_entropy_policy :as ep)
+
+;; Print one result line and return 0 on pass or 1 on failure.
+(def- check ((label str) (ok bool)) -> i64 !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") label))
+    (if ok 0 1)))
+
+;; One table row: what it shows, the result and the expected result, both as text.
+(struct Row (name str) (got str) (want str))
+
+;; Row for two numbers.
+(def- num ((name str) (got i64) (want i64)) -> Row (make-Row name (str got) (str want)))
+
+;; Row for a predicate.
+(def- yes ((name str) (got bool) (want bool)) -> Row (make-Row name (if got "true" "false") (if want "true" "false")))
+
+;; Print each wrong row and return how many there are.
+(def- bad-rows ((rows (list Row)) (bad i64)) -> i64 !io
+  (if (null rows) bad
+    (let* ((r (car rows)) (ok (equal (row-got r) (row-want r))))
+      (if ok nil (print (cat "[FAIL]   " (row-name r) ": got " (row-got r) ", want " (row-want r))))
+      (bad-rows (cdr rows) (if ok bad (fx+ bad 1))))))
+
+;; Check a whole table as one named test.
+(def- table ((label str) (rows (list Row))) -> i64 !io
+  (check (cat label " (" (str (len rows)) " cases)") (fx= (bad-rows rows 0) 0)))
+
+;; ---------------------------------------------------------------------------
+;; Fixtures
+;; ---------------------------------------------------------------------------
+
+;; Next state of a 32-bit xorshift generator.
+(def- rnd ((x i64)) -> i64
+  (let* ((a (fxand (fxxor x (fxshl x 13)) 4294967295))
+         (b (fxxor a (fxshr a 17))))
+    (fxand (fxxor b (fxshl b 5)) 4294967295)))
+
+;; A number 0..n-1 from the high 24 bits of x.
+(def- pick ((x i64) (n i64)) -> i64 (mod (fxshr x 8) n))
+
+;; Append bytes to a buffer.
+(def- push-bytes ((sb !strbuf) (xs (list i64))) -> !strbuf
+  (if (null xs) sb (push-bytes (strbuf-push-byte! sb (car xs)) (cdr xs))))
+
+;; String of the given bytes.
+(def- bstr ((xs (list i64))) -> str (strbuf-to-str (push-bytes (strbuf-new 32) xs)))
+
+;; n pseudorandom bytes after generator state x.
+(def- noise ((x i64) (n i64)) -> (list i64)
+  (if (fx<= n 0) nil (let ((y (rnd x))) (cons (pick y 256) (noise y (fx- n 1))))))
+
+;; f(i) for i up to n-1.
+(def- gen ((f (fn (i64) i64)) (i i64) (n i64)) -> (list i64)
+  (if (fx>= i n) nil (cons (f i) (gen f (fx+ i 1) n))))
+
+;; 32-byte sample with byte f(i) mod 256 at position i.
+(def- shaped ((f (fn (i64) i64))) -> str (bstr (gen (lambda ((i i64)) -> i64 (mod (f i) 256)) 0 32)))
+
+;; Healthy 32-byte sample number i.
+(def- good ((i i64)) -> str (bstr (noise (fx+ 7919 (fx* i 104729)) 32)))
+
+;; Sample whose first n bytes are 170, followed by distinct other bytes in no order.
+(def- first-equal ((n i64)) -> str (shaped (lambda ((i i64)) -> i64 (if (fx< i n) 170 (fx+ 3 (fx* i i))))))
+
+;; Text that the kernel writes for the test source.
+(def- virtio () -> str "virtio_rng.0\n")
+
+;; One fault as text.
+(def- fault-text ((f ep/EntropyFault)) -> str
+  (cat (str (ep/entropyfault-ms f)) ":" (str (ep/entropyfault-status f)) ":" (str (ep/entropyfault-health f))))
+
+;; Fault log as text, newest first.
+(def- faults-text ((xs (list ep/EntropyFault))) -> str
+  (if (null xs) "." (cat (fault-text (car xs)) " " (faults-text (cdr xs)))))
+
+;; 1 for true and 0 for false.
+(def- b01 ((v bool)) -> str (if v "1" "0"))
+
+;; Every visible field of a state as text. This is also the digest input.
+(def- seen ((st ep/EntropyState)) -> str
+  (cat (ep/entropy-phase-name (ep/entropystate-phase st)) " " (b01 (ep/entropystate-crng-ready st))
+       (b01 (ep/entropystate-hwrng-ok st)) (b01 (ep/entropystate-hwrng-quarantined st)) " "
+       (str (ep/entropystate-hwrng-failures st)) " " (str (ep/entropystate-avail-bits st)) " <"
+       (ep/entropystate-source st) "> " (str (ep/entropystate-last-ms st)) " "
+       (str (ep/entropystate-last-reseed-ms st)) " " (str (ep/entropystate-pending-ms st)) " "
+       (str (ep/entropystate-bytes-served st)) " "
+       (faults-text (ep/entropystate-faults st))))
+
+;; One scripted call: G getrandom result, C os.rng reseed result, A entropy_avail text, S rng_current text, H sample
+;; with rng_current `before` and `behind` the read, or R request bytes.
+(struct Call (kind str) (n i64) (text str) (now i64) (before str) (behind str))
+
+;; Run one scripted call. Requests use the key generation purpose.
+(def- run1 ((st ep/EntropyState) (c Call)) -> ep/EntropyStep
+  (let ((k (call-kind c)))
+    (cond
+      ((equal k "G") (ep/entropy-observe-crng st (call-n c) (call-now c)))
+      ((equal k "C") (ep/entropy-confirm-userspace-reseed st (call-text c) (call-now c)))
+      ((equal k "A") (ep/entropy-observe-avail st (call-text c)))
+      ((equal k "S") (ep/entropy-observe-source st (call-text c)))
+      ((equal k "H") (ep/entropy-observe-hwrng st (call-before c) (call-text c) (call-behind c)))
+      (t (ep/entropy-request st (ep/PURPOSE-KEYGEN) (call-n c) (call-now c))))))
+
+;; Short constructors for scripted calls.
+(def- crng ((ret i64) (now i64)) -> Call (make-Call "G" ret "" now "" ""))
+(def- seeded ((result str) (now i64)) -> Call (make-Call "C" 0 result now "" ""))
+(def- pool ((text str)) -> Call (make-Call "A" 0 text 0 "" ""))
+(def- src ((text str)) -> Call (make-Call "S" 0 text 0 "" ""))
+(def- hw-from ((before str) (sample str) (behind str)) -> Call (make-Call "H" 0 sample 0 before behind))
+(def- hw ((sample str)) -> Call (hw-from (virtio) sample (virtio)))
+(def- req ((nbytes i64) (now i64)) -> Call (make-Call "R" nbytes "" now "" ""))
+
+;; State after a whole script.
+(def- after ((st ep/EntropyState) (cs (list Call))) -> ep/EntropyState
+  (if (null cs) st (after (ep/entropystep-state (run1 st (car cs))) (cdr cs))))
+
+;; Status name and phase name after each call of a script, to compare a whole sequence at once.
+(def- trace ((st ep/EntropyState) (cs (list Call))) -> str
+  (if (null cs) ""
+    (let* ((r (run1 st (car cs))) (s1 (ep/entropystep-state r)))
+      (cat (ep/entropy-status-name (ep/entropystep-status r)) "/"
+           (ep/entropy-phase-name (ep/entropystate-phase s1)) (if (null (cdr cs)) "" " ") (trace s1 (cdr cs))))))
+
+;; Status of one call.
+(def- status ((st ep/EntropyState) (c Call)) -> i64 (ep/entropystep-status (run1 st c)))
+
+;; Row for a call that must be refused with status `want` and change nothing.
+(def- kept ((name str) (st ep/EntropyState) (c Call) (want i64)) -> Row
+  (let ((r (run1 st c)))
+    (make-Row name (cat (str (ep/entropystep-status r)) " " (seen (ep/entropystep-state r)))
+      (cat (str want) " " (seen st)))))
+
+;; Boot script that ends in READY through the hardware leg, seeded at time 1000.
+(def- boot-hw () -> (list Call) (list (crng 32 1000) (seeded "OK" 1000) (src (virtio)) (hw (good 1))))
+
+;; Boot script that ends in READY through the entropy_avail leg, seeded at time 1000.
+(def- boot-avail () -> (list Call) (list (crng 32 1000) (seeded "OK" 1000) (pool "256\n")))
+
+;; READY state of either boot script.
+(def- ready-hw () -> ep/EntropyState (after (ep/entropy-init) (boot-hw)))
+(def- ready-avail () -> ep/EntropyState (after (ep/entropy-init) (boot-avail)))
+
+;; ---------------------------------------------------------------------------
+;; 1. Limits and names
+;; ---------------------------------------------------------------------------
+
+;; Names of the statuses or phases 0..n, joined.
+(def- names ((f (fn (i64) str)) (i i64) (n i64)) -> str
+  (if (fx> i n) "" (cat (f i) (if (fx= i n) "" " ") (names f (fx+ i 1) n))))
+
+;; Every limit has the value of the design, and every code has its own name.
+(def- test-limits () -> i64 !io
+  (table "limits, names and codes"
+    (list (num "seed bytes" (ep/SEED-BYTES) 32)
+          (num "largest seed" (ep/SEED-MAX-BYTES) 256)
+          (num "distinct bytes" (ep/MIN-DISTINCT-BYTES) 12)
+          (num "duplicate window" (ep/DUPLICATE-WINDOW) 8)
+          (make-Row "reseed result" (ep/RESEED-RESULT-OK) "OK")
+          (num "ready bits" (ep/AVAIL-READY-BITS) 256)
+          (num "largest avail" (ep/AVAIL-MAX-BITS) 4096)
+          (num "dominant byte cutoff" (ep/DOMINANT-BYTE-CUTOFF) 16)
+          (num "pattern word" (ep/MAX-PATTERN-WORD) 8)
+          (num "failures to quarantine" (ep/HWRNG-MAX-FAILURES) 3)
+          (num "name length" (ep/SOURCE-NAME-MAX) 63)
+          (num "reseed interval" (ep/RESEED-INTERVAL-MS) 300000)
+          (num "reseed bytes" (ep/RESEED-BYTE-CAP) 1048576)
+          (num "fault log" (ep/FAULT-LOG-MAX) 8)
+          (make-Row "phase names" (names ep/entropy-phase-name -1 4)
+            "UNKNOWN ENTROPY_UNINIT ENTROPY_SEEDING ENTROPY_READY ENTROPY_DEGRADED UNKNOWN")
+          (make-Row "status names" (names ep/entropy-status-name -1 (ep/STATUS-COUNT))
+            (cat "UNKNOWN ENTROPY_OK ERR_ENTROPY_NOT_READY ERR_RESEED_FAILED ERR_ENTROPY_CLOCK "
+                 "ERR_ENTROPY_BAD_REQUEST ERR_RESEED_DUE ERR_CRNG_BLOCKED ERR_CRNG_SHORT ERR_CRNG_FAILED "
+                 "ERR_HWRNG_NO_SOURCE ERR_HWRNG_SIZE ERR_HWRNG_STUCK HWRNG_QUARANTINED ERR_AVAIL_PARSE "
+                 "ERR_CRNG_TOO_LONG ERR_HWRNG_SOURCE_CHANGED ERR_RESEED_NOT_PENDING UNKNOWN"))
+          (make-Row "new status codes"
+            (cat (ep/entropy-status-name (ep/ERR-CRNG-TOO-LONG)) " "
+                 (ep/entropy-status-name (ep/ERR-HWRNG-SOURCE-CHANGED)) " "
+                 (ep/entropy-status-name (ep/ERR-RESEED-NOT-PENDING)) " "
+                 (ep/entropy-status-name (ep/ERR-RESEED-FAILED)))
+            "ERR_CRNG_TOO_LONG ERR_HWRNG_SOURCE_CHANGED ERR_RESEED_NOT_PENDING ERR_RESEED_FAILED")
+          (make-Row "not-ready name" (ep/entropy-status-name (ep/ERR-ENTROPY-NOT-READY)) "ERR_ENTROPY_NOT_READY")
+          (make-Row "stuck name" (ep/entropy-status-name (ep/ERR-HWRNG-STUCK)) "ERR_HWRNG_STUCK")
+          (make-Row "quarantine name" (ep/entropy-status-name (ep/HWRNG-QUARANTINED)) "HWRNG_QUARANTINED")
+          (make-Row "boot state" (seen (ep/entropy-init)) "ENTROPY_UNINIT 000 0 -1 <> 0 -1 -1 0 ."))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Parsers
+;; ---------------------------------------------------------------------------
+
+;; Rows for texts that parse-entropy-avail must refuse.
+(def- avail-bad ((xs (list str)) (acc (list Row))) -> (list Row)
+  (if (null xs) acc
+    (avail-bad (cdr xs) (cons (num (cat "refused <" (s/bytes-to-hex (car xs)) ">")
+                                (ep/parse-entropy-avail (car xs)) -1) acc))))
+
+;; Rows for texts that parse-rng-current must refuse.
+(def- name-bad ((xs (list str)) (acc (list Row))) -> (list Row)
+  (if (null xs) acc
+    (let ((raw (s/bytes-to-hex (car xs))))
+      (name-bad (cdr xs)
+        (cons (make-Row (cat "refused <" raw ">") (s/bytes-to-hex (ep/parse-rng-current (car xs))) "") acc)))))
+
+;; Hand-written malformed and legal texts of both files.
+(def- test-parse-tables () -> i64 !io
+  (fx+
+    (table "entropy_avail: limits and malformed text"
+      (append
+        (list (num "0" (ep/parse-entropy-avail "0\n") 0) (num "7" (ep/parse-entropy-avail "7\n") 7)
+              (num "255" (ep/parse-entropy-avail "255\n") 255) (num "256" (ep/parse-entropy-avail "256\n") 256)
+              (num "3999" (ep/parse-entropy-avail "3999\n") 3999) (num "4096" (ep/parse-entropy-avail "4096\n") 4096))
+        (avail-bad
+          (list "" "\n" "256" "25" "-1\n" "-256\n" "+256\n" " 256\n" "256 \n" "256\n\n" "256\r\n" "256\n " "0256\n"
+            "00\n"
+                "4097\n" "9999\n" "10000\n" "99999999999999999999\n" "18446744073709551872\n" "0x100\n" "2.6\n" "2e3\n"
+                "none\n" "256\n256\n" "256x\n" "x256\n" "25:\n" "2/6\n" (s/hex-to-bytes "323536000a")
+                (s/hex-to-bytes "0032350a") (s/hex-to-bytes "323536") (s/hex-to-bytes "b2b5b60a")
+                (s/hex-to-bytes "32350a00"))
+          nil)))
+    (table "rng_current: limits and malformed text"
+      (append
+        (list (make-Row "virtio" (ep/parse-rng-current (virtio)) "virtio_rng.0")
+              (make-Row "tpm" (ep/parse-rng-current "tpm-rng-0\n") "tpm-rng-0")
+              (make-Row "device tree" (ep/parse-rng-current "3f104000.rng\n") "3f104000.rng")
+              (make-Row "bus address" (ep/parse-rng-current "0000:00:1e.0\n") "0000:00:1e.0")
+              (make-Row "one byte" (ep/parse-rng-current "a\n") "a")
+              (make-Row "range ends" (ep/parse-rng-current "09AZaz\n") "09AZaz")
+              (make-Row "starts with none" (ep/parse-rng-current "none0\n") "none0")
+              (make-Row "63 bytes" (ep/parse-rng-current (cat (s/repeat "a" 63) "\n")) (s/repeat "a" 63)))
+        (name-bad
+          (list "" "\n" "none\n" "none" "virtio_rng.0" "virtio_rng.0\n\n" "virtio_rng.0\r\n" " virtio_rng.0\n"
+                "virtio rng\n" "virtio_rng.0 \n" "virtio_rng.0\nnone\n" ".\n" "..\n" "../x\n" "-rng\n" "_rng\n" ":0\n"
+                "a/b\n" "a\\b\n" "a;b\n" "a$b\n" "a@b\n" "a[b\n" "a`b\n" "a{b\n" "a,b\n" "a\tb\n"
+                (cat (s/repeat "a" 64) "\n") (cat (s/repeat "a" 5000) "\n") (s/hex-to-bytes "61001b0a")
+                (s/hex-to-bytes "617f0a") (s/hex-to-bytes "61800a") (s/hex-to-bytes "c3a90a") (s/hex-to-bytes "000a")
+                (s/hex-to-bytes "610a00"))
+          nil)))))
+
+;; Map from each legal entropy_avail text to its value: the second definition of that format.
+(def- legal-avail ((v i64) (m (map str i64))) -> (map str i64)
+  (if (fx< v 0) m (legal-avail (fx- v 1) (put m (cat (str v) "\n") v))))
+
+;; Count the legal texts that parse to another value.
+(def- wrong-avail ((v i64) (bad i64)) -> i64
+  (if (fx< v 0) bad
+    (wrong-avail (fx- v 1) (if (fx= (ep/parse-entropy-avail (cat (str v) "\n")) v) bad (fx+ bad 1)))))
+
+;; Second definition of a legal rng_current text: remove every legal byte and see whether only the newline is left.
+(def- want-name ((raw str)) -> str
+  (let* ((alnum "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+         (lines (s/split-str raw "\n")) (name (car lines)))
+    (if (and (fx= (len lines) 2) (equal (car (cdr lines)) "") (not (equal name "")) (not (equal name "none"))
+             (fx<= (len name) 63) (s/contains alnum (sub name 0 1)) (all-in? name (cat alnum "._-:") 0))
+      name "")))
+
+;; True when every one-byte part of `text` from i on occurs in `set`.
+(def- all-in? ((text str) (set str) (i i64)) -> bool
+  (or (fx>= i (len text)) (and (s/contains set (sub text i (fx+ i 1))) (all-in? text set (fx+ i 1)))))
+
+;; Change `raw` in one place: insert, delete, replace or repeat, or cut the end. x1..x3 are separate draws.
+(def- mutate ((raw str) (x1 i64) (x2 i64) (x3 i64)) -> str
+  (let* ((n (len raw)) (at-i (if (fx= n 0) 0 (pick x2 n))) (k (pick x1 6))
+         (c (if (fx= (pick x1 7) 0) (bstr (list (pick x3 256)))
+              (let ((common "0123456789+-. x\nnone_/:")) (sub common (pick x3 23) (fx+ (pick x3 23) 1)))))
+         (rest (sub raw (if (fx= n 0) 0 (fx+ at-i 1)) n)))
+    (cond ((fx<= k 1) (cat (sub raw 0 at-i) c (sub raw at-i n)))
+          ((fx= k 2) (cat (sub raw 0 at-i) rest))
+          ((fx= k 3) (cat (sub raw 0 at-i) c rest))
+          ((fx= k 4) (cat raw c))
+          (t (sub raw 0 at-i)))))
+
+;; Result of the parser fuzz: wrong results, refused texts of each file and a chained digest.
+(struct Fuzz (bad i64) (avail-refused i64) (name-refused i64) (digest str))
+
+;; Parse n mutated texts of each file and compare them with the second definitions.
+(def- fuzz-parsers ((x i64) (n i64) (legal (map str i64)) (acc Fuzz)) -> Fuzz !io
+  (if (fx<= n 0) acc
+    (let* ((x1 (rnd x)) (x2 (rnd x1)) (x3 (rnd x2)) (x4 (rnd x3)) (x5 (rnd x4))
+           (a0 (cat (str (fx- (pick x4 5200) 40)) "\n"))
+           (b0 (nth (pick x4 5) (list "none\n" "virtio_rng.0\n" "tpm-rng-0\n" "a\n" "3f104000.rng\n")))
+           (a1 (mutate a0 x1 x2 x3)) (b1 (mutate b0 x2 x3 x1))
+           (a (if (fx= (pick x5 3) 0) (mutate a1 x3 x5 x2) a1))
+           (b (if (fx= (pick x5 4) 0) (mutate b1 x3 x5 x2) b1))
+           (av (ep/parse-entropy-avail a)) (nm (ep/parse-rng-current b))
+           (ok (and (fx= av (get-or legal a -1)) (equal nm (want-name b)))))
+      (if ok nil
+        (print (cat "[FAIL]   parse <" (s/bytes-to-hex a) "> " (str av) ", <" (s/bytes-to-hex b) "> "
+                    (s/bytes-to-hex nm))))
+      (fuzz-parsers x5 (fx- n 1) legal
+        (make-Fuzz (if ok (fuzz-bad acc) (fx+ (fuzz-bad acc) 1))
+                   (if (fx< av 0) (fx+ (fuzz-avail-refused acc) 1) (fuzz-avail-refused acc))
+                   (if (equal nm "") (fx+ (fuzz-name-refused acc) 1) (fuzz-name-refused acc))
+                   (amhal/sha256-hex (cat (fuzz-digest acc) (s/bytes-to-hex a) " " (str av) " " (s/bytes-to-hex b)
+                                       " " nm)))))))
+
+;; Digest of all parser fuzz inputs and results.
+(def- PARSER-GOLDEN () -> str "ff0a42a6465bf3d501fba756f94082c9035209dd4fe955a86defba0bec39fffb")
+
+;; Every legal value, then 2000 mutated texts of each file.
+(def- test-parse-fuzz () -> i64 !io
+  (let ((r (fuzz-parsers 2463534242 2000 (legal-avail 4096 (map)) (make-Fuzz 0 0 0 ""))))
+    (print (cat "[INFO] parser fuzz refused " (str (fuzz-avail-refused r)) " and " (str (fuzz-name-refused r))
+             " of 2000"))
+    (print (cat "[INFO] parser fuzz digest " (fuzz-digest r)))
+    (+ (check "entropy_avail: all 4097 legal values" (fx= (wrong-avail 4096 0) 0))
+       (check "parser fuzz: 4000 texts agree with the second definitions" (fx= (fuzz-bad r) 0))
+       (check "parser fuzz: at least 500 malformed and 100 legal texts of each file"
+              (and (fx>= (fuzz-avail-refused r) 500) (fx<= (fuzz-avail-refused r) 1900)
+                   (fx>= (fuzz-name-refused r) 500) (fx<= (fuzz-name-refused r) 1900)))
+       (check "parser fuzz: digest equals the pinned value" (equal (fuzz-digest r) (PARSER-GOLDEN))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Sample health
+;; ---------------------------------------------------------------------------
+
+;; Row for the health of one sample without a previous one.
+(def- health ((name str) (sample str) (want i64)) -> Row (num name (ep/hwrng-health sample nil) want))
+
+;; Bytes 3 * i * i + 7 with period p, so that only the period makes the sample bad.
+(def- periodic ((p i64)) -> str (shaped (lambda ((i i64)) -> i64 (let ((r (mod i p))) (fx+ 7 (fx* 3 (fx* r r)))))))
+
+;; Counter in big-endian words of w bytes: the last byte counts and the others are fixed.
+(def- counter ((w i64)) -> str
+  (shaped (lambda ((i i64)) -> i64
+            (let ((r (mod i w))) (if (fx= r (fx- w 1)) (fx+ 9 (/ i w)) (fx+ 60 (fx* 5 (fx* r r))))))))
+
+;; Digit j of a + k * d in base 256, before the reduction modulo 256, with the carry from the digits below it. `a` and
+;; `d` give the digits of start and step from the least significant one. Step digits may be negative.
+(def- digit ((a (fn (i64) i64)) (d (fn (i64) i64)) (k i64) (j i64)) -> i64
+  (fx+ (fx+ (a j) (fx* k (d j))) (if (fx= j 0) 0 (/ (digit a d k (fx- j 1)) 256))))
+
+;; Sample of words a, a + d, a + 2d and so on, each w bytes long, in big-endian order when `be` is true.
+(def- counting ((w i64) (be bool) (a (fn (i64) i64)) (d (fn (i64) i64))) -> str
+  (shaped (lambda ((i i64)) -> i64 (let ((r (mod i w))) (digit a d (/ i w) (if be (fx- (fx- w 1) r) r))))))
+
+;; The same with start and step written as hexadecimal numbers.
+(def- ramp ((be bool) (start str) (step str)) -> str
+  (let* ((a (s/hex-to-bytes start)) (d (s/hex-to-bytes step)) (w (len a)))
+    (counting w be (lambda ((j i64)) -> i64 (byte a (fx- (fx- w 1) j)))
+      (lambda ((j i64)) -> i64 (byte d (fx- (fx- w 1) j))))))
+
+;; Sample with exactly n different byte values in no order, for n up to 13.
+(def- few ((n i64)) -> str
+  (shaped (lambda ((i i64)) -> i64 (let ((r (if (fx< i n) i (mod (fx+ i (fx* i i)) n)))) (fx+ 11 (fx* 5 (fx* r r)))))))
+
+;; Sample with byte `v` at position k.
+(def- poke ((sample str) (k i64) (v i64)) -> str
+  (shaped (lambda ((i i64)) -> i64 (if (fx= i k) v (byte sample i)))))
+
+;; Samples of a stuck or counting source. All must be refused, also when the count carries between bytes.
+(def- test-counters () -> i64 !io
+  (let ((ab (shaped (lambda ((i i64)) -> i64 (if (fx= (mod i 2) 0) 161 178))))
+        (pat (ep/HEALTH-PATTERN)) (dom (ep/HEALTH-DOMINANT)) (ok (ep/HEALTH-OK)))
+    (table "periodic samples and carrying counters"
+      (list
+        (make-Row "32-bit LE bytes" (s/bytes-to-hex (ramp nil "51c3a0fe" "00000001"))
+          "fea0c351ffa0c35100a1c35101a1c35102a1c35103a1c35104a1c35105a1c351")
+        (make-Row "64-bit BE bytes" (s/bytes-to-hex (ramp t "00000000fffffffe" "0000000000000001"))
+          "00000000fffffffe00000000ffffffff00000001000000000000000100000001")
+        (health "one byte" (periodic 1) dom)
+        (health "A,B,A,B" ab dom)
+        (health "A,B,A,B with two other bytes" (poke (poke ab 0 7) 31 9) (ep/HEALTH-FEW-VALUES))
+        (health "3-byte word repeated" (periodic 3) pat)
+        (health "4-byte word repeated" (periodic 4) pat)
+        (health "0x000000fe up, 32-bit LE" (ramp nil "000000fe" "00000001") dom)
+        (health "0x000000fe up, 32-bit BE" (ramp t "000000fe" "00000001") dom)
+        (health "carry, 32-bit LE" (ramp nil "51c3a0fe" "00000001") pat)
+        (health "carry, 32-bit BE" (ramp t "51c3a0fe" "00000001") pat)
+        (health "carry through three bytes, 32-bit LE" (ramp nil "51fffffc" "00000001") (ep/HEALTH-PATTERN))
+        (health "carry through three bytes, 32-bit BE" (ramp t "51fffffc" "00000001") (ep/HEALTH-PATTERN))
+        (health "large step and wrap, 32-bit LE" (ramp nil "9e3779b9" "5f4a7c15") pat)
+        (health "large step and wrap, 32-bit BE" (ramp t "9e3779b9" "5f4a7c15") pat)
+        (health "down with a borrow, 32-bit LE" (ramp nil "51c3a003" "ffffffff") pat)
+        (health "down with a borrow, 32-bit BE" (ramp t "51c3a003" "ffffffff") pat)
+        (health "carry, 64-bit LE" (ramp nil "51c3a07be29d14fe" "0000000000000001") pat)
+        (health "carry, 64-bit BE" (ramp t "51c3a07be29d14fe" "0000000000000001") pat)
+        (health "large step and wrap, 64-bit LE" (ramp nil "9e3779b97f4a7c15" "bf58476d1ce4e5b9") pat)
+        (health "large step and wrap, 64-bit BE" (ramp t "9e3779b97f4a7c15" "bf58476d1ce4e5b9") pat)
+        (health "carry, 16-bit LE" (ramp nil "51fa" "0001") pat)
+        (health "carry, 16-bit BE" (ramp t "51fa" "0001") pat)
+        (health "large step, 16-bit LE" (ramp nil "9e37" "4a2b") pat)
+        (health "large step, 16-bit BE" (ramp t "9e37" "4a2b") pat)
+        (health "64-bit LE, last byte wrong" (poke (ramp nil "9e3779b97f4a7c15" "bf58476d1ce4e5b9") 31 0) ok)
+        (health "64-bit BE, last byte wrong" (poke (ramp t "9e3779b97f4a7c15" "bf58476d1ce4e5b9") 31 1) ok)
+        (health "64-bit LE, first byte wrong" (poke (ramp nil "9e3779b97f4a7c15" "bf58476d1ce4e5b9") 0 0) ok)
+        (health "32-bit LE, last byte wrong" (poke (ramp nil "9e3779b9" "5f4a7c15") 31 0) ok)
+        (health "32-bit BE, first byte wrong" (poke (ramp t "9e3779b9" "5f4a7c15") 0 0) ok)
+        (health "16-bit LE, last byte wrong" (poke (ramp nil "9e37" "4a2b") 31 0) ok)
+        (health "2 values" (few 2) dom)
+        (health "10 values" (few 10) (ep/HEALTH-FEW-VALUES))
+        (health "11 values" (few 11) (ep/HEALTH-FEW-VALUES))
+        (health "12 values" (few 12) ok)))))
+
+;; Each defect at its limit, and samples just inside the limits.
+(def- test-health () -> i64 !io
+  (let ((dig (amhal/sha256-hex (good 1))) (dig2 (amhal/sha256-hex (good 2))))
+    (table "sample health"
+      (list (health "random" (good 1) (ep/HEALTH-OK))
+            (health "empty" "" (ep/HEALTH-SIZE))
+            (health "31 bytes" (sub (good 1) 0 31) (ep/HEALTH-SIZE))
+            (health "33 bytes" (cat (good 1) "a") (ep/HEALTH-SIZE))
+            (health "64 bytes" (cat (good 1) (good 2)) (ep/HEALTH-SIZE))
+            (health "all zero" (shaped (lambda ((i i64)) -> i64 0)) (ep/HEALTH-DOMINANT))
+            (health "all 0xFF" (shaped (lambda ((i i64)) -> i64 255)) (ep/HEALTH-DOMINANT))
+            (health "constant 0x5A" (shaped (lambda ((i i64)) -> i64 90)) (ep/HEALTH-DOMINANT))
+            (health "16 equal bytes in a row" (first-equal 16) (ep/HEALTH-DOMINANT))
+            (health "15 equal bytes in a row" (first-equal 15) (ep/HEALTH-OK))
+            (health "every second byte equal"
+                    (shaped (lambda ((i i64)) -> i64 (if (fx= (mod i 2) 0) 0
+                                                       (fx+ 1 (fx* i i))))) (ep/HEALTH-DOMINANT))
+            (health "last 16 bytes equal"
+                    (shaped (lambda ((i i64)) -> i64 (if (fx>= i 16) 200 (fx+ 1 (fx* i i))))) (ep/HEALTH-DOMINANT))
+            (health "15 equal bytes, every second one"
+                    (shaped (lambda ((i i64)) -> i64 (if (fx< (mod i 2) 1) (if (fx= i 30) 251 0)
+                                                       (fx+ 1 (fx* i i))))) (ep/HEALTH-OK))
+            (health "count up" (shaped (lambda ((i i64)) -> i64 i)) (ep/HEALTH-PATTERN))
+            (health "count up through 255" (shaped (lambda ((i i64)) -> i64 (fx+ 240 i))) (ep/HEALTH-PATTERN))
+            (health "count down" (shaped (lambda ((i i64)) -> i64 (fx- 100 i))) (ep/HEALTH-PATTERN))
+            (health "steps of 7" (shaped (lambda ((i i64)) -> i64 (fx* 7 i))) (ep/HEALTH-PATTERN))
+            (health "count up, last byte wrong"
+                    (shaped (lambda ((i i64)) -> i64 (if (fx= i 31) 77 i))) (ep/HEALTH-OK))
+            (health "count up, first byte wrong"
+                    (shaped (lambda ((i i64)) -> i64 (if (fx= i 0) 77 i))) (ep/HEALTH-OK))
+            (health "32-bit word repeated" (periodic 4) (ep/HEALTH-PATTERN))
+            (health "7-byte word repeated" (periodic 7) (ep/HEALTH-PATTERN))
+            (health "64-bit word repeated" (periodic 8) (ep/HEALTH-PATTERN))
+            (health "32-bit counter" (counter 4) (ep/HEALTH-PATTERN))
+            (health "64-bit counter" (counter 8) (ep/HEALTH-PATTERN))
+            (num "duplicate" (ep/hwrng-health (good 1) (list dig)) (ep/HEALTH-DUPLICATE))
+            (num "duplicate of an older sample" (ep/hwrng-health (good 1) (list dig2 dig)) (ep/HEALTH-DUPLICATE))
+            (num "not a duplicate" (ep/hwrng-health (good 3) (list dig2 dig)) (ep/HEALTH-OK))))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Boot, quarantine and recovery
+;; ---------------------------------------------------------------------------
+
+;; A clean boot in both orders, and boots that miss one leg.
+(def- test-boot () -> i64 !io
+  (let ((s0 (ep/entropy-init)))
+    (table "boot sequences"
+      (list
+        (make-Row "blocked first, then both legs"
+          (trace s0 (list (req 32 900) (crng -11 1000) (req 32 1100) (src (virtio)) (crng 32 1200)
+                      (seeded "OK" 1210) (req 32 1250) (hw (good 1)) (req 32 1300)))
+          (cat "ERR_ENTROPY_NOT_READY/ENTROPY_UNINIT ERR_CRNG_BLOCKED/ENTROPY_SEEDING "
+               "ERR_ENTROPY_NOT_READY/ENTROPY_SEEDING ENTROPY_OK/ENTROPY_SEEDING ENTROPY_OK/ENTROPY_SEEDING "
+               "ENTROPY_OK/ENTROPY_SEEDING ERR_ENTROPY_NOT_READY/ENTROPY_SEEDING "
+               "ENTROPY_OK/ENTROPY_READY ENTROPY_OK/ENTROPY_READY"))
+        (make-Row "hardware first, CRNG last"
+          (trace s0 (list (src (virtio)) (hw (good 1)) (pool "4096\n") (req 32 10) (crng -11 11) (crng 256 12)
+                      (req 32 13) (seeded "OK" 14) (req 32 15)))
+          (cat "ENTROPY_OK/ENTROPY_SEEDING ENTROPY_OK/ENTROPY_SEEDING ENTROPY_OK/ENTROPY_SEEDING "
+               "ERR_ENTROPY_NOT_READY/ENTROPY_SEEDING ERR_CRNG_BLOCKED/ENTROPY_SEEDING ENTROPY_OK/ENTROPY_READY "
+               "ERR_RESEED_DUE/ENTROPY_READY ENTROPY_OK/ENTROPY_READY ENTROPY_OK/ENTROPY_READY"))
+        (make-Row "entropy_avail alone completes a boot at 256 bits, not at 255"
+          (trace (after s0 (list (crng 32 5) (seeded "OK" 5))) (list (pool "255\n") (req 1 6) (pool "256\n") (req 1 7)))
+          (cat "ENTROPY_OK/ENTROPY_SEEDING ERR_ENTROPY_NOT_READY/ENTROPY_SEEDING ENTROPY_OK/ENTROPY_READY "
+               "ENTROPY_OK/ENTROPY_READY"))
+        (make-Row "getrandom short, failed and at 31 bytes"
+          (trace (after s0 (list (pool "256\n"))) (list (crng 0 5) (crng 31 5) (crng -38 5) (crng -4 5) (crng -10 5)
+                                                    (crng -12 5) (crng 32 5)))
+          (cat "ERR_CRNG_SHORT/ENTROPY_SEEDING ERR_CRNG_SHORT/ENTROPY_SEEDING ERR_CRNG_FAILED/ENTROPY_SEEDING "
+               "ERR_CRNG_FAILED/ENTROPY_SEEDING ERR_CRNG_FAILED/ENTROPY_SEEDING ERR_CRNG_FAILED/ENTROPY_SEEDING "
+               "ENTROPY_OK/ENTROPY_READY"))
+        (make-Row "CRNG lost after READY"
+          (trace (ready-hw) (list (crng -11 2000) (req 32 2001) (crng 32 2002) (req 32 2003)))
+          (cat "ERR_CRNG_BLOCKED/ENTROPY_DEGRADED ERR_ENTROPY_NOT_READY/ENTROPY_DEGRADED ENTROPY_OK/ENTROPY_READY "
+               "ENTROPY_OK/ENTROPY_READY"))
+        (make-Row "entropy_avail lost after READY"
+          (trace (ready-avail) (list (pool "255\n") (req 32 2000) (pool "junk") (pool "256\n") (pool "junk")
+                                 (req 32 2000)))
+          (cat "ENTROPY_OK/ENTROPY_DEGRADED ERR_ENTROPY_NOT_READY/ENTROPY_DEGRADED ERR_AVAIL_PARSE/ENTROPY_DEGRADED "
+               "ENTROPY_OK/ENTROPY_READY ERR_AVAIL_PARSE/ENTROPY_DEGRADED ERR_ENTROPY_NOT_READY/ENTROPY_DEGRADED"))
+        (make-Row "source gone, back and changed"
+          (trace (ready-hw) (list (src (virtio)) (src "none\n") (src (virtio)) (hw (good 2)) (src "tpm-rng-0\n")
+                              (hw-from "tpm-rng-0\n" (good 3) "tpm-rng-0\n")))
+          (cat "ENTROPY_OK/ENTROPY_READY ERR_HWRNG_NO_SOURCE/ENTROPY_DEGRADED ENTROPY_OK/ENTROPY_DEGRADED "
+               "ENTROPY_OK/ENTROPY_READY ENTROPY_OK/ENTROPY_DEGRADED ENTROPY_OK/ENTROPY_READY"))
+        (kept "sample without a source" s0 (hw (good 1)) (ep/ERR-HWRNG-NO-SOURCE))
+        (kept "sample after a malformed source" (after s0 (list (src (virtio)) (src "virtio rng\n"))) (hw (good 1))
+              (ep/ERR-HWRNG-NO-SOURCE))
+        (kept "short sample" (ready-hw) (hw (sub (good 2) 0 31)) (ep/ERR-HWRNG-SIZE))))))
+
+;; All-zero and all-0xFF samples.
+(def- zeros () -> str (shaped (lambda ((i i64)) -> i64 0)))
+(def- ones () -> str (shaped (lambda ((i i64)) -> i64 255)))
+
+;; Calls with healthy samples number i to n.
+(def- goods ((i i64) (n i64)) -> (list Call) (if (fx> i n) nil (cons (hw (good i)) (goods (fx+ i 1) n))))
+
+;; A sample counts only when rng_current names the observed source before and after the read.
+(def- test-source () -> i64 !io
+  (let* ((r (ready-hw)) (v (virtio)) (tpm "tpm-rng-0\n") (changed (ep/ERR-HWRNG-SOURCE-CHANGED))
+         (lost "ENTROPY_DEGRADED 100 0 -1 <virtio_rng.0> 1000 1000 -1 0 .")
+         (drop (lambda ((name str) (before str) (sample str) (behind str)) -> Row
+                 (let ((x (run1 r (hw-from before sample behind))))
+                   (make-Row name (cat (str (ep/entropystep-status x)) " " (seen (ep/entropystep-state x)))
+                     (cat (str changed) " " lost))))))
+    (table "samples are bound to the observed source"
+      (list (num "same source" (status r (hw-from v (good 2) v)) (ep/ENTROPY-OK))
+            (drop "source changed during the read" v (good 2) tpm)
+            (drop "source changed back during the read" tpm (good 2) v)
+            (drop "another source before and after" tpm (good 2) tpm)
+            (drop "source gone after the read" v (good 2) "none\n")
+            (drop "source gone before and after" "none\n" (good 2) "none\n")
+            (drop "cut text before" "virtio_rng.0" (good 2) v)
+            (drop "cut text after" v (good 2) "virtio_rng.0")
+            (drop "longer name" v (good 2) "virtio_rng.01\n")
+            (drop "a bad sample of another source is no failure" v (zeros) tpm)
+            (drop "a short sample of another source" v "" tpm)
+            (kept "no observed source, no source at the read" (after r (list (src "none\n")))
+                  (hw-from "none\n" (good 2) "none\n") (ep/ERR-HWRNG-NO-SOURCE))
+            (make-Row "the new source must be observed and sampled"
+              (trace r (list (hw-from v (good 2) tpm) (req 32 1001) (hw-from tpm (good 2) tpm) (src tpm) (req 32 1002)
+                         (hw-from v (good 2) tpm) (hw-from tpm (good 2) tpm) (req 32 1003)))
+              (cat "ERR_HWRNG_SOURCE_CHANGED/ENTROPY_DEGRADED ERR_ENTROPY_NOT_READY/ENTROPY_DEGRADED "
+                   "ERR_HWRNG_SOURCE_CHANGED/ENTROPY_DEGRADED ENTROPY_OK/ENTROPY_DEGRADED "
+                   "ERR_ENTROPY_NOT_READY/ENTROPY_DEGRADED ERR_HWRNG_SOURCE_CHANGED/ENTROPY_DEGRADED "
+                   "ENTROPY_OK/ENTROPY_READY ENTROPY_OK/ENTROPY_READY"))
+            (make-Row "observing the old source again does not restore the leg"
+              (trace r (list (hw-from v (good 2) tpm) (src v) (hw (good 2))))
+              (cat "ERR_HWRNG_SOURCE_CHANGED/ENTROPY_DEGRADED ENTROPY_OK/ENTROPY_DEGRADED ENTROPY_OK/ENTROPY_READY"))
+            (make-Row "a change does not restart the failure count"
+              (trace r (list (hw (zeros)) (hw (zeros)) (hw-from v (good 2) tpm) (hw (zeros))))
+              (cat "ERR_HWRNG_STUCK/ENTROPY_DEGRADED ERR_HWRNG_STUCK/ENTROPY_DEGRADED "
+                   "ERR_HWRNG_SOURCE_CHANGED/ENTROPY_DEGRADED HWRNG_QUARANTINED/ENTROPY_DEGRADED"))))))
+
+;; Three failures in a row quarantine the source for good. With an unready CRNG every request is refused, but only until
+;; the kernel CRNG is ready.
+(def- test-quarantine () -> i64 !io
+  (let* ((s0 (after (ep/entropy-init) (list (src (virtio)))))
+         (bad3 (list (hw (zeros)) (hw (ones)) (hw (first-equal 16))))
+         (dark (after s0 (cons (crng -11 50) bad3)))
+         (ok2 (list (crng 32 50) (seeded "OK" 50)))
+         (full (after (after s0 ok2) (list (pool "256\n"))))
+         (quar (after full bad3))
+         (low (after (after s0 ok2) bad3)))
+    (table "quarantine"
+      (list
+        (make-Row "quarantine while the CRNG is blocked"
+          (trace s0 (cons (crng -11 50) bad3))
+          (cat "ERR_CRNG_BLOCKED/ENTROPY_SEEDING ERR_HWRNG_STUCK/ENTROPY_SEEDING ERR_HWRNG_STUCK/ENTROPY_SEEDING "
+               "HWRNG_QUARANTINED/ENTROPY_DEGRADED"))
+        (make-Row "quarantine when getrandom was never tried" (trace s0 bad3)
+          "ERR_HWRNG_STUCK/ENTROPY_SEEDING ERR_HWRNG_STUCK/ENTROPY_SEEDING HWRNG_QUARANTINED/ENTROPY_DEGRADED")
+        (make-Row "state with neither source" (seen dark)
+          "ENTROPY_DEGRADED 001 3 -1 <virtio_rng.0> 0 -1 -1 0 0:12:2 0:11:2 0:11:2 .")
+        (kept "neither source: getrandom still blocked" dark (crng -11 60) (ep/ERR-CRNG-BLOCKED))
+        (kept "neither source: confirmed reseed" dark (seeded "OK" 60) (ep/ERR-RESEED-NOT-PENDING))
+        (kept "neither source: healthy sample" dark (hw (good 5)) (ep/HWRNG-QUARANTINED))
+        (kept "neither source: sample from another source" dark (hw-from "a\n" (good 5) "a\n") (ep/HWRNG-QUARANTINED))
+        (kept "neither source: request" dark (req 32 0) (ep/ERR-ENTROPY-NOT-READY))
+        (make-Row "quarantine with a ready CRNG and full pool"
+          (trace full
+                 (append bad3 (list (hw (good 5)) (src "tpm-rng-0\n") (hw (good 5)) (req 32 60))))
+          (cat "ERR_HWRNG_STUCK/ENTROPY_READY ERR_HWRNG_STUCK/ENTROPY_READY HWRNG_QUARANTINED/ENTROPY_READY "
+               "HWRNG_QUARANTINED/ENTROPY_READY ENTROPY_OK/ENTROPY_READY HWRNG_QUARANTINED/ENTROPY_READY "
+               "ENTROPY_OK/ENTROPY_READY"))
+        (make-Row "quarantine with a ready CRNG only"
+          (trace low (list (req 32 60) (hw (good 5)) (pool "256\n") (req 32 60)))
+          (cat "ERR_ENTROPY_NOT_READY/ENTROPY_DEGRADED HWRNG_QUARANTINED/ENTROPY_DEGRADED ENTROPY_OK/ENTROPY_READY "
+               "ENTROPY_OK/ENTROPY_READY"))
+        (make-Row "quarantine, then the CRNG is lost"
+          (trace quar (list (crng -11 70) (req 32 75) (crng 32 80) (seeded "OK" 80) (req 32 85) (hw (good 5))))
+          (cat "ERR_CRNG_BLOCKED/ENTROPY_DEGRADED ERR_ENTROPY_NOT_READY/ENTROPY_DEGRADED ENTROPY_OK/ENTROPY_READY "
+               "ENTROPY_OK/ENTROPY_READY ENTROPY_OK/ENTROPY_READY HWRNG_QUARANTINED/ENTROPY_READY"))
+        (make-Row "a good sample restarts the count"
+          (trace (after s0 (list (crng 32 50))) (list (hw (zeros)) (hw (ones)) (hw (good 1)) (hw (zeros)) (hw (ones))
+                                                  (hw (good 2))))
+          (cat "ERR_HWRNG_STUCK/ENTROPY_SEEDING ERR_HWRNG_STUCK/ENTROPY_SEEDING ENTROPY_OK/ENTROPY_READY "
+               "ERR_HWRNG_STUCK/ENTROPY_DEGRADED ERR_HWRNG_STUCK/ENTROPY_DEGRADED ENTROPY_OK/ENTROPY_READY"))
+        (make-Row "a short sample and a source change do not restart the count"
+          (trace (after s0 (list (hw (zeros)) (hw "") (hw (ones)) (src "tpm-rng-0\n")))
+            (list (hw-from "tpm-rng-0\n" (zeros) "tpm-rng-0\n")))
+          "HWRNG_QUARANTINED/ENTROPY_DEGRADED")
+        (make-Row "the same sample three more times"
+          (trace (ready-hw) (list (hw (good 1)) (hw (good 1)) (hw (good 1))))
+          "ERR_HWRNG_STUCK/ENTROPY_DEGRADED ERR_HWRNG_STUCK/ENTROPY_DEGRADED HWRNG_QUARANTINED/ENTROPY_DEGRADED")
+        (make-Row "two samples in turn"
+          (trace (ready-hw) (list (hw (good 2)) (hw (good 1)) (hw (good 2)) (hw (good 1))))
+          (cat "ENTROPY_OK/ENTROPY_READY ERR_HWRNG_STUCK/ENTROPY_DEGRADED ERR_HWRNG_STUCK/ENTROPY_DEGRADED "
+               "HWRNG_QUARANTINED/ENTROPY_DEGRADED"))
+        (num "a cycle of 8 samples" (status (after (ready-hw) (goods 2 8)) (hw (good 1))) (ep/ERR-HWRNG-STUCK))
+        (num "a cycle of 9 samples is not remembered" (status (after (ready-hw) (goods 2 9)) (hw (good 1)))
+          (ep/ENTROPY-OK))
+        (make-Row "the same sample again after a bad one"
+          (trace (ready-hw) (list (hw (zeros)) (hw (good 1))))
+          "ERR_HWRNG_STUCK/ENTROPY_DEGRADED ERR_HWRNG_STUCK/ENTROPY_DEGRADED")
+        (make-Row "faults carry time and cause"
+          (seen (after (ready-hw) (list (req 32 1234) (hw (good 1)) (hw (ones))
+                                    (hw (shaped (lambda ((i i64)) -> i64 i))))))
+          "ENTROPY_DEGRADED 101 3 -1 <virtio_rng.0> 1234 1000 -1 32 1234:12:3 1234:11:2 1234:11:4 .")
+        (make-Row "the log keeps the newest 8 faults"
+          (seen (after (ready-hw)
+                  (list (hw (zeros)) (hw (good 2)) (hw (ones)) (hw (good 2)) (hw (good 3)) (hw (zeros)) (hw (good 4))
+                        (hw (zeros)) (hw (good 5)) (hw (zeros)) (hw (good 6)) (hw (zeros)) (hw (good 7)) (hw (zeros))
+                        (hw (good 8)) (hw (zeros)) (hw (good 8)) (hw (good 9)))))
+          (cat "ENTROPY_READY 110 0 -1 <virtio_rng.0> 1000 1000 -1 0 1000:11:4 1000:11:2 1000:11:2 1000:11:2 1000:11:2 "
+               "1000:11:2 1000:11:2 1000:11:4 ."))))))
+
+;; The hardware source breaks while the kernel CRNG still returns -EAGAIN, and the kernel gets ready 20 seconds later.
+;; Every request is refused until all three kernel steps are done, in any order. Then keys are served, and the hardware
+;; source stays in quarantine.
+(def- test-late-crng () -> i64 !io
+  (let* ((stuck (hw (shaped (lambda ((i i64)) -> i64 90)))) (v (virtio)) (tpm "tpm-rng-0\n")
+         (dark (after (ep/entropy-init) (list (crng -11 0) (src v) stuck stuck stuck)))
+         (up (after dark (list (crng 32 20000) (seeded "OK" 20000) (pool "256\n"))))
+         (down "ERR_ENTROPY_NOT_READY/ENTROPY_DEGRADED ") (open "ENTROPY_OK/ENTROPY_READY")
+         (quarantined "HWRNG_QUARANTINED/ENTROPY_READY "))
+    (table "late kernel CRNG with a broken hardware source"
+      (append (purposes "before the kernel is ready" dark -1 (ep/ERR-ENTROPY-NOT-READY) (ep/ERR-ENTROPY-NOT-READY) nil)
+        (list
+          (make-Row "the whole boot"
+            (trace (ep/entropy-init)
+              (list (crng -11 0) (src v) stuck stuck stuck (req 32 10) (crng -11 10000) (req 32 10001) (crng 32 20000)
+                    (req 32 20000) (seeded "OK" 20000) (req 32 20000) (pool "256\n") (req 32 20001)))
+            (cat "ERR_CRNG_BLOCKED/ENTROPY_SEEDING ENTROPY_OK/ENTROPY_SEEDING ERR_HWRNG_STUCK/ENTROPY_SEEDING "
+                 "ERR_HWRNG_STUCK/ENTROPY_SEEDING HWRNG_QUARANTINED/ENTROPY_DEGRADED " down
+                 "ERR_CRNG_BLOCKED/ENTROPY_DEGRADED " down "ENTROPY_OK/ENTROPY_DEGRADED " down
+                 "ENTROPY_OK/ENTROPY_DEGRADED " down open " " open))
+          (make-Row "state after recovery" (seen up)
+            "ENTROPY_READY 101 3 256 <virtio_rng.0> 20000 20000 -1 0 0:12:2 0:11:2 0:11:2 .")
+          (make-Row "no key before os.rng confirms the reseed"
+            (trace dark (list (crng 32 20000) (pool "256\n") (req 32 20000) (seeded "ERR_DEV_FAULT" 20001) (req 32 20001)
+                          (crng 32 20002) (req 32 20002) (seeded "OK" 20003) (req 32 20003)))
+            (cat "ENTROPY_OK/ENTROPY_DEGRADED " open " ERR_RESEED_DUE/ENTROPY_READY ERR_RESEED_FAILED/ENTROPY_READY "
+                 "ERR_RESEED_DUE/ENTROPY_READY " open " ERR_RESEED_DUE/ENTROPY_READY " open " " open))
+          (make-Row "a full pool alone serves nothing"
+            (trace dark (list (pool "4096\n") (req 32 20000) (crng 31 20000) (seeded "OK" 20000) (req 32 20000)))
+            (cat "ENTROPY_OK/ENTROPY_DEGRADED " down "ERR_CRNG_SHORT/ENTROPY_DEGRADED "
+                 "ERR_RESEED_NOT_PENDING/ENTROPY_DEGRADED ERR_ENTROPY_NOT_READY/ENTROPY_DEGRADED"))
+          (make-Row "255 bits are not enough"
+            (trace dark (list (crng 32 20000) (seeded "OK" 20000) (pool "255\n") (req 32 20000)))
+            (cat "ENTROPY_OK/ENTROPY_DEGRADED ENTROPY_OK/ENTROPY_DEGRADED ENTROPY_OK/ENTROPY_DEGRADED "
+                 "ERR_ENTROPY_NOT_READY/ENTROPY_DEGRADED"))
+          (kept "after recovery: healthy sample" up (hw (good 5)) (ep/HWRNG-QUARANTINED))
+          (kept "after recovery: stuck sample" up stuck (ep/HWRNG-QUARANTINED))
+          (make-Row "after recovery: the source cannot return under any name"
+            (trace up (list (hw (good 5)) (src v) (hw (good 6)) (src tpm) (hw-from tpm (good 7) tpm) (req 32 20001)))
+            (cat quarantined open " " quarantined open " " quarantined open))
+          (make-Row "after recovery: a healthy sample cannot replace the pool"
+            (trace up (list (pool "0\n") (hw (good 5)) (req 32 20001)))
+            (cat "ENTROPY_OK/ENTROPY_DEGRADED HWRNG_QUARANTINED/ENTROPY_DEGRADED "
+                 "ERR_ENTROPY_NOT_READY/ENTROPY_DEGRADED")))))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Gate, reseed cadence and clock
+;; ---------------------------------------------------------------------------
+
+;; Rows for each purpose -1..5 on one state. The unknown ones must never be granted.
+(def- purposes ((name str) (st ep/EntropyState) (p i64) (known i64) (unknown i64) (acc (list Row))) -> (list Row)
+  (if (fx> p 5) acc
+    (purposes name st (fx+ p 1) known unknown
+      (cons (num (cat name ", purpose " (str p)) (ep/entropystep-status (ep/entropy-request st p 32 2000))
+                 (if (and (fx>= p 1) (fx<= p 4)) known unknown))
+            acc))))
+
+;; Every purpose is refused in every phase but READY.
+(def- test-gate () -> i64 !io
+  (let* ((s0 (ep/entropy-init)) (not-ready (ep/ERR-ENTROPY-NOT-READY)) (r (ready-hw))
+         (no-crng (after s0 (list (src (virtio)) (hw (good 1)) (pool "4096\n") (crng -11 1))))
+         (dark (after s0 (list (src (virtio)) (hw (zeros)) (hw (zeros)) (hw (zeros))))))
+    (table "readiness gate"
+      (append (purposes "uninit" s0 -1 not-ready not-ready nil)
+        (append (purposes "CRNG only" (after s0 (list (crng 32 1))) -1 not-ready not-ready nil)
+          (append (purposes "all but the CRNG" no-crng -1 not-ready not-ready nil)
+            (append (purposes "degraded" (after r (list (crng -11 1500))) -1 not-ready not-ready nil)
+              (append (purposes "quarantined, no CRNG" dark -1 not-ready not-ready nil)
+                (append (purposes "ready" r -1 (ep/ENTROPY-OK) (ep/ERR-ENTROPY-BAD-REQUEST) nil)
+                  (list (make-Row "purpose codes"
+                          (cat (str (ep/PURPOSE-KEYGEN)) (str (ep/PURPOSE-PIN-ENROLL))
+                            (str (ep/PURPOSE-TLS-HANDSHAKE))
+                               (str (ep/PURPOSE-UNLOCK-SEED))) "1234")
+                        (num "0 bytes" (status r (req 0 2000)) (ep/ERR-ENTROPY-BAD-REQUEST))
+                        (num "-1 bytes" (status r (req -1 2000)) (ep/ERR-ENTROPY-BAD-REQUEST))
+                        (num "1 byte" (status r (req 1 2000)) (ep/ENTROPY-OK))
+                        (num "1 MiB" (status r (req 1048576 2000)) (ep/ENTROPY-OK))
+                        (num "1 MiB + 1" (status r (req 1048577 2000)) (ep/ERR-ENTROPY-BAD-REQUEST))
+                        (num "largest count" (status r (req 1152921504606846975 2000))
+                          (ep/ERR-ENTROPY-BAD-REQUEST))))))))))))
+
+;; Both reseed limits at their exact edges, from the seed at time 1000.
+(def- test-reseed () -> i64 !io
+  (let* ((r (ready-hw)) (due (lambda ((st ep/EntropyState) (now i64)) -> bool (ep/entropy-reseed-due? st now)))
+         (full (after r (list (req 1000000 1000) (req 48575 1000))))
+         (spent (after full (list (req 1 1000))))
+         (late (ep/entropystep-state (run1 r (req 32 301000)))))
+    (table "reseed every 5 minutes and every 1 MiB"
+      (list (num "1 ms before 5 minutes" (status r (req 32 300999)) (ep/ENTROPY-OK))
+            (num "at 5 minutes" (status r (req 32 301000)) (ep/ERR-RESEED-DUE))
+            (num "long after" (status r (req 32 99000000)) (ep/ERR-RESEED-DUE))
+            (yes "not due before 5 minutes" (due r 300999) nil)
+            (yes "due at 5 minutes" (due r 301000) t)
+            (make-Row "refused request serves nothing" (seen late)
+              "ENTROPY_READY 110 0 -1 <virtio_rng.0> 301000 1000 -1 0 .")
+            (num "still due" (status late (req 32 301001)) (ep/ERR-RESEED-DUE))
+            (num "an earlier time cannot undo it" (status late (req 32 2000)) (ep/ERR-ENTROPY-CLOCK))
+            (make-Row "a reseed restarts the interval"
+              (trace late (list (crng 32 301005) (seeded "OK" 301010) (req 32 601004) (req 32 601005)))
+              "ENTROPY_OK/ENTROPY_READY ENTROPY_OK/ENTROPY_READY ENTROPY_OK/ENTROPY_READY ERR_RESEED_DUE/ENTROPY_READY")
+            (num "bytes served" (ep/entropystate-bytes-served full) 1048575)
+            (yes "not due with one byte left" (due full 1000) nil)
+            (num "last byte" (status full (req 1 1000)) (ep/ENTROPY-OK))
+            (num "one byte too many" (status full (req 2 1000)) (ep/ERR-RESEED-DUE))
+            (yes "due at 1 MiB" (due spent 1000) t)
+            (num "refused at 1 MiB" (status spent (req 1 1000)) (ep/ERR-RESEED-DUE))
+            (make-Row "a reseed restarts the byte count"
+              (seen (after spent (list (crng 32 1001) (seeded "OK" 1001) (req 5 1002))))
+              "ENTROPY_READY 110 0 -1 <virtio_rng.0> 1002 1001 -1 5 .")
+            (make-Row "a failed reseed restarts nothing" (seen (after spent (list (crng 31 1001))))
+              "ENTROPY_DEGRADED 010 0 -1 <virtio_rng.0> 1000 1000 -1 1048576 .")
+            (yes "due before the first seed" (due (ep/entropy-init) 0) t)
+            (yes "due after a lost CRNG" (due (after r (list (crng -11 1001))) 1001) t)
+            (yes "due with a bad clock" (due r 999) t)))))
+
+;; A getrandom result counts only from 32 to 256 bytes. Any other one drops leg 1.
+(def- test-crng-range () -> i64 !io
+  (let* ((r (ready-avail)) (top 1152921504606846975)
+         (bad (lambda ((ret i64) (want i64)) -> Row
+                (let ((x (run1 r (crng ret 2000))))
+                  (make-Row (cat "getrandom " (str ret))
+                    (cat (str (ep/entropystep-status x)) " " (seen (ep/entropystep-state x)))
+                    (cat (str want) " ENTROPY_DEGRADED 000 0 256 <> 1000 1000 -1 0 ."))))))
+    (table "getrandom result range"
+      (list (bad 0 (ep/ERR-CRNG-SHORT)) (bad 31 (ep/ERR-CRNG-SHORT)) (bad 257 (ep/ERR-CRNG-TOO-LONG))
+            (bad 1000000 (ep/ERR-CRNG-TOO-LONG)) (bad top (ep/ERR-CRNG-TOO-LONG)) (bad -11 (ep/ERR-CRNG-BLOCKED))
+            (bad (fx- -1 top) (ep/ERR-CRNG-FAILED))
+            (num "getrandom 32" (status r (crng 32 2000)) (ep/ENTROPY-OK))
+            (num "getrandom 33" (status r (crng 33 2000)) (ep/ENTROPY-OK))
+            (num "getrandom 255" (status r (crng 255 2000)) (ep/ENTROPY-OK))
+            (num "getrandom 256" (status r (crng 256 2000)) (ep/ENTROPY-OK))
+            (make-Row "257 bytes stage nothing"
+              (trace (ep/entropy-init) (list (pool "256\n") (crng 257 5) (seeded "OK" 5) (req 32 5)))
+              (cat "ENTROPY_OK/ENTROPY_SEEDING ERR_CRNG_TOO_LONG/ENTROPY_SEEDING "
+                   "ERR_RESEED_NOT_PENDING/ENTROPY_SEEDING ERR_ENTROPY_NOT_READY/ENTROPY_SEEDING"))))))
+
+;; Rows for os.rng results that are not exactly "OK": each must leave the staged state without a trusted seed.
+(def- reseed-bad ((st ep/EntropyState) (xs (list str)) (acc (list Row))) -> (list Row)
+  (if (null xs) acc
+    (let* ((x (run1 st (seeded (car xs) 2000))) (s1 (ep/entropystep-state x)))
+      (reseed-bad st (cdr xs)
+        (cons (make-Row (cat "result <" (car xs) ">")
+                (cat (str (ep/entropystep-status x)) " " (seen s1) " " (str (status s1 (req 32 2000))))
+                (cat (str (ep/ERR-RESEED-FAILED)) " ENTROPY_READY 110 0 -1 <virtio_rng.0> 2000 -1 -1 0 . "
+                     (str (ep/ERR-RESEED-DUE))))
+              acc)))))
+
+;; Only a confirmed os.rng reseed restarts the limits. A kernel read alone never does.
+(def- test-two-steps () -> i64 !io
+  (let* ((r (ready-hw)) (due (ep/ERR-RESEED-DUE)) (fault "ERR_DEV_FAULT")
+         (staged (after r (list (crng 32 2000))))
+         (overdue (after r (list (req 32 301000) (crng 32 301001))))
+         (failed (after overdue (list (seeded fault 301002))))
+         (spent (after r (list (req 1048576 1000) (crng 32 1001))))
+         (spent-failed (after spent (list (seeded fault 1002)))))
+    (table "a reseed counts only when os.rng took it"
+      (append (reseed-bad staged (list fault "ERR_NOSYS" "ERR_STALE" "" "ok" "OK\n" "OKAY" "O") nil)
+        (append (purposes "1 MiB spent, kernel read, os.rng fault" spent-failed -1 due (ep/ERR-ENTROPY-BAD-REQUEST) nil)
+          (list
+            (make-Row "overdue, kernel read, os.rng fault, retry"
+              (trace r (list (req 32 301000) (crng 32 301001) (req 32 301002) (seeded fault 301003) (req 32 301004)
+                         (seeded "OK" 301005) (req 32 301006) (crng 32 301007) (req 32 301008) (seeded "OK" 301009)
+                         (req 32 301010)))
+              (cat "ERR_RESEED_DUE/ENTROPY_READY ENTROPY_OK/ENTROPY_READY ERR_RESEED_DUE/ENTROPY_READY "
+                   "ERR_RESEED_FAILED/ENTROPY_READY ERR_RESEED_DUE/ENTROPY_READY "
+                   "ERR_RESEED_NOT_PENDING/ENTROPY_READY ERR_RESEED_DUE/ENTROPY_READY ENTROPY_OK/ENTROPY_READY "
+                   "ERR_RESEED_DUE/ENTROPY_READY ENTROPY_OK/ENTROPY_READY ENTROPY_OK/ENTROPY_READY"))
+            (make-Row "a kernel read stages only" (seen overdue)
+              "ENTROPY_READY 110 0 -1 <virtio_rng.0> 301001 1000 301001 0 .")
+            (num "1 MiB spent, kernel read only" (status spent (req 1 1001)) due)
+            (num "1 MiB spent, confirmed" (status (after spent (list (seeded "OK" 1002))) (req 1 1003)) (ep/ENTROPY-OK))
+            (num "old seed serves while the reseed is staged" (status staged (req 32 2001)) (ep/ENTROPY-OK))
+            (num "old seed ends on time while the reseed is staged" (status staged (req 32 301000)) due)
+            (yes "due after a fault" (ep/entropy-reseed-due? failed 301002) t)
+            (yes "due while overdue and staged" (ep/entropy-reseed-due? overdue 301002) t)
+            (make-Row "the limit counts from the kernel read" (seen (after staged (list (seeded "OK" 2500))))
+              "ENTROPY_READY 110 0 -1 <virtio_rng.0> 2500 2000 -1 0 .")
+            (num "a late confirmation is not fresh" (status (after staged (list (seeded "OK" 302000))) (req 32 302000))
+              due)
+            (kept "confirmed without a kernel read" r (seeded "OK" 2000) (ep/ERR-RESEED-NOT-PENDING))
+            (kept "confirmed twice" (after staged (list (seeded "OK" 2001))) (seeded "OK" 2002)
+                  (ep/ERR-RESEED-NOT-PENDING))
+            (kept "confirmed 1 ms back" staged (seeded "OK" 1999) (ep/ERR-ENTROPY-CLOCK))
+            (kept "confirmed at -1" staged (seeded "OK" -1) (ep/ERR-ENTROPY-CLOCK))
+            (kept "confirmed above the limit" staged (seeded "OK" 72057594037927936) (ep/ERR-ENTROPY-CLOCK))
+            (make-Row "a fault counts with a bad clock and nothing staged" (seen (after r (list (seeded fault -1))))
+              "ENTROPY_READY 110 0 -1 <virtio_rng.0> 1000 -1 -1 0 .")
+            (make-Row "a failed kernel read drops the staged one"
+              (trace staged (list (crng -11 2001) (seeded "OK" 2002) (crng 32 2003) (req 32 2004)))
+              (cat "ERR_CRNG_BLOCKED/ENTROPY_DEGRADED ERR_RESEED_NOT_PENDING/ENTROPY_DEGRADED ENTROPY_OK/ENTROPY_READY "
+                   "ENTROPY_OK/ENTROPY_READY"))
+            (make-Row "ready sources without a first reseed"
+              (trace (ep/entropy-init) (list (crng 32 0) (pool "256\n") (req 1 0) (seeded "OK" 0) (req 1 0)))
+              (cat "ENTROPY_OK/ENTROPY_SEEDING ENTROPY_OK/ENTROPY_READY ERR_RESEED_DUE/ENTROPY_READY "
+                   "ENTROPY_OK/ENTROPY_READY ENTROPY_OK/ENTROPY_READY"))))))))
+
+;; Backwards, negative and too large times never grant a request or count as a reseed.
+(def- test-clock () -> i64 !io
+  (let* ((r (after (ready-hw) (list (req 32 5000)))) (top 72057594037927935) (clock (ep/ERR-ENTROPY-CLOCK))
+         (c0 (cb/clockstep-state (cb/clock-base-observe (cb/clock-base-init) (cb/CLOCK-BOOTTIME) 70 0)))
+         (c1 (cb/clock-base-observe c0 (cb/CLOCK-BOOTTIME) 75 0))
+         (c2 (cb/clock-base-observe (cb/clockstep-state c1) (cb/CLOCK-BOOTTIME) 76 1000000000)))
+    (table "clock safety"
+      (list (kept "request 1 ms back" r (req 32 4999) clock)
+            (kept "request at -1" r (req 32 -1) clock)
+            (kept "request above the limit" r (req 32 (fx+ top 1)) clock)
+            (kept "request at the largest fixnum" r (req 32 1152921504606846975) clock)
+            (kept "reseed 1 ms back" r (crng 32 4999) clock)
+            (kept "reseed at -1" r (crng 32 -1) clock)
+            (kept "reseed above the limit" r (crng 32 (fx+ top 1)) clock)
+            (kept "first seed at -1" (ep/entropy-init) (crng 32 -1) clock)
+            (num "same time" (status r (req 32 5000)) (ep/ENTROPY-OK))
+            (num "largest time" (status r (crng 32 top)) (ep/ENTROPY-OK))
+            (make-Row "a lost CRNG counts with a bad clock too"
+              (trace r (list (crng -11 -1))) "ERR_CRNG_BLOCKED/ENTROPY_DEGRADED")
+            (make-Row "a refused request keeps the clock floor"
+              (trace (ep/entropy-init) (list (req 32 9000) (crng 32 8999) (crng 32 9000)))
+              "ERR_ENTROPY_NOT_READY/ENTROPY_UNINIT ERR_ENTROPY_CLOCK/ENTROPY_UNINIT ENTROPY_OK/ENTROPY_SEEDING")
+            (num "clock_base time is accepted" (status r (req 32 (cb/clockstep-ms c1))) (ep/ENTROPY-OK))
+            (num "clock_base refusal is refused" (status r (req 32 (cb/clockstep-ms c2))) clock)))))
+
+;; ---------------------------------------------------------------------------
+;; 6. Random walk against a reference model
+;; ---------------------------------------------------------------------------
+
+;; Reference model. It keeps history instead of flags, newest first, and derives everything from it:
+;; `reads` 1 for each accepted getrandom call and 0 for each failed one; `verdicts` the health of each judged sample,
+;; and -1 for each change of the source; `goods` the raw accepted samples; `times` the accepted times; `staged` the time
+;; of each accepted getrandom call, and -1 for each end of a staged reseed; `seeds` the same for confirmed reseeds and
+;; faults; `draws` the byte counts granted since the last seed. `past` is every phase name so far.
+(struct Model
+  (past (list str)) (reads (list i64)) (verdicts (list i64)) (goods (list str)) (bits i64) (name str)
+  (times (list i64)) (staged (list i64)) (seeds (list i64)) (draws (list i64)) (log (list str)))
+
+;; Expected result of one call.
+(struct Want (next Model) (status i64))
+
+;; Model at boot.
+(def- model-init () -> Model (make-Model (list "ENTROPY_UNINIT") nil nil nil -1 "" nil nil nil nil nil))
+
+;; First number of a list, or `other`.
+(def- head-or ((xs (list i64)) (other i64)) -> i64 (if (null xs) other (car xs)))
+
+;; Failures since the last good sample.
+(def- run-length ((vs (list i64)) (n i64)) -> i64
+  (cond ((null vs) n) ((fx= (car vs) 0) n) ((fx< (car vs) 0) (run-length (cdr vs) n))
+    (t (run-length (cdr vs) (fx+ n 1)))))
+
+;; Sum of a list.
+(def- total ((xs (list i64)) (acc i64)) -> i64 (if (null xs) acc (total (cdr xs) (fx+ acc (car xs)))))
+
+;; Phase name from the history.
+(def- model-phase ((m Model)) -> str
+  (let* ((past (model-past m)) (kernel (fx= (head-or (model-reads m) 0) 1))
+         (sampled (fx= (head-or (model-verdicts m) -1) 0)) (lost (fx>= (run-length (model-verdicts m) 0) 3)))
+    (cond ((and kernel (or sampled (fx> (model-bits m) 255))) "ENTROPY_READY")
+          ((or lost (not (null (member "ENTROPY_READY" past)))) "ENTROPY_DEGRADED")
+          (t "ENTROPY_SEEDING"))))
+
+;; Time of the newest accepted reading.
+(def- model-now ((m Model)) -> i64 (head-or (model-times m) 0))
+
+;; First n strings of a list, joined, then a dot.
+(def- first-n ((xs (list str)) (n i64)) -> str
+  (if (or (null xs) (fx<= n 0)) "." (cat (car xs) " " (first-n (cdr xs) (fx- n 1)))))
+
+;; Finish an observation in the model: derive the phase and add it to the history.
+(def- model-step ((m Model) (status i64)) -> Want
+  (make-Want (model-with-past m (cons (model-phase m) (model-past m))) status))
+
+;; How often each byte value occurs in a list of bytes.
+(def- histogram ((xs (list i64)) (acc (map i64 i64))) -> (map i64 i64)
+  (if (null xs) acc (histogram (cdr xs) (put acc (car xs) (fx+ (get-or acc (car xs) 0) 1)))))
+
+;; Largest count in a histogram.
+(def- most-common ((xs (list i64)) (h (map i64 i64)) (best i64)) -> i64
+  (if (null xs) best (let ((n (get-or h (car xs) 0))) (most-common (cdr xs) h (if (fx> n best) n best)))))
+
+;; Bytes of a string as a list.
+(def- bytes-of ((text str) (i i64)) -> (list i64)
+  (if (fx>= i (len text)) nil (cons (byte text i) (bytes-of text (fx+ i 1)))))
+
+;; The whole sample predicted from its first two words of w bytes.
+(def- predicted ((text str) (w i64)) -> str
+  (shaped (lambda ((i i64)) -> i64
+            (let* ((r (mod i w)) (a (byte text r)) (b (byte text (fx+ r w)))) (fx+ a (fx* (/ i w) (fx- b a)))))))
+
+;; True when some word length up to w predicts the sample.
+(def- predictable? ((text str) (w i64)) -> bool
+  (and (fx> w 0) (or (equal (predicted text w) text) (predictable? text (fx- w 1)))))
+
+;; True when the first two words of w bytes predict the sample as a counter with carry.
+(def- counts? ((text str) (w i64) (be bool)) -> bool
+  (let ((pos (lambda ((j i64)) -> i64 (if be (fx- (fx- w 1) j) j))))
+    (equal text (counting w be (lambda ((j i64)) -> i64 (byte text (pos j)))
+                  (lambda ((j i64)) -> i64 (fx- (byte text (fx+ w (pos j))) (byte text (pos j))))))))
+
+;; True when `text` is one of the first n strings of a list.
+(def- among? ((text str) (xs (list str)) (n i64)) -> bool
+  (and (fx> n 0) (not (null xs)) (or (equal text (car xs)) (among? text (cdr xs) (fx- n 1)))))
+
+;; Health of a 32-byte sample by the model's own tests.
+(def- model-health ((m Model) (sample str)) -> i64
+  (let* ((xs (bytes-of sample 0)) (h (histogram xs (map))))
+    (cond ((fx>= (most-common xs h 0) 16) 2)
+          ((or (predictable? sample 8) (counts? sample 2 nil) (counts? sample 2 t) (counts? sample 4 nil)
+               (counts? sample 4 t) (counts? sample 8 nil) (counts? sample 8 t)) 3)
+          ((fx< (len h) 12) 5)
+          ((among? sample (model-goods m) 8) 4)
+          (t 0))))
+
+;; Expected result of a sample read between two readings of rng_current.
+(def- want-sample ((m Model) (before str) (sample str) (behind str)) -> Want
+  (cond
+    ((fx>= (run-length (model-verdicts m) 0) 3) (make-Want m 12))
+    ((equal (model-name m) "") (make-Want m 9))
+    ((or (not (equal before (cat (model-name m) "\n"))) (not (equal behind (cat (model-name m) "\n"))))
+     (model-step (model-with-verdicts m (cons -1 (model-verdicts m))) 15))
+    ((not (fx= (len sample) 32)) (make-Want m 10))
+    (t
+     (let* ((h (model-health m sample)) (m1 (model-with-verdicts m (cons h (model-verdicts m)))))
+       (if (fx= h 0) (model-step (model-with-goods m1 (cons sample (model-goods m1))) 0)
+         (let ((status (if (fx>= (run-length (model-verdicts m1) 0) 3) 12 11)))
+           (model-step (model-with-log m1 (cons (cat (str (model-now m)) ":" (str status) ":" (str h))
+                                            (model-log m1)))
+                       status)))))))
+
+;; Expected result of a request.
+(def- want-request ((m Model) (purpose i64) (n i64) (now i64)) -> Want
+  (let* ((ok (and (fx>= now (model-now m)) (fx< now 72057594037927936)))
+         (m1 (if ok (model-with-times m (cons now (model-times m))) m)))
+    (cond ((not (equal (car (model-past m)) "ENTROPY_READY")) (make-Want m1 1))
+          ((not ok) (make-Want m 3))
+          ((or (null (member purpose (list 1 2 3 4))) (fx< n 1) (fx> n 1048576)) (make-Want m1 4))
+          ((or (fx< (head-or (model-seeds m) -1) 0) (fx> now (fx+ (car (model-seeds m)) 299999))
+               (fx> n (fx- 1048576 (total (model-draws m) 0))))
+           (make-Want m1 5))
+          (t (make-Want (model-with-draws m1 (cons n (model-draws m1))) 0)))))
+
+;; Expected result of a getrandom call.
+(def- want-crng ((m Model) (ret i64) (now i64)) -> Want
+  (cond
+    ((or (fx< ret 32) (fx> ret 256))
+     (model-step (model-with-staged (model-with-reads m (cons 0 (model-reads m))) (cons -1 (model-staged m)))
+       (cond
+         ((fx= ret -11) 6)
+         ((fx> ret 256) 14)
+         ((fx>= ret 0) 7)
+         (t 8))))
+    ((or (fx< now (model-now m)) (fx> now 72057594037927935)) (make-Want m 3))
+    (t
+     (let* ((m1 (model-with-reads m (cons 1 (model-reads m))))
+            (m2 (model-with-times m1 (cons now (model-times m)))))
+       (model-step (model-with-staged m2 (cons now (model-staged m))) 0)))))
+
+;; Expected result of a reported os.rng reseed.
+(def- want-confirm ((m Model) (result str) (now i64)) -> Want
+  (let* ((at-ms (head-or (model-staged m) -1)) (m1 (model-with-staged m (cons -1 (model-staged m)))))
+    (cond
+      ((not (equal result "OK")) (make-Want (model-with-seeds m1 (cons -1 (model-seeds m))) 2))
+      ((fx= at-ms -1) (make-Want m 16))
+      ((or (fx< now (model-now m)) (fx> now 72057594037927935)) (make-Want m 3))
+      (t (make-Want (model-with-draws (model-with-seeds (model-with-times m1 (cons now (model-times m)))
+                                        (cons at-ms (model-seeds m))) nil) 0)))))
+
+;; One random call: a scripted call plus the request purpose. Kind B is a reboot.
+(struct Op (call Call) (purpose i64))
+
+;; Expected result of any call. `legal` maps each legal entropy_avail text to its value.
+(def- want-op ((m Model) (op Op) (legal (map str i64))) -> Want
+  (let* ((c (op-call op)) (k (call-kind c)))
+    (cond ((equal k "B") (make-Want (model-init) 0))
+          ((equal k "R") (want-request m (op-purpose op) (call-n c) (call-now c)))
+          ((equal k "G") (want-crng m (call-n c) (call-now c)))
+          ((equal k "C") (want-confirm m (call-text c) (call-now c)))
+          ((equal k "H") (want-sample m (call-before c) (call-text c) (call-behind c)))
+          ((equal k "A")
+           (let ((v (get-or legal (call-text c) -1))) (model-step (model-with-bits m v) (if (fx< v 0) 13 0))))
+          (t (let* ((name (want-name (call-text c)))
+                    (m1 (if (equal name (model-name m)) m (model-with-verdicts m (cons -1 (model-verdicts m))))))
+               (model-step (model-with-name m1 name) (if (equal name "") 9 0)))))))
+
+;; Result of any call. The module exports no constructor, so a reboot needs a result type of its own.
+(struct Got (state ep/EntropyState) (status i64))
+
+;; Run any call on the module.
+(def- run-op ((st ep/EntropyState) (op Op)) -> Got
+  (let* ((c (op-call op)) (k (call-kind c)))
+    (if (equal k "B") (make-Got (ep/entropy-init) 0)
+      (let ((r (if (equal k "R") (ep/entropy-request st (op-purpose op) (call-n c) (call-now c)) (run1 st c))))
+        (make-Got (ep/entropystep-state r) (ep/entropystep-status r))))))
+
+;; The text of `seen` derived from the model.
+(def- want-seen ((m Model)) -> str
+  (let ((run (run-length (model-verdicts m) 0)))
+    (cat (car (model-past m)) " " (b01 (fx= (head-or (model-reads m) 0) 1))
+      (b01 (fx= (head-or (model-verdicts m) -1) 0))
+         (b01 (fx>= run 3)) " " (str run) " " (str (model-bits m)) " <" (model-name m) "> " (str (model-now m)) " "
+         (str (head-or (model-seeds m) -1)) " " (str (head-or (model-staged m) -1)) " "
+         (str (total (model-draws m) 0)) " " (first-n (model-log m) 8))))
+
+;; Random sample: mostly healthy, else one of the defects or a repeat of one of the last 10 good ones.
+(def- gen-sample ((x i64) (y i64) (old (list str))) -> str
+  (let ((k (pick x 24)) (v (pick y 256)))
+    (cond ((fx= k 0) (zeros))
+          ((fx= k 1) (ones))
+          ((fx= k 2) (first-equal (fx+ 14 (pick y 4))))
+          ((fx= k 3) (shaped (lambda ((i i64)) -> i64 (fx+ v (fx* i (mod v 7))))))
+          ((fx= k 4) (periodic (fx+ 3 (mod v 8))))
+          ((fx= k 5) (counter (fx+ 3 (mod v 6))))
+          ((fx= k 6) (sub (good v) 0 (fx+ 30 (mod v 2))))
+          ((fx<= k 9) (if (fx< (mod v 10) (len old)) (nth (mod v 10) old) (good v)))
+          ((fx= k 10) (few (fx+ 9 (mod v 5))))
+          ((fx<= k 13) (counting (nth (mod v 3) (list 2 4 8)) (fx> v 127)
+                         (lambda ((j i64)) -> i64 (byte (good v) j))
+                         (lambda ((j i64)) -> i64 (byte (good v) (fx+ 8 j)))))
+          (t (bstr (noise y 32))))))
+
+;; Random time near `now`: mostly true, sometimes behind, negative or too large.
+(def- gen-time ((x i64) (now i64)) -> i64
+  (let ((k (pick x 24)))
+    (cond ((fx= k 0) (fx- now (fx+ 1 (pick x 40000)))) ((fx= k 1) -1) ((fx= k 2) (fx+ 72057594037927936 (pick x 9)))
+      (t now))))
+
+;; Text of rng_current at a sample: mostly `name`, sometimes another one.
+(def- gen-current ((x i64) (name str)) -> str
+  (let ((k (pick x 30)))
+    (cond ((fx= k 0) "tpm-rng-0\n") ((fx= k 1) (virtio)) ((fx= k 2) "none\n") ((fx= k 3) name) (t (cat name "\n")))))
+
+;; Next random call. After quarantine it sometimes reboots, so that the walk covers many boots, and more often reads a
+;; full pool. Before the first READY half of the samples are zero. Both let some boots get READY only after quarantine.
+;; x1..x4 are separate draws.
+(def- gen-op ((x1 i64) (x2 i64) (x3 i64) (x4 i64) (now i64) (m Model) (quarantined bool)) -> Op
+  (let ((k (pick x1 48)) (at-ms (gen-time x4 now)) (name (model-name m))
+        (early (null (member "ENTROPY_READY" (model-past m)))))
+    (cond
+      ((and quarantined (fx= k 47)) (make-Op (make-Call "B" 0 "" 0 "" "") 0))
+      ((and quarantined (fx> k 43)) (make-Op (pool "256\n") 0))
+      ((fx< k 5) (make-Op (crng (nth (pick x2 14) (list 32 32 32 32 48 256 -11 -11 -11 -11 31 -38 257 1000000)) at-ms)
+                   0))
+      ((fx< k 8) (make-Op (pool (nth (pick x2 9) (list "256\n" "255\n" "4096\n" "17\n" "0\n" "4097\n" "256" "-1\n"
+                                                   "128\n"))) 0))
+      ((fx< k 11) (make-Op (src (nth (pick x2 10) (list (virtio) (virtio) (virtio) (virtio) (virtio) (virtio)
+                                                    (virtio) "tpm-rng-0\n" "none\n" "a b\n"))) 0))
+      ((fx< k 24) (make-Op (hw-from (gen-current x4 name)
+                             (if (and early (fx= (pick x3 2) 0)) (zeros) (gen-sample x2 x3 (model-goods m)))
+                             (gen-current (rnd (fx+ x4 1)) name)) 0))
+      ((fx< k 32) (make-Op (seeded (nth (pick x2 9) (list "OK" "OK" "OK" "OK" "OK" "OK" "OK" "ERR_DEV_FAULT" "")) at-ms)
+                    0))
+      (t (make-Op (req (nth (pick x2 9) (list 16 32 32 64 65536 262144 524288 0 1048577)) at-ms) (pick x3 6))))))
+
+;; Result of the walk: wrong steps, chained digest, count of each status and set of phase changes seen.
+(struct Walk (bad i64) (digest str) (counts (vec i64)) (edges (map str bool)))
+
+;; Run n random calls and compare every visible value with the model. The first difference ends the walk.
+(def- walk ((st ep/EntropyState) (m Model) (x i64) (now i64) (n i64) (legal (map str i64)) (acc Walk)) -> Walk !io
+  (if (fx<= n 0) acc
+    (let* ((x1 (rnd x)) (x2 (rnd x1)) (x3 (rnd x2)) (x4 (rnd x3)) (x5 (rnd x4))
+           (p0 (ep/entropystate-phase st))
+           (op (gen-op x1 x2 x3 x4 now m (ep/entropystate-hwrng-quarantined st)))
+           (r (run-op st op)) (w (want-op m op legal)) (s1 (got-state r)) (code (got-status r))
+           (boot (equal (call-kind (op-call op)) "B"))
+           (got (cat (str code) " " (seen s1) " " (b01 (ep/entropy-reseed-due? s1 now))))
+           (m1 (want-next w))
+           (due (or (not (fx= (head-or (model-reads m1) 0) 1)) (fx< now (model-now m1))
+                    (fx< (head-or (model-seeds m1) -1) 0) (fx>= (fx- now (head-or (model-seeds m1) 0)) 300000)
+                    (fx>= (total (model-draws m1) 0) 1048576)))
+           (want (cat (str (want-status w)) " " (want-seen m1) " " (b01 due)))
+           (late (and (fx= p0 (ep/ENTROPY-DEGRADED)) (null (member "ENTROPY_READY" (model-past m)))))
+           (edge (cat (str p0) ">" (str (ep/entropystate-phase s1)) (if late " late" "")))
+           (step-ms (if (fx= (pick x5 16) 0) 290000 (pick x5 9000))))
+      (if (equal got want)
+        (walk s1 m1 x5 (if boot (pick x5 5000) (fx+ now step-ms)) (fx- n 1) legal
+              (make-Walk (walk-bad acc) (amhal/sha256-hex (cat (walk-digest acc) got "\n"))
+                         (vec-set (walk-counts acc) code (fx+ (at (walk-counts acc) code) 1))
+                         (if boot (walk-edges acc) (put (walk-edges acc) edge t))))
+        (progn
+          (print (cat "[FAIL]   walk " (call-kind (op-call op)) " with " (str n) " left: got " got ", want " want))
+          (walk-with-bad acc (fx+ (walk-bad acc) 1)))))))
+
+;; Smallest status count.
+(def- least ((v (vec i64)) (i i64) (best i64)) -> i64
+  (if (fx>= i (len v)) best (least v (fx+ i 1) (if (fx< (at v i) best) (at v i) best))))
+
+;; Phase changes from the list that the walk saw, joined.
+(def- seen-edges ((all (list str)) (edges (map str bool))) -> str
+  (if (null all) "" (cat (if (has edges (car all)) (cat (car all) " ") "") (seen-edges (cdr all) edges))))
+
+;; Every pair of phases, in order. "late" marks a step from DEGRADED in a boot that was never READY, which only a
+;; quarantined source can cause.
+(def- all-edges ((i i64)) -> (list str)
+  (if (fx>= i 16) nil
+    (let ((e (cat (str (/ i 4)) ">" (str (mod i 4))))) (cons e (cons (cat e " late") (all-edges (fx+ i 1)))))))
+
+;; Digest of all walk results. Both architectures must reproduce it.
+(def- WALK-GOLDEN () -> str "2e82f6f9f8635ee5e8c448f5357abf268b00273dd86057a3385688163da91d7c")
+
+;; 3000 calls over many boots. Every status and every legal phase change must occur, and no other change.
+(def- test-walk () -> i64 !io
+  (let* ((r (walk (ep/entropy-init) (model-init) 2654957938 100 3000 (legal-avail 4096 (map))
+                  (make-Walk 0 "" (vec 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) (map))))
+         (edges (seen-edges (all-edges 0) (walk-edges r))))
+    (print (cat "[INFO] walk status counts " (str (walk-counts r))))
+    (print (cat "[INFO] walk phase changes " edges))
+    (print (cat "[INFO] walk digest " (walk-digest r)))
+    (+ (check "walk: 3000 calls agree with the reference model" (fx= (walk-bad r) 0))
+       (check "walk: every status occurs at least 5 times" (fx>= (least (walk-counts r) 0 999999) 5))
+       (check "walk: exactly the legal phase changes occur"
+              (equal edges "0>0 0>1 1>1 1>2 1>3 2>2 2>3 3>2 3>2 late 3>3 3>3 late "))
+       (check "walk: digest equals the pinned value" (equal (walk-digest r) (WALK-GOLDEN))))))
+
+;; Run every test; exit nonzero on any failure.
+(def xa-cli-main () -> i64 !io
+  (let ((failures (+ (test-limits) (test-parse-tables) (test-parse-fuzz) (test-health) (test-counters)
+                     (test-boot) (test-source) (test-quarantine) (test-late-crng) (test-gate) (test-reseed) (test-crng-range)
+                     (test-two-steps) (test-clock) (test-walk))))
+    (if (fx= failures 0) (progn (print "[PASS] test_linux_virtio_rng_entropy_policy") 0)
+      (progn (print (cat "[FAIL] test_linux_virtio_rng_entropy_policy: " (str failures) " failed")) 1))))

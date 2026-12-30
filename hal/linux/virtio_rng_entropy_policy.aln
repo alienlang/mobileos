@@ -1,0 +1,472 @@
+;;; hal/linux/virtio_rng_entropy_policy.aln -- Backend B boot-entropy gate and /dev/hwrng health policy.
+;;; Decides when keys, PIN records, TLS handshakes and the authority unlock seed may be made. It holds no generator:
+;;; the CSPRNG and the full SP 800-90B start-up tests belong to upstream lib/os/rng.aln.
+;;; Not connected yet: no caller exists, and core/keychain.aln and core/authority.aln do not ask this gate.
+;;;
+;;; Phases: UNINIT -> SEEDING -> READY | DEGRADED. READY needs both legs:
+;;; 1. The last getrandom(GRND_NONBLOCK) returned 32 to 256 bytes.
+;;; 2. The last /dev/hwrng sample passed the health test, or the last entropy_avail reading was at least 256 bits.
+;;; DEGRADED means a leg is missing after READY was reached or after the hardware source was quarantined.
+;;;
+;;; Two kinds of failure are kept apart. A broken hardware source is quarantined until reboot, and none of its samples
+;;; counts again. A kernel CRNG that is not ready, such as -EAGAIN early in boot, is refused only while it lasts. With
+;;; both at once every request is refused, but no phase is final: leg 1, 256 bits in entropy_avail and a confirmed
+;;; reseed give service without the hardware source. The kernel can still initialize its CRNG from other sources.
+;;;
+;;; READY judges the sources only. A request also needs a confirmed reseed of os.rng within both limits. A reseed has
+;;; two steps: entropy-observe-crng stages it, and only entropy-confirm-userspace-reseed restarts the limits.
+;;;
+;;; Contract for the native caller:
+;;; - After ERR-CRNG-BLOCKED, call getrandom again later, also when the hardware source is quarantined. Read
+;;;   entropy_avail again too: with a quarantined source only that file can complete leg 2.
+;;; - Ask getrandom for 32 to 256 bytes, pass its result or -errno, and reseed os.rng from those bytes only when the
+;;;   status is ENTROPY-OK. Then pass the os.rng result to entropy-confirm-userspace-reseed: "OK", or its error code
+;;;   such as "ERR_DEV_FAULT". Do this at boot and for each periodic reseed. After an error, start again with getrandom.
+;;; - Pass rng_current to entropy-observe-source first, and again after ERR-HWRNG-SOURCE-CHANGED. Pass both files
+;;;   exactly as read.
+;;; - Read rng_current just before and just after each 32-byte /dev/hwrng read, and pass both texts with the sample. Mix
+;;;   the sample into the kernel pool only when it passes.
+;;; - Draw random bytes only after entropy-request returned ENTROPY-OK. For any other status, refuse the operation.
+;;;   There is no fallback seed: never use the time, a PID or an address instead.
+;;; - now-ms comes from clock_base on one clock. Its -1 for a refused reading is refused here too.
+;;; - A caller that serves another role must first check who asks. This module judges entropy only.
+;;;
+;;; 100% pure (--caps none, checked by make check-sources): the caller makes every system call. The state keeps the
+;;; SHA-256 of a sample, never the sample itself.
+
+(module hal.linux.virtio_rng_entropy_policy
+  (export
+    ENTROPY-UNINIT ENTROPY-SEEDING ENTROPY-READY ENTROPY-DEGRADED
+    ENTROPY-OK ERR-ENTROPY-NOT-READY ERR-RESEED-FAILED ERR-ENTROPY-CLOCK ERR-ENTROPY-BAD-REQUEST ERR-RESEED-DUE
+    ERR-CRNG-BLOCKED ERR-CRNG-SHORT ERR-CRNG-FAILED
+    ERR-HWRNG-NO-SOURCE ERR-HWRNG-SIZE ERR-HWRNG-STUCK HWRNG-QUARANTINED ERR-AVAIL-PARSE
+    ERR-CRNG-TOO-LONG ERR-HWRNG-SOURCE-CHANGED ERR-RESEED-NOT-PENDING
+    STATUS-COUNT entropy-phase-name entropy-status-name
+    PURPOSE-KEYGEN PURPOSE-PIN-ENROLL PURPOSE-TLS-HANDSHAKE PURPOSE-UNLOCK-SEED
+    HEALTH-OK HEALTH-SIZE HEALTH-DOMINANT HEALTH-PATTERN HEALTH-DUPLICATE HEALTH-FEW-VALUES
+    SEED-BYTES SEED-MAX-BYTES AVAIL-READY-BITS AVAIL-MAX-BITS DOMINANT-BYTE-CUTOFF MIN-DISTINCT-BYTES
+    MAX-PATTERN-WORD DUPLICATE-WINDOW HWRNG-MAX-FAILURES RESEED-RESULT-OK
+    SOURCE-NAME-MAX RESEED-INTERVAL-MS RESEED-BYTE-CAP FAULT-LOG-MAX
+    EntropyFault entropyfault-p entropyfault-ms entropyfault-status entropyfault-health
+    EntropyState entropystate-p
+    entropystate-phase entropystate-crng-ready entropystate-hwrng-ok entropystate-hwrng-failures
+    entropystate-hwrng-quarantined entropystate-avail-bits entropystate-source entropystate-last-ms
+    entropystate-last-reseed-ms entropystate-pending-ms entropystate-bytes-served entropystate-faults
+    EntropyStep entropystep-p entropystep-state entropystep-status
+    parse-entropy-avail parse-rng-current hwrng-health
+    entropy-init entropy-observe-crng entropy-confirm-userspace-reseed entropy-observe-avail
+    entropy-observe-source entropy-observe-hwrng
+    entropy-reseed-due? entropy-request)
+
+  (import core.amhal :as amhal)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants
+  ;; ---------------------------------------------------------------------------
+
+  ;; Phase: nothing observed since boot.
+  (def ENTROPY-UNINIT () -> i64 0)
+  ;; Phase: observations have started, but READY was never reached.
+  (def ENTROPY-SEEDING () -> i64 1)
+  ;; Phase: both legs hold. The only phase in which a request can be granted.
+  (def ENTROPY-READY () -> i64 2)
+  ;; Phase: a leg is missing after READY or after quarantine. READY returns when both legs hold again.
+  (def ENTROPY-DEGRADED () -> i64 3)
+
+  ;; Status: observation accepted or request granted.
+  (def ENTROPY-OK () -> i64 0)
+  ;; Status: request refused because the phase is not READY.
+  (def ERR-ENTROPY-NOT-READY () -> i64 1)
+  ;; Status: os.rng did not take the staged bytes. Requests stay refused until a later reseed is confirmed.
+  (def ERR-RESEED-FAILED () -> i64 2)
+  ;; Status: time negative, above the AMHAL u56 limit, or before the last accepted time.
+  (def ERR-ENTROPY-CLOCK () -> i64 3)
+  ;; Status: unknown purpose, or a byte count outside 1..RESEED-BYTE-CAP.
+  (def ERR-ENTROPY-BAD-REQUEST () -> i64 4)
+  ;; Status: request refused until a fresh reseed of os.rng is confirmed.
+  (def ERR-RESEED-DUE () -> i64 5)
+  ;; Status: getrandom returned -EAGAIN, so the kernel CRNG is not initialized.
+  (def ERR-CRNG-BLOCKED () -> i64 6)
+  ;; Status: getrandom returned fewer than SEED-BYTES bytes.
+  (def ERR-CRNG-SHORT () -> i64 7)
+  ;; Status: getrandom failed with another errno.
+  (def ERR-CRNG-FAILED () -> i64 8)
+  ;; Status: rng_current names no source, was malformed, or was not read yet.
+  (def ERR-HWRNG-NO-SOURCE () -> i64 9)
+  ;; Status: the sample is not exactly SEED-BYTES long. An interrupted read does this, so it is no health failure.
+  (def ERR-HWRNG-SIZE () -> i64 10)
+  ;; Status: the sample failed the health test.
+  (def ERR-HWRNG-STUCK () -> i64 11)
+  ;; Status: this failure quarantined the source, or it was quarantined before. No sample is accepted until reboot.
+  (def HWRNG-QUARANTINED () -> i64 12)
+  ;; Status: entropy_avail was malformed or out of range.
+  (def ERR-AVAIL-PARSE () -> i64 13)
+  ;; Status: getrandom claims more than SEED-MAX-BYTES bytes, which the caller never asks for.
+  (def ERR-CRNG-TOO-LONG () -> i64 14)
+  ;; Status: rng_current before or after the read does not name the observed source, so the sample proves nothing.
+  (def ERR-HWRNG-SOURCE-CHANGED () -> i64 15)
+  ;; Status: reseed confirmed without staged kernel bytes, so it cannot be fresh.
+  (def ERR-RESEED-NOT-PENDING () -> i64 16)
+  ;; Number of status codes.
+  (def STATUS-COUNT () -> i64 17)
+
+  ;; Request purpose: a key or keychain secret.
+  (def PURPOSE-KEYGEN () -> i64 1)
+  ;; Request purpose: the salt of a new PIN record.
+  (def PURPOSE-PIN-ENROLL () -> i64 2)
+  ;; Request purpose: TLS key shares and nonces.
+  (def PURPOSE-TLS-HANDSHAKE () -> i64 3)
+  ;; Request purpose: the unlock seed of the authority role.
+  (def PURPOSE-UNLOCK-SEED () -> i64 4)
+
+  ;; Health result: no defect found.
+  (def HEALTH-OK () -> i64 0)
+  ;; Health result: wrong sample length.
+  (def HEALTH-SIZE () -> i64 1)
+  ;; Health result: one byte value fills half of the sample or more. All-zero, all-0xFF and constant samples end here.
+  (def HEALTH-DOMINANT () -> i64 2)
+  ;; Health result: the sample repeats a short word, or counts in equal steps, with or without a carry between bytes.
+  (def HEALTH-PATTERN () -> i64 3)
+  ;; Health result: same bytes as one of the last DUPLICATE-WINDOW accepted samples.
+  (def HEALTH-DUPLICATE () -> i64 4)
+  ;; Health result: fewer than MIN-DISTINCT-BYTES different byte values.
+  (def HEALTH-FEW-VALUES () -> i64 5)
+
+  ;; Bytes in one sample and the least getrandom result, for 256 bits of seed.
+  (def SEED-BYTES () -> i64 32)
+  ;; Largest getrandom result. Up to this size the kernel never returns a part of an initialized read.
+  (def SEED-MAX-BYTES () -> i64 256)
+  ;; Least entropy_avail reading that supports READY. An initialized pool of Linux 5.18 or later reports exactly this.
+  (def AVAIL-READY-BITS () -> i64 256)
+  ;; Largest entropy_avail reading of any kernel, the 4096-bit pool of older versions.
+  (def AVAIL-MAX-BITS () -> i64 4096)
+  ;; Adaptive proportion cutoff: this many equal bytes in one sample fail it, whether adjacent or not.
+  (def DOMINANT-BYTE-CUTOFF () -> i64 16)
+  ;; Least number of different byte values in a sample. Random data has fewer with probability below 2^-80.
+  (def MIN-DISTINCT-BYTES () -> i64 12)
+  ;; Longest word in bytes that the pattern tests try, for a stuck or counting 64-bit device register.
+  (def MAX-PATTERN-WORD () -> i64 8)
+  ;; Number of accepted samples that a new one must differ from. It catches a device that replays a short cycle.
+  (def DUPLICATE-WINDOW () -> i64 8)
+  ;; Consecutive health failures that quarantine the source.
+  (def HWRNG-MAX-FAILURES () -> i64 3)
+  ;; Longest accepted source name in bytes.
+  (def SOURCE-NAME-MAX () -> i64 63)
+  ;; Longest time in milliseconds to serve from one reseed, 5 minutes.
+  (def RESEED-INTERVAL-MS () -> i64 300000)
+  ;; Most bytes to serve from one reseed, 1 MiB.
+  (def RESEED-BYTE-CAP () -> i64 1048576)
+  ;; The only os.rng result that confirms a reseed. Every other text, also an empty one, is a failure.
+  (def RESEED-RESULT-OK () -> str "OK")
+  ;; Number of faults kept for the log.
+  (def FAULT-LOG-MAX () -> i64 8)
+
+  ;; getrandom result while the kernel CRNG is not initialized.
+  (def- NEG-EAGAIN () -> i64 -11)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. State
+  ;; ---------------------------------------------------------------------------
+
+  ;; One logged fault: the last accepted time before it, the status, and the health result or HEALTH-OK.
+  (struct EntropyFault (ms i64) (status i64) (health i64))
+
+  ;; Whole policy state. The constructor stays private, so no caller can build a READY state by hand.
+  ;; `avail-bits` is -1 and `source` is "" while unknown. `recent-digests` and `faults` are newest first.
+  ;; `last-ms` is the clock floor. `last-reseed-ms` is the getrandom time of the last confirmed reseed, or -1 when
+  ;; os.rng holds no trusted seed. `pending-ms` is the getrandom time of the staged reseed, or -1 when there is none.
+  (struct EntropyState
+    (phase i64)
+    (crng-ready bool)
+    (hwrng-ok bool)
+    (hwrng-failures i64)
+    (hwrng-quarantined bool)
+    (avail-bits i64)
+    (source str)
+    (recent-digests (list str))
+    (last-ms i64)
+    (last-reseed-ms i64)
+    (pending-ms i64)
+    (bytes-served i64)
+    (faults (list EntropyFault)))
+
+  ;; Result of one observation or request: new state and status code. The caller must keep the state in every case.
+  (struct EntropyStep (state EntropyState) (status i64))
+
+  ;; State at boot. A running system never returns to it.
+  (def entropy-init () -> EntropyState
+    (make-EntropyState (ENTROPY-UNINIT) nil nil 0 nil -1 "" nil 0 -1 -1 0 nil))
+
+  ;; Text at index i for the log, or "UNKNOWN".
+  (def- name-at ((names (vec str)) (i i64)) -> str
+    (if (or (fx< i 0) (fx>= i (len names))) "UNKNOWN" (at names i)))
+
+  ;; Log name of a phase.
+  (def entropy-phase-name ((phase i64)) -> str
+    (name-at (vec "ENTROPY_UNINIT" "ENTROPY_SEEDING" "ENTROPY_READY" "ENTROPY_DEGRADED") phase))
+
+  ;; Log name of a status code.
+  (def entropy-status-name ((status i64)) -> str
+    (name-at (vec "ENTROPY_OK" "ERR_ENTROPY_NOT_READY" "ERR_RESEED_FAILED" "ERR_ENTROPY_CLOCK"
+                  "ERR_ENTROPY_BAD_REQUEST" "ERR_RESEED_DUE" "ERR_CRNG_BLOCKED" "ERR_CRNG_SHORT" "ERR_CRNG_FAILED"
+                  "ERR_HWRNG_NO_SOURCE" "ERR_HWRNG_SIZE" "ERR_HWRNG_STUCK" "HWRNG_QUARANTINED" "ERR_AVAIL_PARSE"
+                  "ERR_CRNG_TOO_LONG" "ERR_HWRNG_SOURCE_CHANGED" "ERR_RESEED_NOT_PENDING")
+             status))
+
+  ;; First n faults of a log.
+  (def- first-faults ((xs (list EntropyFault)) (n i64)) -> (list EntropyFault)
+    (if (or (null xs) (fx<= n 0)) nil (cons (car xs) (first-faults (cdr xs) (fx- n 1)))))
+
+  ;; Add one fault to the log and drop the oldest beyond FAULT-LOG-MAX.
+  (def- log-fault ((st EntropyState) (status i64) (health i64)) -> EntropyState
+    (entropystate-with-faults st
+      (first-faults (cons (make-EntropyFault (entropystate-last-ms st) status health) (entropystate-faults st))
+                    (FAULT-LOG-MAX))))
+
+  ;; Phase that follows from the legs. The old phase matters only to tell a first boot from a loss after READY. The
+  ;; quarantine never blocks READY by itself, because entropy_avail can hold leg 2 without the hardware source.
+  (def- next-phase ((st EntropyState)) -> i64
+    (let ((old (entropystate-phase st))
+          (crng (entropystate-crng-ready st))
+          (bad-hw (entropystate-hwrng-quarantined st)))
+      (cond
+        ((and crng (or (entropystate-hwrng-ok st) (fx>= (entropystate-avail-bits st) (AVAIL-READY-BITS))))
+         (ENTROPY-READY))
+        ((or bad-hw (fx= old (ENTROPY-READY)) (fx= old (ENTROPY-DEGRADED))) (ENTROPY-DEGRADED))
+        (t (ENTROPY-SEEDING)))))
+
+  ;; Finish an observation: move to the phase that follows from it.
+  (def- settle ((st EntropyState) (status i64)) -> EntropyStep
+    (make-EntropyStep (entropystate-with-phase st (next-phase st)) status))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. procfs and sysfs parsers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Value of the decimal digits in s[i..n), or -1. The caller limits n, so the value cannot overflow.
+  (def- digits-value ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let ((d (fx- (byte s i) 48)))
+        (if (or (fx< d 0) (fx> d 9)) -1 (digits-value s (fx+ i 1) n (fx+ (fx* acc 10) d))))))
+
+  ;; Length of the only line in `raw` without its newline, or -1 when the line is empty, longer than `max-len` or not
+  ;; ended by a newline. The kernel always writes the newline, so a cut read cannot pass as a shorter value.
+  (def- line-len ((raw str) (max-len i64)) -> i64
+    (let ((n (fx- (len raw) 1)))
+      (if (or (fx< n 1) (fx> n max-len) (not (fx= (byte raw n) 10))) -1 n)))
+
+  ;; Bits in /proc/sys/kernel/random/entropy_avail, or -1. Accepts only what the kernel writes: 0..4096 in decimal
+  ;; without sign, space or leading zero, then one newline.
+  (def parse-entropy-avail ((raw str)) -> i64
+    (let ((n (line-len raw 4)))
+      (if (or (fx< n 1) (and (fx> n 1) (fx= (byte raw 0) 48))) -1
+        (let ((v (digits-value raw 0 n 0)))
+          (if (fx> v (AVAIL-MAX-BITS)) -1 v)))))
+
+  ;; True for an ASCII letter or digit.
+  (def- alnum? ((c i64)) -> bool
+    (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))))
+
+  ;; True when s[i..n) holds only letters, digits, '.', '_', '-' and ':', the characters of Linux device names.
+  (def- name-chars? ((s str) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+        (let ((c (byte s i)))
+          (and (or (alnum? c) (fx= c 46) (fx= c 95) (fx= c 45) (fx= c 58)) (name-chars? s (fx+ i 1) n)))))
+
+  ;; Source name in /sys/devices/virtual/misc/hw_random/rng_current, such as "virtio_rng.0", or "" when there is no
+  ;; source ("none") or the text is malformed. The name starts with a letter or digit and ends with one newline.
+  (def parse-rng-current ((raw str)) -> str
+    (let ((n (line-len raw (SOURCE-NAME-MAX))))
+      (if (or (fx< n 1) (not (alnum? (byte raw 0))) (not (name-chars? raw 0 n)) (equal raw "none\n")) ""
+        (sub raw 0 n))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Hardware sample health
+  ;; ---------------------------------------------------------------------------
+
+  ;; How often byte c occurs in s[i..].
+  (def- count-byte ((s str) (c i64) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len s)) acc
+      (count-byte s c (fx+ i 1) (if (fx= (byte s i) c) (fx+ acc 1) acc))))
+
+  ;; True when some byte value of s[i..] occurs at least DOMINANT-BYTE-CUTOFF times in s.
+  (def- dominant-byte? ((s str) (i i64)) -> bool
+    (and (fx< i (len s))
+         (or (fx>= (count-byte s (byte s i) 0 0) (DOMINANT-BYTE-CUTOFF)) (dominant-byte? s (fx+ i 1)))))
+
+  ;; How many byte values of s[i..] do not occur again later in s, which is the number of different values.
+  (def- distinct-bytes ((s str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len s)) acc
+      (distinct-bytes s (fx+ i 1) (if (fx= (count-byte s (byte s i) i 0) 1) (fx+ acc 1) acc))))
+
+  ;; True when every byte from i on differs from the byte w before it by the same step as that one from the byte 2w
+  ;; before. Repeated words, byte counters and word counters without a carry all do this.
+  (def- equal-steps? ((s str) (w i64) (i i64)) -> bool
+    (or (fx>= i (len s))
+        (let ((mid (byte s (fx- i w))))
+          (and (fx= (mod (fx- (byte s i) mid) 256) (mod (fx- mid (byte s (fx- i (fx* 2 w)))) 256))
+               (equal-steps? s w (fx+ i 1))))))
+
+  ;; True when the sample has equal steps for some word length from w to MAX-PATTERN-WORD. At least 16 bytes of the
+  ;; sample must then match a prediction, so random data fails with probability below 2^-127.
+  (def- pattern? ((s str) (w i64)) -> bool
+    (and (fx<= w (MAX-PATTERN-WORD)) (or (equal-steps? s w (fx* 2 w)) (pattern? s (fx+ w 1)))))
+
+  ;; True when the words a, b, c of w bytes at i, i + w and i + 2w satisfy a + c = 2b modulo 2^(8w), so that both
+  ;; steps are equal. It adds byte by byte from the least significant byte j = 0 and carries, because a 64-bit word does
+  ;; not fit a fixnum. `be` selects big-endian words.
+  (def- equal-word-steps? ((s str) (w i64) (be bool) (i i64) (j i64) (carry i64)) -> bool
+    (or (fx>= j w)
+        (let* ((k (fx+ i (if be (fx- (fx- w 1) j) j)))
+               (sum (fx+ carry (fx- (fx+ (byte s k) (byte s (fx+ k (fx* 2 w)))) (fx* 2 (byte s (fx+ k w)))))))
+          (and (fx= (mod sum 256) 0) (equal-word-steps? s w be i (fx+ j 1) (/ sum 256))))))
+
+  ;; True when all words of w bytes from i on count in one constant step.
+  (def- word-counter? ((s str) (w i64) (be bool) (i i64)) -> bool
+    (or (fx> (fx+ i (fx* 3 w)) (len s))
+        (and (equal-word-steps? s w be i 0 0) (word-counter? s w be (fx+ i w)))))
+
+  ;; True when the sample is a 16, 32 or 64-bit counter in either byte order, starting with words of w bytes. Unlike
+  ;; pattern?, this follows the carry between bytes. Random data fails with probability below 2^-126.
+  (def- carry-counter? ((s str) (w i64)) -> bool
+    (and (fx<= w (MAX-PATTERN-WORD))
+         (or (word-counter? s w nil 0) (word-counter? s w t 0) (carry-counter? s (fx* 2 w)))))
+
+  ;; Test one sample. `recent` holds the SHA-256 hex of the last accepted samples. A refused sample that comes again is
+  ;; refused again, so it need not be in the list.
+  (def hwrng-health ((sample str) (recent (list str))) -> i64
+    (cond
+      ((not (fx= (len sample) (SEED-BYTES))) (HEALTH-SIZE))
+      ((dominant-byte? sample 0) (HEALTH-DOMINANT))
+      ((or (pattern? sample 1) (carry-counter? sample 2)) (HEALTH-PATTERN))
+      ((fx< (distinct-bytes sample 0 0) (MIN-DISTINCT-BYTES)) (HEALTH-FEW-VALUES))
+      ((not (null (member (amhal/sha256-hex sample) recent))) (HEALTH-DUPLICATE))
+      (t (HEALTH-OK))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Observations
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when now-ms is in range and does not go back. The upper limit keeps every sum and difference exact.
+  (def- time-ok? ((st EntropyState) (now-ms i64)) -> bool
+    (and (fx>= now-ms (entropystate-last-ms st)) (fx<= now-ms (amhal/U56-MAX))))
+
+  ;; Refuse an observation and change nothing.
+  (def- refuse ((st EntropyState) (status i64)) -> EntropyStep (make-EntropyStep st status))
+
+  ;; Status for a getrandom result outside SEED-BYTES..SEED-MAX-BYTES.
+  (def- crng-error ((ret i64)) -> i64
+    (cond ((fx= ret (NEG-EAGAIN)) (ERR-CRNG-BLOCKED)) ((fx< ret 0) (ERR-CRNG-FAILED))
+          ((fx< ret (SEED-BYTES)) (ERR-CRNG-SHORT)) (t (ERR-CRNG-TOO-LONG))))
+
+  ;; Feed one getrandom(GRND_NONBLOCK) result, a byte count or -errno. Success only stages a reseed: both limits keep
+  ;; running until os.rng took the bytes. A failure drops leg 1 and the staged reseed even with a bad clock, but a
+  ;; success needs a valid time.
+  (def entropy-observe-crng ((st EntropyState) (ret i64) (now-ms i64)) -> EntropyStep
+    (cond
+      ((or (fx< ret (SEED-BYTES)) (fx> ret (SEED-MAX-BYTES)))
+       (settle (entropystate-with-crng-ready (entropystate-with-pending-ms st -1) nil) (crng-error ret)))
+      ((not (time-ok? st now-ms)) (refuse st (ERR-ENTROPY-CLOCK)))
+      (t (settle (entropystate-with-crng-ready
+                   (entropystate-with-pending-ms (entropystate-with-last-ms st now-ms) now-ms) t)
+                 (ENTROPY-OK)))))
+
+  ;; Feed the result of the os.rng reseed from the staged bytes. Only this restarts both limits, counted from the
+  ;; getrandom time, so a late confirmation cannot make old bytes look fresh. A failure may leave os.rng in an unknown
+  ;; state, so it ends trust in the old seed too, whatever the clock says or was staged.
+  (def entropy-confirm-userspace-reseed ((st EntropyState) (result str) (now-ms i64)) -> EntropyStep
+    (let ((pending (entropystate-pending-ms st)) (s1 (entropystate-with-pending-ms st -1)))
+      (cond
+        ((not (equal result (RESEED-RESULT-OK)))
+         (make-EntropyStep (entropystate-with-last-reseed-ms s1 -1) (ERR-RESEED-FAILED)))
+        ((fx< pending 0) (refuse st (ERR-RESEED-NOT-PENDING)))
+        ((not (time-ok? st now-ms)) (refuse st (ERR-ENTROPY-CLOCK)))
+        (t (make-EntropyStep
+             (entropystate-with-bytes-served
+               (entropystate-with-last-reseed-ms (entropystate-with-last-ms s1 now-ms) pending) 0)
+             (ENTROPY-OK))))))
+
+  ;; Feed the text of entropy_avail. Malformed text counts as unknown, so an older reading no longer supports READY.
+  (def entropy-observe-avail ((st EntropyState) (raw str)) -> EntropyStep
+    (let ((bits (parse-entropy-avail raw)))
+      (settle (entropystate-with-avail-bits st bits) (if (fx< bits 0) (ERR-AVAIL-PARSE) (ENTROPY-OK)))))
+
+  ;; Feed the text of rng_current. A new or missing source must pass the health test again. Failures and quarantine
+  ;; stay, because every source is read through the same /dev/hwrng.
+  (def entropy-observe-source ((st EntropyState) (raw str)) -> EntropyStep
+    (let ((name (parse-rng-current raw)))
+      (settle (entropystate-with-hwrng-ok (entropystate-with-source st name)
+                (and (entropystate-hwrng-ok st) (equal name (entropystate-source st))))
+              (if (equal name "") (ERR-HWRNG-NO-SOURCE) (ENTROPY-OK)))))
+
+  ;; Count and log one failed sample. It drops leg 2 of the hardware source; the third in a row quarantines it.
+  (def- hwrng-failed ((st EntropyState) (health i64)) -> EntropyStep
+    (let* ((n (fx+ (entropystate-hwrng-failures st) 1))
+           (quarantine (fx>= n (HWRNG-MAX-FAILURES)))
+           (status (if quarantine (HWRNG-QUARANTINED) (ERR-HWRNG-STUCK))))
+      (settle (log-fault (entropystate-with-hwrng-quarantined
+                           (entropystate-with-hwrng-failures (entropystate-with-hwrng-ok st nil) n) quarantine)
+                         status health)
+              status)))
+
+  ;; True when the text of rng_current names the observed source.
+  (def- same-source? ((st EntropyState) (raw str)) -> bool
+    (equal (parse-rng-current raw) (entropystate-source st)))
+
+  ;; First n strings of a list.
+  (def- first-strs ((xs (list str)) (n i64)) -> (list str)
+    (if (or (null xs) (fx<= n 0)) nil (cons (car xs) (first-strs (cdr xs) (fx- n 1)))))
+
+  ;; Accept a healthy sample: leg 2 holds, the failure count restarts, and the digest joins the duplicate window.
+  (def- hwrng-passed ((st EntropyState) (sample str)) -> EntropyStep
+    (settle (entropystate-with-recent-digests
+              (entropystate-with-hwrng-failures (entropystate-with-hwrng-ok st t) 0)
+              (first-strs (cons (amhal/sha256-hex sample) (entropystate-recent-digests st)) (DUPLICATE-WINDOW)))
+            (ENTROPY-OK)))
+
+  ;; Feed one /dev/hwrng sample with the texts of rng_current from just before and just after the read. Without a named
+  ;; source nothing is accepted. If either text names another source or none, the sample is not judged, and leg 2 of the
+  ;; hardware source is dropped until a sample from the observed source passes.
+  (def entropy-observe-hwrng ((st EntropyState) (source-before str) (sample str) (source-after str)) -> EntropyStep
+    (cond
+      ((entropystate-hwrng-quarantined st) (refuse st (HWRNG-QUARANTINED)))
+      ((equal (entropystate-source st) "") (refuse st (ERR-HWRNG-NO-SOURCE)))
+      ((not (and (same-source? st source-before) (same-source? st source-after)))
+       (settle (entropystate-with-hwrng-ok st nil) (ERR-HWRNG-SOURCE-CHANGED)))
+      (t
+       (let ((health (hwrng-health sample (entropystate-recent-digests st))))
+         (cond
+           ((fx= health (HEALTH-SIZE)) (refuse st (ERR-HWRNG-SIZE)))
+           ((fx= health (HEALTH-OK)) (hwrng-passed st sample))
+           (t (hwrng-failed st health)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Reseed cadence and the readiness gate
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when os.rng has no trusted seed, or `nbytes` more at now-ms would pass a limit of the last confirmed reseed.
+  ;; Callers check the time first.
+  (def- over-limit? ((st EntropyState) (nbytes i64) (now-ms i64)) -> bool
+    (or (fx< (entropystate-last-reseed-ms st) 0)
+        (fx>= (fx- now-ms (entropystate-last-reseed-ms st)) (RESEED-INTERVAL-MS))
+        (fx> (fx+ (entropystate-bytes-served st) nbytes) (RESEED-BYTE-CAP))))
+
+  ;; True when the caller should reseed now, starting with getrandom: no trusted seed, a limit reached, or an
+  ;; invalid time. For idle loops.
+  (def entropy-reseed-due? ((st EntropyState) (now-ms i64)) -> bool
+    (or (not (entropystate-crng-ready st)) (not (time-ok? st now-ms)) (over-limit? st 1 now-ms)))
+
+  ;; Ask to draw `nbytes` for `purpose`. Only ENTROPY-OK grants it, and only then are the bytes counted. Any valid time
+  ;; moves the clock floor, also when the request is refused, so a later backwards time cannot undo a due reseed.
+  (def entropy-request ((st EntropyState) (purpose i64) (nbytes i64) (now-ms i64)) -> EntropyStep
+    (let* ((clock-ok (time-ok? st now-ms))
+           (s1 (if clock-ok (entropystate-with-last-ms st now-ms) st)))
+      (cond
+        ((not (fx= (entropystate-phase st) (ENTROPY-READY))) (refuse s1 (ERR-ENTROPY-NOT-READY)))
+        ((not clock-ok) (refuse s1 (ERR-ENTROPY-CLOCK)))
+        ((or (fx< purpose (PURPOSE-KEYGEN)) (fx> purpose (PURPOSE-UNLOCK-SEED))
+             (fx< nbytes 1) (fx> nbytes (RESEED-BYTE-CAP)))
+         (refuse s1 (ERR-ENTROPY-BAD-REQUEST)))
+        ((over-limit? s1 nbytes now-ms) (refuse s1 (ERR-RESEED-DUE)))
+        (t (make-EntropyStep (entropystate-with-bytes-served s1 (fx+ (entropystate-bytes-served s1) nbytes))
+                             (ENTROPY-OK)))))))
