@@ -39,7 +39,7 @@ Critical paths need reviews from three distinct model families, everything else 
 opinions from different families, not particular providers. The lists named here, and the accepted reviewer names
 (`reviewer-bits`), are in `tools/scripts/check_pre_push.aln`.
 
-- **Families:** Gemini, Claude, OpenAI and `muse` are the four designated families. Any three of them make a full
+- **Families:** independent reviewers and `muse` are the four designated families. Any three of them make a full
   review, and a fourth is welcome. Only literal lowercase `muse` names its family. Some reviewer names count as a
   review but fill none of the three seats.
 - **Who may take a seat:** if a reviewer model refuses, errors or is not available, another family or another version
