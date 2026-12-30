@@ -189,7 +189,10 @@ make install-hooks ALIEN_HOME=/path/to/alien
 ```
 
 - `make build-web` writes the preview shell (`mobileos.wasm`), the keyboard and gesture parity module
-  (`ime_gestures.wasm`) and the page files to `build/web/`. `make clean` removes `build/`.
+  (`ime_gestures.wasm`) and the page files to `build/web/`. `make clean` removes only `build/` and
+  `.build_cache/`, stale plain and `.exe` helpers included. It removes nothing else, so a foreign `.tmp`
+  the repository never claimed keeps whatever its owner left there.
+- `make test-wasm-parity` builds the preview and runs just the native-versus-Wasm32 parity suite.
 - `make serve` builds the preview and serves it on `http://127.0.0.1:8080/` (set `PORT` to change the port). Unlock with
   the demo PIN `1234`.
 - `make test-suite` builds the preview and runs the P1 to P4 gate tests and the shell, app, core and HAL tests listed
@@ -214,6 +217,22 @@ make install-hooks ALIEN_HOME=/path/to/alien
   on the command line, which could hide it.
 - `make install-hooks` installs read-only `pre-commit` and `pre-push` hooks, with a pinned copy of the gate and the
   Alien toolchain, outside the working tree under `<git-common-dir>/alien-trusted-hooks.d/v-*`.
+
+The build carries `.exe` toolchain suffix and Wasm32 parity portability groundwork, and that scope is narrower
+than Windows support. The Makefile, both hooks, the pre-push gate and its library lookup, the orphan checker and
+the parity suite all resolve one suffix from the four Alien programs that are present, so a lone spelling works
+on either host, `Windows_NT` breaks a tie towards `.exe`, and a partial or mixed layout keeps its gap instead of
+borrowing a program. The parity suite also finds `node.exe` through a quoted, semicolon-separated Windows `PATH`
+and handles its temporary directories through the Alien runtime, refusing a linked root and never following a
+link inside one.
+
+Everything around that groundwork is still POSIX. The recipes and hooks need POSIX make, a POSIX shell and tools
+such as `mktemp`, `find`, `xargs` and `chmod` from MSYS2 or Git Bash, the product suites beyond parity still make
+their own POSIX assumptions, and CI builds and runs a plain toolchain on Linux. Hook installation fails closed
+when `chmod` is missing or fails, because a writable snapshot is not protection worth accepting quietly, but a
+successful `chmod` under MSYS2 or Git Bash still proves only what that shell really did. Nobody has proven the
+pinned `ALIEN_REV` running the hooks or the full gates as a native Windows toolchain, so nobody should read any
+of this as end-to-end native Windows support yet.
 
 ### CI
 
