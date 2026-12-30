@@ -1,0 +1,1107 @@
+;;; hal/linux/wifi_probe_privacy_policy.aln -- Wi-Fi probe privacy, per-SSID MAC
+;;; randomization and WPA3/PMF floor policy for Backend B (pure, --caps none).
+;;;
+;;; The future network service owns the WifiState, programs the radio with exactly the
+;;; MAC a successful result returns, and never hands an app the state itself. This
+;;; module decides; it does not touch nl80211, draw randomness, or talk to a daemon.
+;;;
+;;; Trust boundary. The network service has duties no check here can replace:
+;;;   - It passes the caller app id from the transport, never from the request. The
+;;;     same applies to the factory MAC at boot, to enterprise policy attestations,
+;;;     and to user confirmations, which only its own unlocked system prompt records.
+;;;   - It draws probe and per-SSID MACs from the kernel CSPRNG. This policy checks
+;;;     their shape, freshness and non-reuse, but it cannot see how they were drawn.
+;;;   - It reports access points as the radio saw them, and it must not send a directed
+;;;     probe, join a network, or surface scan results except as a result here allows.
+;;;     Every scan callback it forwards names the scan epoch it was started in,
+;;;     so a late callback from a cancelled or fenced epoch is refused below
+;;;     instead of landing in the next epoch's buffer.
+;;;   - It calls a function here on every lock, focus, revocation and quarantine change,
+;;;     or at least before it next acts. A state can hold scan results between a lock
+;;;     and the next call, but no call can use them: every call syncs first, and the
+;;;     sync purges them before any other check runs.
+;;; State, its profiles and its confirmations have no exported constructors, so other
+;;; code cannot forge them. ClockStep does have one, which is why the sync checks a
+;;; step against its own clock state and floors rather than believing its fields.
+;;;
+;;; Time. Every call takes the ClockStep of a fresh clock-base-observe reading and
+;;; requires CLOCK-OK on the BOOTTIME clock. A step that is not anchored to
+;;; CLOCK-BOOTTIME (including any CLOCK-MONOTONIC reading, which counts no
+;;; suspended time) is refused, because the two clocks differ by the suspended
+;;; time (see clock_base CLOCK-ERR-WRONG-CLOCK). CLOCK-CLAMPED is refused even
+;;; though clock_base returns a sane floor for it, because a regressed clock
+;;; must not extend a scan epoch or a confirmation. Event steps, unanchored
+;;; states, readings behind the last accepted one, and readings behind the
+;;; authority's trusted time are refused the same way, with the state returned
+;;; unchanged. Authority epochs that go backwards are refused too, so a stale
+;;; unlocked AuthorityState cannot revive anything. An equal-uptime reading is
+;;; accepted as no time having passed; it never advances probe rotation and
+;;; never expires a scan or a confirmation early, because every lifetime check
+;;; is a strict over on age.
+;;;
+;;; What the policy holds, in short:
+;;;   - Probes are wildcard-only, from a fresh locally administered unicast MAC per
+;;;     scan epoch of at most 300 s. Saved SSIDs never go out in a probe request, the
+;;;     factory MAC never probes, and a probe MAC is never a per-SSID MAC or a recent
+;;;     probe MAC. Hidden networks are not supported, because joining one needs the
+;;;     directed probes this policy bans.
+;;;   - Scan results reveal where the phone is, so only the foreground app holding a
+;;;     live while-in-use location grant may start a scan or read one. Locked, before
+;;;     first unlock, revoking, and network-quarantined devices refuse app scans.
+;;;     This module authorizes no locked auto-connect scan at all. A result is
+;;;     recorded only for the epoch it names, so a late radio callback from a
+;;;     cancelled or fenced epoch can never reach the next listener.
+;;;   - Each saved SSID keeps its own MAC. One MAC never serves two SSIDs, and the
+;;;     factory MAC serves at most one attested enterprise profile, none by default.
+;;;   - The default floor is OWE, WPA3-SAE or WPA3-Enterprise-192, each with 802.11w
+;;;     protected management frames required. WEP and WPA1/TKIP never join. WPA2-CCMP
+;;;     and open networks need a fresh user confirmation on every join, and an open
+;;;     association stays in captive-portal isolation until the user dismisses it.
+;;;   - A saved SSID ratchets. A confirmation can never override the ratchet, and a
+;;;     network cannot change kind: an open or OWE network stays one, a personal
+;;;     network stays personal, and enterprise stays enterprise. Without that, an
+;;;     evil twin offering unauthenticated OWE for a saved WPA2 name would pass a
+;;;     naive security ranking. Joining is two steps on purpose: wifi-join only
+;;;     authorizes or starts a join attempt and NEVER raises or enrolls a floor,
+;;;     while the service reports back with wifi-complete-join once the hardware
+;;;     or supplicant confirms the authenticated join succeeded, and only that
+;;;     acknowledgement enrolls a new SSID or ratchets a saved one up. A failed,
+;;;     aborted or never acknowledged attempt (including a fake AP advertising
+;;;     WPA3-SAE) leaves the saved floor exactly as it was, because an
+;;;     advertisement, and even an unauthenticated join attempt, is no proof the
+;;;     real network is reachable. A scan result never ratchets either.
+;;;   - Withdrawing the attested enterprise policy disconnects a factory-MAC
+;;;     association and clears the attestation flag, but keeps the SSID floors
+;;;     latched: a saved factory profile stays with its floor intact, it cannot
+;;;     be used while unattested, and no downgrade opens up in between. Only
+;;;     wifi-forget-profile (unlocked) or a fresh wifi-init drops a floor.
+;;;   - Host restart contract. WifiState is volatile and in-memory only. There is
+;;;     no serialize or restore entrypoint and no on-disk profile in this module.
+;;;     A restart calls wifi-init again (empty profiles, no floors) and every
+;;;     saved SSID, its MAC, scope and floor are gone until it joins and
+;;;     completes again. The service must not resurrect floors from its own
+;;;     storage across a restart; any future persisted-floor reload needs a
+;;;     validated entrypoint and an honest update to this contract first.
+;;;
+;;; Refusals after a successful sync return the synced state, because the fences in
+;;; that sync (purged scans, a dropped confirmation, a dropped association) must not
+;;; be lost just because the operation itself was refused.
+
+(module hal.linux.wifi_probe_privacy_policy
+  (export
+    WIFI-OK ERR-CLOCK ERR-STALE-AUTHORITY ERR-BFU ERR-LOCKED ERR-REVOKING ERR-QUARANTINED
+    ERR-NOT-FOREGROUND ERR-NO-LOCATION-GRANT ERR-INVALID ERR-BAD-SSID ERR-BAD-MAC
+    ERR-MAC-REUSE ERR-MAC-MISMATCH ERR-DIRECTED-PROBE ERR-WEAK-SECURITY ERR-DOWNGRADE
+    ERR-CONFIRM-REQUIRED ERR-CONFIRM-EXPIRED ERR-FULL ERR-DUPLICATE ERR-NOT-FOUND
+    ERR-BUSY ERR-NO-SCAN
+    SEC-OPEN SEC-WEP SEC-WPA1-TKIP SEC-WPA2-CCMP SEC-OWE SEC-WPA3-SAE SEC-WPA3-ENTERPRISE-192
+    PMF-DISABLED PMF-OPTIONAL PMF-REQUIRED
+    ADDR-PER-SSID-RANDOM ADDR-FACTORY-ENTERPRISE
+    MAX-SAVED-PROFILES MAX-SCAN-LISTENERS MAX-SCAN-RESULTS MAX-PROBE-HISTORY
+    SCAN-EPOCH-MAX-MS CONFIRM-MAX-AGE-MS SSID-MAX-BYTES MAC-MAX
+    WifiAp make-wifiap wifiap-p wifiap-ssid wifiap-bssid wifiap-tier wifiap-pmf
+    WifiProfile wifiprofile-p
+    wifiprofile-ssid wifiprofile-mac wifiprofile-addr-scope wifiprofile-floor-tier wifiprofile-floor-pmf
+    WifiScanListener wifiscanlistener-p wifiscanlistener-app-id wifiscanlistener-listener-id
+    WifiScanResult wifiscanresult-p
+    wifiscanresult-ssid wifiscanresult-bssid wifiscanresult-tier wifiscanresult-pmf wifiscanresult-rssi
+    WifiConfirmation wificonfirmation-p
+    wificonfirmation-ssid wificonfirmation-bssid wificonfirmation-tier wificonfirmation-pmf
+    wificonfirmation-session-epoch wificonfirmation-focus-epoch wificonfirmation-barrier-gen
+    wificonfirmation-issued-ms
+    WifiAssociation wifiassociation-p
+    wifiassociation-ssid wifiassociation-bssid wifiassociation-tier wifiassociation-pmf
+    wifiassociation-local-mac wifiassociation-captive wifiassociation-since-ms
+    WifiState wifistate-p
+    wifistate-factory-mac wifistate-enterprise-factory wifistate-profiles
+    wifistate-scan-listeners wifistate-probe-mac wifistate-probe-since-ms wifistate-scan-epoch
+    wifistate-probe-history wifistate-confirmation wifistate-association wifistate-unlocked-seen
+    wifistate-last-ms
+    WifiResult wifiresult-p wifiresult-code wifiresult-state wifiresult-mac wifiresult-results
+    wifi-init wifi-random-mac? wifi-bssid? wifi-ssid-displayable? wifi-buffered-result-count
+    wifi-captive-isolated? wifi-sync-authority wifi-tick wifi-start-app-scan
+    wifi-record-scan-result wifi-flush-scan-results wifi-cancel-app-scan
+    wifi-record-user-confirmation wifi-join wifi-complete-join wifi-disconnect wifi-dismiss-captive
+    wifi-forget-profile wifi-set-enterprise-factory-policy)
+
+  (import core.authority :as auth)
+  (import hal.linux.clock_base :as cb)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants
+  ;; ---------------------------------------------------------------------------
+
+  ;; The operation succeeded.
+  (def WIFI-OK () -> i64 0)
+
+  ;; The clock step was not a fresh CLOCK-OK reading, so nothing changed.
+  (def ERR-CLOCK () -> i64 1)
+
+  ;; The authority epochs went backwards, so nothing changed.
+  (def ERR-STALE-AUTHORITY () -> i64 2)
+
+  ;; The device has not been unlocked yet since boot.
+  (def ERR-BFU () -> i64 3)
+
+  ;; The device is lock-fenced: locked, or its display has not latched the unlock.
+  (def ERR-LOCKED () -> i64 4)
+
+  ;; A revocation barrier is waiting for services to acknowledge it.
+  (def ERR-REVOKING () -> i64 5)
+
+  ;; The network service is quarantined or still owes a confirmed teardown.
+  (def ERR-QUARANTINED () -> i64 6)
+
+  ;; The app is not the trusted foreground app.
+  (def ERR-NOT-FOREGROUND () -> i64 7)
+
+  ;; The app holds no live while-in-use location grant.
+  (def ERR-NO-LOCATION-GRANT () -> i64 8)
+
+  ;; A field is outside what the protocol allows, such as an unknown tier or scope.
+  (def ERR-INVALID () -> i64 9)
+
+  ;; The SSID is empty, too long, not strict UTF-8, or holds a banned code point.
+  (def ERR-BAD-SSID () -> i64 10)
+
+  ;; A MAC or BSSID has the wrong shape, or the factory MAC was offered un-attested.
+  (def ERR-BAD-MAC () -> i64 11)
+
+  ;; A MAC is already serving another SSID, or it probed recently.
+  (def ERR-MAC-REUSE () -> i64 12)
+
+  ;; A MAC or scope does not match the saved profile or the live scan epoch.
+  (def ERR-MAC-MISMATCH () -> i64 13)
+
+  ;; The scan asked to probe for named SSIDs. Probes are wildcard-only.
+  (def ERR-DIRECTED-PROBE () -> i64 14)
+
+  ;; WEP, WPA1/TKIP, or a strong suite without the protected management frames it needs.
+  (def ERR-WEAK-SECURITY () -> i64 15)
+
+  ;; The access point is below, or of another kind than, what this SSID enrolled at.
+  (def ERR-DOWNGRADE () -> i64 16)
+
+  ;; A legacy or open join has no matching user confirmation.
+  (def ERR-CONFIRM-REQUIRED () -> i64 17)
+
+  ;; The matching user confirmation is older than CONFIRM-MAX-AGE-MS.
+  (def ERR-CONFIRM-EXPIRED () -> i64 18)
+
+  ;; A bounded table is full. Nothing is evicted to make room.
+  (def ERR-FULL () -> i64 19)
+
+  ;; The listener id or BSSID is already present.
+  (def ERR-DUPLICATE () -> i64 20)
+
+  ;; No such listener, profile, association, or captive session.
+  (def ERR-NOT-FOUND () -> i64 21)
+
+  ;; The radio already has an association.
+  (def ERR-BUSY () -> i64 22)
+
+  ;; There is no live scan epoch to record results for.
+  (def ERR-NO-SCAN () -> i64 23)
+
+  ;; Security suite: unencrypted. Only a confirmed captive-portal join may use it.
+  (def SEC-OPEN () -> i64 0)
+
+  ;; Security suite: WEP. It never joins, confirmation or not.
+  (def SEC-WEP () -> i64 1)
+
+  ;; Security suite: WPA1 with TKIP. It never joins either.
+  (def SEC-WPA1-TKIP () -> i64 2)
+
+  ;; Security suite: WPA2 with CCMP, the one legacy suite a confirmation can admit.
+  (def SEC-WPA2-CCMP () -> i64 3)
+
+  ;; Security suite: Opportunistic Wireless Encryption, encrypted but unauthenticated.
+  (def SEC-OWE () -> i64 4)
+
+  ;; Security suite: WPA3-Personal with SAE.
+  (def SEC-WPA3-SAE () -> i64 5)
+
+  ;; Security suite: WPA3-Enterprise 192-bit mode.
+  (def SEC-WPA3-ENTERPRISE-192 () -> i64 6)
+
+  ;; 802.11w protected management frames: the access point does not offer them.
+  (def PMF-DISABLED () -> i64 0)
+
+  ;; 802.11w protected management frames: offered, but a client may go without.
+  (def PMF-OPTIONAL () -> i64 1)
+
+  ;; 802.11w protected management frames: required. The default floor insists on this.
+  (def PMF-REQUIRED () -> i64 2)
+
+  ;; Address scope: this SSID's own stable locally administered random MAC.
+  (def ADDR-PER-SSID-RANDOM () -> i64 1)
+
+  ;; Address scope: the factory MAC, under an attested enterprise policy only.
+  (def ADDR-FACTORY-ENTERPRISE () -> i64 2)
+
+  ;; Most saved network profiles. A full table refuses; it never evicts a floor.
+  (def MAX-SAVED-PROFILES () -> i64 32)
+
+  ;; Most listeners on one scan epoch.
+  (def MAX-SCAN-LISTENERS () -> i64 8)
+
+  ;; Most buffered scan results. The buffer is a prepended list reversed on flush.
+  (def MAX-SCAN-RESULTS () -> i64 64)
+
+  ;; Recent probe MACs remembered, so epochs cannot cycle through a small set.
+  (def MAX-PROBE-HISTORY () -> i64 16)
+
+  ;; Longest life of a probe MAC and its scan epoch, inclusive.
+  (def SCAN-EPOCH-MAX-MS () -> i64 300000)
+
+  ;; Longest life of a user confirmation for a legacy or open join, inclusive.
+  (def CONFIRM-MAX-AGE-MS () -> i64 30000)
+
+  ;; Longest SSID 802.11 allows, in octets.
+  (def SSID-MAX-BYTES () -> i64 32)
+
+  ;; Largest 48-bit MAC address, held as one integer with the first octet on top.
+  (def MAC-MAX () -> i64 281474976710655)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Types
+  ;; ---------------------------------------------------------------------------
+
+  ;; One access point as the radio advertised it. The service builds these freely;
+  ;; every function that takes one checks all of its fields before trusting any.
+  (struct WifiAp
+    (ssid str)
+    (bssid i64)
+    (tier i64)
+    (pmf i64))
+
+  ;; One saved SSID: its own MAC and scope, plus the floor it has ratcheted up to.
+  (struct WifiProfile
+    (ssid str)
+    (mac i64)
+    (addr-scope i64)
+    (floor-tier i64)
+    (floor-pmf i64))
+
+  ;; One app listener on the live scan epoch.
+  (struct WifiScanListener
+    (app-id str)
+    (listener-id i64))
+
+  ;; One buffered scan result, already checked for a displayable SSID.
+  (struct WifiScanResult
+    (ssid str)
+    (bssid i64)
+    (tier i64)
+    (pmf i64)
+    (rssi i64))
+
+  ;; The single pending user confirmation, bound to the exact network and moment.
+  (struct WifiConfirmation
+    (ssid str)
+    (bssid i64)
+    (tier i64)
+    (pmf i64)
+    (session-epoch i64)
+    (focus-epoch i64)
+    (barrier-gen i64)
+    (issued-ms i64))
+
+  ;; The live association. Captive stays true until the user dismisses isolation.
+  (struct WifiAssociation
+    (ssid str)
+    (bssid i64)
+    (tier i64)
+    (pmf i64)
+    (local-mac i64)
+    (captive bool)
+    (since-ms i64))
+
+  ;; Whole policy state. Buffered results sit newest first, so recording one is O(1);
+  ;; the seen epochs are floors, and -1 means no authority has been synced yet.
+  (struct WifiState
+    (factory-mac i64)
+    (enterprise-factory bool)
+    (profiles (list WifiProfile))
+    (scan-listeners (list WifiScanListener))
+    (results-rev (list WifiScanResult))
+    (probe-mac i64)
+    (probe-since-ms i64)
+    (scan-epoch i64)
+    (probe-history (list i64))
+    (confirmation (? WifiConfirmation))
+    (association (? WifiAssociation))
+    (unlocked-seen bool)
+    (last-ms i64)
+    (seen-session i64)
+    (seen-focus i64)
+    (seen-barrier i64)
+    (seen-foreground str))
+
+  ;; Result of a call: the code, the state to keep, the MAC to program (0 when the
+  ;; call programs none), and flushed scan results in the order they arrived.
+  (struct WifiResult
+    (code i64)
+    (state WifiState)
+    (mac i64)
+    (results (list WifiScanResult)))
+
+  ;; Outcome of the sync every call starts with. A refusal keeps the original state.
+  (struct Synced
+    (code i64)
+    (state WifiState)
+    (now-ms i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Addresses and SSIDs
+  ;; ---------------------------------------------------------------------------
+
+  ;; First octet of a MAC held as one 48-bit integer.
+  (def- mac-first-octet ((mac i64)) -> i64 (fxshr mac 40))
+
+  ;; True for a locally administered unicast MAC. The two low bits of the first
+  ;; octet settle the rest as well: zero, broadcast, multicast and every factory
+  ;; address all fail this one test, so no separate list can drift out of date.
+  (def wifi-random-mac? ((mac i64)) -> bool
+    (and (fx>= mac 0)
+         (fx<= mac (MAC-MAX))
+         (fx= (fxand (mac-first-octet mac) 3) 2)))
+
+  ;; True for a factory MAC: globally administered, unicast, and not zero.
+  (def- factory-mac? ((mac i64)) -> bool
+    (and (fx>= mac 1)
+         (fx<= mac (MAC-MAX))
+         (fx= (fxand (mac-first-octet mac) 3) 0)))
+
+  ;; True for an access point BSSID. An AP may use a local address, but never zero,
+  ;; broadcast, or multicast, so this asks only for nonzero unicast.
+  (def wifi-bssid? ((mac i64)) -> bool
+    (and (fx>= mac 1)
+         (fx<= mac (MAC-MAX))
+         (fx= (fxand (mac-first-octet mac) 1) 0)))
+
+  ;; True for a Unicode Bidi_Control code point: all twelve, named exactly.
+  (def- bidi-control? ((cp i64)) -> bool
+    (or (fx= cp 1564)
+        (fx= cp 8206)
+        (fx= cp 8207)
+        (and (fx>= cp 8234) (fx<= cp 8238))
+        (and (fx>= cp 8294) (fx<= cp 8297))))
+
+  ;; True for a Unicode noncharacter: FDD0 to FDEF, plus the last two of each plane.
+  (def- noncharacter? ((cp i64)) -> bool
+    (or (and (fx>= cp 64976) (fx<= cp 65007))
+        (fx>= (fxand cp 65535) 65534)))
+
+  ;; True for a code point an SSID may show. C0 and C1 controls, DEL, surrogates,
+  ;; noncharacters and bidi controls are all refused rather than stripped, because
+  ;; a stripped name is a different network's name.
+  (def- displayable-cp? ((cp i64)) -> bool
+    (and (fx>= cp 32)
+         (not (and (fx>= cp 127) (fx<= cp 159)))
+         (not (and (fx>= cp 55296) (fx<= cp 57343)))
+         (not (noncharacter? cp))
+         (not (bidi-control? cp))))
+
+  ;; Sequence length a UTF-8 lead byte promises, or 0 for a stray continuation
+  ;; byte and for the leads beyond four bytes.
+  (def- utf8-lead-len ((b i64)) -> i64
+    (cond
+      ((fx< b 128) 1)
+      ((fx< b 192) 0)
+      ((fx< b 224) 2)
+      ((fx< b 240) 3)
+      ((fx< b 248) 4)
+      (t 0)))
+
+  ;; Smallest code point a sequence of this length may carry. Anything below is an
+  ;; overlong encoding of a shorter character, which decoders must not accept.
+  (def- utf8-min-cp ((n i64)) -> i64
+    (cond
+      ((fx= n 2) 128)
+      ((fx= n 3) 2048)
+      ((fx= n 4) 65536)
+      (t 0)))
+
+  ;; Fold continuation bytes into cp, or -1 when one is not a continuation byte.
+  (def- utf8-fold ((s str) (i i64) (left i64) (cp i64)) -> i64
+    (if (fx<= left 0)
+      cp
+      (let ((b (byte s i)))
+        (if (or (fx< b 128) (fx> b 191))
+          -1
+          (utf8-fold s (fx+ i 1) (fx- left 1) (fxor (fxshl cp 6) (fxand b 63)))))))
+
+  ;; Code point of the sequence at i with the length its lead promised, or -1.
+  ;; Overlong forms and values past U+10FFFF come back as -1 here, while controls
+  ;; and surrogates decode cleanly and fail displayable-cp? instead.
+  (def- utf8-cp-at ((s str) (i i64) (n i64) (seq i64)) -> i64
+    (if (or (fx= seq 0) (fx> (fx+ i seq) n))
+      -1
+      (let* ((lead (fxand (byte s i) (cond ((fx= seq 1) 127) ((fx= seq 2) 31) ((fx= seq 3) 15) (t 7))))
+             (cp (utf8-fold s (fx+ i 1) (fx- seq 1) lead)))
+        (if (or (fx< cp (utf8-min-cp seq)) (fx> cp 1114111)) -1 cp))))
+
+  ;; Walk an SSID once, checking every sequence and every code point it carries.
+  (def- ssid-walk? ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let* ((seq (utf8-lead-len (byte s i)))
+             (cp (utf8-cp-at s i n seq)))
+        (and (fx>= cp 0)
+             (displayable-cp? cp)
+             (ssid-walk? s (fx+ i seq) n)))))
+
+  ;; True when an SSID may reach the UI or an app: 1 to 32 octets of strict UTF-8
+  ;; holding only displayable code points. Empty is refused, so a hidden network
+  ;; gets no handle here at all.
+  (def wifi-ssid-displayable? ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx>= n 1) (fx<= n (SSID-MAX-BYTES)) (ssid-walk? s 0 n))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Small list helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when x is in xs.
+  (def- mem-i64? ((x i64) (xs (list i64))) -> bool
+    (and (not (null xs)) (or (fx= x (car xs)) (mem-i64? x (cdr xs)))))
+
+  ;; First n entries of xs, in order.
+  (def- take-i64 ((n i64) (xs (list i64))) -> (list i64)
+    (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take-i64 (fx- n 1) (cdr xs)))))
+
+  ;; The profile saved for ssid, or nil.
+  (def- find-profile ((profiles (list WifiProfile)) (ssid str)) -> (? WifiProfile)
+    (cond
+      ((null profiles) nil)
+      ((equal (wifiprofile-ssid (car profiles)) ssid) (car profiles))
+      (t (find-profile (cdr profiles) ssid))))
+
+  ;; True when some profile already uses mac.
+  (def- profile-mac-used? ((profiles (list WifiProfile)) (mac i64)) -> bool
+    (and (not (null profiles))
+         (or (fx= (wifiprofile-mac (car profiles)) mac)
+             (profile-mac-used? (cdr profiles) mac))))
+
+  ;; Profiles without ssid, keeping the order of the rest.
+  (def- drop-profile ((profiles (list WifiProfile)) (ssid str)) -> (list WifiProfile)
+    (cond
+      ((null profiles) nil)
+      ((equal (wifiprofile-ssid (car profiles)) ssid) (cdr profiles))
+      (t (cons (car profiles) (drop-profile (cdr profiles) ssid)))))
+
+  ;; The listener with this id, or nil.
+  (def- find-listener ((ls (list WifiScanListener)) (id i64)) -> (? WifiScanListener)
+    (cond
+      ((null ls) nil)
+      ((fx= (wifiscanlistener-listener-id (car ls)) id) (car ls))
+      (t (find-listener (cdr ls) id))))
+
+  ;; Listeners without this id, keeping the order of the rest.
+  (def- drop-listener ((ls (list WifiScanListener)) (id i64)) -> (list WifiScanListener)
+    (cond
+      ((null ls) nil)
+      ((fx= (wifiscanlistener-listener-id (car ls)) id) (cdr ls))
+      (t (cons (car ls) (drop-listener (cdr ls) id)))))
+
+  ;; True when a buffered result already holds this BSSID.
+  (def- result-bssid-seen? ((rs (list WifiScanResult)) (bssid i64)) -> bool
+    (and (not (null rs))
+         (or (fx= (wifiscanresult-bssid (car rs)) bssid)
+             (result-bssid-seen? (cdr rs) bssid))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Security suites
+  ;; ---------------------------------------------------------------------------
+
+  ;; True for a tier and PMF pair a radio could really advertise. Open, WEP and
+  ;; WPA1 have no keys to protect management frames with, so they cannot claim PMF.
+  (def- valid-security? ((tier i64) (pmf i64)) -> bool
+    (and (fx>= tier (SEC-OPEN))
+         (fx<= tier (SEC-WPA3-ENTERPRISE-192))
+         (fx>= pmf (PMF-DISABLED))
+         (fx<= pmf (PMF-REQUIRED))
+         (or (fx>= tier (SEC-WPA2-CCMP)) (fx= pmf (PMF-DISABLED)))))
+
+  ;; True when a suite meets the default floor on its own, with no confirmation.
+  (def- meets-floor? ((tier i64) (pmf i64)) -> bool
+    (and (fx>= tier (SEC-OWE)) (fx= pmf (PMF-REQUIRED))))
+
+  ;; True for the two suites a fresh user confirmation can admit.
+  (def- confirmable? ((tier i64)) -> bool
+    (or (fx= tier (SEC-OPEN)) (fx= tier (SEC-WPA2-CCMP))))
+
+  ;; Kind of network a suite belongs to: 0 open, 1 personal, 2 enterprise, and -1
+  ;; for the suites that never join. A saved SSID may not change kind (see the header).
+  (def- tier-kind ((tier i64)) -> i64
+    (cond
+      ((or (fx= tier (SEC-OPEN)) (fx= tier (SEC-OWE))) 0)
+      ((or (fx= tier (SEC-WPA2-CCMP)) (fx= tier (SEC-WPA3-SAE))) 1)
+      ((fx= tier (SEC-WPA3-ENTERPRISE-192)) 2)
+      (t -1)))
+
+  ;; Rank inside a kind: OWE above open, WPA3-SAE above WPA2-CCMP. Ranks from
+  ;; different kinds are never compared, because the kind must match first.
+  (def- tier-rank ((tier i64)) -> i64
+    (if (or (fx= tier (SEC-OWE)) (fx= tier (SEC-WPA3-SAE))) 1 0))
+
+  ;; First problem with an advertised access point, or WIFI-OK.
+  (def- ap-problem ((ap WifiAp)) -> i64
+    (cond
+      ((not (wifi-ssid-displayable? (wifiap-ssid ap))) (ERR-BAD-SSID))
+      ((not (wifi-bssid? (wifiap-bssid ap))) (ERR-BAD-MAC))
+      ((not (valid-security? (wifiap-tier ap) (wifiap-pmf ap))) (ERR-INVALID))
+      (t (WIFI-OK))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Boot, the sync, and admission
+  ;; ---------------------------------------------------------------------------
+
+  ;; State at boot, before first unlock, or nil when the factory MAC is not one.
+  ;; The service passes enterprise-factory only from an attested enterprise policy,
+  ;; and it defaults to off wherever no such policy exists.
+  (def wifi-init ((factory-mac i64) (enterprise-factory bool)) -> (? WifiState)
+    (if (factory-mac? factory-mac)
+      (make-WifiState factory-mac enterprise-factory nil nil nil 0 -1 0 nil nil nil nil -1 -1 -1 -1 "")
+      nil))
+
+  ;; How many scan results sit buffered. Results themselves leave only on a flush.
+  (def wifi-buffered-result-count ((st WifiState)) -> i64 (len (wifistate-results-rev st)))
+
+  ;; True while an open association is still in captive-portal isolation. The
+  ;; service routes nothing but the portal page to the radio while this holds.
+  (def wifi-captive-isolated? ((st WifiState)) -> bool
+    (let ((a (wifistate-association st)))
+      (and (not (null a)) (wifiassociation-captive a))))
+
+  ;; Forget the scan epoch, its listeners and its buffered results. The probe MAC
+  ;; stays in the history, so the next epoch cannot pick it again.
+  (def- clear-scan ((st WifiState)) -> WifiState
+    (wifistate-with-probe-since-ms
+      (wifistate-with-probe-mac
+        (wifistate-with-results-rev (wifistate-with-scan-listeners st nil) nil)
+        0)
+      -1))
+
+  ;; Everything a fence purges: the scan, and any pending confirmation with it.
+  (def- clear-fenced ((st WifiState)) -> WifiState
+    (wifistate-with-confirmation (clear-scan st) nil))
+
+  ;; True when the network service is quarantined or still owes a teardown.
+  (def- net-quarantined? ((a auth/AuthorityState)) -> bool
+    (or (mem-i64? (auth/SVC-NET) (auth/authoritystate-quarantined-services a))
+        (mem-i64? (auth/SVC-NET) (auth/authoritystate-teardown-owed a))))
+
+  ;; True for a fresh CLOCK-OK BOOTTIME reading that agrees with its own clock
+  ;; state and does not go behind the last accepted reading or the authority's
+  ;; trusted time. CLOCK-CLAMPED, refused event steps, wrong-clock steps (any
+  ;; CLOCK-MONOTONIC anchor) and forged steps all fail the status or the id.
+  (def- clock-fresh? ((st WifiState) (a auth/AuthorityState) (step cb/ClockStep)) -> bool
+    (let ((now (cb/clockstep-ms step)) (clock (cb/clockstep-state step)))
+      (and (fx= (cb/clockstep-status step) (cb/CLOCK-OK))
+           (fx= (cb/clockbase-clock-id clock) (cb/CLOCK-BOOTTIME))
+           (cb/clock-base-anchored? clock)
+           (fx>= now 0)
+           (fx= now (cb/clockbase-uptime-ms clock))
+           (fx>= now (wifistate-last-ms st))
+           (fx>= now (auth/authoritystate-latest-trusted-ms a)))))
+
+  ;; True when any authority floor went backwards.
+  (def- authority-stale? ((st WifiState) (a auth/AuthorityState)) -> bool
+    (or (fx< (auth/authoritystate-session-epoch a) (wifistate-seen-session st))
+        (fx< (auth/authoritystate-focus-epoch a) (wifistate-seen-focus st))
+        (fx< (auth/authoritystate-barrier-gen a) (wifistate-seen-barrier st))))
+
+  ;; True when the session, focus, barrier or foreground app moved since the last
+  ;; sync. The first sync counts as a move, which costs nothing on an empty state.
+  (def- authority-moved? ((st WifiState) (a auth/AuthorityState)) -> bool
+    (or (not (fx= (auth/authoritystate-session-epoch a) (wifistate-seen-session st)))
+        (not (fx= (auth/authoritystate-focus-epoch a) (wifistate-seen-focus st)))
+        (not (fx= (auth/authoritystate-barrier-gen a) (wifistate-seen-barrier st)))
+        (not (equal (auth/authoritystate-foreground-app a) (wifistate-seen-foreground st)))))
+
+  ;; Record the accepted reading and authority floors, and note a first unlock.
+  ;; A PIN accepted without its neutral frame still counts as unlocked once, since
+  ;; the credential check happened; lock-fenced? keeps refusing work either way.
+  (def- note-sync ((st WifiState) (a auth/AuthorityState) (now i64)) -> WifiState
+    (wifistate-with-seen-foreground
+      (wifistate-with-seen-barrier
+        (wifistate-with-seen-focus
+          (wifistate-with-seen-session
+            (wifistate-with-last-ms
+              (wifistate-with-unlocked-seen
+                st
+                (or (wifistate-unlocked-seen st) (not (auth/authoritystate-locked a))))
+              now)
+            (auth/authoritystate-session-epoch a))
+          (auth/authoritystate-focus-epoch a))
+        (auth/authoritystate-barrier-gen a))
+      (auth/authoritystate-foreground-app a)))
+
+  ;; Drop a scan epoch that has outlived its probe MAC. The subtraction cannot
+  ;; overflow, because an epoch starts at an accepted reading and floors only rise.
+  (def- expire-scan ((st WifiState) (now i64)) -> WifiState
+    (if (and (fx> (wifistate-probe-mac st) 0)
+             (fx> (fx- now (wifistate-probe-since-ms st)) (SCAN-EPOCH-MAX-MS)))
+      (clear-scan st)
+      st))
+
+  ;; The sync every call starts with. Bad time or a stale authority changes nothing.
+  ;; Otherwise a move, a fence, or a quarantine purges scans and the confirmation,
+  ;; a quarantine also drops the association, and an old scan epoch expires. The
+  ;; association itself survives a lock, as it should on a phone in a pocket.
+  (def- sync ((st WifiState) (a auth/AuthorityState) (step cb/ClockStep)) -> Synced
+    (cond
+      ((not (clock-fresh? st a step)) (make-Synced (ERR-CLOCK) st -1))
+      ((authority-stale? st a) (make-Synced (ERR-STALE-AUTHORITY) st -1))
+      (t
+       (let* ((now (cb/clockstep-ms step))
+              (quarantined (net-quarantined? a))
+              (fenced (or (authority-moved? st a) (auth/lock-fenced? a) quarantined))
+              (s1 (if fenced (clear-fenced st) st))
+              (s2 (if quarantined (wifistate-with-association s1 nil) s1)))
+         (make-Synced (WIFI-OK) (expire-scan (note-sync s2 a now) now) now)))))
+
+  ;; Why this device may not start new work right now, or WIFI-OK. Quarantine and
+  ;; revocation come before the lock, because they say more about what is wrong.
+  (def- admission ((st WifiState) (a auth/AuthorityState)) -> i64
+    (cond
+      ((net-quarantined? a) (ERR-QUARANTINED))
+      ((auth/authoritystate-revocation-pending a) (ERR-REVOKING))
+      ((auth/lock-fenced? a) (if (wifistate-unlocked-seen st) (ERR-LOCKED) (ERR-BFU)))
+      (t (WIFI-OK))))
+
+  ;; A result that programs no MAC and flushes no results.
+  (def- done ((code i64) (st WifiState)) -> WifiResult (make-WifiResult code st 0 nil))
+
+  ;; Sync with the authority and the clock, and do nothing else. The service calls
+  ;; this on a lock or focus change so the purge happens then, not on the next scan.
+  (def wifi-sync-authority ((st WifiState) (a auth/AuthorityState) (step cb/ClockStep)) -> WifiResult
+    (let ((s (sync st a step)))
+      (done (synced-code s) (synced-state s))))
+
+  ;; Sync, then let an expired confirmation go as well. A join reports expiry for
+  ;; itself, so the plain sync leaves the confirmation in place to be reported.
+  (def wifi-tick ((st WifiState) (a auth/AuthorityState) (step cb/ClockStep)) -> WifiResult
+    (let* ((s (sync st a step)) (st1 (synced-state s)) (c (wifistate-confirmation st1)))
+      (if (and (fx= (synced-code s) (WIFI-OK))
+               (not (null c))
+               (fx> (fx- (synced-now-ms s) (wificonfirmation-issued-ms c)) (CONFIRM-MAX-AGE-MS)))
+        (done (WIFI-OK) (wifistate-with-confirmation st1 nil))
+        (done (synced-code s) st1))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Who may scan
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when the ledger holds a live while-in-use location grant for the app. A
+  ;; once grant does not count: nothing here consumes one, so accepting it would
+  ;; turn a single use into a standing permission to learn where the phone is.
+  (def- location-grant? ((a auth/AuthorityState) (app-id str) (gs (list auth/CapGrant))) -> bool
+    (and (not (null gs))
+         (or (and (fx= (auth/capgrant-cap-kind (car gs)) (auth/CAP-LOCATION))
+                  (fx= (auth/capgrant-lifetime (car gs)) (auth/LIFE-WHILE-IN-USE))
+                  (auth/auth-grant-live? a (car gs) app-id))
+             (location-grant? a app-id (cdr gs)))))
+
+  ;; Why this app may not touch a scan, or WIFI-OK once the device admits work.
+  (def- scan-caller-problem ((a auth/AuthorityState) (app-id str)) -> i64
+    (cond
+      ((or (not (auth/auth-valid-focus-app? app-id))
+           (not (equal app-id (auth/authoritystate-foreground-app a))))
+       (ERR-NOT-FOREGROUND))
+      ((not (location-grant? a app-id (auth/authoritystate-grants a)))
+       (ERR-NO-LOCATION-GRANT))
+      (t (WIFI-OK))))
+
+  ;; Why a proposed probe MAC cannot open or join this epoch, or WIFI-OK. An epoch
+  ;; already running keeps its MAC, so a second listener must name that one.
+  (def- probe-mac-problem ((st WifiState) (mac i64)) -> i64
+    (cond
+      ((fx> (wifistate-probe-mac st) 0)
+       (if (fx= mac (wifistate-probe-mac st)) (WIFI-OK) (ERR-MAC-MISMATCH)))
+      ((not (wifi-random-mac? mac)) (ERR-BAD-MAC))
+      ((or (profile-mac-used? (wifistate-profiles st) mac)
+           (mem-i64? mac (wifistate-probe-history st)))
+       (ERR-MAC-REUSE))
+      (t (WIFI-OK))))
+
+  ;; Open a scan epoch around mac when none is running, remembering mac as spent.
+  (def- open-epoch ((st WifiState) (mac i64) (now i64)) -> WifiState
+    (if (fx> (wifistate-probe-mac st) 0)
+      st
+      (wifistate-with-probe-history
+        (wifistate-with-scan-epoch
+          (wifistate-with-probe-since-ms (wifistate-with-probe-mac st mac) now)
+          (fx+ (wifistate-scan-epoch st) 1))
+        (take-i64 (MAX-PROBE-HISTORY) (cons mac (wifistate-probe-history st))))))
+
+  ;; Start an app scan, or add a listener to the epoch already running. Checks run
+  ;; device, caller, request, then MAC, so a locked phone says nothing about grants.
+  ;; probe-ssids must be empty: a list holding even an empty string is a directed
+  ;; probe request, and names in probe requests are how phones get tracked.
+  (def wifi-start-app-scan ((st WifiState) (a auth/AuthorityState) (step cb/ClockStep)
+                            (app-id str) (listener-id i64) (probe-mac i64)
+                            (probe-ssids (list str))) -> WifiResult
+    (let* ((s (sync st a step)) (st1 (synced-state s)))
+      (if (not (fx= (synced-code s) (WIFI-OK)))
+        (done (synced-code s) st1)
+        (let ((problem
+                (cond
+                  ((not (fx= (admission st1 a) (WIFI-OK))) (admission st1 a))
+                  ((not (fx= (scan-caller-problem a app-id) (WIFI-OK))) (scan-caller-problem a app-id))
+                  ((not (null probe-ssids)) (ERR-DIRECTED-PROBE))
+                  ((fx< listener-id 1) (ERR-INVALID))
+                  ((not (null (find-listener (wifistate-scan-listeners st1) listener-id))) (ERR-DUPLICATE))
+                  ((fx>= (len (wifistate-scan-listeners st1)) (MAX-SCAN-LISTENERS)) (ERR-FULL))
+                  (t (probe-mac-problem st1 probe-mac)))))
+          (if (not (fx= problem (WIFI-OK)))
+            (done problem st1)
+            (let ((st2 (open-epoch st1 probe-mac (synced-now-ms s))))
+              (make-WifiResult
+                (WIFI-OK)
+                (wifistate-with-scan-listeners
+                  st2
+                  (cons (make-WifiScanListener app-id listener-id) (wifistate-scan-listeners st2)))
+                (wifistate-probe-mac st2)
+                nil)))))))
+
+  ;; Record one access point the radio saw during the live epoch, naming the
+  ;; epoch the callback belongs to. A late callback for a cancelled or fenced
+  ;; epoch outlives its listeners, so its epoch no longer matches the live one
+  ;; (or there is none) and it is refused; it can never join the next epoch's
+  ;; buffer. Weak suites are recorded, because the UI should show them marked
+  ;; rather than hide them, but a name that cannot be displayed never enters
+  ;; the buffer at all.
+  (def wifi-record-scan-result ((st WifiState) (a auth/AuthorityState) (step cb/ClockStep)
+                                (ap WifiAp) (epoch i64) (rssi i64)) -> WifiResult
+    (let* ((s (sync st a step)) (st1 (synced-state s)))
+      (if (not (fx= (synced-code s) (WIFI-OK)))
+        (done (synced-code s) st1)
+        (let ((problem
+                (cond
+                  ((not (fx= (admission st1 a) (WIFI-OK))) (admission st1 a))
+                  ((fx= (wifistate-probe-mac st1) 0) (ERR-NO-SCAN))
+                  ((not (fx= epoch (wifistate-scan-epoch st1))) (ERR-MAC-MISMATCH))
+                  ((not (fx= (ap-problem ap) (WIFI-OK))) (ap-problem ap))
+                  ((or (fx< rssi -127) (fx> rssi 0)) (ERR-INVALID))
+                  ((result-bssid-seen? (wifistate-results-rev st1) (wifiap-bssid ap)) (ERR-DUPLICATE))
+                  ((fx>= (len (wifistate-results-rev st1)) (MAX-SCAN-RESULTS)) (ERR-FULL))
+                  (t (WIFI-OK)))))
+          (if (not (fx= problem (WIFI-OK)))
+            (done problem st1)
+            (done
+              (WIFI-OK)
+              (wifistate-with-results-rev
+                st1
+                (cons (make-WifiScanResult (wifiap-ssid ap) (wifiap-bssid ap)
+                                           (wifiap-tier ap) (wifiap-pmf ap) rssi)
+                      (wifistate-results-rev st1)))))))))
+
+  ;; Hand a listener the buffered results in arrival order and empty the buffer.
+  ;; The caller is checked all over again, so a grant lost mid-scan reads nothing.
+  (def wifi-flush-scan-results ((st WifiState) (a auth/AuthorityState) (step cb/ClockStep)
+                                (app-id str) (listener-id i64)) -> WifiResult
+    (let* ((s (sync st a step)) (st1 (synced-state s))
+           (listener (find-listener (wifistate-scan-listeners st1) listener-id)))
+      (cond
+        ((not (fx= (synced-code s) (WIFI-OK))) (done (synced-code s) st1))
+        ((not (fx= (admission st1 a) (WIFI-OK))) (done (admission st1 a) st1))
+        ((not (fx= (scan-caller-problem a app-id) (WIFI-OK))) (done (scan-caller-problem a app-id) st1))
+        ((or (null listener) (not (equal (wifiscanlistener-app-id listener) app-id)))
+         (done (ERR-NOT-FOUND) st1))
+        (t
+         (make-WifiResult (WIFI-OK)
+                          (wifistate-with-results-rev st1 nil)
+                          (wifistate-probe-mac st1)
+                          (reverse (wifistate-results-rev st1)))))))
+
+  ;; Cancel one listener. The last one out ends the epoch and purges its results.
+  ;; Cancelling needs no admission, because stopping is always the safe direction,
+  ;; and the sync has already purged the epoch if the device fenced in the meantime.
+  (def wifi-cancel-app-scan ((st WifiState) (a auth/AuthorityState) (step cb/ClockStep)
+                             (app-id str) (listener-id i64)) -> WifiResult
+    (let* ((s (sync st a step)) (st1 (synced-state s))
+           (listener (find-listener (wifistate-scan-listeners st1) listener-id)))
+      (cond
+        ((not (fx= (synced-code s) (WIFI-OK))) (done (synced-code s) st1))
+        ((or (null listener) (not (equal (wifiscanlistener-app-id listener) app-id)))
+         (done (ERR-NOT-FOUND) st1))
+        (t
+         (let ((rest (drop-listener (wifistate-scan-listeners st1) listener-id)))
+           (done (WIFI-OK)
+                 (if (null rest) (clear-scan st1) (wifistate-with-scan-listeners st1 rest))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. Confirmations and joining
+  ;; ---------------------------------------------------------------------------
+
+  ;; Record the system prompt's confirmation for one legacy or open network. One
+  ;; confirmation is pending at a time, and recording a new one replaces the old,
+  ;; so an answer the user gave about one network cannot drift onto another.
+  (def wifi-record-user-confirmation ((st WifiState) (a auth/AuthorityState) (step cb/ClockStep)
+                                      (ap WifiAp)) -> WifiResult
+    (let* ((s (sync st a step)) (st1 (synced-state s)))
+      (cond
+        ((not (fx= (synced-code s) (WIFI-OK))) (done (synced-code s) st1))
+        ((not (fx= (admission st1 a) (WIFI-OK))) (done (admission st1 a) st1))
+        ((not (fx= (ap-problem ap) (WIFI-OK))) (done (ap-problem ap) st1))
+        ((not (confirmable? (wifiap-tier ap))) (done (ERR-INVALID) st1))
+        (t
+         (done (WIFI-OK)
+               (wifistate-with-confirmation
+                 st1
+                 (make-WifiConfirmation (wifiap-ssid ap) (wifiap-bssid ap)
+                                        (wifiap-tier ap) (wifiap-pmf ap)
+                                        (auth/authoritystate-session-epoch a)
+                                        (auth/authoritystate-focus-epoch a)
+                                        (auth/authoritystate-barrier-gen a)
+                                        (synced-now-ms s))))))))
+
+  ;; True when the access point is below the profile's floor or of another kind.
+  ;; PMF counts on its own, which is what stops the Dragonblood shape of attack: the
+  ;; same suite with management-frame protection quietly dropped is a downgrade.
+  (def- downgrade? ((profile WifiProfile) (ap WifiAp)) -> bool
+    (or (not (fx= (tier-kind (wifiap-tier ap)) (tier-kind (wifiprofile-floor-tier profile))))
+        (fx< (tier-rank (wifiap-tier ap)) (tier-rank (wifiprofile-floor-tier profile)))
+        (fx< (wifiap-pmf ap) (wifiprofile-floor-pmf profile))))
+
+  ;; Why a MAC and scope cannot serve a profile that does not exist yet, or WIFI-OK.
+  ;; The factory MAC needs the enterprise attestation and an enterprise suite, and
+  ;; even then the non-reuse check leaves it serving one SSID at most.
+  (def- new-mac-problem ((st WifiState) (ap WifiAp) (scope i64) (mac i64)) -> i64
+    (cond
+      ((fx= scope (ADDR-PER-SSID-RANDOM))
+       (cond
+         ((not (wifi-random-mac? mac)) (ERR-BAD-MAC))
+         ((or (profile-mac-used? (wifistate-profiles st) mac)
+              (mem-i64? mac (wifistate-probe-history st)))
+          (ERR-MAC-REUSE))
+         (t (WIFI-OK))))
+      ((fx= scope (ADDR-FACTORY-ENTERPRISE))
+       (cond
+         ((or (not (wifistate-enterprise-factory st))
+              (not (fx= (wifiap-tier ap) (SEC-WPA3-ENTERPRISE-192)))
+              (not (fx= mac (wifistate-factory-mac st))))
+          (ERR-BAD-MAC))
+         ((profile-mac-used? (wifistate-profiles st) mac) (ERR-MAC-REUSE))
+         (t (WIFI-OK))))
+      (t (ERR-INVALID))))
+
+  ;; Why the address side of a join fails, or WIFI-OK. A saved SSID must be joined
+  ;; with exactly its own MAC and scope, and a full table takes no new SSID. A
+  ;; saved factory profile stays latched after withdrawal, but it cannot be
+  ;; used while the enterprise policy is unattested, so a latched floor cannot
+  ;; be joined around with the factory MAC either.
+  (def- join-address-problem ((st WifiState) (ap WifiAp) (scope i64) (mac i64)) -> i64
+    (let ((profile (find-profile (wifistate-profiles st) (wifiap-ssid ap))))
+      (cond
+        ((not (null profile))
+         (cond
+           ((and (fx= (wifiprofile-addr-scope profile) (ADDR-FACTORY-ENTERPRISE))
+                 (not (wifistate-enterprise-factory st))) (ERR-BAD-MAC))
+           ((and (fx= scope (wifiprofile-addr-scope profile))
+                 (fx= mac (wifiprofile-mac profile))) (WIFI-OK))
+           (t (ERR-MAC-MISMATCH))))
+        ((fx>= (len (wifistate-profiles st)) (MAX-SAVED-PROFILES)) (ERR-FULL))
+        (t (new-mac-problem st ap scope mac)))))
+
+  ;; True when the pending confirmation is about exactly this network and moment.
+  ;; The epochs are checked even though a move purges the confirmation anyway, so
+  ;; the binding does not depend on the caller having synced at the right time.
+  (def- confirmation-matches? ((c WifiConfirmation) (a auth/AuthorityState) (ap WifiAp)) -> bool
+    (and (equal (wificonfirmation-ssid c) (wifiap-ssid ap))
+         (fx= (wificonfirmation-bssid c) (wifiap-bssid ap))
+         (fx= (wificonfirmation-tier c) (wifiap-tier ap))
+         (fx= (wificonfirmation-pmf c) (wifiap-pmf ap))
+         (fx= (wificonfirmation-session-epoch c) (auth/authoritystate-session-epoch a))
+         (fx= (wificonfirmation-focus-epoch c) (auth/authoritystate-focus-epoch a))
+         (fx= (wificonfirmation-barrier-gen c) (auth/authoritystate-barrier-gen a))))
+
+  ;; Authorize a join that passed every check: record the live association and
+  ;; nothing else. The profile table and every floor stay exactly as they were,
+  ;; and a pending confirmation stays pending, so an unauthenticated attempt
+  ;; that never completes can neither raise a floor nor burn the user's
+  ;; approval. The service must still call wifi-complete-join after the
+  ;; handshake, and only that acknowledgement enrolls or ratchets.
+  (def- authorize-join ((st WifiState) (ap WifiAp) (scope i64) (mac i64) (now i64)) -> WifiResult
+    (make-WifiResult
+      (WIFI-OK)
+      (wifistate-with-association
+        st
+        (make-WifiAssociation (wifiap-ssid ap) (wifiap-bssid ap) (wifiap-tier ap) (wifiap-pmf ap)
+                              mac (fx= (wifiap-tier ap) (SEC-OPEN)) now))
+      mac
+      nil))
+
+  ;; True when the live association is exactly this join attempt: same network
+  ;; as offered and the same local MAC the authorize step programmed.
+  (def- association-matches? ((assoc WifiAssociation) (ap WifiAp) (mac i64)) -> bool
+    (and (equal (wifiassociation-ssid assoc) (wifiap-ssid ap))
+         (fx= (wifiassociation-bssid assoc) (wifiap-bssid ap))
+         (fx= (wifiassociation-tier assoc) (wifiap-tier ap))
+         (fx= (wifiassociation-pmf assoc) (wifiap-pmf ap))
+         (fx= (wifiassociation-local-mac assoc) mac)))
+
+  ;; True when a profile already records this exact suite, so a retried
+  ;; acknowledgement needs no second confirmation.
+  (def- already-ratcheted? ((st WifiState) (ap WifiAp)) -> bool
+    (let ((profile (find-profile (wifistate-profiles st) (wifiap-ssid ap))))
+      (and (not (null profile))
+           (fx= (wifiprofile-floor-tier profile) (wifiap-tier ap))
+           (fx= (wifiprofile-floor-pmf profile) (wifiap-pmf ap)))))
+
+  ;; Profiles with this SSID enrolled or ratcheted to the offered suite. Called
+  ;; only from the handshake-verified acknowledgement, never from authorize.
+  (def- ratcheted-profiles ((st WifiState) (ap WifiAp) (scope i64) (mac i64)) -> (list WifiProfile)
+    (cons (make-WifiProfile (wifiap-ssid ap) mac scope (wifiap-tier ap) (wifiap-pmf ap))
+          (drop-profile (wifistate-profiles st) (wifiap-ssid ap))))
+
+  ;; Why a completion acknowledgement fails, or WIFI-OK. The address, downgrade
+  ;; and confirmation checks are repeated here because the hardware
+  ;; acknowledgement is the moment trust is placed, not the attempt.
+  (def- completion-problem ((st WifiState) (a auth/AuthorityState) (now i64) (ap WifiAp)
+                            (scope i64) (mac i64)) -> i64
+    (let* ((assoc (wifistate-association st))
+           (profile (find-profile (wifistate-profiles st) (wifiap-ssid ap)))
+           (c (wifistate-confirmation st)))
+      (cond
+        ((null assoc) (ERR-NOT-FOUND))
+        ((not (association-matches? assoc ap mac)) (ERR-MAC-MISMATCH))
+        ((not (fx= (join-address-problem st ap scope mac) (WIFI-OK)))
+         (join-address-problem st ap scope mac))
+        ((and (not (null profile)) (downgrade? profile ap)) (ERR-DOWNGRADE))
+        ((meets-floor? (wifiap-tier ap) (wifiap-pmf ap)) (WIFI-OK))
+        ((already-ratcheted? st ap) (WIFI-OK))
+        ((not (confirmable? (wifiap-tier ap))) (ERR-WEAK-SECURITY))
+        ((or (null c) (not (confirmation-matches? c a ap))) (ERR-CONFIRM-REQUIRED))
+        ((fx> (fx- now (wificonfirmation-issued-ms c)) (CONFIRM-MAX-AGE-MS)) (ERR-CONFIRM-EXPIRED))
+        (t (WIFI-OK)))))
+
+  ;; Acknowledge that the hardware or supplicant confirmed the authenticated
+  ;; join. This is the ONLY path that enrolls a new SSID or raises a saved
+  ;; floor, so a fake AP that fails here leaves every floor untouched. A
+  ;; confirmable join consumes its confirmation here, not at authorize, and an
+  ;; expired confirmation is reported and cleared here just like at authorize.
+  (def wifi-complete-join ((st WifiState) (a auth/AuthorityState) (step cb/ClockStep)
+                           (ap WifiAp) (scope i64) (mac i64)) -> WifiResult
+    (let* ((s (sync st a step)) (st1 (synced-state s)) (now (synced-now-ms s)))
+      (cond
+        ((not (fx= (synced-code s) (WIFI-OK))) (done (synced-code s) st1))
+        ((not (fx= (admission st1 a) (WIFI-OK))) (done (admission st1 a) st1))
+        ((null (wifistate-association st1)) (done (ERR-NOT-FOUND) st1))
+        ((not (fx= (completion-problem st1 a now ap scope mac) (WIFI-OK)))
+         (let ((problem (completion-problem st1 a now ap scope mac)))
+           (if (fx= problem (ERR-CONFIRM-EXPIRED))
+             (done problem (wifistate-with-confirmation st1 nil))
+             (done problem st1))))
+        (t
+         (let ((st2 (wifistate-with-profiles st1 (ratcheted-profiles st1 ap scope mac))))
+           (make-WifiResult (WIFI-OK)
+                            (if (confirmable? (wifiap-tier ap)) (wifistate-with-confirmation st2 nil) st2)
+                            mac
+                            nil))))))
+
+  ;; The confirmation gate, reached once a join is otherwise clean. Suites at the
+  ;; floor pass, legacy and open suites need their own fresh confirmation, and a
+  ;; strong suite without required PMF is simply weak: no prompt can fix that.
+  ;; Passing here only authorizes the join. The confirmation stays pending
+  ;; until wifi-complete-join, so a failed attempt burns no approval.
+  (def- join-gated ((st WifiState) (a auth/AuthorityState) (now i64) (ap WifiAp)
+                    (scope i64) (mac i64)) -> WifiResult
+    (let ((c (wifistate-confirmation st)))
+      (cond
+        ((meets-floor? (wifiap-tier ap) (wifiap-pmf ap)) (authorize-join st ap scope mac now))
+        ((not (confirmable? (wifiap-tier ap))) (done (ERR-WEAK-SECURITY) st))
+        ((or (null c) (not (confirmation-matches? c a ap))) (done (ERR-CONFIRM-REQUIRED) st))
+        ((fx> (fx- now (wificonfirmation-issued-ms c)) (CONFIRM-MAX-AGE-MS))
+         (done (ERR-CONFIRM-EXPIRED) (wifistate-with-confirmation st nil)))
+        (t (authorize-join st ap scope mac now)))))
+
+  ;; Join a network: authorize or start the join attempt only. This enrolls
+  ;; nothing and raises no floor. The service calls wifi-complete-join after
+  ;; the hardware confirms the authenticated join, and only then is the SSID
+  ;; saved or ratcheted. Order matters: WEP and TKIP are weak whatever they
+  ;; claim, a downgrade is refused before any confirmation is even looked at,
+  ;; and the address checks come before the prompt gate, so authorizing never
+  ;; burns a confirmation it could not have used. A legacy or open join needs
+  ;; a confirmation every time, saved or not.
+  (def wifi-join ((st WifiState) (a auth/AuthorityState) (step cb/ClockStep)
+                  (ap WifiAp) (scope i64) (mac i64)) -> WifiResult
+    (let* ((s (sync st a step)) (st1 (synced-state s))
+           (profile (find-profile (wifistate-profiles st1) (wifiap-ssid ap))))
+      (cond
+        ((not (fx= (synced-code s) (WIFI-OK))) (done (synced-code s) st1))
+        ((not (fx= (admission st1 a) (WIFI-OK))) (done (admission st1 a) st1))
+        ((not (fx= (ap-problem ap) (WIFI-OK))) (done (ap-problem ap) st1))
+        ((not (null (wifistate-association st1))) (done (ERR-BUSY) st1))
+        ((or (fx= (wifiap-tier ap) (SEC-WEP)) (fx= (wifiap-tier ap) (SEC-WPA1-TKIP)))
+         (done (ERR-WEAK-SECURITY) st1))
+        ((and (not (null profile)) (downgrade? profile ap)) (done (ERR-DOWNGRADE) st1))
+        ((not (fx= (join-address-problem st1 ap scope mac) (WIFI-OK)))
+         (done (join-address-problem st1 ap scope mac) st1))
+        (t (join-gated st1 a (synced-now-ms s) ap scope mac)))))
+
+  ;; Leave the network. Like cancelling a scan, this needs no admission: a locked or
+  ;; quarantined phone must always be able to get off the radio.
+  (def wifi-disconnect ((st WifiState) (a auth/AuthorityState) (step cb/ClockStep)) -> WifiResult
+    (let* ((s (sync st a step)) (st1 (synced-state s)))
+      (cond
+        ((not (fx= (synced-code s) (WIFI-OK))) (done (synced-code s) st1))
+        ((null (wifistate-association st1)) (done (ERR-NOT-FOUND) st1))
+        (t (done (WIFI-OK) (wifistate-with-association st1 nil))))))
+
+  ;; End captive-portal isolation because the user dismissed the portal. This one
+  ;; does need admission, since it hands general traffic to an unencrypted network.
+  (def wifi-dismiss-captive ((st WifiState) (a auth/AuthorityState) (step cb/ClockStep)) -> WifiResult
+    (let* ((s (sync st a step)) (st1 (synced-state s)) (assoc (wifistate-association st1)))
+      (cond
+        ((not (fx= (synced-code s) (WIFI-OK))) (done (synced-code s) st1))
+        ((not (fx= (admission st1 a) (WIFI-OK))) (done (admission st1 a) st1))
+        ((or (null assoc) (not (wifiassociation-captive assoc))) (done (ERR-NOT-FOUND) st1))
+        (t
+         (done (WIFI-OK)
+               (wifistate-with-association st1 (wifiassociation-with-captive assoc nil)))))))
+
+  ;; Forget a saved network at the user's request, leaving it first when the radio
+  ;; is on it. This drops the ratchet on purpose, which is why it needs an unlocked
+  ;; device; a confirmation about the same name goes with it.
+  (def wifi-forget-profile ((st WifiState) (a auth/AuthorityState) (step cb/ClockStep)
+                            (ssid str)) -> WifiResult
+    (let* ((s (sync st a step)) (st1 (synced-state s))
+           (assoc (wifistate-association st1)) (c (wifistate-confirmation st1)))
+      (cond
+        ((not (fx= (synced-code s) (WIFI-OK))) (done (synced-code s) st1))
+        ((not (fx= (admission st1 a) (WIFI-OK))) (done (admission st1 a) st1))
+        ((not (wifi-ssid-displayable? ssid)) (done (ERR-BAD-SSID) st1))
+        ((null (find-profile (wifistate-profiles st1) ssid)) (done (ERR-NOT-FOUND) st1))
+        (t
+         (let* ((st2 (wifistate-with-profiles st1 (drop-profile (wifistate-profiles st1) ssid)))
+                (st3 (if (and (not (null assoc)) (equal (wifiassociation-ssid assoc) ssid))
+                       (wifistate-with-association st2 nil)
+                       st2)))
+           (done (WIFI-OK)
+                 (if (and (not (null c)) (equal (wificonfirmation-ssid c) ssid))
+                   (wifistate-with-confirmation st3 nil)
+                   st3)))))))
+
+  ;; Apply or withdraw the attested enterprise policy that allows the factory MAC.
+  ;; Withdrawing it disconnects a factory-MAC association and clears the
+  ;; attestation flag, but keeps every saved floor latched: factory profiles
+  ;; stay with their floors intact and cannot be used while unattested, so an
+  ;; attacker gains no downgrade from the withdrawal itself. None of this needs
+  ;; an unlocked device: managed policy arrives whenever it arrives.
+  (def wifi-set-enterprise-factory-policy ((st WifiState) (a auth/AuthorityState)
+                                           (step cb/ClockStep) (attested bool)) -> WifiResult
+    (let* ((s (sync st a step)) (st1 (synced-state s)) (assoc (wifistate-association st1)))
+      (cond
+        ((not (fx= (synced-code s) (WIFI-OK))) (done (synced-code s) st1))
+        (attested (done (WIFI-OK) (wifistate-with-enterprise-factory st1 t)))
+        (t
+         (let ((st2 (wifistate-with-enterprise-factory st1 nil)))
+           (done (WIFI-OK)
+                 (if (and (not (null assoc))
+                          (fx= (wifiassociation-local-mac assoc) (wifistate-factory-mac st1)))
+                   (wifistate-with-association st2 nil)
+                   st2))))))))
