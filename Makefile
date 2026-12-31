@@ -241,6 +241,7 @@ test-root-suites: check-toolchain build-web
 	ALIEN_HOME="$$ah" "$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_pkg_sandbox.aln; \
 	ALIEN_HOME="$$ah" "$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_keychain.aln; \
 	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_app_surface.aln; \
+	ALIEN_HOME="$$ah" "$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_bg_job_scheduler.aln; \
 	ALIEN_HOME="$$ah" "$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_a11y.aln
 
 # Run integration regressions for the hygiene gate in isolated temporary clones. Passing GATE_SHARD=K/N to make

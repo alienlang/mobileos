@@ -1,0 +1,785 @@
+;;; core/bg_job_scheduler.aln -- Thin MobileOS adapter over upstream os.bg_job_engine.
+;;;
+;;; Upstream os.bg_job_engine (lib/os/svc_mods/bg_job_engine.aln) owns every
+;;; generic mechanism: bounded job and run ids, the 24-slot table with slots
+;;; reserved for system jobs, per-owner runtime quota with charging, retry
+;;; backoff, runtime timeout, teardown-pending tracking with explicit
+;;; confirmation, fail-closed clock-poison cancellation, and the canonical
+;;; state hash and SHA-256 digest. This module keeps only the MobileOS edge:
+;;; admissibility at dispatch, authority fence tracking, and a per-job
+;;; network-constraint table. Nothing here reimplements queue, capacity,
+;;; quota, charging, retry, timeout or teardown logic.
+;;;
+;;; The host owns the environment facts and passes them on every call:
+;;; AuthorityState (core.authority), PowerThermalState (core.power_thermal)
+;;; and NetPolicyState (core.net_policy). The gate closes over one snapshot
+;;; per tick and reports the adapter deny codes 100..108. Critical thermal
+;;; shutdown blocks every job. System jobs run through lock, power and
+;;; network restrictions; only user jobs are gated by them. User jobs are
+;;; denied in this order, first match wins:
+;;;   BG-DENY-CRITICAL, BG-DENY-LOCKED (auth/lock-fenced?),
+;;;   BG-DENY-DOZE (power state at or above PWR-DOZE, so deep sleep reports
+;;;   the doze code), BG-DENY-LOW-POWER, BG-DENY-THERMAL (zone at or above
+;;;   THERM-HOT), then, for jobs tagged needs-network, a recorded network
+;;;   lock or quarantine, BG-DENY-AIRPLANE, BG-DENY-NO-ROUTE and
+;;;   BG-DENY-METERED. The scheduler merges every network observation into its
+;;;   own record: a known barrier floor only rises, and a lock, pending
+;;;   revocation or quarantine clears only from a snapshot that has itself
+;;;   reached that floor. Unknown replay fences are missing evidence, so they
+;;;   deny network dispatch for that call and record nothing. Airplane, route
+;;;   and metered facts have no version, so the host must supply those current.
+;;;
+;;; Authority fences: BgState records the identity fingerprint, barrier,
+;;; session, focus, scanout sequence, trusted time and service masks of the
+;;; newest authority it has accepted. bg-sync-environment and bg-tick first
+;;; refuse an unreported or poisoned clock (BG-ERR-BAD-CLOCK) and a regressing
+;;; or out-of-range timestamp (BG-ERR-REGRESSIVE-TS), then refuse a snapshot
+;;; that isn't a successor of that record (BG-ERR-STALE-AUTH). Equality isn't
+;;; enough on its own. At the same barrier, session, focus and sequence the
+;;; public transitions only shrink pending services, quarantine one of them,
+;;; confirm teardown or restart it, so a replay that restores a pending or
+;;; quarantined service or changes the lock is stale, while the genuine
+;;; acknowledgement, teardown and restart all pass. Skipped genuine
+;;; transitions are accepted too, since the scheduler can miss a snapshot; an
+;;; earlier acknowledgement replayed after a quarantine can therefore equal a
+;;; genuine teardown and restart that nobody observed. The host must supply
+;;; the newest authority rather than replay that acknowledgement. Session moves only with
+;;; focus and sequence in this lineage, which the suite says rather than
+;;; pretending it can isolate that check. Every refusal leaves the state
+;;; unchanged. No enrolled identity records no authority and doesn't block
+;;; system work. Queue transfer across PIN identities isn't supported: a
+;;; replacement identity is refused unchanged, system jobs don't survive that
+;;; refused transfer, and the host must tear down and reinitialize the
+;;; scheduler at identity handoff. A cold authority reset needs the same
+;;; paired teardown, since it can look exactly like a replay.
+;;; A sync that passes
+;;; those checks reports its timestamp to the engine before it decides any
+;;; cancellation, which establishes that timestamp as a floor and lets the
+;;; engine reconcile overruns first. A job the engine has already quota-killed,
+;;; timed out or dead-lettered therefore keeps that outcome, and no fence
+;;; cancellation counts or deletes it. A lock fence, a
+;;; revocation-barrier advance or a critical shutdown cancels running jobs
+;;; through the engine: user jobs on lock or barrier advance, every job on
+;;; critical shutdown. Cancelled jobs go through teardown-pending and are
+;;; charged like clock-poison cancellations, but bge-cancel marks them for
+;;; removal, so a fence-cancelled job (a periodic one included) drops on
+;;; teardown confirmation and the host must reschedule it. The pinned engine
+;;; exports no selective run cancellation that requeues the job, so keeping
+;;; the job across a lock needs that upstream operation first. The loss isn't
+;;; confined to an explicit lock, since focus moving away from an app with live
+;;; grants advances the barrier too, and bg-tick reports only starts, so a tick
+;;; that dooms a job can return BG-OK with value 0. Its constraint row goes in
+;;; the same call and a host reschedule resets any retry counter, which means
+;;; the host has to own the original job description outside this module.
+;;; Critical shutdown is terminal in the scheduler as it is in the governor. The clock
+;;; follows the engine: an unreported clock admits and starts nothing, and a
+;;; poisoned clock cancels all runs.
+;;;
+;;; Time errors say whether anything was committed. BG-ERR-BAD-CLOCK and
+;;; BG-ERR-REGRESSIVE-TS are preflight refusals that leave the state unchanged,
+;;; with one stated exception: bg-report-clock exists to poison the clock, so a
+;;; bad or regressing report there commits the poisoned state. Once a timestamp
+;;; passes preflight the engine reconciles the clock and overruns first, so a
+;;; later error carries that committed state. BG-ERR-HORIZON is that case for a
+;;; valid timestamp whose job could not finish before MAX-TS-MS, whether
+;;; scheduling or ticking reports it after advancing, or the read-only gate
+;;; reports it without changing anything.
+;;;
+;;; The BgJobConstraint table (keyed by job-id) stores needs-network and
+;;; allow-metered per job. bg-schedule installs the entry for its new job,
+;;; bg-set-constraint replaces one, and entries are pruned whenever their
+;;; job is gone, dead-lettered, or marked for removal while it awaits
+;;; teardown, so permanent cancellation can't leave a row behind and
+;;; bg-set-constraint can't bring one back before confirmation. Jobs with no
+;;; entry never need the network.
+;;;
+;;; 100% pure (--caps none): zero I/O, filesystem, network, exec or FFI.
+;;; Compiles identically to native ELF64, AArch64 and zero-import Wasm32.
+
+(module core.bg_job_scheduler
+  (export
+    BG-DENY-LOCKED BG-DENY-CRITICAL BG-DENY-DOZE BG-DENY-LOW-POWER
+    BG-DENY-THERMAL BG-DENY-AIRPLANE BG-DENY-NO-ROUTE BG-DENY-METERED
+    BG-DENY-NET-QUARANTINED BG-ERR-STALE-AUTH BG-ERR-HORIZON
+    MAX-JOBS-GLOBAL MAX-JOBS-PER-OWNER MAX-RUNNING MAX-OWNER-ID-LEN
+    RESERVED-SYS-JOBS MAX-JOBS-USER RESERVED-SYS-RUNNING MAX-RUNNING-USER
+    MIN-INTERVAL-MS MAX-INTERVAL-MS MAX-RUN-MS QUOTA-MS QUOTA-WINDOW-MS
+    BACKOFF-BASE-MS BACKOFF-CAP-MS MAX-RETRIES MAX-TS-MS MAX-ID
+    JOB-QUEUED JOB-RUNNING JOB-DEAD-LETTERED JOB-TEARDOWN
+    OUT-NONE OUT-COMPLETED OUT-TIMEOUT-KILLED OUT-QUOTA-KILLED OUT-CANCELLED
+    BG-OK BG-ERR-BAD-OWNER BG-ERR-BAD-INTERVAL BG-ERR-OWNER-FULL BG-ERR-GLOBAL-FULL
+    BG-ERR-NOT-FOUND BG-ERR-STALE-RUN BG-ERR-BACKOFF BG-ERR-REGRESSIVE-TS
+    BG-ERR-BAD-CLOCK BG-ERR-ID-EXHAUSTED
+    BG-DENY-DEAD BG-DENY-RUNNING BG-DENY-NOT-DUE BG-DENY-OWNER-BUSY
+    BG-DENY-GLOBAL-BUSY BG-DENY-QUOTA BG-DENY-TEARDOWN
+    BgJobConstraint make-bgjobconstraint bgjobconstraint-p
+    bgjobconstraint-job-id bgjobconstraint-needs-network bgjobconstraint-allow-metered
+    BgState bgstate-p
+    bgstate-inner bgstate-last-barrier-gen bgstate-last-session-epoch
+    bgstate-last-focus-epoch bgstate-constraints bgstate-auth-identity
+    bgstate-last-scanout-seq bgstate-last-trusted-ms bgstate-pending-mask
+    bgstate-quarantined-mask bgstate-teardown-owed-mask bgstate-auth-locked
+    bgstate-auth-lock-state bgstate-net-barrier-floor bgstate-net-locked
+    bgstate-net-lock-seq bgstate-net-quarantined bgstate-critical-shutdown
+    bgstate-net-pending
+    BgResult bgresult-p bgresult-state bgresult-code bgresult-value
+    bg-init bg-schedule bg-schedule-system bg-sync-environment bg-tick
+    bg-report-clock bg-complete bg-confirm-teardown bg-cancel bg-remove-owner
+    bg-set-constraint bg-clear-constraint
+    bg-find-job bg-running bg-owner-used-ms bg-gate
+    bg-canon bg-state-hash bg-state-sha256)
+
+  (import os.bg_job_engine :as bge)
+  (import crypto :as cr)
+  (import core.authority :as auth)
+  (import core.power_thermal :as pt)
+  (import core.net_policy :as net)
+  (import os.consent_state :as cs)
+  (import core.amhal :as amhal)
+
+  ;; ---------------------------------------------------------------------------
+  ;; MobileOS deny codes (adapter range 100..111; upstream owns 0..36)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Gate deny: the authority lock fence holds (locked, revocation pending, or awaiting neutral frame).
+  (def BG-DENY-LOCKED () -> i64 100)
+  ;; Gate deny: critical thermal shutdown is latched; blocks user and system jobs alike.
+  (def BG-DENY-CRITICAL () -> i64 101)
+  ;; Gate deny: the phone is in doze or deep sleep (power state at or above PWR-DOZE).
+  (def BG-DENY-DOZE () -> i64 102)
+  ;; Gate deny: user or auto low-power mode is active.
+  (def BG-DENY-LOW-POWER () -> i64 103)
+  ;; Gate deny: thermal zone is at or above THERM-HOT, so background jobs are suspended.
+  (def BG-DENY-THERMAL () -> i64 104)
+  ;; Gate deny: airplane mode is on (hardware or software).
+  (def BG-DENY-AIRPLANE () -> i64 105)
+  ;; Gate deny: no data route is up.
+  (def BG-DENY-NO-ROUTE () -> i64 106)
+  ;; Gate deny: the data route is metered and the job does not allow metered transport.
+  (def BG-DENY-METERED () -> i64 107)
+  ;; Gate deny: the network service is quarantined by the authority.
+  (def BG-DENY-NET-QUARANTINED () -> i64 108)
+  ;; Result code: an AuthorityState regresses a recorded fence; nothing is changed.
+  (def BG-ERR-STALE-AUTH () -> i64 110)
+  ;; Result code: a valid timestamp was accepted, but a job could not finish before MAX-TS-MS. Scheduling and
+  ;; ticking have already committed the clock, fences and reconciled runs; the gate query changes nothing.
+  (def BG-ERR-HORIZON () -> i64 111)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Upstream constants, re-exported by delegation (no copied values)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Most jobs all owners together may have, dead letters included.
+  (def MAX-JOBS-GLOBAL () -> i64 (bge/MAX-JOBS-GLOBAL))
+  ;; Most jobs one owner may have, dead letters included.
+  (def MAX-JOBS-PER-OWNER () -> i64 (bge/MAX-JOBS-PER-OWNER))
+  ;; Most jobs running or awaiting teardown at the same time.
+  (def MAX-RUNNING () -> i64 (bge/MAX-RUNNING))
+  ;; Longest owner id in bytes.
+  (def MAX-OWNER-ID-LEN () -> i64 (bge/MAX-OWNER-ID-LEN))
+  ;; Job slots strictly reserved for system jobs.
+  (def RESERVED-SYS-JOBS () -> i64 (bge/RESERVED-SYS-JOBS))
+  ;; Most jobs all user owners together may have.
+  (def MAX-JOBS-USER () -> i64 (bge/MAX-JOBS-USER))
+  ;; Running slots strictly reserved for system jobs.
+  (def RESERVED-SYS-RUNNING () -> i64 (bge/RESERVED-SYS-RUNNING))
+  ;; Most user jobs running or awaiting teardown at the same time.
+  (def MAX-RUNNING-USER () -> i64 (bge/MAX-RUNNING-USER))
+  ;; Shortest interval of a job, and the shortest wait between any two runs of it.
+  (def MIN-INTERVAL-MS () -> i64 (bge/MIN-INTERVAL-MS))
+  ;; Longest interval of a job (30 days).
+  (def MAX-INTERVAL-MS () -> i64 (bge/MAX-INTERVAL-MS))
+  ;; Longest run. One millisecond more is a timeout.
+  (def MAX-RUN-MS () -> i64 (bge/MAX-RUN-MS))
+  ;; Run time a user owner gets per window.
+  (def QUOTA-MS () -> i64 (bge/QUOTA-MS))
+  ;; Length of the sliding quota window.
+  (def QUOTA-WINDOW-MS () -> i64 (bge/QUOTA-WINDOW-MS))
+  ;; Wait after the first timeout.
+  (def BACKOFF-BASE-MS () -> i64 (bge/BACKOFF-BASE-MS))
+  ;; Cap of the retry wait.
+  (def BACKOFF-CAP-MS () -> i64 (bge/BACKOFF-CAP-MS))
+  ;; Retries after the first timeout.
+  (def MAX-RETRIES () -> i64 (bge/MAX-RETRIES))
+  ;; Largest representable timestamp.
+  (def MAX-TS-MS () -> i64 (bge/MAX-TS-MS))
+  ;; Largest job or run id.
+  (def MAX-ID () -> i64 (bge/MAX-ID))
+  ;; Job status: waiting for next-ms and the gate.
+  (def JOB-QUEUED () -> i64 (bge/JOB-QUEUED))
+  ;; Job status: has a worker.
+  (def JOB-RUNNING () -> i64 (bge/JOB-RUNNING))
+  ;; Job status: timed out too often and never runs again.
+  (def JOB-DEAD-LETTERED () -> i64 (bge/JOB-DEAD-LETTERED))
+  ;; Job status: run ended, host teardown not yet confirmed.
+  (def JOB-TEARDOWN () -> i64 (bge/JOB-TEARDOWN))
+  ;; Outcome: no run has ended yet.
+  (def OUT-NONE () -> i64 (bge/OUT-NONE))
+  ;; Outcome: the last run completed.
+  (def OUT-COMPLETED () -> i64 (bge/OUT-COMPLETED))
+  ;; Outcome: the last run was killed after MAX-RUN-MS.
+  (def OUT-TIMEOUT-KILLED () -> i64 (bge/OUT-TIMEOUT-KILLED))
+  ;; Outcome: the last run used up the owner's quota and was killed.
+  (def OUT-QUOTA-KILLED () -> i64 (bge/OUT-QUOTA-KILLED))
+  ;; Outcome: the last run was cancelled by clock poison.
+  (def OUT-CANCELLED () -> i64 (bge/OUT-CANCELLED))
+  ;; Code: done, or free to run.
+  (def BG-OK () -> i64 (bge/BG-OK))
+  ;; Code: owner id malformed, reserved, or not a daemon where one is required.
+  (def BG-ERR-BAD-OWNER () -> i64 (bge/BG-ERR-BAD-OWNER))
+  ;; Code: interval out of range.
+  (def BG-ERR-BAD-INTERVAL () -> i64 (bge/BG-ERR-BAD-INTERVAL))
+  ;; Code: the owner has too many jobs.
+  (def BG-ERR-OWNER-FULL () -> i64 (bge/BG-ERR-OWNER-FULL))
+  ;; Code: too many jobs overall.
+  (def BG-ERR-GLOBAL-FULL () -> i64 (bge/BG-ERR-GLOBAL-FULL))
+  ;; Code: the owner has no job with this id.
+  (def BG-ERR-NOT-FOUND () -> i64 (bge/BG-ERR-NOT-FOUND))
+  ;; Code: this run has already ended.
+  (def BG-ERR-STALE-RUN () -> i64 (bge/BG-ERR-STALE-RUN))
+  ;; Code: dropping a job to escape its backoff is refused.
+  (def BG-ERR-BACKOFF () -> i64 (bge/BG-ERR-BACKOFF))
+  ;; Code: bad, out-of-range or regressing timestamp.
+  (def BG-ERR-REGRESSIVE-TS () -> i64 (bge/BG-ERR-REGRESSIVE-TS))
+  ;; Code: the clock is poisoned or was never reported.
+  (def BG-ERR-BAD-CLOCK () -> i64 (bge/BG-ERR-BAD-CLOCK))
+  ;; Code: the next job or run id reached MAX-ID.
+  (def BG-ERR-ID-EXHAUSTED () -> i64 (bge/BG-ERR-ID-EXHAUSTED))
+  ;; Gate: dead letter.
+  (def BG-DENY-DEAD () -> i64 (bge/BG-DENY-DEAD))
+  ;; Gate: already running.
+  (def BG-DENY-RUNNING () -> i64 (bge/BG-DENY-RUNNING))
+  ;; Gate: next-ms has not come yet.
+  (def BG-DENY-NOT-DUE () -> i64 (bge/BG-DENY-NOT-DUE))
+  ;; Gate: the owner is running another job.
+  (def BG-DENY-OWNER-BUSY () -> i64 (bge/BG-DENY-OWNER-BUSY))
+  ;; Gate: the running limit is reached.
+  (def BG-DENY-GLOBAL-BUSY () -> i64 (bge/BG-DENY-GLOBAL-BUSY))
+  ;; Gate: the owner has used its quota.
+  (def BG-DENY-QUOTA () -> i64 (bge/BG-DENY-QUOTA))
+  ;; Gate: the job awaits teardown confirmation.
+  (def BG-DENY-TEARDOWN () -> i64 (bge/BG-DENY-TEARDOWN))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Records
+  ;; ---------------------------------------------------------------------------
+
+  ;; Per-job network flags, keyed by job-id. Jobs with no entry never need the network.
+  (struct BgJobConstraint
+    (job-id i64)
+    (needs-network bool)
+    (allow-metered bool))
+
+  ;; Adapter state: the upstream queue, the constraint table, and a monotonic record of the environment.
+  ;; The authority record holds its identity fingerprint, fences, scanout sequence, trusted time and service
+  ;; masks; the network and power records hold restrictive observations a replay can't clear. The
+  ;; make-bgstate constructor stays private so no caller can rewind any of it.
+  (struct BgState
+    (inner bge/BgState)
+    (last-barrier-gen i64)
+    (last-session-epoch i64)
+    (last-focus-epoch i64)
+    (constraints (list BgJobConstraint))
+    (auth-identity str)
+    (last-scanout-seq i64)
+    (last-trusted-ms i64)
+    (pending-mask i64)
+    (quarantined-mask i64)
+    (teardown-owed-mask i64)
+    (auth-locked bool)
+    (auth-lock-state i64)
+    (net-barrier-floor i64)
+    (net-locked bool)
+    (net-lock-seq i64)
+    (net-quarantined bool)
+    (critical-shutdown bool)
+    (net-pending bool))
+
+  ;; Next state, result code, and a value: a job id, jobs started, jobs cancelled or jobs removed.
+  (struct BgResult
+    (state BgState)
+    (code i64)
+    (value i64))
+
+  ;; Boot state: no clock reported, fences at zero, no constraints.
+  (def bg-init () -> BgState
+    (make-bgstate (bge/bge-init) 0 0 0 nil "" 0 0 0 0 0 nil -1 0 nil 0 nil nil nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Private helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Larger of two integers, for the monotonic fence record.
+  (def- maxi64 ((a i64) (b i64)) -> i64 (if (fx< a b) b a))
+
+  ;; Adapter state with the engine state replaced; the environment record and constraints stay.
+  (def- st-with-inner ((st BgState) (inner bge/BgState)) -> BgState
+    (bgstate-with-inner st inner))
+
+  ;; Adapter state with the constraint table replaced; engine state and fences stay.
+  (def- st-with-constraints ((st BgState) (cs (list BgJobConstraint))) -> BgState
+    (bgstate-with-constraints st cs))
+
+  ;; Fingerprint of a's PIN identity, or empty when either half is missing. The digest itself never
+  ;; enters scheduler state or its canonical text.
+  (def- auth-identity ((a auth/AuthorityState)) -> str
+    (if (or (fx= (len (auth/authoritystate-pin-salt a)) 0)
+            (fx= (len (auth/authoritystate-pin-digest a)) 0))
+      ""
+      (cr/sha256-hex (cat "MB-BG-AUTH-V1|" (str (len (auth/authoritystate-pin-salt a))) ":"
+                          (auth/authoritystate-pin-salt a) "|" (auth/authoritystate-pin-digest a)))))
+
+  ;; Scanout sequence of a. Lock, PIN and frame transitions move it even when no epoch does.
+  (def- scanout-seq ((a auth/AuthorityState)) -> i64
+    (cs/scanoutauthority-seq (auth/authoritystate-scanout a)))
+
+  ;; True when mask x holds no service outside mask y.
+  (def- mask-subset? ((x i64) (y i64)) -> bool (fx= (fxand x (fxxor y -1)) 0))
+
+  ;; True when a has the recorded barrier, session, focus and scanout sequence exactly.
+  (def- same-auth-key? ((st BgState) (a auth/AuthorityState)) -> bool
+    (and (fx= (auth/authoritystate-barrier-gen a) (bgstate-last-barrier-gen st))
+         (fx= (auth/authoritystate-session-epoch a) (bgstate-last-session-epoch st))
+         (fx= (auth/authoritystate-focus-epoch a) (bgstate-last-focus-epoch st))
+         (fx= (scanout-seq a) (bgstate-last-scanout-seq st))))
+
+  ;; True when a can't follow the recorded authority at the same key. Public transitions there only shrink
+  ;; the pending services, quarantine a service that was pending, confirm its teardown, or restart it, so a
+  ;; replay that restores a pending or quarantined service, or changes the lock, is stale.
+  (def- auth-phase-stale? ((st BgState) (a auth/AuthorityState)) -> bool
+    (let ((pend (auth/services-to-mask (auth/authoritystate-pending-services a)))
+          (quar (auth/services-to-mask (auth/authoritystate-quarantined-services a)))
+          (owed (auth/services-to-mask (auth/authoritystate-teardown-owed a))))
+      (and (same-auth-key? st a)
+           (or (not (equal (auth/authoritystate-locked a) (bgstate-auth-locked st)))
+               (not (fx= (cs/scanoutauthority-lock-state (auth/authoritystate-scanout a))
+                         (bgstate-auth-lock-state st)))
+               (not (mask-subset? pend (bgstate-pending-mask st)))
+               (not (mask-subset? quar (fxor (bgstate-quarantined-mask st) (bgstate-pending-mask st))))
+               (not (mask-subset? owed (fxor (bgstate-teardown-owed-mask st) (bgstate-pending-mask st))))
+               (not (mask-subset? (fxand (bgstate-teardown-owed-mask st) pend) owed))
+               (not (mask-subset? (fxand quar (fxxor (bgstate-quarantined-mask st) -1))
+                                  (fxor (fxand owed (fxxor (bgstate-teardown-owed-mask st) -1))
+                                        (fxand (bgstate-pending-mask st) (fxxor pend -1)))))))))
+
+  ;; True when a isn't a successor of the recorded authority: another or unusable identity, a regressed
+  ;; barrier, session, focus, scanout sequence or trusted time, a barrier below the network floor, or a
+  ;; restrictive replay at the same key.
+  (def- fences-stale? ((st BgState) (a auth/AuthorityState)) -> bool
+    (or (fx< (auth/authoritystate-barrier-gen a) (bgstate-last-barrier-gen st))
+        (fx< (auth/authoritystate-barrier-gen a) (bgstate-net-barrier-floor st))
+        (fx< (auth/authoritystate-session-epoch a) (bgstate-last-session-epoch st))
+        (fx< (auth/authoritystate-focus-epoch a) (bgstate-last-focus-epoch st))
+        (fx< (scanout-seq a) (bgstate-last-scanout-seq st))
+        (fx< (auth/authoritystate-latest-trusted-ms a) (bgstate-last-trusted-ms st))
+        (auth-phase-stale? st a)))
+
+  ;; Adapter state with a recorded as the newest authority observation.
+  (def- st-with-fences ((st BgState) (a auth/AuthorityState)) -> BgState
+    (bgstate-with-auth-lock-state
+      (bgstate-with-auth-locked
+        (bgstate-with-teardown-owed-mask
+          (bgstate-with-quarantined-mask
+            (bgstate-with-pending-mask
+              (bgstate-with-last-trusted-ms
+                (bgstate-with-last-scanout-seq
+                  (bgstate-with-auth-identity
+                    (bgstate-with-last-focus-epoch
+                      (bgstate-with-last-session-epoch
+                        (bgstate-with-last-barrier-gen st (auth/authoritystate-barrier-gen a))
+                        (auth/authoritystate-session-epoch a))
+                      (auth/authoritystate-focus-epoch a))
+                    (auth-identity a))
+                  (scanout-seq a))
+                (auth/authoritystate-latest-trusted-ms a))
+              (auth/services-to-mask (auth/authoritystate-pending-services a)))
+            (auth/services-to-mask (auth/authoritystate-quarantined-services a)))
+          (auth/services-to-mask (auth/authoritystate-teardown-owed a)))
+        (auth/authoritystate-locked a))
+      (cs/scanoutauthority-lock-state (auth/authoritystate-scanout a))))
+
+  ;; True when the power state in ptst is the latched critical shutdown.
+  (def- crit-shutdown? ((ptst pt/PowerThermalState)) -> bool
+    (fx= (pt/powerthermalstate-power-state ptst) (pt/PWR-CRITICAL-SHUTDOWN)))
+
+  ;; Fold over the snapshot list xs cancelling each running job that is user work (user-only true) or
+  ;; every job (user-only nil, critical shutdown). Each cancel goes through bge-cancel, so a cancelled
+  ;; run ends in teardown-pending with OUT-CANCELLED and is charged like a clock-poison cancellation.
+  ;; bge-cancel also marks the job for removal on teardown confirmation, periodic jobs included; the
+  ;; caller has already refused a bad clock or regressing timestamp and reconciled overruns at now-ms, so xs
+  ;; holds only jobs still genuinely running there, never a quota kill, timeout or dead letter.
+  (def- cancel-loop ((st BgState) (user-only bool) (now-ms i64) (xs (list bge/BgJob)) (n i64)) -> BgResult
+    (cond
+      ((null xs) (make-bgresult st (bge/BG-OK) n))
+      ((and user-only (bge/bgjob-system (car xs)))
+       (cancel-loop st user-only now-ms (cdr xs) n))
+      (t (let* ((r (bge/bge-cancel (bgstate-inner st) (bge/bgjob-owner (car xs))
+                                   (bge/bgjob-job-id (car xs)) now-ms))
+                (st1 (st-with-inner st (bge/bgresult-state r))))
+           (cancel-loop st1
+                        user-only now-ms (cdr xs)
+                        (if (fx= (bge/bgresult-code r) (bge/BG-OK)) (fx+ n 1) n))))))
+
+  ;; Code for a clock the engine would refuse at now-ms, or BG-OK. The engine keeps its clock check
+  ;; private, so the adapter applies the same admissions rule before it records any fence; moving the
+  ;; clock itself, and every transition that follows, still happens upstream.
+  (def- clock-code ((st BgState) (now-ms i64)) -> i64
+    (cond
+      ((not (bge/bgstate-clock-ok (bgstate-inner st))) (bge/BG-ERR-BAD-CLOCK))
+      ((or (fx< now-ms 0) (fx> now-ms (bge/MAX-TS-MS))
+           (fx< now-ms (bge/bgstate-now-ms (bgstate-inner st)))) (bge/BG-ERR-REGRESSIVE-TS))
+      (t (bge/BG-OK))))
+
+  ;; True when a carries no enrolled PIN identity.
+  (def- auth-none? ((a auth/AuthorityState)) -> bool (equal (auth-identity a) ""))
+
+  ;; True when a is a usable identity this scheduler hasn't recorded as current.
+  (def- auth-replacement? ((st BgState) (a auth/AuthorityState)) -> bool
+    (and (not (auth-none? a)) (not (equal (bgstate-auth-identity st) ""))
+         (not (equal (auth-identity a) (bgstate-auth-identity st)))))
+
+  ;; Sync one environment observation and cancel running jobs when it demands it. Refuses a bad clock, a
+  ;; regressing timestamp and stale authority unchanged, in that order. No enrolled identity records no
+  ;; authority and leaves system work alone; queue transfer across identities isn't supported and is refused unchanged. A known network snapshot merges
+  ;; before cancellation, while unknown fences record nothing. A sync that passes reports now-ms to the
+  ;; engine, so the timestamp becomes a floor and overruns reconcile before any cancellation is decided.
+  (def- sync-fences ((st BgState) (a auth/AuthorityState) (ptst pt/PowerThermalState)
+                     (netst (? net/NetPolicyState)) (now-ms i64)) -> BgResult
+    (let ((repl (auth-replacement? st a)))
+      (cond
+        ((not (fx= (clock-code st now-ms) (bge/BG-OK)))
+         (make-bgresult st (clock-code st now-ms) 0))
+        (repl (make-bgresult st (BG-ERR-STALE-AUTH) 0))
+        ((and (not (auth-none? a)) (not repl) (fences-stale? st a))
+         (make-bgresult st (BG-ERR-STALE-AUTH) 0))
+        (t
+         (let* ((base st)
+                (clock (bge/bge-report-clock (bgstate-inner base) t now-ms))
+                (auth-st (if (auth-none? a) base (st-with-fences base a)))
+                (st0 (prune-constraints
+                       (bgstate-with-critical-shutdown
+                         (st-with-inner auth-st (bge/bgresult-state clock))
+                         (or (bgstate-critical-shutdown base) (crit-shutdown? ptst)))))
+                (st1 (if (null netst) st0 (merge-net st0 a netst)))
+                (run (bge/bge-running (bgstate-inner st1)))
+                (res (cond
+                       ((bgstate-critical-shutdown st1) (cancel-loop st1 nil now-ms run 0))
+                       ((or (bgstate-net-locked st1) (bgstate-net-pending st1)
+                            (and (not (auth-none? a)) (auth/lock-fenced? a)))
+                        (cancel-loop st1 t now-ms run 0))
+                       ((and (not (auth-none? a))
+                             (fx> (auth/authoritystate-barrier-gen a) (bgstate-last-barrier-gen st)))
+                        (cancel-loop st1 t now-ms run 0))
+                       (t (make-bgresult st1 (bge/BG-OK) 0)))))
+           (make-bgresult (prune-constraints (bgresult-state res)) (bgresult-code res)
+                          (bgresult-value res)))))))
+
+  ;; Constraint entry for job-id in cs, or nil.
+  (def- find-constraint ((cs (list BgJobConstraint)) (job-id i64)) -> (? BgJobConstraint)
+    (cond
+      ((null cs) nil)
+      ((fx= (bgjobconstraint-job-id (car cs)) job-id) (car cs))
+      (t (find-constraint (cdr cs) job-id))))
+
+  ;; True when job-id is queued with network requirements in st.
+  (def- net-needed? ((st BgState) (job-id i64)) -> bool
+    (let ((c (find-constraint (bgstate-constraints st) job-id)))
+      (if (null c) nil (bgjobconstraint-needs-network c))))
+
+  ;; True when job-id may use metered transport in st (absent entry means no).
+  (def- net-allowed? ((st BgState) (job-id i64)) -> bool
+    (let ((c (find-constraint (bgstate-constraints st) job-id)))
+      (if (null c) nil (bgjobconstraint-allow-metered c))))
+
+  ;; True when service id svc is in svcs.
+  (def- svc-listed? ((svc i64) (svcs (list i64))) -> bool
+    (cond
+      ((null svcs) nil)
+      ((fx= svc (car svcs)) t)
+      (t (svc-listed? svc (cdr svcs)))))
+
+  ;; True when the authority itself lists SVC-NET as quarantined, whatever the network snapshot says.
+  (def- auth-net-quarantined? ((a auth/AuthorityState)) -> bool
+    (svc-listed? (auth/SVC-NET) (auth/authoritystate-quarantined-services a)))
+
+  ;; Barrier floor netst proves it has seen, from its replay fences.
+  (def- net-floor ((netst net/NetPolicyState)) -> i64
+    (let ((f (net/net-replay-fences netst)))
+      (maxi64 (net/netreplayfences-last-barrier-gen f) (net/netreplayfences-min-barrier-gen f))))
+
+  ;; True when netst has no usable replay fences. Its sentinel is missing evidence, never a barrier.
+  (def- net-unknown? ((netst net/NetPolicyState)) -> bool
+    (fx>= (net/netreplayfences-min-barrier-gen (net/net-replay-fences netst)) (bge/MAX-ID)))
+
+  ;; State with a known network observation merged into the record. The barrier floor only rises and
+  ;; shutdown never clears. Screen lock and pending revocation are different latches: a snapshot that has
+  ;; itself reached the floor and reports either clear can release it, while an older snapshot can't. A
+  ;; floor-zero manual lock also needs a newer scanout sequence, since its floor proves no ordering.
+  (def- merge-net ((st BgState) (a auth/AuthorityState) (netst net/NetPolicyState)) -> BgState
+    (if (net-unknown? netst)
+      st
+      (let* ((seen (net-floor netst)) (floor (maxi64 (bgstate-net-barrier-floor st) seen))
+             (current (fx>= seen floor))
+             (locked (or (net/netpolicystate-auth-locked netst)
+                         (fx< (auth/authoritystate-barrier-gen a) floor)))
+             (pend (net/netpolicystate-auth-revocation-pending netst))
+             (quar (or (auth-net-quarantined? a) (net/netpolicystate-svc-net-quarantined netst)))
+             (keep-lock (and (bgstate-net-locked st)
+                             (not (and current (not locked) (not (auth/lock-fenced? a))
+                                       (or (fx> floor 0)
+                                           (fx> (scanout-seq a) (bgstate-net-lock-seq st)))))))
+             (keep-pend (and (bgstate-net-pending st)
+                             (not (and current (not pend)
+                                       (not (auth/authoritystate-revocation-pending a))))))
+             (keep-quar (and (bgstate-net-quarantined st)
+                             (not (and current (fx>= (auth/authoritystate-barrier-gen a) floor)
+                                       (not quar))))))
+        (bgstate-with-net-pending
+          (bgstate-with-critical-shutdown
+            (bgstate-with-net-quarantined
+              (bgstate-with-net-lock-seq
+                (bgstate-with-net-locked (bgstate-with-net-barrier-floor st floor)
+                                         (or locked keep-lock))
+                (if (and locked (not (bgstate-net-locked st))) (scanout-seq a) (bgstate-net-lock-seq st)))
+              (or quar keep-quar))
+            (or (bgstate-critical-shutdown st) (net/netpolicystate-critical-shutdown-active netst)))
+          (or pend keep-pend)))))
+
+  ;; Why a network-requiring job may not start, or BG-OK. The merged record in st comes first, so neither
+  ;; a stale network snapshot nor an authority from before its barrier floor can admit the job.
+  (def- bg-net-gate ((st BgState) (netst net/NetPolicyState) (allow-metered bool)) -> i64
+    (cond
+      ((or (bgstate-net-locked st) (bgstate-net-pending st) (net-unknown? netst)) (BG-DENY-LOCKED))
+      ((bgstate-net-quarantined st) (BG-DENY-NET-QUARANTINED))
+      ((net/net-airplane-active? netst) (BG-DENY-AIRPLANE))
+      ((not (net/net-has-data-route? netst)) (BG-DENY-NO-ROUTE))
+      ((and (not allow-metered) (net/net-transport-metered? netst)) (BG-DENY-METERED))
+      (t (bge/BG-OK))))
+
+  ;; Why job j may not start, or BG-OK. Critical shutdown blocks every job; system jobs run through the
+  ;; rest; user jobs meet the lock fence, doze, low power, thermal suspension and the network rules.
+  (def- bg-env-gate ((st BgState) (a auth/AuthorityState) (ptst pt/PowerThermalState)
+                     (netst net/NetPolicyState) (j bge/BgJob)) -> i64
+    (cond
+      ((or (bgstate-critical-shutdown st) (crit-shutdown? ptst)) (BG-DENY-CRITICAL))
+      ((bge/bgjob-system j) (bge/BG-OK))
+      ((or (auth/lock-fenced? a) (bgstate-net-locked st) (bgstate-net-pending st)) (BG-DENY-LOCKED))
+      ((fx>= (pt/powerthermalstate-power-state ptst) (pt/PWR-DOZE)) (BG-DENY-DOZE))
+      ((pt/pt-low-power-active? ptst) (BG-DENY-LOW-POWER))
+      ((fx>= (pt/powerthermalstate-thermal-zone ptst) (pt/THERM-HOT)) (BG-DENY-THERMAL))
+      ((net-needed? st (bge/bgjob-job-id j))
+       (bg-net-gate st netst (net-allowed? st (bge/bgjob-job-id j))))
+      (t (bge/BG-OK))))
+
+  ;; Copy cs without the entry for job-id.
+  (def- drop-in ((job-id i64) (cs (list BgJobConstraint)) (acc (list BgJobConstraint)))
+    -> (list BgJobConstraint)
+    (cond
+      ((null cs) (reverse acc))
+      ((fx= job-id (bgjobconstraint-job-id (car cs))) (drop-in job-id (cdr cs) acc))
+      (t (drop-in job-id (cdr cs) (cons (car cs) acc)))))
+
+  ;; True when c's job is a live user job: it exists, isn't a dead letter or headed for one on teardown,
+  ;; and isn't marked for removal.
+  (def- live? ((inner bge/BgState) (c BgJobConstraint)) -> bool
+    (let ((j (bge/bge-find-job inner (bgjobconstraint-job-id c))))
+      (and (not (null j)) (not (bge/bgjob-system j))
+           (not (fx= (bge/bgjob-status j) (bge/JOB-DEAD-LETTERED)))
+           (not (fx= (bge/bgjob-td-status j) (bge/JOB-DEAD-LETTERED)))
+           (not (bge/bgjob-td-remove j)))))
+
+  ;; Copy cs keeping only entries whose job is still live.
+  (def- keep-live ((cs (list BgJobConstraint)) (inner bge/BgState) (acc (list BgJobConstraint)))
+    -> (list BgJobConstraint)
+    (cond
+      ((null cs) (reverse acc))
+      ((live? inner (car cs)) (keep-live (cdr cs) inner (cons (car cs) acc)))
+      (t (keep-live (cdr cs) inner acc))))
+
+  ;; Constraints cs with c inserted by job id, replacing any row for that job. The table therefore has one
+  ;; order for one set of rows, whatever order the host set them in.
+  (def- put-constraint ((c BgJobConstraint) (cs (list BgJobConstraint))) -> (list BgJobConstraint)
+    (cond
+      ((null cs) (list c))
+      ((fx= (bgjobconstraint-job-id c) (bgjobconstraint-job-id (car cs))) (cons c (cdr cs)))
+      ((fx< (bgjobconstraint-job-id c) (bgjobconstraint-job-id (car cs))) (cons c cs))
+      (t (cons (car cs) (put-constraint c (cdr cs))))))
+
+  ;; Adapter state with dead-lettered, vanished or removal-marked jobs' constraints pruned.
+  (def- prune-constraints ((st BgState)) -> BgState
+    (st-with-constraints st (keep-live (bgstate-constraints st) (bgstate-inner st) nil)))
+
+  ;; Wrap an upstream result: keep its code and value, carry the fences and constraints over.
+  (def- wrap-result ((st BgState) (r bge/BgResult)) -> BgResult
+    (make-bgresult (prune-constraints (st-with-inner st (bge/bgresult-state r)))
+                   (bge/bgresult-code r) (bge/bgresult-value r)))
+
+  ;; Code for an upstream time error raised after a timestamp passed preflight: the engine reuses
+  ;; BG-ERR-REGRESSIVE-TS for a job that could not finish before MAX-TS-MS, and the adapter reports that
+  ;; committed case as BG-ERR-HORIZON instead.
+  (def- horizon-code ((code i64)) -> i64
+    (if (fx= code (bge/BG-ERR-REGRESSIVE-TS)) (BG-ERR-HORIZON) code))
+
+  ;; Wrap an upstream result whose timestamp already passed preflight, mapping its horizon error.
+  (def- wrap-horizon ((st BgState) (r bge/BgResult)) -> BgResult
+    (let ((w (wrap-result st r)))
+      (make-bgresult (bgresult-state w) (horizon-code (bgresult-code w)) (bgresult-value w))))
+
+  ;; Canonical text of the constraints of cs.
+  (def- canon-constraints ((cs (list BgJobConstraint))) -> str
+    (if (null cs)
+      ""
+      (cat (str (bgjobconstraint-job-id (car cs))) ","
+           (if (bgjobconstraint-needs-network (car cs)) "1" "0") ","
+           (if (bgjobconstraint-allow-metered (car cs)) "1" "0") ";"
+           (canon-constraints (cdr cs)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Jobs: scheduling (enqueue only; the gate runs at dispatch) and the clock
+  ;; ---------------------------------------------------------------------------
+
+  ;; Schedule a user job. It first runs interval-ms from now. The value is the job id and its constraint
+  ;; entry is installed on success. Scheduling never checks the gate; dispatch does. A bad clock or
+  ;; regressing timestamp is refused unchanged, while a first run that could not finish before MAX-TS-MS
+  ;; reports BG-ERR-HORIZON with the clock and reconciled runs already committed.
+  (def bg-schedule ((st BgState) (owner str) (periodic bool) (interval-ms i64)
+                    (needs-network bool) (allow-metered bool) (now-ms i64)) -> BgResult
+    (if (not (fx= (clock-code st now-ms) (bge/BG-OK)))
+      (make-bgresult st (clock-code st now-ms) 0)
+      (let* ((r (bge/bge-schedule (bgstate-inner st) owner periodic interval-ms now-ms))
+             (st1 (st-with-inner st (bge/bgresult-state r)))
+             (st2 (if (fx= (bge/bgresult-code r) (bge/BG-OK))
+                      (st-with-constraints st1
+                        (put-constraint (make-bgjobconstraint (bge/bgresult-value r)
+                                                              needs-network allow-metered)
+                                        (bgstate-constraints st1)))
+                      st1)))
+        (wrap-horizon st2 r))))
+
+  ;; Schedule a system daemon job. Daemon owners must take a system name. System jobs are never charged,
+  ;; carry no constraint entry and run through lock, power and network restrictions. Time errors follow
+  ;; bg-schedule: preflight refusals unchanged, BG-ERR-HORIZON after the clock has advanced.
+  (def bg-schedule-system ((st BgState) (daemon str) (periodic bool) (interval-ms i64)
+                           (now-ms i64)) -> BgResult
+    (if (not (fx= (clock-code st now-ms) (bge/BG-OK)))
+      (make-bgresult st (clock-code st now-ms) 0)
+      (wrap-horizon st (bge/bge-schedule-system (bgstate-inner st) daemon periodic interval-ms now-ms))))
+
+  ;; Report the host clock. A bad or regressing report poisons the clock upstream: every run moves to
+  ;; teardown-pending with OUT-CANCELLED, and the returned state keeps that poison. This is the one call
+  ;; whose BG-ERR-REGRESSIVE-TS isn't an unchanged refusal. Constraints of still-live jobs survive it.
+  (def bg-report-clock ((st BgState) (ok bool) (now-ms i64)) -> BgResult
+    (wrap-result st (bge/bge-report-clock (bgstate-inner st) ok now-ms)))
+
+  ;; Sync the authority fences from a and cancel running jobs when the lock fence holds, the revocation
+  ;; barrier advanced, or critical shutdown latched. A bad clock, a regressing timestamp and stale
+  ;; snapshots are refused unchanged. A successful sync commits now-ms as a timestamp floor and reconciles
+  ;; overruns before it decides cancellations, even when it cancels nothing. The value is the jobs
+  ;; cancelled.
+  (def bg-sync-environment ((st BgState) (a auth/AuthorityState) (ptst pt/PowerThermalState)
+                            (now-ms i64)) -> BgResult
+    (sync-fences st a ptst nil now-ms))
+
+  ;; Sync the fences from a, cancel as bg-sync-environment does, then start every job the gate admits.
+  ;; A refused clock, timestamp or snapshot starts nothing and changes nothing. A due job that could not
+  ;; finish before MAX-TS-MS reports BG-ERR-HORIZON instead, with the clock, fences, reconciled runs and
+  ;; any shorter starts already committed. The value is the jobs started.
+  (def bg-tick ((st BgState) (a auth/AuthorityState) (ptst pt/PowerThermalState)
+                (netst net/NetPolicyState) (now-ms i64)) -> BgResult
+    (let ((sync (sync-fences st a ptst netst now-ms)))
+      (if (not (fx= (bgresult-code sync) (bge/BG-OK)))
+        sync
+        (let* ((st1 (bgresult-state sync))
+               (r (bge/bge-tick (bgstate-inner st1) now-ms
+                                (lambda ((j bge/BgJob)) -> i64 (bg-env-gate st1 a ptst netst j)))))
+          (wrap-horizon st1 r)))))
+
+  ;; Report that the owner's run of job-id finished its work. The run moves to teardown-pending.
+  (def bg-complete ((st BgState) (owner str) (job-id i64) (run-id i64) (now-ms i64)) -> BgResult
+    (wrap-result st (bge/bge-complete (bgstate-inner st) owner job-id run-id now-ms)))
+
+  ;; Confirm that the host stopped the worker for run run-id. This closes the charge and queues or drops
+  ;; the job. A removal-marked job already lost its constraint when it was marked.
+  (def bg-confirm-teardown ((st BgState) (owner str) (job-id i64) (run-id i64) (now-ms i64)) -> BgResult
+    (wrap-result st (bge/bge-confirm-teardown (bgstate-inner st) owner job-id run-id now-ms)))
+
+  ;; Remove a job at its owner's request. A successful cancel is doomed to removal, so its constraint is
+  ;; dropped at once; the job row itself drops on teardown confirmation.
+  (def bg-cancel ((st BgState) (owner str) (job-id i64) (now-ms i64)) -> BgResult
+    (wrap-result st (bge/bge-cancel (bgstate-inner st) owner job-id now-ms)))
+
+  ;; Remove every job of an uninstalled owner. Its charges stay, so a reinstall still carries old quota.
+  (def bg-remove-owner ((st BgState) (owner str) (now-ms i64)) -> BgResult
+    (wrap-result st (bge/bge-remove-owner (bgstate-inner st) owner now-ms)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Constraint table
+  ;; ---------------------------------------------------------------------------
+
+  ;; Upsert the network flags of a live user job, in job-id order. A missing, system, removal-marked or
+  ;; dead-letter-bound job gets no row, and re-setting the same flags changes nothing.
+  (def bg-set-constraint ((st BgState) (job-id i64) (needs-network bool) (allow-metered bool)) -> BgState
+    (prune-constraints
+      (st-with-constraints st
+        (put-constraint (make-bgjobconstraint job-id needs-network allow-metered)
+                        (bgstate-constraints st)))))
+
+  ;; Drop the constraint entry of job-id, if present.
+  (def bg-clear-constraint ((st BgState) (job-id i64)) -> BgState
+    (st-with-constraints st (drop-in job-id (bgstate-constraints st) nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Queries and hashing
+  ;; ---------------------------------------------------------------------------
+
+  ;; Job job-id, or nil.
+  (def bg-find-job ((st BgState) (job-id i64)) -> (? bge/BgJob)
+    (bge/bge-find-job (bgstate-inner st) job-id))
+
+  ;; Jobs that should have a worker now, in id order.
+  (def bg-running ((st BgState)) -> (list bge/BgJob)
+    (bge/bge-running (bgstate-inner st)))
+
+  ;; Run time charged to owner in the current window, plus every run awaiting teardown.
+  (def bg-owner-used-ms ((st BgState) (owner str)) -> i64
+    (bge/bge-owner-used-ms (bgstate-inner st) owner))
+
+  ;; Why job job-id would not start under the given environment, or BG-OK. A bad clock reports
+  ;; BG-ERR-BAD-CLOCK first, as sync does, then a stale snapshot reports BG-ERR-STALE-AUTH, and a job that
+  ;; could not finish before MAX-TS-MS reports BG-ERR-HORIZON. The network and power observations merge
+  ;; into a local copy, so this query honours every latch and still changes nothing.
+  (def bg-gate ((st BgState) (a auth/AuthorityState) (ptst pt/PowerThermalState)
+                (netst net/NetPolicyState) (job-id i64)) -> i64
+    (cond
+      ((not (bge/bgstate-clock-ok (bgstate-inner st))) (bge/BG-ERR-BAD-CLOCK))
+      ((auth-replacement? st a) (BG-ERR-STALE-AUTH))
+      ((and (not (auth-none? a)) (not (auth-replacement? st a)) (fences-stale? st a)) (BG-ERR-STALE-AUTH))
+      (t (let ((merged (merge-net st a netst)))
+           (horizon-code (bge/bge-gate (bgstate-inner merged) job-id
+                                       (lambda ((j bge/BgJob)) -> i64
+                                         (bg-env-gate merged a ptst netst j))))))))
+
+  ;; "1" for true and "0" for false.
+  (def- b01 ((b bool)) -> str (if b "1" "0"))
+
+  ;; Text that holds every field of st, equal only for equal states. The upstream canon comes first, so no
+  ;; queue field is reformatted here; every adapter field follows, with constraints in job-id order.
+  (def bg-canon ((st BgState)) -> str
+    (cat "MB-BG-V2|" (bge/bge-canon (bgstate-inner st)) "|"
+         (str (bgstate-last-barrier-gen st)) "," (str (bgstate-last-session-epoch st)) ","
+         (str (bgstate-last-focus-epoch st)) "," (bgstate-auth-identity st) ","
+         (str (bgstate-last-scanout-seq st)) "," (str (bgstate-last-trusted-ms st)) ","
+         (str (bgstate-pending-mask st)) "," (str (bgstate-quarantined-mask st)) ","
+         (str (bgstate-teardown-owed-mask st)) "," (b01 (bgstate-auth-locked st)) ","
+         (str (bgstate-auth-lock-state st)) "," (str (bgstate-net-barrier-floor st)) ","
+         (b01 (bgstate-net-locked st)) "," (str (bgstate-net-lock-seq st)) ","
+         (b01 (bgstate-net-quarantined st)) "," (b01 (bgstate-critical-shutdown st)) ","
+         (b01 (bgstate-net-pending st)) "|"
+         (canon-constraints (bgstate-constraints st))))
+
+  ;; 56-bit FNV-1a hash over every byte of the canonical text, so no field loses its upper bits and the
+  ;; hash can't drift from the canon it claims to cover.
+  (def bg-state-hash ((st BgState)) -> i64 (amhal/str-fnv1a-56 (bg-canon st)))
+
+  ;; 64-char hex SHA-256 of the canonical state.
+  (def bg-state-sha256 ((st BgState)) -> str (cr/sha256-hex (bg-canon st))))

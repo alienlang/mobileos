@@ -1,0 +1,1047 @@
+#!/usr/bin/env alien-run
+;;; tests/test_bg_job_scheduler.aln -- MobileOS gate over os.bg_job_engine.
+;;;
+;;; Every denial code, every fence rule and every cancellation path of
+;;; core/bg_job_scheduler.aln is pinned here: an unreported clock, each of the
+;;; four lock-fence variants, each power/thermal restriction, each network
+;;; restriction, stale authority snapshots, running-job cancellation,
+;;; charging and retry backoff delegation, constraint pruning, and the
+;;; native vs AArch64 vs zero-import Wasm32 hash parity. The session check
+;;; is the one named exception, since session moves only with focus and sequence here.
+;;;
+;;; Usage, from the repository root:
+;;;   ALIEN_HOME=/path/to/alien alien-run --lib-dir $ALIEN_HOME/lib --lib-dir . tests/test_bg_job_scheduler.aln
+
+(import sh :as shcmd)
+(import str :as s)
+(import os.consent_state :as cs)
+(import core.authority :as auth)
+(import core.power_thermal :as pt)
+(import core.net_policy :as net)
+(import core.bg_job_scheduler :as bg)
+(import os.bg_job_engine :as bge)
+
+;; Print one test result line and return 0 on pass or 1 on failure.
+(def- check ((name str) (ok bool)) -> i64 !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") name))
+    (if ok 0 1)))
+
+;; Unwrap the state of a BgResult.
+(def- bgs ((r bg/BgResult)) -> bg/BgState (bg/bgresult-state r))
+;; Result code of a BgResult.
+(def- bcode ((r bg/BgResult)) -> i64 (bg/bgresult-code r))
+;; Value of a BgResult.
+(def- bval ((r bg/BgResult)) -> i64 (bg/bgresult-value r))
+
+;; Base clock and interval: jobs scheduled at T0 are due at DUE.
+(def- T0 () -> i64 100000)
+;; First due time of a job scheduled at T0.
+(def- DUE () -> i64 160000)
+;; Scheduling interval of every test job.
+(def- INTERVAL () -> i64 60000)
+;; User owner of every test user job.
+(def- OWNER () -> str "app.notes")
+;; Daemon owner of every test system job.
+(def- DAEMON () -> str "sys.daemon")
+
+;; ---------------------------------------------------------------------------
+;; Environment builders
+;; ---------------------------------------------------------------------------
+
+;; Latch a current lock frame for a.
+(def- latch-lock ((a auth/AuthorityState) (ms i64) (seq i64)) -> auth/AuthorityState
+  (let ((sa (auth/authoritystate-scanout a)))
+    (auth/auth-on-lock-frame-presented a (cs/scanoutauthority-fence-gen sa)
+                                      (cs/scanoutauthority-scanout-gen sa) ms seq)))
+
+;; Latch a current neutral frame for a.
+(def- latch-neutral ((a auth/AuthorityState) (ms i64) (seq i64)) -> auth/AuthorityState
+  (let ((sa (auth/authoritystate-scanout a)))
+    (auth/auth-on-neutral-frame-presented a (cs/scanoutauthority-handoff-token sa)
+                                         (cs/scanoutauthority-scanout-gen sa) ms seq)))
+
+;; Fully unlocked authority (pin accepted, neutral frame latched), focused on app.notes.
+(def- auth-unlocked () -> auth/AuthorityState
+  (let* ((lk (latch-lock (auth/auth-advance-trusted-ms (auth/auth-init "1234") 100) 100 1))
+         (pin-ok (auth/auth-verify-pin lk "1234" 100)))
+    (auth/auth-focus-change (latch-neutral (auth/authresult-state pin-ok) 101 2) "app.notes" 102 3)))
+
+;; Unlocked with the neutral frame latched but no focus change (keeps focus-epoch 1).
+(def- auth-unlocked-nf () -> auth/AuthorityState
+  (latch-neutral (auth/authresult-state (auth/auth-verify-pin (latch-lock (auth/auth-advance-trusted-ms (auth/auth-init "1234") 100) 100 1) "1234" 100)) 101 2))
+
+;; Locked authority that was never unlocked.
+(def- auth-locked () -> auth/AuthorityState (auth/auth-init "1234"))
+
+;; Pin accepted but the neutral frame not yet latched: still fenced.
+(def- auth-neutral-pending () -> auth/AuthorityState
+  (auth/authresult-state
+    (auth/auth-verify-pin (latch-lock (auth/auth-advance-trusted-ms (auth/auth-init "1234") 100) 100 1)
+                          "1234" 100)))
+
+;; Grant a network capability through a presented consent prompt.
+(def- grant-network ((a0 auth/AuthorityState)) -> auth/AuthorityState
+  (let* ((a1 (auth/auth-focus-change a0 "app.power" 200 4))
+         (a2 (auth/auth-record-user-gesture (auth/auth-advance-trusted-ms a1 250) 250))
+         (a3 (auth/authresult-state
+               (auth/auth-request-consent (auth/auth-advance-trusted-ms a2 300)
+                 "app.power" (auth/CAP-NETWORK) (auth/LIFE-WHILE-IN-USE) "sync" 300 5 20 100 320 200)))
+         (pr (auth/authoritystate-active-prompt a3)))
+    (if (null pr) a3
+      (let* ((gen (auth/promptrequest-present-gen pr))
+             (digest (auth/promptrequest-content-digest pr))
+             (a4 (auth/auth-advance-trusted-ms (auth/auth-on-presented a3 gen digest 400 6 360 800) 1000))
+             (a5 (auth/authresult-state
+                   (auth/auth-accessible-activate a4 (auth/promptrequest-req-id pr) (auth/BTN-ALLOW)
+                                                  gen digest 1000 7)))
+             (pd (auth/authoritystate-pending-decision a5)))
+        (if (null pd) a5
+          (let* ((qid (auth/pendingdecision-query-id pd))
+                 (a6 (auth/authresult-state (auth/auth-on-source-heartbeat a5 0 qid 1000 7 1000)))
+                 (a7 (auth/authresult-state (auth/auth-on-source-heartbeat a6 1 qid 1000 7 1000)))
+                 (a8 (auth/authresult-state (auth/auth-on-source-heartbeat a7 2 qid 1000 7 1000))))
+            (auth/authresult-state (auth/auth-on-source-heartbeat a8 3 qid 1000 7 1000))))))))
+
+;; Unlocked with a pending service revocation and the barrier advanced.
+(def- auth-revoked () -> auth/AuthorityState
+  (auth/auth-revoke-all-grants (grant-network (auth-unlocked))))
+
+;; No longer lock-fenced after confirmed teardown, with SVC-NET still quarantined by the authority.
+(def- auth-net-quarantined () -> auth/AuthorityState
+  (let* ((rev (auth-revoked)) (g (auth/authoritystate-barrier-gen rev))
+         (q (auth/authresult-state (auth/auth-quarantine-service rev (auth/SVC-NET) g))))
+    (auth/authresult-state (auth/auth-confirm-service-teardown q (auth/SVC-NET) g))))
+
+;; The revocation of auth-revoked, acknowledged: the barrier advanced and no fence holds.
+(def- auth-acked () -> auth/AuthorityState
+  (let ((rev (auth-revoked)))
+    (auth/auth-ack-revoke rev (auth/SVC-NET) (auth/authoritystate-barrier-gen rev))))
+
+;; Genuine immediate lock of a, rather than a replayed initial state.
+(def- auth-locked-from ((a auth/AuthorityState)) -> auth/AuthorityState
+  (auth/auth-lock-immediate a nil 5000))
+
+;; Power state with full pass-through fields for its power state, thermal zone and low-power flag.
+(def- pt-mk ((ps i64) (zone i64) (low bool)) -> pt/PowerThermalState
+  (pt/make-PowerThermalState ps zone 8000 4000 30000 nil low nil nil 0 0 0 0
+                             1000 1000 1000 1000 1000 1 1 nil nil 0 0))
+
+;; Nominal power and thermal state.
+(def- pt-norm () -> pt/PowerThermalState (pt-mk (pt/PWR-ACTIVE) (pt/THERM-NOMINAL) nil))
+;; Doze state.
+(def- pt-doze () -> pt/PowerThermalState (pt-mk (pt/PWR-DOZE) (pt/THERM-NOMINAL) nil))
+;; Deep sleep state (deeper than doze, same deny code).
+(def- pt-deep () -> pt/PowerThermalState (pt-mk (pt/PWR-DEEP-SLEEP) (pt/THERM-NOMINAL) nil))
+;; Low-power state.
+(def- pt-low () -> pt/PowerThermalState (pt-mk (pt/PWR-ACTIVE) (pt/THERM-NOMINAL) t))
+;; Hot thermal zone (background jobs suspended).
+(def- pt-therm () -> pt/PowerThermalState (pt-mk (pt/PWR-ACTIVE) (pt/THERM-HOT) nil))
+;; Critical thermal zone without a shutdown latch (reports the thermal code).
+(def- pt-critz () -> pt/PowerThermalState (pt-mk (pt/PWR-ACTIVE) (pt/THERM-CRITICAL) nil))
+;; Latched critical shutdown.
+(def- pt-crit () -> pt/PowerThermalState (pt-mk (pt/PWR-CRITICAL-SHUTDOWN) (pt/THERM-NOMINAL) nil))
+
+;; Net state with Wi-Fi up and the given airplane, metered and quarantine flags.
+(def- net-mk ((sw bool) (metered bool) (quar bool)) -> net/NetPolicyState
+  (net/make-NetPolicyState (net/WIFI-CONNECTED) (net/CELL-OFF) (net/BT-OFF) nil sw metered
+                           nil nil nil nil nil nil nil quar nil nil 0 nil nil 1 1 0 0 0))
+
+;; Wi-Fi up, unmetered, no quarantine.
+(def- net-up () -> net/NetPolicyState (net-mk nil nil nil))
+;; Airplane mode on (the only radios off).
+(def- net-air () -> net/NetPolicyState
+  (net/make-NetPolicyState (net/WIFI-OFF) (net/CELL-OFF) (net/BT-OFF) nil t nil
+                           nil nil nil nil nil nil nil nil nil nil 0 nil nil 1 1 0 0 0))
+;; No data route at all (radios off, no airplane).
+(def- net-noroute () -> net/NetPolicyState
+  (net/make-NetPolicyState (net/WIFI-OFF) (net/CELL-OFF) (net/BT-OFF) nil nil nil
+                           nil nil nil nil nil nil nil nil nil nil 0 nil nil 1 1 0 0 0))
+;; Wi-Fi up but metered.
+(def- net-metered () -> net/NetPolicyState (net-mk nil t nil))
+;; Wi-Fi up with the network service quarantined.
+(def- net-quar () -> net/NetPolicyState (net-mk nil nil t))
+;; Wi-Fi up, with a recorded lock and no barrier history.
+(def- net-locked () -> net/NetPolicyState
+  (net/make-NetPolicyState (net/WIFI-CONNECTED) (net/CELL-OFF) (net/BT-OFF) nil nil nil
+                           nil nil nil nil nil t nil nil nil nil 0 nil nil 1 1 0 0 0))
+
+;; The unlocked-nf transitions on another PIN identity, so only identity differs.
+(def- auth-other-unlocked () -> auth/AuthorityState
+  (latch-neutral (auth/authresult-state
+                   (auth/auth-verify-pin
+                     (latch-lock (auth/auth-advance-trusted-ms
+                                   (auth/auth-init-with-salt "1234" "another-salt") 100) 100 1)
+                     "1234" 100)) 101 2))
+
+;; ---------------------------------------------------------------------------
+;; Worlds and gates
+;; ---------------------------------------------------------------------------
+
+;; A fresh world: clock reported, one queued job with its constraint entry.
+(struct BgWorld (st bg/BgState) (job i64))
+
+;; Fresh world with a user job due at DUE and the given network flags.
+(def- fresh ((needs-net bool) (allow-met bool)) -> BgWorld
+  (let* ((st1 (bgs (bg/bg-report-clock (bg/bg-init) t (T0))))
+         (r (bg/bg-schedule st1 (OWNER) nil (INTERVAL) needs-net allow-met (T0))))
+    (make-bgworld (bgs r) (bval r))))
+
+;; Fresh world with a system job due at DUE.
+(def- fresh-sys () -> BgWorld
+  (let* ((st1 (bgs (bg/bg-report-clock (bg/bg-init) t (T0))))
+         (r (bg/bg-schedule-system st1 (DAEMON) nil (INTERVAL) (T0))))
+    (make-bgworld (bgs r) (bval r))))
+
+;; Fresh world with the unlocked fences recorded and a user job due at DUE.
+(def- fresh-synced ((needs-net bool) (allow-met bool)) -> BgWorld
+  (let* ((st1 (bgs (bg/bg-report-clock (bg/bg-init) t (T0))))
+         (st2 (bgs (bg/bg-sync-environment st1 (auth-unlocked) (pt-norm) (T0))))
+         (r (bg/bg-schedule st2 (OWNER) nil (INTERVAL) needs-net allow-met (T0))))
+    (make-bgworld (bgs r) (bval r))))
+
+;; Sync w with the environment, advance the clock to the due time and ask the gate.
+(def- gate-code ((ww BgWorld) (a auth/AuthorityState) (p pt/PowerThermalState)
+                 (n net/NetPolicyState)) -> i64
+  (let* ((sy (bg/bg-sync-environment (bgworld-st ww) a p (T0)))
+         (st (bgs (bg/bg-report-clock (bgs sy) t (DUE)))))
+    (bg/bg-gate st a p n (bgworld-job ww))))
+
+;; Status of job jid in st, or -1.
+(def- status-of ((st bg/BgState) (jid i64)) -> i64
+  (let ((j (bg/bg-find-job st jid)))
+    (if (null j) -1 (bge/bgjob-status j))))
+
+;; Run id of job jid in st, or -1.
+(def- run-of ((st bg/BgState) (jid i64)) -> i64
+  (let ((j (bg/bg-find-job st jid)))
+    (if (null j) -1 (bge/bgjob-run-id j))))
+
+;; Retries of job jid in st, or -1.
+(def- ret-of ((st bg/BgState) (jid i64)) -> i64
+  (let ((j (bg/bg-find-job st jid)))
+    (if (null j) -1 (bge/bgjob-retries j))))
+
+;; Due time of job jid in st, or -1.
+(def- due-of ((st bg/BgState) (jid i64)) -> i64
+  (let ((j (bg/bg-find-job st jid)))
+    (if (null j) -1 (bge/bgjob-next-ms j))))
+
+;; Outcome of job jid in st, or -1.
+(def- out-of ((st bg/BgState) (jid i64)) -> i64
+  (let ((j (bg/bg-find-job st jid)))
+    (if (null j) -1 (bge/bgjob-outcome j))))
+
+;; ---------------------------------------------------------------------------
+;; Block 1: clock, scheduling and the admission gate
+;; ---------------------------------------------------------------------------
+
+;; An unreported clock admits and starts nothing; a reported clock changes that.
+(def- test-clock-and-scheduling () -> i64 !io
+  (let* ((st0 (bg/bg-init))
+         (bad (bg/bg-schedule st0 (OWNER) nil (INTERVAL) nil nil (T0)))
+         (st1 (bgs (bg/bg-report-clock st0 t (T0))))
+         (su (bg/bg-schedule st1 (OWNER) nil (INTERVAL) nil nil (T0)))
+         (ss (bg/bg-schedule-system (bgs su) (DAEMON) nil (INTERVAL) (T0)))
+         (tick-unrep (bg/bg-tick st0 (auth-unlocked) (pt-norm) (net-up) (T0)))
+         (tick (bg/bg-tick (bgs su) (auth-unlocked) (pt-norm) (net-up) (DUE))))
+    (+ (check "BG-01 unreported clock refuses scheduling"
+              (= (bcode bad) (bge/BG-ERR-BAD-CLOCK)))
+       (check "BG-02 unreported clock starts nothing"
+              (= (bcode tick-unrep) (bge/BG-ERR-BAD-CLOCK)))
+       (check "BG-03 user job and system job schedule after a live report"
+              (and (= (bcode su) (bge/BG-OK)) (= (bcode ss) (bge/BG-OK))
+                   (= (bval su) 1) (= (bval ss) 2)))
+       (check "BG-04 a due user job starts under nominal environment"
+              (and (= (bcode tick) (bge/BG-OK)) (= (bval tick) 1)
+                   (= (status-of (bgs tick) (bval su)) (bge/JOB-RUNNING))))
+       (check "BG-05 system-owner name is refused for user jobs"
+              (= (bcode (bg/bg-schedule st1 "sys.daemon" nil (INTERVAL) nil nil (T0)))
+                 (bge/BG-ERR-BAD-OWNER))))))
+
+;; Each lock-fence variant denies user jobs but not system jobs.
+(def- test-lock-fence () -> i64 !io
+  (let* ((a-lock (auth-locked)) (a-neu (auth-neutral-pending)) (a-rev (auth-revoked))
+         (f-lock (gate-code (fresh nil nil) a-lock (pt-norm) (net-up)))
+         (f-neu (gate-code (fresh nil nil) a-neu (pt-norm) (net-up)))
+         (f-rev (gate-code (fresh nil nil) a-rev (pt-norm) (net-up)))
+         (s-lock (gate-code (fresh-sys) a-lock (pt-norm) (net-up)))
+         (s-rev (gate-code (fresh-sys) a-rev (pt-norm) (net-up))))
+    (+ (check "BG-06 lock-fence fixtures are fenced"
+              (and (auth/lock-fenced? a-lock) (auth/lock-fenced? a-neu) (auth/lock-fenced? a-rev)
+                   (auth/authoritystate-revocation-pending a-rev)
+                   (not (auth/lock-fenced? (auth-unlocked)))))
+       (check "BG-07 locked, neutral-pending and revoked authorities deny user jobs"
+              (and (= f-lock (bg/BG-DENY-LOCKED)) (= f-neu (bg/BG-DENY-LOCKED))
+                   (= f-rev (bg/BG-DENY-LOCKED))))
+       (check "BG-08 system jobs run through the lock fence"
+              (and (= s-lock (bge/BG-OK)) (= s-rev (bge/BG-OK)))))))
+
+;; Power and thermal denials, in order, with the system bypass.
+(def- test-power-thermal () -> i64 !io
+  (let* ((doz (gate-code (fresh nil nil) (auth-unlocked) (pt-doze) (net-up)))
+         (dep (gate-code (fresh nil nil) (auth-unlocked) (pt-deep) (net-up)))
+         (low (gate-code (fresh nil nil) (auth-unlocked) (pt-low) (net-up)))
+         (the (gate-code (fresh nil nil) (auth-unlocked) (pt-therm) (net-up)))
+         (crz (gate-code (fresh nil nil) (auth-unlocked) (pt-critz) (net-up)))
+         (cri (gate-code (fresh nil nil) (auth-unlocked) (pt-crit) (net-up)))
+         (sdoz (gate-code (fresh-sys) (auth-unlocked) (pt-doze) (net-up)))
+         (slow (gate-code (fresh-sys) (auth-unlocked) (pt-low) (net-up)))
+         (sthe (gate-code (fresh-sys) (auth-unlocked) (pt-therm) (net-up)))
+         (scri (gate-code (fresh-sys) (auth-unlocked) (pt-crit) (net-up)))
+         (both (gate-code (fresh nil nil) (auth-locked) (pt-doze) (net-up))))
+    (+ (check "BG-09 doze and deep sleep both deny with the doze code"
+              (and (= doz (bg/BG-DENY-DOZE)) (= dep (bg/BG-DENY-DOZE))))
+       (check "BG-10 low power and thermal suspension deny distinctly"
+              (and (= low (bg/BG-DENY-LOW-POWER)) (= the (bg/BG-DENY-THERMAL))
+                   (= crz (bg/BG-DENY-THERMAL))))
+       (check "BG-11 critical shutdown denies user and system jobs"
+              (and (= cri (bg/BG-DENY-CRITICAL)) (= scri (bg/BG-DENY-CRITICAL))))
+       (check "BG-12 system jobs run through doze, low power and thermal"
+              (and (= sdoz (bge/BG-OK)) (= slow (bge/BG-OK)) (= sthe (bge/BG-OK))))
+       (check "BG-13 first match wins: lock before doze"
+              (= both (bg/BG-DENY-LOCKED))))))
+
+;; Network denials apply only to jobs tagged needs-network.
+(def- test-network () -> i64 !io
+  (let* ((air (gate-code (fresh t nil) (auth-unlocked) (pt-norm) (net-air)))
+         (rte (gate-code (fresh t nil) (auth-unlocked) (pt-norm) (net-noroute)))
+         (met (gate-code (fresh t nil) (auth-unlocked) (pt-norm) (net-metered)))
+         (alw (gate-code (fresh t t) (auth-unlocked) (pt-norm) (net-metered)))
+         (quar (gate-code (fresh t nil) (auth-unlocked) (pt-norm) (net-quar)))
+         (off (gate-code (fresh nil nil) (auth-unlocked) (pt-norm) (net-air)))
+         (ok (gate-code (fresh t nil) (auth-unlocked) (pt-norm) (net-up))))
+    (+ (check "BG-14 airplane, no route, metered and quarantine deny distinctly"
+              (and (= air (bg/BG-DENY-AIRPLANE)) (= rte (bg/BG-DENY-NO-ROUTE))
+                   (= met (bg/BG-DENY-METERED)) (= quar (bg/BG-DENY-NET-QUARANTINED))))
+       (check "BG-15 metered jobs run when metered is allowed"
+              (= alw (bge/BG-OK)))
+       (check "BG-16 jobs with no network flag ignore the radio"
+              (= off (bge/BG-OK)))
+       (check "BG-17 a network job runs with a route up"
+              (= ok (bge/BG-OK))))))
+
+;; ---------------------------------------------------------------------------
+;; Block 2: fences, cancellation and delegation
+;; ---------------------------------------------------------------------------
+
+;; Start a user job and return the world it runs in.
+(def- running-world-for ((a auth/AuthorityState)) -> BgWorld
+  (let* ((w (fresh nil nil))
+         (tick (bg/bg-tick (bgworld-st w) a (pt-norm) (net-up) (DUE))))
+    (make-bgworld (bgs tick) (bgworld-job w))))
+
+;; Start a user job and return the world it runs in (unlocked fences).
+(def- running-world () -> BgWorld (running-world-for (auth-unlocked)))
+
+;; A running user job is cancelled on lock, barrier advance and shutdown, and stays through doze.
+(def- test-cancellation () -> i64 !io
+  (let* ((w1 (running-world-for (auth-unlocked-nf)))
+         (c1 (bg/bg-sync-environment (bgworld-st w1) (auth-locked-from (auth-unlocked-nf)) (pt-norm) (DUE)))
+         (w2 (running-world))
+         (c2 (bg/bg-sync-environment (bgworld-st w2) (auth-revoked) (pt-norm) (DUE)))
+         (w3 (running-world))
+         (c3 (bg/bg-sync-environment (bgworld-st w3) (auth-unlocked) (pt-crit) (DUE)))
+         (w4 (running-world))
+         (c4 (bg/bg-sync-environment (bgworld-st w4) (auth-unlocked) (pt-doze) (DUE)))
+         (sw (fresh-sys))
+         (sysw (make-bgworld (bgs (bg/bg-tick (bgworld-st sw) (auth-unlocked) (pt-norm) (net-up) (DUE))) (bgworld-job sw)))
+         (c5 (bg/bg-sync-environment (bgworld-st sysw) (auth-unlocked) (pt-crit) (DUE))))
+    (+ (check "BG-18 running user job is cancelled on lock and on barrier advance"
+              (and (= (bval c1) 1) (= (bval c2) 1)
+                   (= (status-of (bgs c1) (bgworld-job w1)) (bge/JOB-TEARDOWN))
+                   (= (status-of (bgs c2) (bgworld-job w2)) (bge/JOB-TEARDOWN))
+                   (= (len (bg/bg-running (bgs c1))) 0) (= (len (bg/bg-running (bgs c2))) 0)))
+       (check "BG-19 running user job is cancelled on critical shutdown"
+              (and (= (bval c3) 1) (= (status-of (bgs c3) (bgworld-job w3)) (bge/JOB-TEARDOWN))))
+       (check "BG-20 the same with a system job"
+              (and (= (bval c5) 1) (= (status-of (bgs c5) (bgworld-job sw)) (bge/JOB-TEARDOWN))))
+       (check "BG-21 doze cancels nothing"
+              (and (= (bval c4) 0) (= (status-of (bgs c4) (bgworld-job w4)) (bge/JOB-RUNNING)))))))
+
+;; Cancelled runs unwind through teardown and are charged.
+(def- test-teardown-charge () -> i64 !io
+  (let* ((w1 (running-world-for (auth-unlocked-nf)))
+         (c1 (bg/bg-sync-environment (bgworld-st w1) (auth-locked-from (auth-unlocked-nf)) (pt-norm) (DUE)))
+         (rid (run-of (bgs c1) (bgworld-job w1)))
+         (conf (bg/bg-confirm-teardown (bgs c1) (OWNER) (bgworld-job w1) rid (fx+ (DUE) 500)))
+         (used (bg/bg-owner-used-ms (bgs conf) (OWNER))))
+    (check "BG-22 teardown confirmation closes the charge"
+           (and (= (bcode conf) (bge/BG-OK)) (= used 500)
+                (= (status-of (bgs conf) (bgworld-job w1)) -1)))))
+
+;; Stale authority snapshots never weaken a recorded fence.
+(def- test-stale-fences () -> i64 !io
+  (let* ((w (fresh nil nil))
+         (st1 (bgs (bg/bg-sync-environment (bgworld-st w) (auth-unlocked) (pt-norm) (T0))))
+         (stale-focus (bg/bg-sync-environment st1 (auth-locked) (pt-norm) (T0)))
+         (st2 (bgs (bg/bg-sync-environment st1
+                  (auth/auth-focus-change (auth-unlocked) "app.files" 200 9) (pt-norm) (T0))))
+         (stale-back (bg/bg-sync-environment st2 (auth-unlocked) (pt-norm) (T0)))
+         (w2 (fresh nil nil))
+         (r1 (bgs (bg/bg-sync-environment (bgworld-st w2) (auth-revoked) (pt-norm) (T0))))
+         (stale-barrier (bg/bg-sync-environment r1 (auth-unlocked) (pt-norm) (T0)))
+         (w3 (fresh nil nil))
+         (s1 (bgs (bg/bg-sync-environment (bgworld-st w3) (auth-unlocked) (pt-norm) (T0)))))
+    (+ (check "BG-23 rolled-back focus epoch is refused"
+              (and (= (bcode stale-focus) (bg/BG-ERR-STALE-AUTH))
+                   (= (bcode stale-back) (bg/BG-ERR-STALE-AUTH))))
+       (check "BG-24 rolled-back barrier is refused"
+              (= (bcode stale-barrier) (bg/BG-ERR-STALE-AUTH)))
+       (check "BG-25 advancing focus is accepted and records the new epoch"
+              (and (= (bcode (bg/bg-sync-environment st1
+                    (auth/auth-focus-change (auth-unlocked) "app.files" 200 9) (pt-norm) (T0)))
+                    (bge/BG-OK))
+                   (= (bg/bgstate-last-focus-epoch st2) 3)))
+       (check "BG-26 the gate also refuses stale snapshots"
+              (and (= (bg/bg-gate s1 (auth-locked) (pt-norm) (net-up) (bgworld-job w3))
+                      (bg/BG-ERR-STALE-AUTH))
+                   (= (bg/bg-gate s1 (auth-unlocked) (pt-norm) (net-up) (bgworld-job w3))
+                      (bge/BG-DENY-NOT-DUE)))))))
+
+;; Timeout kills charge the owner and retry with the upstream backoff, until dead letter.
+(def- test-retry-dead-letter () -> i64 !io
+  (let* ((w (fresh-synced nil nil)) (jid (bgworld-job w))
+         (t1 (bg/bg-tick (bgworld-st w) (auth-unlocked) (pt-norm) (net-up) (DUE)))
+         (k1 (bg/bg-tick (bgs t1) (auth-unlocked) (pt-norm) (net-up) (fx+ (DUE) 10001)))
+         (cf1 (bg/bg-confirm-teardown (bgs k1) (OWNER) jid (run-of (bgs k1) jid) (fx+ (DUE) 10001)))
+         (jmp1 (bgs (bg/bg-report-clock (bgs cf1) t 3771002)))
+         (t2 (bg/bg-tick jmp1 (auth-unlocked) (pt-norm) (net-up) 3771002))
+         (k2 (bg/bg-tick (bgs t2) (auth-unlocked) (pt-norm) (net-up) 3781003))
+         (cf2 (bg/bg-confirm-teardown (bgs k2) (OWNER) jid (run-of (bgs k2) jid) 3781003))
+         (jmp2 (bgs (bg/bg-report-clock (bgs cf2) t 7381004)))
+         (t3 (bg/bg-tick jmp2 (auth-unlocked) (pt-norm) (net-up) 7381004))
+         (k3 (bg/bg-tick (bgs t3) (auth-unlocked) (pt-norm) (net-up) 7391005))
+         (cf3 (bg/bg-confirm-teardown (bgs k3) (OWNER) jid (run-of (bgs k3) jid) 7391005))
+         (jmp (bgs (bg/bg-report-clock (bgs cf3) t 10991006)))
+         (t4 (bg/bg-tick jmp (auth-unlocked) (pt-norm) (net-up) 10991006))
+         (k4 (bg/bg-tick (bgs t4) (auth-unlocked) (pt-norm) (net-up) 11001007))
+         (cf4 (bg/bg-confirm-teardown (bgs k4) (OWNER) jid (run-of (bgs k4) jid) 11001007))
+         (fin (bgs cf4)))
+    (+ (check "BG-27 first timeout charges 10001 and backs off 60000"
+              (and (= (bval t1) 1) (= (bcode cf1) (bge/BG-OK))
+                   (= (ret-of (bgs cf1) jid) 1) (= (due-of (bgs cf1) jid) 230001)
+                   (fx> (bg/bg-owner-used-ms (bgs cf1) (OWNER)) 0)))
+       (check "BG-28 second timeout backs off 120000"
+              (and (= (ret-of (bgs cf2) jid) 2) (= (due-of (bgs cf2) jid) 3901003)))
+       (check "BG-29 fourth timeout dead-letters and prunes the constraint"
+              (and (= (bval t4) 1) (= (bcode cf4) (bge/BG-OK))
+                   (= (status-of fin jid) (bge/JOB-DEAD-LETTERED))
+                   (= (len (bg/bgstate-constraints fin)) 0)
+                   (= (bg/bg-owner-used-ms fin (OWNER)) 10001))))))
+
+;; One-shot completion, cancel and owner removal clean up rows and constraints.
+(def- test-lifecycle-cleanup () -> i64 !io
+  (let* ((w (running-world)) (jid (bgworld-job w))
+         (cmp (bg/bg-complete (bgworld-st w) (OWNER) jid (run-of (bgworld-st w) jid) (fx+ (DUE) 10)))
+         (fin (bgs (bg/bg-confirm-teardown (bgs cmp) (OWNER) jid (run-of (bgs cmp) jid) (fx+ (DUE) 10))))
+         (w2 (fresh nil nil))
+         (c1 (bg/bg-cancel (bgworld-st w2) (OWNER) (bgworld-job w2) (T0)))
+         (w3 (fresh nil nil))
+         (r2 (bg/bg-schedule (bgworld-st w3) "app.calc" nil (INTERVAL) t nil (T0)))
+         (rm (bg/bg-remove-owner (bgs r2) "app.calc" (T0)))
+         (w4 (running-world))
+         (c2 (bg/bg-cancel (bgworld-st w4) (OWNER) (bgworld-job w4) (DUE))))
+    (+ (check "BG-30 one-shot completion drops the job and its constraint"
+              (and (= (bcode cmp) (bge/BG-OK)) (= (status-of fin jid) -1)
+                   (= (len (bg/bgstate-constraints fin)) 0)
+                   (= (bg/bg-owner-used-ms fin (OWNER)) 10)))
+       (check "BG-31 cancelling a queued or running job drops its constraint at once"
+              (and (= (bcode c1) (bge/BG-OK)) (= (len (bg/bgstate-constraints (bgs c1))) 0)
+                   (= (bcode c2) (bge/BG-OK))
+                   (= (status-of (bgs c2) (bgworld-job w4)) (bge/JOB-TEARDOWN))
+                   (= (len (bg/bgstate-constraints (bgs c2))) 0)))
+       (check "BG-32 owner removal prunes its constraints"
+              (and (= (bval rm) 1) (= (status-of (bgs rm) (bval r2)) -1)
+                   (= (len (bg/bgstate-constraints (bgs rm))) 1))))))
+
+;; Churn cannot leak constraint rows.
+(def- churn ((st bg/BgState) (n i64)) -> i64
+  (if (fx<= n 0)
+    0
+    (let* ((r (bg/bg-schedule st (OWNER) nil (INTERVAL) t nil (T0)))
+           (c (bg/bg-cancel (bgs r) (OWNER) (bval r) (T0)))
+           (st2 (bgs c)))
+      (+ (if (= (len (bg/bgstate-constraints st2)) 0) 0 1)
+         (churn st2 (fx- n 1))))))
+
+;; Thirty schedule/cancel cycles leave the table empty.
+(def- test-churn () -> i64 !io
+  (let ((st (bgs (bg/bg-report-clock (bg/bg-init) t (T0)))))
+    (check "BG-33 churn leaves no constraint rows" (= (churn st 30) 0))))
+
+;; Set and clear update the table; a missing job prunes at once.
+(def- test-constraint-api () -> i64 !io
+  (let* ((w (fresh nil nil))
+         (st1 (bg/bg-set-constraint (bgworld-st w) (bgworld-job w) t nil))
+         (due-st (bgs (bg/bg-report-clock st1 t (DUE))))
+         (g1 (bg/bg-gate due-st (auth-unlocked) (pt-norm) (net-noroute) (bgworld-job w)))
+         (st2 (bg/bg-clear-constraint st1 (bgworld-job w)))
+         (g2 (bg/bg-gate (bgs (bg/bg-report-clock st2 t (DUE)))
+                        (auth-unlocked) (pt-norm) (net-noroute) (bgworld-job w)))
+         (st3 (bg/bg-set-constraint (bgworld-st w) 987654321 t nil)))
+    (check "BG-34 set/clear flip admission; a missing job prunes at once"
+           (and (= g1 (bg/BG-DENY-NO-ROUTE)) (= g2 (bge/BG-OK))
+                (= (len (bg/bgstate-constraints st3)) 1)))))
+
+;; A refused clock or timestamp records no fence and cancels nothing.
+(def- test-invalid-sync () -> i64 !io
+  (let* ((w (fresh nil nil))
+         (far (auth/auth-focus-change (auth-unlocked) "app.files" 200 9))
+         (reg (bg/bg-sync-environment (bgworld-st w) far (pt-norm) (fx- (T0) 1)))
+         (big (bg/bg-sync-environment (bgworld-st w) far (pt-norm) (fx+ (bge/MAX-TS-MS) 1)))
+         (poi (bgs (bg/bg-report-clock (bgworld-st w) nil (T0))))
+         (psync (bg/bg-sync-environment poi far (pt-norm) (T0)))
+         (unrep (bg/bg-sync-environment (bg/bg-init) far (pt-norm) (T0)))
+         (w2 (running-world-for (auth-unlocked-nf)))
+         (rlock (bg/bg-sync-environment (bgworld-st w2) (auth-locked) (pt-norm) (fx- (DUE) 1))))
+    (+ (check "BG-35 regressing or out-of-range sync is refused unchanged"
+              (and (= (bcode reg) (bge/BG-ERR-REGRESSIVE-TS))
+                   (= (bcode big) (bge/BG-ERR-REGRESSIVE-TS))
+                   (equal (bg/bg-canon (bgs reg)) (bg/bg-canon (bgworld-st w)))
+                   (= (bcode (bg/bg-sync-environment (bgs reg) (auth-unlocked) (pt-norm) (T0)))
+                      (bge/BG-OK))
+                   (= (bcode rlock) (bge/BG-ERR-REGRESSIVE-TS))
+                   (equal (bg/bg-canon (bgs rlock)) (bg/bg-canon (bgworld-st w2)))))
+       (check "BG-36 poisoned or unreported clock sync records no fence"
+              (and (= (bcode psync) (bge/BG-ERR-BAD-CLOCK))
+                   (= (bcode unrep) (bge/BG-ERR-BAD-CLOCK))
+                   (equal (bg/bg-canon (bgs psync)) (bg/bg-canon poi))
+                   (= (bg/bgstate-last-focus-epoch (bgs unrep)) 0))))))
+
+;; Fence cancellation removes even a periodic job, and critical outranks lock.
+(def- test-fence-removal-order () -> i64 !io
+  (let* ((st1 (bgs (bg/bg-report-clock (bg/bg-init) t (T0))))
+         (r (bg/bg-schedule st1 (OWNER) t (INTERVAL) t nil (T0)))
+         (tick (bg/bg-tick (bgs r) (auth-unlocked-nf) (pt-norm) (net-up) (DUE)))
+         (c (bg/bg-sync-environment (bgs tick) (auth-locked-from (auth-unlocked-nf)) (pt-norm) (DUE)))
+         (conf (bg/bg-confirm-teardown (bgs c) (OWNER) (bval r)
+                                        (run-of (bgs c) (bval r)) (fx+ (DUE) 500))))
+    (check "BG-37 lock removes a periodic job on teardown; critical outranks lock"
+           (and (= (bval tick) 1) (= (bval c) 1)
+                (= (status-of (bgs c) (bval r)) (bge/JOB-TEARDOWN))
+                (= (status-of (bgs conf) (bval r)) -1)
+                (= (len (bg/bgstate-constraints (bgs c))) 0)
+                (= (gate-code (fresh nil nil) (auth-locked) (pt-crit) (net-up))
+                   (bg/BG-DENY-CRITICAL))))))
+
+;; The authority quarantine denies network work even when the network snapshot is stale.
+(def- test-authority-quarantine () -> i64 !io
+  (let* ((aq (auth-net-quarantined))
+         (w (fresh t nil))
+         (tk (bg/bg-tick (bgworld-st w) aq (pt-norm) (net-up) (DUE)))
+         (w2 (fresh nil nil))
+         (off (bg/bg-tick (bgworld-st w2) aq (pt-norm) (net-up) (DUE)))
+         (w3 (fresh t nil))
+         (back (bg/bg-tick (bgworld-st w3) (auth/auth-service-restarted aq (auth/SVC-NET))
+                           (pt-norm) (net-up) (DUE))))
+    (check "BG-38 authority SVC-NET quarantine beats a stale Wi-Fi-up snapshot"
+           (and (not (auth/lock-fenced? aq))
+                (= (len (auth/authoritystate-quarantined-services aq)) 1)
+                (= (gate-code (fresh t nil) aq (pt-norm) (net-up)) (bg/BG-DENY-NET-QUARANTINED))
+                (= (bcode tk) (bge/BG-OK)) (= (bval tk) 0)
+                (= (bval off) 1) (= (bval back) 1)))))
+
+;; A periodic job whose owner has 1 ms of quota left, started on that limit.
+(def- quota-world () -> BgWorld
+  (let* ((s1 (bgs (bg/bg-report-clock (bg/bg-init) t (T0))))
+         (r (bg/bg-schedule s1 (OWNER) t (INTERVAL) t nil (T0))) (jid (bval r))
+         (t1 (bg/bg-tick (bgs r) (auth-unlocked-nf) (pt-norm) (net-up) (DUE)))
+         (cmp (bg/bg-complete (bgs t1) (OWNER) jid (run-of (bgs t1) jid) (fx+ (DUE) 10)))
+         (conf (bg/bg-confirm-teardown (bgs cmp) (OWNER) jid (run-of (bgs cmp) jid)
+                                        (fx+ (DUE) 29999)))
+         (t2 (bg/bg-tick (bgs conf) (auth-unlocked-nf) (pt-norm) (net-up) (due-of (bgs conf) jid))))
+    (make-bgworld (bgs t2) jid)))
+
+;; The fourth run of a job, reached through three confirmed timeouts.
+(def- dead-world () -> BgWorld
+  (let* ((w (fresh nil nil)) (jid (bgworld-job w)) (a (auth-unlocked-nf))
+         (t1 (bg/bg-tick (bgworld-st w) a (pt-norm) (net-up) (DUE)))
+         (k1 (bg/bg-tick (bgs t1) a (pt-norm) (net-up) (fx+ (DUE) 10001)))
+         (cf1 (bg/bg-confirm-teardown (bgs k1) (OWNER) jid (run-of (bgs k1) jid) (fx+ (DUE) 10001)))
+         (t2 (bg/bg-tick (bgs (bg/bg-report-clock (bgs cf1) t 3771002)) a (pt-norm) (net-up) 3771002))
+         (k2 (bg/bg-tick (bgs t2) a (pt-norm) (net-up) 3781003))
+         (cf2 (bg/bg-confirm-teardown (bgs k2) (OWNER) jid (run-of (bgs k2) jid) 3781003))
+         (t3 (bg/bg-tick (bgs (bg/bg-report-clock (bgs cf2) t 7381004)) a (pt-norm) (net-up) 7381004))
+         (k3 (bg/bg-tick (bgs t3) a (pt-norm) (net-up) 7391005))
+         (cf3 (bg/bg-confirm-teardown (bgs k3) (OWNER) jid (run-of (bgs k3) jid) 7391005))
+         (t4 (bg/bg-tick (bgs (bg/bg-report-clock (bgs cf3) t 10991006)) a (pt-norm) (net-up) 10991006)))
+    (make-bgworld (bgs t4) jid)))
+
+;; Overruns reconcile before a fence decides cancellations, so the engine outcome stands.
+(def- test-reconcile-overruns () -> i64 !io
+  (let* ((q (quota-world)) (qid (bgworld-job q))
+         (qlock (bg/bg-sync-environment (bgworld-st q) (auth-locked-from (auth-unlocked-nf)) (pt-norm) 250001))
+         (qconf (bg/bg-confirm-teardown (bgs qlock) (OWNER) qid (run-of (bgs qlock) qid) 250001))
+         (w (running-world-for (auth-unlocked-nf))) (jid (bgworld-job w))
+         (tlock (bg/bg-sync-environment (bgworld-st w) (auth-locked-from (auth-unlocked-nf)) (pt-norm) (fx+ (DUE) 10001)))
+         (tconf (bg/bg-confirm-teardown (bgs tlock) (OWNER) jid (run-of (bgs tlock) jid)
+                                         (fx+ (DUE) 10001)))
+         (d (dead-world)) (did (bgworld-job d))
+         (dlock (bg/bg-sync-environment (bgworld-st d) (auth-locked-from (auth-unlocked-nf)) (pt-norm) 11001007))
+         (dconf (bg/bg-confirm-teardown (bgs dlock) (OWNER) did (run-of (bgs dlock) did) 11001007)))
+    (+ (check "BG-39 a lock doesn't count or delete a quota-killed periodic job"
+              (and (= (status-of (bgworld-st q) qid) (bge/JOB-RUNNING))
+                   (= (bval qlock) 0) (= (out-of (bgs qlock) qid) (bge/OUT-QUOTA-KILLED))
+                   (= (status-of (bgs qlock) qid) (bge/JOB-TEARDOWN))
+                   (= (status-of (bgs qconf) qid) (bge/JOB-QUEUED))
+                   (= (due-of (bgs qconf) qid) 310001)
+                   (= (len (bg/bgstate-constraints (bgs qconf))) 1)))
+       (check "BG-40 timeouts and dead letters keep their engine outcome under a lock"
+              (and (= (bval tlock) 0) (= (out-of (bgs tlock) jid) (bge/OUT-TIMEOUT-KILLED))
+                   (= (ret-of (bgs tconf) jid) 1) (= (status-of (bgs tconf) jid) (bge/JOB-QUEUED))
+                   (= (due-of (bgs tconf) jid) 230001)
+                   (= (bval dlock) 0) (= (out-of (bgs dlock) did) (bge/OUT-TIMEOUT-KILLED))
+                   (= (ret-of (bgs dconf) did) 4)
+                   (= (status-of (bgs dconf) did) (bge/JOB-DEAD-LETTERED)))))))
+
+;; A successful sync sets a floor, and horizon errors don't masquerade as refusals.
+(def- test-sync-floor-horizon () -> i64 !io
+  (let* ((w (fresh nil nil))
+         (sy (bg/bg-sync-environment (bgworld-st w) (auth-unlocked) (pt-norm) 170000))
+         (back (bg/bg-tick (bgs sy) (auth-unlocked) (pt-norm) (net-up) (DUE)))
+         (on (bg/bg-tick (bgs sy) (auth-unlocked) (pt-norm) (net-up) 170000))
+         (w2 (fresh nil nil)) (mx (bge/MAX-TS-MS))
+         (hz (bg/bg-tick (bgworld-st w2) (auth-unlocked) (pt-norm) (net-up) mx))
+         (reg (bg/bg-tick (bgworld-st w2) (auth-unlocked) (pt-norm) (net-up) (fx- (T0) 1)))
+         (at-max (bgs (bg/bg-sync-environment (bgworld-st w2) (auth-unlocked) (pt-norm) mx)))
+         (w3 (fresh nil nil))
+         (shz (bg/bg-schedule (bgworld-st w3) "app.calc" nil (INTERVAL) nil nil (fx- mx 60000)))
+         (sreg (bg/bg-schedule (bgworld-st w3) "app.calc" nil (INTERVAL) nil nil (fx- (T0) 1)))
+         (yhz (bg/bg-schedule-system (bgworld-st w3) (DAEMON) nil (INTERVAL) (fx- mx 60000)))
+         (poi (bg/bg-report-clock (bgworld-st w3) t (fx- (T0) 1))))
+    (+ (check "BG-41 a sync that cancels nothing still establishes its timestamp floor"
+              (and (= (bcode sy) (bge/BG-OK)) (= (bval sy) 0)
+                   (= (bcode back) (bge/BG-ERR-REGRESSIVE-TS))
+                   (equal (bg/bg-canon (bgs back)) (bg/bg-canon (bgs sy)))
+                   (= (bval on) 1)))
+       (+ (check "BG-42 a committed tick horizon differs from an unchanged regression"
+                 (and (= (bcode hz) (bg/BG-ERR-HORIZON))
+                      (not (equal (bg/bg-canon (bgs hz)) (bg/bg-canon (bgworld-st w2))))
+                      (= (bcode reg) (bge/BG-ERR-REGRESSIVE-TS))
+                      (equal (bg/bg-canon (bgs reg)) (bg/bg-canon (bgworld-st w2)))
+                      (= (bg/bg-gate at-max (auth-unlocked) (pt-norm) (net-up) (bgworld-job w2))
+                         (bg/BG-ERR-HORIZON))))
+          (check "BG-43 scheduling horizons commit; a regressing clock report poisons"
+                 (and (= (bcode shz) (bg/BG-ERR-HORIZON)) (= (bcode yhz) (bg/BG-ERR-HORIZON))
+                      (not (equal (bg/bg-canon (bgs shz)) (bg/bg-canon (bgworld-st w3))))
+                      (= (bcode sreg) (bge/BG-ERR-REGRESSIVE-TS))
+                      (equal (bg/bg-canon (bgs sreg)) (bg/bg-canon (bgworld-st w3)))
+                      (= (bcode poi) (bge/BG-ERR-REGRESSIVE-TS))
+                      (not (equal (bg/bg-canon (bgs poi)) (bg/bg-canon (bgworld-st w3))))
+                      (= (bcode (bg/bg-tick (bgs poi) (auth-unlocked) (pt-norm) (net-up) (DUE)))
+                         (bge/BG-ERR-BAD-CLOCK))))))))
+
+;; Permanent cancellation kills the constraint row for good.
+(def- test-removal-constraints () -> i64 !io
+  (let* ((w (fresh t nil)) (tk (bg/bg-tick (bgworld-st w) (auth-unlocked) (pt-norm) (net-up) (DUE)))
+         (rm (bg/bg-remove-owner (bgs tk) (OWNER) (DUE)))
+         (w2 (fresh t nil)) (t2 (bg/bg-tick (bgworld-st w2) (auth-unlocked) (pt-norm) (net-up) (DUE)))
+         (c (bg/bg-cancel (bgs t2) (OWNER) (bgworld-job w2) (DUE)))
+         (re (bg/bg-set-constraint (bgs c) (bgworld-job w2) t nil))
+         (re2 (bg/bg-set-constraint (bgs rm) (bgworld-job w) t nil)))
+    (check "BG-44 owner removal and cancellation can't leave or regain constraints"
+           (and (= (status-of (bgs rm) (bgworld-job w)) (bge/JOB-TEARDOWN))
+                (= (len (bg/bgstate-constraints (bgs rm))) 0)
+                (= (len (bg/bgstate-constraints re)) 0)
+                (= (len (bg/bgstate-constraints re2)) 0)))))
+
+;; Start the user and system jobs of a fresh world under a, returning both ids in the world and value.
+(def- pair-world ((a auth/AuthorityState)) -> BgWorld
+  (let* ((s1 (bgs (bg/bg-report-clock (bg/bg-init) t (T0))))
+         (u (bg/bg-schedule s1 (OWNER) t (INTERVAL) t nil (T0)))
+         (y (bg/bg-schedule-system (bgs u) (DAEMON) t (INTERVAL) (T0)))
+         (tk (bg/bg-tick (bgs y) a (pt-norm) (net-up) (DUE))))
+    (make-bgworld (bgs tk) (bval u))))
+
+;; Each cancellation branch is the only rule that can produce its result.
+(def- test-cancel-branches () -> i64 !io
+  (let* ((ack (auth-acked))
+         (w (pair-world (grant-network (auth-unlocked))))
+         (bar (bg/bg-sync-environment (bgworld-st w) ack (pt-norm) (DUE)))
+         (w2 (pair-world (auth-unlocked-nf)))
+         (lk (bg/bg-sync-environment (bgworld-st w2) (auth-locked-from (auth-unlocked-nf)) (pt-norm) (DUE)))
+         (w3 (pair-world (auth-unlocked-nf)))
+         (cr (bg/bg-sync-environment (bgworld-st w3) (auth-locked-from (auth-unlocked-nf)) (pt-crit) (DUE))))
+    (check "BG-45 barrier, lock and critical each cancel exactly their own jobs"
+           (and (not (auth/lock-fenced? ack)) (= (len (bg/bg-running (bgworld-st w))) 2)
+                (= (bval bar) 1) (= (len (bg/bg-running (bgs bar))) 1)
+                (= (status-of (bgs bar) (bgworld-job w)) (bge/JOB-TEARDOWN))
+                (= (bval lk) 1) (= (len (bg/bg-running (bgs lk))) 1)
+                (= (bval cr) 2) (= (len (bg/bg-running (bgs cr))) 0)))))
+
+;; Barrier, sequence, identity and restrictive replays each stand on their own.
+(def- test-auth-matrix () -> i64 !io
+  (let* ((gr (grant-network (auth-unlocked))) (ack (auth-acked))
+         (w (fresh nil nil)) (st1 (bgs (bg/bg-sync-environment (bgworld-st w) ack (pt-norm) (T0))))
+         (bar-only (bg/bg-sync-environment st1 gr (pt-norm) (T0)))
+         (ow (fresh nil nil)) (ost (bgs (bg/bg-sync-environment (bgworld-st ow) (auth-unlocked-nf) (pt-norm) (T0)))) (other (bg/bg-sync-environment ost (auth-other-unlocked) (pt-norm) (T0)))
+         (rw (running-world-for (auth-unlocked-nf)))
+         (neu (bg/bg-sync-environment (bgworld-st rw) (auth-neutral-pending) (pt-norm) (DUE)))
+         (init (bg/bg-sync-environment (bgworld-st rw) (auth-locked) (pt-norm) (DUE)))
+         (w2 (fresh nil nil))
+         (p1 (bg/bg-sync-environment (bgworld-st w2) (auth-revoked) (pt-norm) (T0)))
+         (p2 (bg/bg-sync-environment (bgs p1) ack (pt-norm) (T0)))
+         (p3 (bg/bg-sync-environment (bgs p2) (auth-revoked) (pt-norm) (T0)))
+         (w3 (fresh nil nil)) (q (auth-net-quarantined))
+         (q1 (bg/bg-sync-environment (bgworld-st w3) (auth-revoked) (pt-norm) (T0)))
+         (q2 (bg/bg-sync-environment (bgs q1) q (pt-norm) (T0)))
+         (q3 (bg/bg-sync-environment (bgs q2) (auth/auth-service-restarted q (auth/SVC-NET)) (pt-norm) (T0)))
+         (q4 (bg/bg-sync-environment (bgs q3) q (pt-norm) (T0))))
+    (+ (check "BG-46 a barrier-only rollback is refused; identity transfer is refused"
+              (and (= (bcode bar-only) (bg/BG-ERR-STALE-AUTH))
+                   (equal (bg/bg-canon (bgs bar-only)) (bg/bg-canon st1))
+                   (= (bcode other) (bg/BG-ERR-STALE-AUTH))))
+       (check "BG-47 restrictive replays can't cancel, while genuine transitions pass"
+              (and (= (bcode neu) (bg/BG-ERR-STALE-AUTH))
+                   (= (status-of (bgs neu) (bgworld-job rw)) (bge/JOB-RUNNING))
+                   (= (bcode init) (bg/BG-ERR-STALE-AUTH))
+                   (= (bcode p1) (bge/BG-OK)) (= (bcode p2) (bge/BG-OK))
+                   (= (bcode p3) (bg/BG-ERR-STALE-AUTH))
+                   (= (bcode q1) (bge/BG-OK)) (= (bcode q2) (bge/BG-OK))
+                   (= (bcode q3) (bge/BG-OK)) (= (bcode q4) (bg/BG-ERR-STALE-AUTH)))))))
+
+;; Unlock the locked authority a through its lock frame, PIN and neutral frame.
+(def- auth-unlock-from ((a auth/AuthorityState)) -> auth/AuthorityState
+  (let* ((lk (latch-lock a 5000 10)) (pin (auth/auth-verify-pin lk "1234" 5000)))
+    (latch-neutral (auth/authresult-state pin) 5001 11)))
+
+;; Network and critical observations stay latched against replays in either direction.
+(def- test-env-latches () -> i64 !io
+  (let* ((u (auth-unlocked)) (lk (auth-locked-from u))
+         (locked-net (net/net-sync-authority (net-up) lk))
+         (w (fresh t nil)) (tk (bg/bg-tick (bgworld-st w) u (pt-norm) locked-net (DUE)))
+         (again (bg/bg-tick (bgs tk) u (pt-norm) (net-up) (DUE)))
+         (un (auth-unlock-from lk))
+         (open (bg/bg-tick (bgs tk) un (pt-norm) (net/net-sync-authority locked-net un) (DUE)))
+         (sw (fresh-sys))
+         (crit (bg/bg-sync-environment (bgworld-st sw) (auth-unlocked) (pt-crit) (DUE)))
+         (pre (bg/bg-tick (bgs crit) (auth-unlocked) (pt-norm) (net-up) (fx+ (DUE) 1)))
+         (qw (fresh t nil))
+         (qtk (bg/bg-tick (bgworld-st qw) (auth-net-quarantined) (pt-norm) (net-up) (DUE)))
+         (qold (bg/bg-tick (bgs qtk) (auth-net-quarantined) (pt-norm) (net-up) (DUE)))
+         (mw (fresh t nil)) (mtk (bg/bg-tick (bgworld-st mw) (auth-unlocked) (pt-norm) (net-locked) (DUE)))
+         (mold (bg/bg-tick (bgs mtk) (auth-unlocked) (pt-norm) (net-up) (DUE))))
+    (check "BG-48 locked network, quarantine and shutdown can't be replayed away"
+           (and (= (bcode tk) (bge/BG-OK)) (= (bval tk) 0)
+                (= (bcode again) (bg/BG-ERR-STALE-AUTH))
+                (= (bval open) 1) (= (bval pre) 0)
+                (= (bg/bg-gate (bgs crit) (auth-unlocked) (pt-norm) (net-up) (bgworld-job sw))
+                   (bg/BG-DENY-CRITICAL))
+                (= (bval qtk) 0) (= (bval qold) 0) (= (bval mtk) 0) (= (bval mold) 0)))))
+
+;; Canon and hash cover the barrier and every constraint flag, in one order.
+(def- test-canon-hash () -> i64 !io
+  (let* ((w (fresh nil nil))
+         (gr (bgs (bg/bg-sync-environment (bgworld-st w) (grant-network (auth-unlocked)) (pt-norm) (T0))))
+         (ack (bgs (bg/bg-sync-environment (bgworld-st w) (auth-acked) (pt-norm) (T0))))
+         (s1 (bgs (bg/bg-report-clock (bg/bg-init) t (T0))))
+         (a1 (bg/bg-schedule s1 "app.a" nil (INTERVAL) t nil (T0)))
+         (a2 (bg/bg-schedule (bgs a1) "app.b" nil (INTERVAL) nil nil (T0)))
+         (sys (bg/bg-schedule-system (bgs a2) (DAEMON) nil (INTERVAL) (T0)))
+         (base (bgs sys))
+         (same (bg/bg-set-constraint base (bval a1) t nil))
+         (met (bg/bg-set-constraint base (bval a1) t t))
+         (off (bg/bg-clear-constraint base (bval a1)))
+         (back (bg/bg-set-constraint off (bval a1) t nil))
+         (on-sys (bg/bg-set-constraint base (bval sys) t nil))
+         (d (dead-world))
+         (dlock (bg/bg-sync-environment (bgworld-st d) (auth-locked-from (auth-unlocked-nf))
+                                         (pt-norm) 11001007)))
+    (check "BG-49 canon is idempotent and hash covers barrier and constraints"
+           (and (not (equal (bg/bg-canon gr) (bg/bg-canon ack)))
+                (not (= (bg/bg-state-hash gr) (bg/bg-state-hash ack)))
+                (equal (bg/bg-canon same) (bg/bg-canon base))
+                (= (bg/bg-state-hash same) (bg/bg-state-hash base))
+                (not (equal (bg/bg-canon met) (bg/bg-canon base)))
+                (not (= (bg/bg-state-hash met) (bg/bg-state-hash base)))
+                (not (equal (bg/bg-canon off) (bg/bg-canon base)))
+                (not (= (bg/bg-state-hash off) (bg/bg-state-hash base)))
+                (equal (bg/bg-canon back) (bg/bg-canon base))
+                (equal (bg/bg-canon on-sys) (bg/bg-canon base))
+                (= (len (bg/bgstate-constraints (bgs dlock))) 0)))))
+
+;; System preflight and gate error precedence match the rest of the module.
+(def- test-preflight-precedence () -> i64 !io
+  (let* ((w (fresh nil nil))
+         (sreg (bg/bg-schedule-system (bgworld-st w) (DAEMON) nil (INTERVAL) (fx- (T0) 1)))
+         (st1 (bgs (bg/bg-sync-environment (bgworld-st w) (auth-unlocked) (pt-norm) (T0))))
+         (poi (bgs (bg/bg-report-clock st1 nil (T0)))))
+    (check "BG-50 system regression stays a refusal; bad clock outranks stale"
+           (and (= (bcode sreg) (bge/BG-ERR-REGRESSIVE-TS))
+                (equal (bg/bg-canon (bgs sreg)) (bg/bg-canon (bgworld-st w)))
+                (= (bg/bg-gate poi (auth-locked) (pt-norm) (net-up) (bgworld-job w))
+                   (bge/BG-ERR-BAD-CLOCK))))))
+
+;; Rebuilt network state with history and therefore unknown replay fences.
+(def- net-unknown () -> net/NetPolicyState
+  (net/make-NetPolicyState (net/WIFI-CONNECTED) (net/CELL-OFF) (net/BT-OFF) nil nil nil
+                           nil nil nil nil nil nil nil nil nil nil 0 nil nil 1 1 0 1 0))
+
+;; Unknown fences are missing evidence, so later lock and shutdown still land.
+(def- test-unknown-net () -> i64 !io
+  (let* ((w (pair-world (auth-unlocked-nf)))
+         (tk (bg/bg-tick (bgworld-st w) (auth-unlocked-nf) (pt-norm) (net-unknown) (DUE)))
+         (lk (bg/bg-sync-environment (bgs tk) (auth-locked-from (auth-unlocked-nf)) (pt-norm) (DUE)))
+         (cr (bg/bg-sync-environment (bgs lk) (auth-locked-from (auth-unlocked-nf)) (pt-crit) (DUE)))
+         (w2 (fresh t nil))
+         (u1 (bg/bg-tick (bgworld-st w2) (auth-unlocked) (pt-norm) (net-unknown) (DUE)))
+         (u2 (bg/bg-tick (bgs u1) (auth-unlocked) (pt-norm) (net-up) (DUE))))
+    (check "BG-51 unknown network fences never poison later authority"
+           (and (= (bcode tk) (bge/BG-OK)) (= (bcode lk) (bge/BG-OK)) (= (bval lk) 1)
+                (= (bval cr) 1) (= (len (bg/bg-running (bgs cr))) 0)
+                (= (bval u1) 0) (= (bval u2) 1)))))
+
+;; Ordinary revocation and a late network sync both recover.
+(def- test-net-recovery () -> i64 !io
+  (let* ((gr (grant-network (auth-unlocked)))
+         (fc (auth/auth-focus-change gr "app.files" 2000 20))
+         (ack (auth/auth-ack-revoke fc (auth/SVC-NET) (auth/authoritystate-barrier-gen fc)))
+         (net-fc (net/net-sync-authority (net-up) fc))
+         (net-ack (net/net-sync-authority net-fc ack))
+         (w (fresh t nil)) (t1 (bg/bg-tick (bgworld-st w) fc (pt-norm) net-fc (DUE)))
+         (t2 (bg/bg-tick (bgs t1) ack (pt-norm) net-ack (DUE))) (told (bg/bg-tick (bgs t1) ack (pt-norm) (net-up) (DUE)))
+         (u (auth-unlocked)) (lk (auth-locked-from u)) (un (auth-unlock-from lk))
+         (net-lk (net/net-sync-authority (net-up) lk))
+         (w2 (fresh t nil)) (s1 (bg/bg-tick (bgworld-st w2) un (pt-norm) net-lk (DUE)))
+         (s2 (bg/bg-tick (bgs s1) un (pt-norm) (net/net-sync-authority net-lk un) (DUE))))
+    (check "BG-52 revocation ack and late unlock sync readmit network work"
+           (and (= (bval t1) 0) (= (bval told) 0) (= (bval t2) 1) (= (bval s1) 0) (= (bval s2) 1)))))
+
+;; A network snapshot below the floor clears nothing, and locked evidence covers plain jobs.
+(def- test-stale-net () -> i64 !io
+  (let* ((u (auth-unlocked)) (lk (auth-locked-from u)) (un (auth-unlock-from lk))
+         (net-lk (net/net-sync-authority (net-up) lk))
+         (w (fresh nil nil)) (tk (bg/bg-tick (bgworld-st w) u (pt-norm) net-lk (DUE)))
+         (rw (pair-world u)) (rt (bg/bg-tick (bgworld-st rw) u (pt-norm) net-lk (DUE)))
+         (w2 (fresh t nil)) (a1 (bg/bg-tick (bgworld-st w2) u (pt-norm) net-lk (DUE)))
+         (a2 (bg/bg-tick (bgs a1) un (pt-norm) (net-up) (DUE)))
+         (q (auth-net-quarantined)) (net-q (net/net-sync-authority (net-up) q))
+         (rr (auth/auth-service-restarted q (auth/SVC-NET)))
+         (w3 (fresh t nil)) (b1 (bg/bg-tick (bgworld-st w3) rr (pt-norm) net-q (DUE)))
+         (b2 (bg/bg-tick (bgs b1) rr (pt-norm) (net-up) (DUE)))
+         (b3 (bg/bg-tick (bgs b1) rr (pt-norm) (net/net-sync-authority net-q rr) (DUE))))
+    (check "BG-53 stale network clears no latch; locked evidence cancels user work"
+           (and (= (bval tk) 0)
+                (= (bg/bg-gate (bgworld-st w) u (pt-norm) net-lk (bgworld-job w)) (bg/BG-DENY-LOCKED))
+                (= (len (bg/bg-running (bgs rt))) 1)
+                (= (bval a1) 0) (= (bval a2) 0)
+                (= (bval b1) 0) (= (bval b2) 0) (= (bval b3) 1)))))
+
+;; No identity preserves system work; a replacement transfer is refused whole.
+(def- test-identity-handoff () -> i64 !io
+  (let* ((none (auth/auth-init-with-salt "1234" ""))
+         (sw (fresh-sys)) (t1 (bg/bg-tick (bgworld-st sw) none (pt-norm) (net-up) (DUE)))
+         (w (pair-world (auth-unlocked-nf)))
+         (t2 (bg/bg-tick (bgworld-st w) (auth-other-unlocked) (pt-norm) (net-up) (DUE)))
+         (w2 (fresh-sys))
+         (s1 (bgs (bg/bg-sync-environment (bgworld-st w2) (auth-unlocked-nf) (pt-norm) (T0))))
+         (t3 (bg/bg-tick s1 (auth-other-unlocked) (pt-norm) (net-up) (DUE))))
+    (check "BG-54 pre-enrollment runs system work; transfer isn't supported"
+           (and (= (bval t1) 1)
+                (equal (bg/bgstate-auth-identity (bgs t1)) "")
+                (= (bg/bgstate-last-session-epoch (bgs t1)) 0)
+                (= (bg/bgstate-last-focus-epoch (bgs t1)) 0)
+                (= (bg/bgstate-last-scanout-seq (bgs t1)) 0)
+                (= (bg/bgstate-auth-lock-state (bgs t1)) -1)
+                (= (bcode t2) (bg/BG-ERR-STALE-AUTH))
+                (equal (bg/bg-canon (bgs t2)) (bg/bg-canon (bgworld-st w)))
+                (= (bcode t3) (bg/BG-ERR-STALE-AUTH)) (= (bval t3) 0)))))
+
+;; Quarantine replays, trusted time, network shutdown and hash width.
+(def- test-replay-details () -> i64 !io
+  (let* ((rev (auth-revoked)) (g (auth/authoritystate-barrier-gen rev))
+         (q (auth/authresult-state (auth/auth-quarantine-service rev (auth/SVC-NET) g)))
+         (w (fresh t nil)) (t1 (bg/bg-tick (bgworld-st w) q (pt-norm) (net-up) (DUE)))
+         (t2 (bg/bg-tick (bgs t1) rev (pt-norm) (net-up) (DUE)))
+         (t3 (bg/bg-tick (bgs t1) (auth/auth-ack-revoke rev (auth/SVC-NET) g) (pt-norm) (net-up) (DUE)))
+         (w2 (fresh nil nil)) (s1 (bg/bg-sync-environment (bgworld-st w2) q (pt-norm) (T0)))
+         (s2 (bg/bg-sync-environment (bgs s1) (auth/auth-service-restarted q (auth/SVC-NET)) (pt-norm) (T0)))
+         (s3 (bg/bg-sync-environment (bgs s2) q (pt-norm) (T0)))
+         (w3 (fresh nil nil))
+         (hi (auth/auth-advance-trusted-ms (auth-unlocked) 4294967396))
+         (h1 (bgs (bg/bg-sync-environment (bgworld-st w3) hi (pt-norm) (T0))))
+         (lo (bg/bg-sync-environment h1 (auth-unlocked) (pt-norm) (T0)))
+         (h0 (bgs (bg/bg-sync-environment (bgworld-st w3) (auth-unlocked) (pt-norm) (T0))))
+         (rw (pair-world (auth-unlocked)))
+         (net-crit (net/make-NetPolicyState (net/WIFI-CONNECTED) (net/CELL-OFF) (net/BT-OFF) nil nil nil
+                                            nil nil nil nil t nil nil nil nil nil 0 nil nil 1 1 0 0 0))
+         (ct (bg/bg-tick (bgworld-st rw) (auth-unlocked) (pt-norm) net-crit (DUE))))
+    (check "BG-55 quarantine replay, trusted rollback and network shutdown are pinned"
+           (and (= (bcode t2) (bg/BG-ERR-STALE-AUTH)) (= (bcode t3) (bge/BG-OK))
+                (= (bcode s2) (bge/BG-OK)) (= (bcode s3) (bg/BG-ERR-STALE-AUTH))
+                (= (bcode lo) (bg/BG-ERR-STALE-AUTH))
+                (not (= (bg/bg-state-hash h1) (bg/bg-state-hash h0)))
+                (= (len (bg/bg-running (bgs ct))) 0)))))
+
+;; Floor-only, pending-flag and recorded-quarantine witnesses from the fixed list.
+(def- test-net-witnesses () -> i64 !io
+  (let* ((u (auth-unlocked)) (rg (auth/auth-revoke-all-grants u))
+         (ng (net/net-sync-authority (net-up) rg)) (w (fresh t nil))
+         (sk (bg/bg-tick (bgworld-st w) u (pt-norm) ng (DUE)))
+         (q (auth-net-quarantined)) (nq (net/net-sync-authority (net-up) q))
+         (aq (auth/auth-service-restarted q (auth/SVC-NET)))
+         (q0 (bg/bg-tick (bgworld-st w) aq (pt-norm) nq (DUE)))
+         (up2 (net/net-sync-authority (net-up)
+                                      (auth/auth-revoke-all-grants (auth/auth-revoke-all-grants aq))))
+         (future (bg/bg-tick (bgs q0) aq (pt-norm) up2 (DUE)))
+         (rev (auth-revoked)) (nrev (net/net-sync-authority (net-up) rev))
+         (pend (bg/bg-tick (bgworld-st w) (auth-acked) (pt-norm) nrev (DUE))))
+    (check "BG-58 floor, pending flag and recorded quarantine each stand alone"
+           (and (= (bval sk) 0) (= (bval future) 0)
+                (bg/bgstate-net-quarantined (bgs future))
+                (= (bval pend) 0)))))
+
+;; ---------------------------------------------------------------------------
+;; Block 3: three-target parity
+;; ---------------------------------------------------------------------------
+
+;; A pure scenario: schedule, tick, complete, confirm, shutdown-cancel, confirm.
+(def- parity-body () -> str
+  (cat
+    "(import os.consent_state :as cs)\n"
+    "(import core.authority :as auth)\n"
+    "(import core.power_thermal :as pt)\n"
+    "(import core.net_policy :as net)\n"
+    "(import core.bg_job_scheduler :as bg)\n"
+    "(import os.bg_job_engine :as bge)\n"
+    "(def- latch-lock ((a auth/AuthorityState) (ms i64) (seq i64)) -> auth/AuthorityState\n"
+    "  (let ((sa (auth/authoritystate-scanout a)))\n"
+    "    (auth/auth-on-lock-frame-presented a (cs/scanoutauthority-fence-gen sa)\n"
+    "                                      (cs/scanoutauthority-scanout-gen sa) ms seq)))\n"
+    "(def- latch-neutral ((a auth/AuthorityState) (ms i64) (seq i64)) -> auth/AuthorityState\n"
+    "  (let ((sa (auth/authoritystate-scanout a)))\n"
+    "    (auth/auth-on-neutral-frame-presented a (cs/scanoutauthority-handoff-token sa)\n"
+    "                                         (cs/scanoutauthority-scanout-gen sa) ms seq)))\n"
+    "(def- auth-unlocked () -> auth/AuthorityState\n"
+    "  (let* ((lk (latch-lock (auth/auth-advance-trusted-ms (auth/auth-init \"1234\") 100) 100 1))\n"
+    "         (pin-ok (auth/auth-verify-pin lk \"1234\" 100)))\n"
+    "    (auth/auth-focus-change (latch-neutral (auth/authresult-state pin-ok) 101 2) \"app.notes\" 102 3)))\n"
+    "(def- pt-norm () -> pt/PowerThermalState\n"
+    "  (pt/make-PowerThermalState (pt/PWR-ACTIVE) (pt/THERM-NOMINAL) 8000 4000 30000 nil nil nil nil\n"
+    "                             0 0 0 0 1000 1000 1000 1000 1000 1 1 nil nil 0 0))\n"
+    "(def- pt-crit () -> pt/PowerThermalState\n"
+    "  (pt/make-PowerThermalState (pt/PWR-CRITICAL-SHUTDOWN) (pt/THERM-NOMINAL) 8000 4000 30000 nil nil\n"
+    "                             nil nil 0 0 0 0 1000 1000 1000 1000 1000 1 1 nil nil 0 0))\n"
+    "(def- net-up () -> net/NetPolicyState\n"
+    "  (net/make-NetPolicyState (net/WIFI-CONNECTED) (net/CELL-OFF) (net/BT-OFF) nil nil nil\n"
+    "                           nil nil nil nil nil nil nil nil nil nil 0 nil nil 1 1 0 0 0))\n"
+    "(def- st-of ((r bg/BgResult)) -> bg/BgState (bg/bgresult-state r))\n"
+    "(def- run-of ((st bg/BgState) (jid i64)) -> i64\n"
+    "  (let ((j (bg/bg-find-job st jid))) (if (null j) -1 (bge/bgjob-run-id j))))\n"
+    "(def- scenario () -> bg/BgState\n"
+    "  (let* ((st1 (st-of (bg/bg-report-clock (bg/bg-init) t 100000)))\n"
+    "         (st2 (st-of (bg/bg-sync-environment st1 (auth-unlocked) (pt-norm) 100000)))\n"
+    "         (s1 (bg/bg-schedule st2 \"app.notes\" nil 60000 t nil 100000))\n"
+    "         (s2 (bg/bg-schedule-system (st-of s1) \"sys.daemon\" nil 60000 100000))\n"
+    "         (st3 (bg/bg-tick (st-of s2) (auth-unlocked) (pt-norm) (net-up) 160000))\n"
+    "         (c1 (bg/bg-complete (st-of st3) \"app.notes\" (bg/bgresult-value s1)\n"
+    "                             (run-of (st-of st3) (bg/bgresult-value s1)) 160500))\n"
+    "         (c2 (bg/bg-confirm-teardown (st-of c1) \"app.notes\" (bg/bgresult-value s1)\n"
+    "                                     (run-of (st-of c1) (bg/bgresult-value s1)) 160500))\n"
+    "         (c3 (bg/bg-sync-environment (st-of c2) (auth-unlocked) (pt-crit) 160500))\n"
+    "         (c4 (bg/bg-confirm-teardown (st-of c3) \"sys.daemon\" (bg/bgresult-value s2)\n"
+    "                                     (run-of (st-of c3) (bg/bgresult-value s2)) 160500)))\n"
+    "    (st-of c4)))\n"
+    "(def- bytesum ((s str) (i i64) (n i64)) -> i64\n"
+    "  (if (fx>= i n) 0 (fx+ (byte s i) (bytesum s (fx+ i 1) n))))\n"
+    "(def- trace () -> i64 (bg/bg-state-hash (scenario)))\n"
+    "(def- tag () -> i64 (bytesum (bg/bg-state-sha256 (scenario)) 0 64))\n"))
+
+;; Wasm32 entry exporting the hash and the sha tag.
+(def- wasm-src () -> str
+  (cat (parity-body)
+       "(export-c \"trace\" trace () -> i64)\n"
+       "(export-c \"tag\" tag () -> i64)\n"))
+
+;; Native entry printing hash, tag and sha joined by colons.
+(def- native-src () -> str
+  (cat (parity-body)
+       "(def xa-cli-main () -> i64 !io\n"
+       "  (progn (print (cat (str (trace)) \":\" (str (tag)) \":\" (bg/bg-state-sha256 (scenario)))) 0))\n"))
+
+;; Fixed value of the parity scenario: hash, tag and sha.
+(def- GOLDEN () -> str
+  "11332181173468661:4474:8e240bb8bde00e24f926bcf12f27c7541e8b0ce7ad65481a98242670ef504be0")
+
+;; Node driver: build all three targets, require zero Wasm imports, print "native|wasm|aarch".
+(def- parity-driver () -> str
+  (cat
+    "const fs = require('fs'), os = require('os'), path = require('path'), cp = require('child_process');\n"
+    "const [ah, wasmSrc, natSrc] = process.argv.slice(1);\n"
+    "const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mobileos-bgjob-'));\n"
+    "const env = Object.assign({}, process.env, { ALIEN_POOL_MAX_WORKERS: '1', ALIEN_PAR_WORKERS: '1' });\n"
+    "let libs = ['--lib-dir', path.join(ah, 'lib'), '--lib-dir', '.'];\n"
+    "const run = (what, bin, args) => {\n"
+    "  const r = cp.spawnSync(bin, args, { encoding: 'utf8', env });\n"
+    "  if (r.status !== 0) throw new Error(what + ': ' + (r.stderr || r.stdout || r.error));\n"
+    "  return r.stdout.trim();\n"
+    "};\n"
+    "try {\n"
+    "  const f = (n) => path.join(dir, n);\n"
+    "  const names = ['alien', 'alien-run', 'alien-fmt', 'alien-compiler'];\n"
+    "  const has = (x) => names.some((n) => fs.existsSync(path.join(ah, 'build', n + x)));\n"
+    "  const win = process.env.OS === 'Windows_NT', plain = has(''), exe = has('.exe');\n"
+    "  const suf = ((exe && (!plain || win)) || (!plain && win) ? '.exe' : '');\n"
+    "  const alien = path.join(ah, 'build', 'alien' + suf);\n"
+    "  libs = ['--compiler', path.join(ah, 'build', 'alien-compiler' + suf), ...libs];\n"
+    "  fs.writeFileSync(f('w.aln'), wasmSrc);\n"
+    "  fs.writeFileSync(f('n.aln'), natSrc);\n"
+    "  run('wasm-build', alien, ['--caps', 'none', '--target', 'wasm32-unknown-unknown', '--lib', '-O2',\n"
+    "    '--wasm-no-eh', '--wasm-no-tail-call', '--wasm-strip', '--wasm-min-pages', '32',\n"
+    "    ...libs, '--file', f('w.aln'), '--out-obj', f('w.wasm')]);\n"
+    "  const mod = new WebAssembly.Module(fs.readFileSync(f('w.wasm')));\n"
+    "  if (WebAssembly.Module.imports(mod).length !== 0) throw new Error('wasm has imports');\n"
+    "  const x = new WebAssembly.Instance(mod, {}).exports;\n"
+    "  const wasm = x.trace() + ':' + x.tag();\n"
+    "  run('native-build', alien, ['-O2', ...libs, '--file', f('n.aln'), '--out-elf', f('n.elf')]);\n"
+    "  const natFull = run('native-run', f('n.elf'), []);\n"
+    "  const nat = natFull.split(':').slice(0, 2).join(':');\n"
+    "  let arm = 'SKIP';\n"
+    "  run('aarch-build', alien, ['--target', 'aarch64-linux', '-O2', ...libs, '--file', f('n.aln'), '--out-elf', f('n-arm.elf')]);\n"
+    "  const q = cp.spawnSync('qemu-aarch64', [f('n-arm.elf')], { encoding: 'utf8', env });\n"
+    "  if (q.error && q.error.code === 'ENOENT') { arm = 'SKIP'; }\n"
+    "  else if (q.status !== 0) throw new Error('aarch-run: ' + (q.stderr || q.error));\n"
+    "  else { arm = q.stdout.trim(); }\n"
+    "  console.log(natFull + '|' + nat + '|' + wasm + '|' + arm);\n"
+    "} catch (e) {\n"
+    "  console.error(String(e.message));\n"
+    "  process.exitCode = 2;\n"
+    "} finally {\n"
+    "  fs.rmSync(dir, { recursive: true, force: true });\n"
+    "}\n"))
+
+;; Native and Wasm32 must agree and match the pinned values. AArch64 must match too when qemu-aarch64
+;; runs it; without qemu the check says SKIP and claims no parity.
+(def- test-parity () -> i64 (!io !exec)
+  (let* ((ah0 (shcmd/getenv "ALIEN_HOME"))
+         (ah (if (null ah0) "" ah0))
+         (res (shcmd/exec-cmd (list "node" "-e" (parity-driver) ah (wasm-src) (native-src)) nil))
+         (parts (s/split-char (s/trim (at res 1)) 124))
+         (built? (and (= (at res 0) 0) (= (len parts) 4)))
+         (nat (if built? (at parts 0) ""))
+         (nat2 (if built? (at parts 1) ""))
+         (wasm (if built? (at parts 2) ""))
+         (arm (if built? (at parts 3) "")))
+    (progn
+      (print (if built?
+               (cat "  [parity] native=" nat " wasm32=" wasm " aarch64=" arm)
+               (cat "  [parity-err] ALIEN_HOME='" ah "' " (at res 2))))
+      (+ (check "BG-59 native and zero-import Wasm32 agree, both match the pinned values"
+                (and built? (equal nat2 wasm) (equal nat (GOLDEN))))
+         (if (equal arm "SKIP")
+           (progn (print "[SKIP] BG-60 AArch64 parity not executed: qemu-aarch64 is missing") 0)
+           (check "BG-60 AArch64 under qemu-aarch64 is byte-identical to native"
+                  (and built? (equal arm nat))))))))
+
+;; Run every block and exit non-zero if any failed.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let ((bad (+ (+ (test-clock-and-scheduling) (test-lock-fence))
+                (+ (+ (test-power-thermal) (test-network))
+                   (+ (test-cancellation) (test-teardown-charge)
+                      (+ (test-stale-fences) (test-retry-dead-letter)
+                         (+ (test-lifecycle-cleanup) (test-churn)
+                            (+ (test-constraint-api) (+ (test-invalid-sync) (+ (test-fence-removal-order) (+ (test-authority-quarantine) (+ (test-reconcile-overruns) (+ (test-sync-floor-horizon) (+ (test-removal-constraints) (+ (test-cancel-branches) (+ (test-auth-matrix) (+ (test-env-latches) (+ (test-canon-hash) (+ (test-preflight-precedence) (+ (test-unknown-net) (+ (test-net-recovery) (+ (test-stale-net) (+ (test-identity-handoff) (+ (test-replay-details) (+ (test-net-witnesses) (test-parity))))))))))))))))))))))))))
+    (progn
+      (print (if (= bad 0) "[PASS] test_bg_job_scheduler" (cat "[FAIL] test_bg_job_scheduler: " (str bad) " failed")))
+      (if (= bad 0) 0 1))))
