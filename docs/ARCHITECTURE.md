@@ -76,13 +76,16 @@ Most general modules in `core/` are adapters. Each one imports an upstream libra
 - **`core/ime.aln`** uses `os.ime`. Local: AMHAL-1 touch input, the state hash, keyboard drawing, and the
   SHIFT-after-SPACE rule (SPACE leaves SHIFT active; a character key releases it).
 - **`core/keychain.aln`** uses `os.keychain`. Local: the `AuthorityState` to `KcAuthPolicy` binding (pin salt and digest
-  identity, `SVC-STORE` quarantine and revocation barrier, live-grant focus and session epoch checks, and one-shot
+  as two values, `SVC-STORE` quarantine and revocation barrier, live-grant focus and session epoch checks, and one-shot
   consumption in `AuthorityState` only). All KDF, AEAD, quotas, version floors, lockout and wiping come from upstream.
   Stored vault bytes did not change, but live sessions end at the switch and audit hashes changed (the upstream hash
   commits fields the old module did not have). A caller of `keychain-export-app` must keep the returned vault state
   and the returned authority state, not the inputs; keeping an old `AuthorityState` snapshot can repeat a one-shot
-  export, as before. The locked field carries the shared `auth/lock-fenced?` rule, so the vault stays locked
-  between PIN acceptance and the neutral frame.
+  export, as before. The policy's boot epoch is only a compatibility value copied from the vault on every call, so
+  the adapter does not invalidate a kept pre-boot authority value or its grants. Discarding or reinitializing that
+  state across a boot needs a trusted boot step, and no production step connects this module to a vault yet. For a
+  usable identity, the locked field carries the shared `auth/lock-fenced?` rule, so vault work stays refused between PIN acceptance and
+  the neutral frame.
 - **`core/net_policy.aln`** uses `os.net_policy`. Local: the bindings to authority and power state, the state hash and
   the replay fences.
 - **`core/notifications.aln`** uses `os.notifications`. Local: authority fencing, shade layout, drawing and summaries.
