@@ -22,7 +22,7 @@ const statusEl = document.getElementById("status");
 const gameBtn = document.getElementById("btn-game");
 
 let wasm = null, game = null, gameMode = false, gameLoading = false, digBuf = 0, seq = 0n, t0 = performance.now(), lastAttested = "", neutralKey = "";
-let handoffHostGen = 0, rafId1 = 0, rafId2 = 0, animRafId = 0, promptTimer = 0, stopped = false;
+let handoffHostGen = 0, rafId1 = 0, rafId2 = 0, animRafId = 0, promptTimer = 0, stopped = false, pendingNeutral = null, sessionGen = 0;
 const activePtrs = new Set();
 const nowMs = () => BigInt(Math.max(1, Math.floor(performance.now() - t0)));
 const nextSeq = () => (seq += 1n);
@@ -37,16 +37,34 @@ function sendWallClock(t) {
 }
 
 // Cancel any in-flight neutral-handoff rAF callbacks and bump monotonic host generation (never reset).
-function cancelNeutralHandoff() {
+function cancelNeutralHandoff(keep = false) {
   handoffHostGen += 1;
   if (rafId1) { cancelAnimationFrame(rafId1); rafId1 = 0; }
   if (rafId2) { cancelAnimationFrame(rafId2); rafId2 = 0; }
-  neutralKey = "";
+  if (!keep) { neutralKey = ""; pendingNeutral = null; }
+}
+
+// Confirm a drawn neutral frame after two fresh paint opportunities.
+function scheduleNeutral() {
+  if (!pendingNeutral || gameMode || rafId1 || rafId2) return;
+  const [nk, arg0, arg1] = pendingNeutral, gen = handoffHostGen;
+  rafId1 = requestAnimationFrame(() => {
+    rafId1 = 0;
+    if (!wasm || gameMode || gen !== handoffHostGen || neutralKey !== nk) return;
+    rafId2 = requestAnimationFrame(guarded(() => {
+      rafId2 = 0;
+      if (gameMode || gen !== handoffHostGen || neutralKey !== nk) return;
+      neutralKey = ""; pendingNeutral = null;
+      const t = nowMs();
+      wasm.step_presented_frame(2, arg0, arg1, t, nextSeq(), t);
+      blitAndAttest();
+    }));
+  });
 }
 
 // Drop what belongs to the current session: frames and the prompt timer still to run, and fingers still down.
-function endSession() {
-  cancelNeutralHandoff();
+function endSession(keepNeutral = false) {
+  cancelNeutralHandoff(keepNeutral);
   if (animRafId) { cancelAnimationFrame(animRafId); animRafId = 0; }
   clearTimeout(promptTimer);
   promptTimer = 0;
@@ -70,7 +88,7 @@ function scheduleAnim() {
 // loads a new copy.
 function halt(err) {
   console.error(err);
-  wasm = null; game = null; gameMode = false; stopped = true;
+  wasm = null; game = null; gameMode = false; stopped = true; sessionGen += 1;
   gameBtn.textContent = "Play Open Flood (Android APK)";
   endSession();
   canvas.width = W;
@@ -175,19 +193,8 @@ function blitAndAttest() {
       if (nk !== neutralKey) {
         cancelNeutralHandoff();
         neutralKey = nk;
-        const gen = handoffHostGen;
-        rafId1 = requestAnimationFrame(() => {
-          rafId1 = 0;
-          if (!wasm || gen !== handoffHostGen || neutralKey !== nk) return;
-          rafId2 = requestAnimationFrame(guarded(() => {
-            rafId2 = 0;
-            if (gen !== handoffHostGen || neutralKey !== nk) return;
-            neutralKey = "";
-            const t = nowMs();
-            wasm.step_presented_frame(2, arg0, arg1, t, nextSeq(), t);
-            blitAndAttest();
-          }));
-        });
+        pendingNeutral = [nk, arg0, arg1];
+        scheduleNeutral();
       }
     } else {
       const t = nowMs();
@@ -204,6 +211,8 @@ function blitAndAttest() {
     clearTimeout(promptTimer);
     promptTimer = setTimeout(tick, 510);
     reblit = true;
+  } else if (pgen > 0n && !promptTimer) {
+    promptTimer = setTimeout(tick, 510);
   } else if (pgen === 0n) {
     lastAttested = "";
   }
@@ -232,15 +241,32 @@ function blitGame() {
   statusEl.textContent = gameError() || "Open Flood (signed Android APK, 0 imports)";
 }
 
+// Return to the shell exactly as a live session: redraw it, resume a neutral
+// handoff or prompt that was waiting, and make the controls tell the truth.
+function restoreShell(status) {
+  gameMode = false;
+  gameBtn.textContent = "Play Open Flood (Android APK)";
+  if (!wasm) return;
+  const t = nowMs();
+  wasm.step_host_tick(t, nextSeq());
+  blitAndAttest();
+  scheduleNeutral();
+  statusEl.textContent = status;
+}
+
+// A game trap belongs to the game. Drop only its instance and restore the shell.
+function gameFailed(err) {
+  console.error(err);
+  game = null;
+  if (wasm && !stopped) restoreShell(`Open Flood failed: ${err}`);
+  else { gameMode = false; gameBtn.textContent = "Play Open Flood (Android APK)"; }
+}
+
 // Load the game lazily into its own instance, or return to the untouched shell.
 async function toggleGame() {
   if (!wasm || gameLoading) return;
-  if (gameMode) {
-    gameMode = false;
-    gameBtn.textContent = "Play Open Flood (Android APK)";
-    tick();
-    return;
-  }
+  if (gameMode) { restoreShell("Ready (Wasm32 0 imports)"); canvas.focus({ preventScroll: true }); return; }
+  const shell = wasm, gen = sessionGen;
   gameLoading = true;
   try {
     if (!game) {
@@ -248,18 +274,19 @@ async function toggleGame() {
       const res = await fetch("apk.wasm");
       if (res.ok === false) throw new Error(`apk.wasm: HTTP ${res.status}`);
       const { instance } = await WebAssembly.instantiate(await res.arrayBuffer(), {});
+      if (wasm !== shell || gen !== sessionGen || stopped) return;
       game = instance.exports;
       if (game.apk_init(BigInt(Date.now())) !== 0) throw new Error(gameError() || "game init failed");
     }
-    endSession();
+    if (wasm !== shell || gen !== sessionGen || stopped) return;
+    stopInput();
+    endSession(true);
     gameMode = true;
     gameBtn.textContent = "Back to MobileOS";
     blitGame();
     canvas.focus({ preventScroll: true });
   } catch (err) {
-    console.error(err);
-    game = null; gameMode = false;
-    statusEl.textContent = `Open Flood failed: ${err}`;
+    gameFailed(err);
   } finally { gameLoading = false; }
 }
 gameBtn.addEventListener("click", toggleGame);
@@ -296,9 +323,11 @@ const cancelPointer = guarded((e) => {
 
 canvas.addEventListener("pointerdown", guarded((e) => {
   if (gameMode) {
-    canvas.focus({ preventScroll: true });
-    const [x, y] = pointerPos(e);
-    if (game.apk_tap(Math.floor(Number(x) / 256), Math.floor(Number(y) / 256), BigInt(Date.now())) === 0) blitGame();
+    try {
+      canvas.focus({ preventScroll: true });
+      const [x, y] = pointerPos(e);
+      if (game.apk_tap(Math.floor(Number(x) / 256), Math.floor(Number(y) / 256), BigInt(Date.now())) === 0) blitGame();
+    } catch (err) { gameFailed(err); }
     return;
   }
   activePtrs.add(e.pointerId);
@@ -357,7 +386,7 @@ canvas.addEventListener("keydown", guarded((e) => {
 
 // Simulated Backend W preview trigger for system accessible-activate (apps cannot call step_a11y).
 document.getElementById("btn-a11y").addEventListener("click", guarded(() => {
-  if (gameMode) return;
+  if (gameMode) { statusEl.textContent = "Back to MobileOS for preview A11y"; return; }
   const reqId = wasm.prompt_req_id(), pgen = wasm.prompt_gen(), pdig = readPromptDigest();
   if (reqId <= 0n || pdig.length !== 64) { statusEl.textContent = "No open prompt for preview A11y"; return; }
   const t = nowMs();
@@ -367,7 +396,7 @@ document.getElementById("btn-a11y").addEventListener("click", guarded(() => {
 }));
 
 document.getElementById("btn-lock").addEventListener("click", guarded(() => {
-  if (gameMode) return;
+  if (gameMode) restoreShell("Ready (Wasm32 0 imports)");
   cancelNeutralHandoff();
   const t = nowMs();
   wasm.step_host_tick(t, nextSeq());
@@ -378,6 +407,7 @@ document.getElementById("btn-lock").addEventListener("click", guarded(() => {
 
 // Start the shell from its initial state, with every host counter back at its first value.
 function startSession() {
+  sessionGen += 1;
   endSession();
   seq = 0n; t0 = performance.now(); lastAttested = "";
   if (wasm.init(W, H) !== 0) throw new Error("wasm init failed");
@@ -389,9 +419,11 @@ function startSession() {
 
 const reset = guarded(() => {
   if (gameMode) {
-    if (game.apk_init(BigInt(Date.now())) !== 0) throw new Error(gameError() || "game init failed");
-    blitGame();
-    canvas.focus({ preventScroll: true });
+    try {
+      if (game.apk_init(BigInt(Date.now())) !== 0) throw new Error(gameError() || "game init failed");
+      blitGame();
+      canvas.focus({ preventScroll: true });
+    } catch (err) { gameFailed(err); }
     return;
   }
   startSession();
