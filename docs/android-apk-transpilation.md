@@ -190,7 +190,7 @@ runs before `onCreate`, because field initializers live there. Other constructor
 here runs static initializers, and claiming otherwise would silently drop them. The decoder accepts `check-cast` (null
 passes, as Dalvik requires), `const/high16`, `invoke-super`, `invoke-interface`, and five invoke registers, since the
 synthetic listener constructor `d8` generates needs all five. Synthetic accessors such as the one incrementing the outer
-counter need no special case at all. Capturing lambdas work through the same synthetic class, while a lambda that captures nothing is refused because `d8` gives it a static initializer and a static `INSTANCE` field, and this subset has neither.
+counter need no special case at all. Capturing lambdas work through the same synthetic class, while a lambda that captures nothing is refused because `d8` gives it a static initializer and a static `INSTANCE` field, and this subset has neither. A private nested helper can also make `d8` generate a second constructor, which the overload restriction refuses.
 
 Interface dispatch is deliberately narrow. The verifier accepts a click listener only when exactly one defined class
 implements `View.OnClickListener` with a virtual `onClick(View)`, so the anonymous class in the fixture dispatches without
@@ -204,8 +204,8 @@ way, and the suite checks each one:
 
 - `findViewById` on an unknown ID, or before a content view exists, returns null, so the later call is the NPE. A wrong
   layout ID in `setContentView` is an error instead, and taps don't reach a screen that was never installed.
-- `EditText.getText` returns a live `Editable`. Reading it after the user types sees the current text, because the handle
-  names the widget rather than copying its characters.
+- `EditText.getText` returns a live `Editable` buffer. Typing mutates the current buffer, `setText` installs a fresh one,
+  and a retained older buffer keeps its own text across replacement and `setContentView`.
 - `Editor` writes buffer until `apply` or `commit`, then land as one checked VFS write. Differently named preference
   files namespace their keys inside the same per-package store, so a name adds no authority and shares no keys. Preference
   names are 1 to 32 identifier bytes and keys are 1 to 64, while one editor may buffer at most 64 combined puts and
