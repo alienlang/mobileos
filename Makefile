@@ -195,7 +195,7 @@ test-root-suites: check-toolchain build-web
 	ah="$$(cd "$(ALIEN_HOME)" && pwd -P)"; \
 	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_p1_frame_cost.aln; \
 	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_p1_determinism.aln; \
-	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_p2_render.aln; \
+	ALIEN_HOME="$$ah" "$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_p2_render.aln; \
 	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_p3_authority.aln; \
 	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_shell_lock_fence.aln; \
 	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_p4_consent.aln; \
@@ -203,7 +203,7 @@ test-root-suites: check-toolchain build-web
 	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_authority_lifecycle.aln; \
 	ALIEN_HOME="$$ah" "$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_wasm_parity.aln; \
 	ALIEN_HOME="$$ah" "$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_replay.aln; \
-	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_terminal.aln; \
+	ALIEN_HOME="$$ah" "$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_terminal.aln; \
 	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_ime_gestures.aln; \
 	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_ime_bounds.aln; \
 	ALIEN_HOME="$$ah" "$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_web_entry_bounds.aln; \
@@ -212,36 +212,36 @@ test-root-suites: check-toolchain build-web
 	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_web_preview_host.aln; \
 	ALIEN_HOME="$$ah" "$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_shell_a11y.aln; \
 	ALIEN_HOME="$$ah" "$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_short_screens.aln; \
-	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_settings_notifications.aln; \
+	ALIEN_HOME="$$ah" "$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_settings_notifications.aln; \
 	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_settings_app.aln; \
 	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_app_store.aln; \
 	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_starter_apps.aln; \
-	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_media.aln; \
+	ALIEN_HOME="$$ah" "$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_media.aln; \
 	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_hal_a64.aln; \
 	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_hal_a64_drivers.aln; \
-	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_files_vfs.aln; \
+	ALIEN_HOME="$$ah" "$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_files_vfs.aln; \
 	ALIEN_HOME="$$ah" "$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_files_app.aln; \
 	ALIEN_HOME="$$ah" "$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_clock_cal.aln; \
-	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_launcher_wm.aln; \
+	ALIEN_HOME="$$ah" "$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_launcher_wm.aln; \
 	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_launcher_security.aln; \
-	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_sys_daemons.aln; \
+	ALIEN_HOME="$$ah" "$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_sys_daemons.aln; \
 	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_net_policy.aln; \
 	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_p7_isolation.aln; \
 	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_net_policy_lock.aln; \
 	ALIEN_HOME="$$ah" "$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_power_safety.aln; \
 	ALIEN_HOME="$$ah" "$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_comms.aln; \
 	ALIEN_HOME="$$ah" "$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_comms_recipient.aln; \
-	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_browser.aln; \
+	ALIEN_HOME="$$ah" "$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_browser.aln; \
 	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_browser_bom.aln; \
 	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_browser_lock.aln; \
 	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_hal_linux.aln; \
 	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_linux_init.aln; \
 	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_linux_drivers.aln; \
 	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/linux/test_linux_hal_wave2_foundation.aln; \
-	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_pkg_sandbox.aln; \
-	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_keychain.aln; \
-	ALIEN_HOME="$$ah" "$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_app_surface.aln; \
-	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_a11y.aln
+	ALIEN_HOME="$$ah" "$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_pkg_sandbox.aln; \
+	ALIEN_HOME="$$ah" "$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_keychain.aln; \
+	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_app_surface.aln; \
+	ALIEN_HOME="$$ah" "$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_a11y.aln
 
 # Run integration regressions for the hygiene gate in isolated temporary clones. Passing GATE_SHARD=K/N to make
 # runs one slice. Slice 1 also runs the review rule and anti-vendor tests, so a full set of slices runs them once.

@@ -7,8 +7,20 @@
 ;;;      and consumes LIFE-ONCE grants in the authority ledger (net-*-with-auth, net-charge-conn,
 ;;;      net-redirect-conn, net-sync-authority).
 ;;;   2. The core.power_thermal binding (net-sync-power-hints).
-;;;   3. The 24-field make-NetPolicyState and the MOBILEOS-NET-V4 state hash that callers rely on.
+;;;   3. The 24-field make-NetPolicyState and the state hash that callers rely on.
 ;;;   4. The replay fences that a copied or saved state must carry (net-replay-fences, net-restore-fences).
+;;;   5. One flat projection, applied before this module operates on a state and after every operation
+;;;      that returns one. Upstream now scopes used one-shot grants by authority digest; MobileOS
+;;;      callers still see the base record, a floor plus the newest 64 ids, with the floor covering
+;;;      everything that no longer fits. It records every one-shot grant the connections prove was
+;;;      used, but it never drops a connection: a hand-built snapshot above the admission cap stays
+;;;      whole, so a broker can still close connection 65 and airplane mode counts every teardown.
+;;;      Upstream only ever merges into the bounded flat record, so each connection it drops costs
+;;;      bounded replay work however many the snapshot holds.
+;;;
+;;; Connections upstream opens carry their opening authority's digest. A hand-built connection has
+;;; none, so an authority operation prunes it rather than adopting it; broker controls can still
+;;; close it. An authority without a usable identity changes nothing here at all.
 ;;;
 ;;; Admission, streaming charges and redirects REQUIRE a live AuthorityState. The net-check-* and
 ;;; net-eval-* functions are read-only: they never open connections or change quota.
@@ -308,14 +320,14 @@
 
   ;; Tracked live network connection bound to authority epochs, barrier-gen, grant/LIFE-ONCE, metering, route, and redirects.
   (type ActiveConn up/ActiveConn)
-  ;; Construct an ActiveConn.
+  ;; Construct an ActiveConn whose opener is unknown, as every hand-built connection is.
   (def make-ActiveConn ((conn-id i64) (app-id str) (endpoint str) (resolved-ip str) (port i64)
                         (is-foreground bool) (session-epoch i64) (focus-epoch i64)
                         (auth-barrier-gen i64) (grant-id i64) (once-bound bool) (conn-metered bool)
                         (route-kind i64) (redirect-hops i64) (bytes-charged i64)) -> ActiveConn
     (up/make-ActiveConn conn-id app-id endpoint resolved-ip port is-foreground session-epoch
       focus-epoch auth-barrier-gen grant-id once-bound conn-metered route-kind redirect-hops
-      bytes-charged))
+      bytes-charged ""))
   ;; True when x is an ActiveConn.
   (def activeconn-p ((x any)) -> bool (up/activeconn-p x))
   ;; Connection id.
@@ -429,28 +441,155 @@
       best
       (let ((b (up/activeconn-auth-barrier-gen (car conns))))
         (newest-conn-barrier (cdr conns) (if (fx> b best) b best)))))
-  ;; Ids of the LIFE-ONCE grants that opened the connections in conns.
-  (def- once-conn-grants ((conns (list ActiveConn)) (acc (list i64))) -> (list i64)
-    (if (null conns)
-      acc
-      (let ((c (car conns)))
-        (once-conn-grants (cdr conns)
-                          (if (up/activeconn-once-bound c) (cons (up/activeconn-grant-id c) acc) acc)))))
-  ;; Insert id into the sorted list ids unless it is already there.
-  (def- insert-id ((ids (list i64)) (id i64)) -> (list i64)
-    (cond
-      ((or (null ids) (fx< id (car ids))) (cons id ids))
-      ((fx= id (car ids)) ids)
-      (t (cons (car ids) (insert-id (cdr ids) id)))))
-  ;; Add grants to the sorted record used. Like upstream it keeps the 64 newest ids and raises floor over
-  ;; the rest, so an id that no longer fits still counts as used.
-  (def- record-used ((grants (list i64)) (used (list i64)) (floor i64)) -> (tuple (list i64) i64)
-    (if (null grants)
-      (vec used floor)
-      (let* ((ids (if (fx<= (car grants) floor) used (insert-id used (car grants))))
-             (full (fx> (len ids) 64)))
-        (record-used (cdr grants) (if full (cdr ids) ids) (if full (car ids) floor)))))
+  ;; Return the larger of two integers.
+  (def- larger ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+  ;; Return the smaller of two integers.
+  (def- smaller ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
 
+  ;; Internal digest that carries the flat floor beside the empty-digest entry upstream enforces.
+  ;; A real authority digest is 32 raw bytes, so this shorter name can't collide with one.
+  (def- FLAT-FLOOR-ID () -> str "mobileos-flat-floor-v1")
+
+  ;; Ids held by sorted disjoint intervals xs, plus acc. Candidates stay bounded, so this can't overflow.
+  (def- intervals-count ((xs (list (pair i64 i64))) (acc i64)) -> i64
+    (if (null xs)
+      acc
+      (intervals-count (cdr xs) (fx+ acc (fx+ (fx- (cdr (car xs)) (car (car xs))) 1)))))
+  ;; rest with reversed acc put back in front of it, in constant stack.
+  (def- rev-onto-intervals ((acc (list (pair i64 i64))) (rest (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null acc) rest (rev-onto-intervals (cdr acc) (cons (car acc) rest))))
+  ;; Merge [lo, hi] into sorted disjoint intervals xs, coalescing overlap and adjacency. acc holds
+  ;; the intervals already known to end before it. Adjacency is tested by stepping down from a
+  ;; positive bound, never up past the fixnum maximum.
+  (def- merge-interval ((xs (list (pair i64 i64))) (lo i64) (hi i64)
+                        (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (cond
+      ((null xs) (rev-onto-intervals acc (list (cons lo hi))))
+      ((fx< (cdr (car xs)) (fx- lo 1)) (merge-interval (cdr xs) lo hi (cons (car xs) acc)))
+      ((fx< hi (fx- (car (car xs)) 1)) (rev-onto-intervals acc (cons (cons lo hi) xs)))
+      (t (merge-interval (cdr xs) (smaller lo (car (car xs))) (larger hi (cdr (car xs))) acc))))
+  ;; Drop the excess smallest ids from sorted intervals xs.
+  (def- drop-lowest ((xs (list (pair i64 i64))) (excess i64)) -> (list (pair i64 i64))
+    (cond
+      ((or (null xs) (fx<= excess 0)) xs)
+      ((fx>= excess (fx+ (fx- (cdr (car xs)) (car (car xs))) 1))
+       (drop-lowest (cdr xs) (fx- excess (fx+ (fx- (cdr (car xs)) (car (car xs))) 1))))
+      (t (cons (cons (fx+ (car (car xs)) excess) (cdr (car xs))) (cdr xs)))))
+  ;; Add [lo, hi] to the candidate intervals, keeping only the newest 65 distinct ids. A range
+  ;; contributes at most its newest 65, and nothing at or below the smallest candidate can enter
+  ;; once 65 are held, so each hand-built range costs bounded work however wide or repeated it is.
+  (def- top-insert ((cand (list (pair i64 i64))) (lo i64) (hi i64)) -> (list (pair i64 i64))
+    (let ((full (fx= (intervals-count cand 0) 65)))
+      (if (and full (fx<= hi (car (car cand))))
+        cand
+        (let* ((lo1 (larger lo (fx- hi 64)))
+               (lo2 (if full (larger lo1 (car (car cand))) lo1))
+               (merged (merge-interval cand lo2 hi nil)))
+          (drop-lowest merged (fx- (intervals-count merged 0) 65))))))
+  ;; Newest floor a sentinel entry states, or best. Inverted and non-positive ranges state nothing.
+  (def- sentinel-floor ((rs (list up/IdRange)) (best i64)) -> i64
+    (if (null rs)
+      best
+      (let ((lo (up/idrange-lo (car rs))) (hi (up/idrange-hi (car rs))))
+        (sentinel-floor (cdr rs) (if (and (fx<= lo hi) (fx> hi best)) hi best)))))
+  ;; Flat floor recorded in auths, or 0 when no sentinel is there.
+  (def- record-floor ((auths (list up/ConsumedOnceAuth)) (best i64)) -> i64
+    (cond
+      ((null auths) best)
+      ((equal (up/consumedonceauth-auth (car auths)) (FLAT-FLOOR-ID))
+       (record-floor (cdr auths) (sentinel-floor (up/consumedonceauth-ranges (car auths)) best)))
+      (t (record-floor (cdr auths) best))))
+  ;; Fold ranges into the candidates above floor. Inverted ranges hold nothing; a range that starts
+  ;; below the floor or below 1 is clipped to it, and the fixnum maximum is an ordinary upper bound.
+  (def- fold-ranges ((rs (list up/IdRange)) (floor i64)
+                     (cand (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null rs)
+      cand
+      (let ((lo (up/idrange-lo (car rs))) (hi (up/idrange-hi (car rs))))
+        (fold-ranges (cdr rs) floor
+                     (if (and (fx<= lo hi) (fx> hi floor))
+                       (top-insert cand (larger lo (fx+ floor 1)) hi)
+                       cand)))))
+  ;; Fold every digest-scoped entry except the floor sentinel into the candidates. Scoping is
+  ;; deliberately lost here: a used id stays used for every authority, which is the base rule.
+  (def- fold-auths ((auths (list up/ConsumedOnceAuth)) (floor i64)
+                    (cand (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (cond
+      ((null auths) cand)
+      ((equal (up/consumedonceauth-auth (car auths)) (FLAT-FLOOR-ID))
+       (fold-auths (cdr auths) floor cand))
+      (t (fold-auths (cdr auths) floor
+                     (fold-ranges (up/consumedonceauth-ranges (car auths)) floor cand)))))
+  ;; Fold the grant of every once-bound connection into the candidates, kept or dropped alike.
+  (def- fold-conns ((conns (list ActiveConn)) (floor i64)
+                    (cand (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null conns)
+      cand
+      (let ((c (car conns)))
+        (fold-conns (cdr conns) floor
+                    (if (and (up/activeconn-once-bound c) (fx> (up/activeconn-grant-id c) floor))
+                      (top-insert cand (up/activeconn-grant-id c) (up/activeconn-grant-id c))
+                      cand)))))
+  ;; Intervals as upstream ranges, in order.
+  (def- interval-ranges ((xs (list (pair i64 i64))) (acc (list up/IdRange))) -> (list up/IdRange)
+    (if (null xs)
+      (reverse acc)
+      (interval-ranges (cdr xs) (cons (up/make-IdRange (car (car xs)) (cdr (car xs))) acc))))
+  ;; The upstream record for a flat floor and ids: the empty digest carries both, because upstream
+  ;; refuses its ids for every authority, and the sentinel remembers where the floor ends. Without
+  ;; it a floor of 4097 and the ids 1 to 4097 would read back as different fences.
+  (def- flat-record ((floor i64) (xs (list (pair i64 i64)))) -> (list up/ConsumedOnceAuth)
+    (if (and (fx= floor 0) (null xs))
+      nil
+      (list (up/make-ConsumedOnceAuth ""
+              (if (fx> floor 0)
+                (cons (up/make-IdRange 1 floor) (interval-ranges xs nil))
+                (interval-ranges xs nil)))
+            (up/make-ConsumedOnceAuth (FLAT-FLOOR-ID) (list (up/make-IdRange floor floor))))))
+
+  ;; Copy st with other connections and another used-grant record, keeping every scalar as supplied.
+  (def- state-with ((st NetPolicyState) (conns (list ActiveConn))
+                    (auths (list up/ConsumedOnceAuth))) -> NetPolicyState
+    (up/make-NetPolicyState
+      (up/netpolicystate-wifi-state st) (up/netpolicystate-cell-state st)
+      (up/netpolicystate-bt-state st) (up/netpolicystate-airplane-hw st)
+      (up/netpolicystate-airplane-sw st) (up/netpolicystate-wifi-metered st)
+      (up/netpolicystate-doze-active st) (up/netpolicystate-low-power-active st)
+      (up/netpolicystate-data-saver-active st) (up/netpolicystate-thermal-bg-suspended st)
+      (up/netpolicystate-critical-shutdown-active st) (up/netpolicystate-auth-locked st)
+      (up/netpolicystate-auth-revocation-pending st) (up/netpolicystate-svc-net-quarantined st)
+      (up/netpolicystate-apps st) (up/netpolicystate-quota-tombstones st)
+      (up/netpolicystate-evicted-quota-floor st) conns (up/netpolicystate-fw-rules st)
+      (up/netpolicystate-next-conn-id st) (up/netpolicystate-next-fw-rule-id st)
+      (up/netpolicystate-torn-down-count st) (up/netpolicystate-allowed-count st)
+      (up/netpolicystate-denied-count st) (up/netpolicystate-last-barrier-gen st)
+      (up/netpolicystate-min-barrier-gen st) auths))
+
+  ;; The one flat projection every wrapper uses, before operating on a hand-built state and after
+  ;; every state-returning operation. It collapses the digest-scoped record and every once-bound
+  ;; connection to the base floor plus the newest 64 ids: with 65 candidates the smallest becomes
+  ;; the floor, so the floor covers the excess and no used id comes back. Connections pass through
+  ;; exactly as supplied, in order and however many there are. Because their grants are already
+  ;; covered by the bounded record, upstream replay merges can't grow with the connection count.
+  ;; Selection is bounded and every loop is tail-recursive, so 8,192 ranges or 1,025 connections
+  ;; cost linear time in constant stack. Counters and latches don't move.
+  (def- project-state ((st NetPolicyState)) -> NetPolicyState
+    (let* ((auths (up/netpolicystate-consumed-once-auths st))
+           (floor0 (record-floor auths 0))
+           (cand (fold-conns (up/netpolicystate-active-conns st) floor0
+                             (fold-auths auths floor0 nil)))
+           (full (fx= (intervals-count cand 0) 65))
+           (floor (if full (car (car cand)) floor0))
+           (xs (if full (drop-lowest cand 1) cand)))
+      (state-with st (up/netpolicystate-active-conns st)
+                  (flat-record floor xs))))
+  ;; Add a non-negative count without wrapping, keeping a hand-built count that is already huge.
+  (def- sat-count ((a i64) (b i64)) -> i64
+    (cond ((fx<= b 0) a) ((fx> a (fx- (amhal/FX-MAX) b)) (larger a (amhal/FX-MAX))) (t (fx+ a b))))
+  ;; Project the state inside an upstream result, keeping its code and verdict.
+  (def- project-result ((r up/NetResult)) -> up/NetResult
+    (up/make-NetResult (project-state (up/netresult-state r)) (up/netresult-code r)
+                       (up/netresult-allowed r)))
   ;; Build a FRESH state from the 24 MobileOS fields. They do not include the replay fences, so a copied or
   ;; saved state also needs net-restore-fences. What the fields do prove is used to fail closed:
   ;;   - An open connection proves its barrier was seen and its LIFE-ONCE grant was used, so both are recorded.
@@ -466,14 +605,13 @@
                               (active-conns (list ActiveConn)) (fw-rules (list FirewallRule))
                               (next-conn-id i64) (next-fw-rule-id i64) (torn-down-count i64)
                               (allowed-count i64) (denied-count i64)) -> NetPolicyState
-    (let ((used (record-used (once-conn-grants active-conns nil) nil 0))
-          (fresh (and (fx= torn-down-count 0) (fx= allowed-count 0) (fx= denied-count 0))))
-      (up/make-NetPolicyState wifi-state cell-state bt-state airplane-hw airplane-sw wifi-metered
+    (let ((fresh (and (fx= torn-down-count 0) (fx= allowed-count 0) (fx= denied-count 0))))
+      (project-state (up/make-NetPolicyState wifi-state cell-state bt-state airplane-hw airplane-sw wifi-metered
         doze-active low-power-active data-saver-active thermal-bg-suspended critical-shutdown-active
         auth-locked auth-revocation-pending svc-net-quarantined apps quota-tombstones
         evicted-quota-floor active-conns fw-rules next-conn-id next-fw-rule-id torn-down-count
         allowed-count denied-count (newest-conn-barrier active-conns 0)
-        (if fresh 0 (UNKNOWN-FENCES)) (at used 0) (at used 1))))
+        (if fresh 0 (UNKNOWN-FENCES)) nil))))
   ;; True when x is a NetPolicyState.
   (def netpolicystate-p ((x any)) -> bool (up/netpolicystate-p x))
   ;; WIFI-* radio state.
@@ -511,7 +649,8 @@
   ;; Minimum spent quota for a newly registered app after tombstone eviction.
   (def netpolicystate-evicted-quota-floor ((st NetPolicyState)) -> i64 (up/netpolicystate-evicted-quota-floor st))
   ;; Tracked active connections.
-  (def netpolicystate-active-conns ((st NetPolicyState)) -> (list ActiveConn) (up/netpolicystate-active-conns st))
+  (def netpolicystate-active-conns ((st NetPolicyState)) -> (list ActiveConn)
+    (up/netpolicystate-active-conns (project-state st)))
   ;; Firewall rules in insertion order.
   (def netpolicystate-fw-rules ((st NetPolicyState)) -> (list FirewallRule) (up/netpolicystate-fw-rules st))
   ;; Next connection id.
@@ -532,41 +671,63 @@
     (min-barrier-gen i64)
     (used-once-ids (list i64))
     (used-once-floor i64))
+  ;; Ids of one bounded range, put onto reversed acc. The upper bound may be the fixnum maximum,
+  ;; so the loop stops on it instead of stepping past it.
+  (def- expand-range ((lo i64) (hi i64) (acc (list i64))) -> (list i64)
+    (if (fx= lo hi) (cons lo acc) (expand-range (fx+ lo 1) hi (cons lo acc))))
+  ;; Ids of bounded ranges rs, in order.
+  (def- expand-ranges ((rs (list up/IdRange)) (acc (list i64))) -> (list i64)
+    (if (null rs)
+      (reverse acc)
+      (expand-ranges (cdr rs) (expand-range (up/idrange-lo (car rs)) (up/idrange-hi (car rs)) acc))))
+  ;; Singleton ranges for ids, in order, however many a caller saved.
+  (def- id-ranges ((ids (list i64)) (acc (list up/IdRange))) -> (list up/IdRange)
+    (if (null ids) (reverse acc) (id-ranges (cdr ids) (cons (up/make-IdRange (car ids) (car ids)) acc))))
+
   ;; Read the replay fences of st, to pass to net-restore-fences when st is copied or loaded again.
+  ;; The state is projected first, so a hand-built digest-scoped record reads back as the base
+  ;; floor plus at most 64 ids, and a floor keeps its exact value.
   (def net-replay-fences ((st NetPolicyState)) -> NetReplayFences
-    (make-NetReplayFences (up/netpolicystate-last-barrier-gen st) (up/netpolicystate-min-barrier-gen st)
-                          (up/netpolicystate-consumed-once-ids st)
-                          (up/netpolicystate-consumed-once-floor st)))
+    (let* ((st0 (project-state st))
+           (auths (up/netpolicystate-consumed-once-auths st0))
+           (floor (record-floor auths 0))
+           (rs (if (null auths) nil (up/consumedonceauth-ranges (car auths)))))
+      (make-NetReplayFences (up/netpolicystate-last-barrier-gen st0)
+                            (up/netpolicystate-min-barrier-gen st0)
+                            (expand-ranges (if (fx> floor 0) (cdr rs) rs) nil)
+                            floor)))
   ;; True when st was built from the fields of a used state and its replay fences were not restored.
   (def- fences-unknown? ((st NetPolicyState)) -> bool
     (fx>= (up/netpolicystate-min-barrier-gen st) (UNKNOWN-FENCES)))
-  ;; Return the larger of two integers.
-  (def- larger ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
   ;; Add fences f to st. make-NetPolicyState with the fields of a live state, followed by this with
-  ;; net-replay-fences of the same state, is a lossless copy. Known fences are only ever raised.
+  ;; net-replay-fences of the same state, is a lossless copy of the base record. Known fences are
+  ;; only ever raised: both records go through the projection together, so the larger floor wins
+  ;; and the floor covers any excess. A saved id list of any length costs linear time.
   (def net-restore-fences ((st NetPolicyState) (f NetReplayFences)) -> NetPolicyState
-    (let* ((saved (record-used (netreplayfences-used-once-ids f) nil
-                               (larger (up/netpolicystate-consumed-once-floor st)
-                                       (netreplayfences-used-once-floor f))))
-           (used (record-used (up/netpolicystate-consumed-once-ids st) (at saved 0) (at saved 1))))
-      (up/make-NetPolicyState
-        (up/netpolicystate-wifi-state st) (up/netpolicystate-cell-state st)
-        (up/netpolicystate-bt-state st) (up/netpolicystate-airplane-hw st)
-        (up/netpolicystate-airplane-sw st) (up/netpolicystate-wifi-metered st)
-        (up/netpolicystate-doze-active st) (up/netpolicystate-low-power-active st)
-        (up/netpolicystate-data-saver-active st) (up/netpolicystate-thermal-bg-suspended st)
-        (up/netpolicystate-critical-shutdown-active st) (up/netpolicystate-auth-locked st)
-        (up/netpolicystate-auth-revocation-pending st) (up/netpolicystate-svc-net-quarantined st)
-        (up/netpolicystate-apps st) (up/netpolicystate-quota-tombstones st)
-        (up/netpolicystate-evicted-quota-floor st) (up/netpolicystate-active-conns st)
-        (up/netpolicystate-fw-rules st) (up/netpolicystate-next-conn-id st)
-        (up/netpolicystate-next-fw-rule-id st) (up/netpolicystate-torn-down-count st)
-        (up/netpolicystate-allowed-count st) (up/netpolicystate-denied-count st)
-        (larger (up/netpolicystate-last-barrier-gen st) (netreplayfences-last-barrier-gen f))
-        (larger (if (fences-unknown? st) 0 (up/netpolicystate-min-barrier-gen st))
-                (netreplayfences-min-barrier-gen f))
-        (at used 0) (at used 1))))
-
+    (let* ((st0 (project-state st))
+           (floor (netreplayfences-used-once-floor f))
+           (auths (cons (up/make-ConsumedOnceAuth (FLAT-FLOOR-ID) (list (up/make-IdRange floor floor)))
+                        (cons (up/make-ConsumedOnceAuth "mobileos-restore"
+                                (id-ranges (netreplayfences-used-once-ids f) nil))
+                              (up/netpolicystate-consumed-once-auths st0)))))
+      (project-state
+        (up/make-NetPolicyState
+          (up/netpolicystate-wifi-state st0) (up/netpolicystate-cell-state st0)
+          (up/netpolicystate-bt-state st0) (up/netpolicystate-airplane-hw st0)
+          (up/netpolicystate-airplane-sw st0) (up/netpolicystate-wifi-metered st0)
+          (up/netpolicystate-doze-active st0) (up/netpolicystate-low-power-active st0)
+          (up/netpolicystate-data-saver-active st0) (up/netpolicystate-thermal-bg-suspended st0)
+          (up/netpolicystate-critical-shutdown-active st0) (up/netpolicystate-auth-locked st0)
+          (up/netpolicystate-auth-revocation-pending st0) (up/netpolicystate-svc-net-quarantined st0)
+          (up/netpolicystate-apps st0) (up/netpolicystate-quota-tombstones st0)
+          (up/netpolicystate-evicted-quota-floor st0) (up/netpolicystate-active-conns st0)
+          (up/netpolicystate-fw-rules st0) (up/netpolicystate-next-conn-id st0)
+          (up/netpolicystate-next-fw-rule-id st0) (up/netpolicystate-torn-down-count st0)
+          (up/netpolicystate-allowed-count st0) (up/netpolicystate-denied-count st0)
+          (larger (up/netpolicystate-last-barrier-gen st0) (netreplayfences-last-barrier-gen f))
+          (larger (if (fences-unknown? st0) 0 (up/netpolicystate-min-barrier-gen st0))
+                  (netreplayfences-min-barrier-gen f))
+          auths))))
   ;; Lexicographic byte-string ordering (a < b).
   (def- str-lt-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
     (cond
@@ -730,8 +891,10 @@
   ;; metering, thermal/shutdown, firewall rules, app removals, and allowlist/port/cap changes while
   ;; preserving local quota usage, bounded sorted tombstones + eviction floor, unknown/raised replay
   ;; fences, and retiring active connections that violate the merged policy.
-  (def net-sync-host-policy ((local NetPolicyState) (host NetPolicyState)) -> NetPolicyState
-    (let* ((l-apps (up/netpolicystate-apps local))
+  (def net-sync-host-policy ((local0 NetPolicyState) (host0 NetPolicyState)) -> NetPolicyState
+    (let* ((local (project-state local0))
+           (host (project-state host0))
+           (l-apps (up/netpolicystate-apps local))
            (h-apps (up/netpolicystate-apps host))
            (fl0 (larger (up/netpolicystate-evicted-quota-floor local)
                         (up/netpolicystate-evicted-quota-floor host)))
@@ -747,11 +910,8 @@
                      (UNKNOWN-FENCES)
                      (larger (up/netpolicystate-min-barrier-gen local)
                              (up/netpolicystate-min-barrier-gen host))))
-           (saved-u (record-used (up/netpolicystate-consumed-once-ids host) nil
-                                 (larger (up/netpolicystate-consumed-once-floor local)
-                                         (up/netpolicystate-consumed-once-floor host))))
-           (used-u (record-used (up/netpolicystate-consumed-once-ids local)
-                                (at saved-u 0) (at saved-u 1)))
+           (used-u (append (up/netpolicystate-consumed-once-auths local)
+                           (up/netpolicystate-consumed-once-auths host)))
            (locked (or (up/netpolicystate-auth-locked local) (up/netpolicystate-auth-locked host)))
            (rev-p (or (up/netpolicystate-auth-revocation-pending local)
                       (up/netpolicystate-auth-revocation-pending host)))
@@ -772,11 +932,11 @@
                        (up/netpolicystate-torn-down-count local)
                        (up/netpolicystate-allowed-count local)
                        (up/netpolicystate-denied-count local)
-                       last-bg min-bg (at used-u 0) (at used-u 1)))
+                       last-bg min-bg used-u))
            (old-conns (up/netpolicystate-active-conns local))
            (kept-conns (prune-conns-for-sync probe-st old-conns nil))
            (dropped (fx- (len old-conns) (len kept-conns))))
-      (up/make-NetPolicyState
+      (project-state (up/make-NetPolicyState
         (up/netpolicystate-wifi-state host) (up/netpolicystate-cell-state host)
         (up/netpolicystate-bt-state host) (up/netpolicystate-airplane-hw host)
         (up/netpolicystate-airplane-sw host) (up/netpolicystate-wifi-metered host)
@@ -786,74 +946,80 @@
         (up/netpolicystate-critical-shutdown-active host)
         locked rev-p qnet m-apps tbs1 fl1 kept-conns
         (up/netpolicystate-fw-rules host) ncid nfid
-        (fx+ (up/netpolicystate-torn-down-count local) dropped)
+        (sat-count (up/netpolicystate-torn-down-count local) dropped)
         (up/netpolicystate-allowed-count local)
         (up/netpolicystate-denied-count local)
-        last-bg min-bg (at used-u 0) (at used-u 1))))
+        last-bg min-bg used-u))))
 
   ;; Structured return tuple from network control and legacy decision transitions.
   (type NetResult up/NetResult)
   ;; Construct a NetResult.
   (def make-NetResult ((state NetPolicyState) (code i64) (allowed bool)) -> NetResult
-    (up/make-NetResult state code allowed))
+    (up/make-NetResult (project-state state) code allowed))
   ;; True when x is a NetResult.
   (def netresult-p ((x any)) -> bool (up/netresult-p x))
   ;; Resulting network state.
-  (def netresult-state ((res NetResult)) -> NetPolicyState (up/netresult-state res))
+  (def netresult-state ((res NetResult)) -> NetPolicyState (project-state (up/netresult-state res)))
   ;; Decision or error code.
   (def netresult-code ((res NetResult)) -> i64 (up/netresult-code res))
   ;; True when the operation was allowed.
   (def netresult-allowed ((res NetResult)) -> bool (up/netresult-allowed res))
 
   ;; Structured return tuple from authority-bound connection admission, byte charging, and redirects.
-  ;; Kept local because it returns the updated AuthorityState.
-  (struct NetAuthResult
-    (state NetPolicyState)
-    (auth auth/AuthorityState)
-    (ok bool)
-    (code i64)
-    (conn-id i64)
-    (bytes-charged i64))
+  ;; Kept local because it returns the updated AuthorityState. One data variant rather than a
+  ;; struct, so the exported constructor can project the caller's state instead of storing a
+  ;; digest-scoped record unchanged. The exported names and the positional pattern don't change,
+  ;; and symbols are case-insensitive, so there's no separate generated lowercase constructor.
+  (data NetAuthResult
+    (NetAuthResult (state NetPolicyState) (auth auth/AuthorityState) (ok bool)
+                   (code i64) (conn-id i64) (bytes-charged i64)))
+  ;; Construct a NetAuthResult, projecting the state exactly as make-NetResult does.
+  (def make-NetAuthResult ((state NetPolicyState) (auth-st auth/AuthorityState) (ok bool)
+                           (code i64) (conn-id i64) (bytes-charged i64)) -> NetAuthResult
+    (NetAuthResult (project-state state) auth-st ok code conn-id bytes-charged))
+  ;; Resulting network state, projected again so no accessor exposes a digest-scoped record.
+  (def netauthresult-state ((res NetAuthResult)) -> NetPolicyState
+    (match res ((NetAuthResult st _a _ok _c _cid _b) (project-state st))))
 
   ;; ---------------------------------------------------------------------------
   ;; Radios, routes, and restriction flags
   ;; ---------------------------------------------------------------------------
 
   ;; Construct an initial NetPolicyState with all radios OFF, Airplane Mode OFF, and empty tables.
-  (def net-init () -> NetPolicyState (up/net-init))
+  (def net-init () -> NetPolicyState (project-state (up/net-init)))
   ;; True when either the hardware RF kill-switch or software Airplane Mode switch is ON.
-  (def net-airplane-active? ((st NetPolicyState)) -> bool (up/net-airplane-active? st))
+  (def net-airplane-active? ((st NetPolicyState)) -> bool (up/net-airplane-active? (project-state st)))
   ;; Return the active preferred data route: ROUTE-WIFI (1), ROUTE-CELLULAR (2), or ROUTE-NONE (0).
-  (def net-active-route ((st NetPolicyState)) -> i64 (up/net-active-route st))
+  (def net-active-route ((st NetPolicyState)) -> i64 (up/net-active-route (project-state st)))
   ;; True when Airplane Mode and shutdown are OFF and at least one data interface is up.
-  (def net-has-data-route? ((st NetPolicyState)) -> bool (up/net-has-data-route? st))
+  (def net-has-data-route? ((st NetPolicyState)) -> bool (up/net-has-data-route? (project-state st)))
   ;; True when the active preferred data transport is metered (metered Wi-Fi, or Cellular).
-  (def net-transport-metered? ((st NetPolicyState)) -> bool (up/net-transport-metered? st))
+  (def net-transport-metered? ((st NetPolicyState)) -> bool (up/net-transport-metered? (project-state st)))
   ;; Set software Airplane Mode; enabling forces all radios OFF and immediately tears down active connections.
   (def net-set-airplane-sw ((st NetPolicyState) (on bool)) -> NetPolicyState
-    (up/net-set-airplane-sw st on))
+    (project-state (up/net-set-airplane-sw (project-state st) on)))
   ;; Set hardware RF Airplane Mode kill-switch; enabling forces all radios OFF and tears down connections.
   (def net-set-airplane-hw ((st NetPolicyState) (on bool)) -> NetPolicyState
-    (up/net-set-airplane-hw st on))
+    (project-state (up/net-set-airplane-hw (project-state st) on)))
   ;; Transition Wi-Fi state (OFF/SCANNING/CONNECTED); refuses non-OFF while RF-kill or shutdown is active.
-  (def net-set-wifi ((st NetPolicyState) (wstate i64)) -> NetResult (up/net-set-wifi st wstate))
+  (def net-set-wifi ((st NetPolicyState) (wstate i64)) -> NetResult (project-result (up/net-set-wifi (project-state st) wstate)))
   ;; Transition Cellular state (OFF/IDLE/DATA-ACTIVE); refuses non-OFF while RF-kill or shutdown is active.
   (def net-set-cellular ((st NetPolicyState) (cstate i64)) -> NetResult
-    (up/net-set-cellular st cstate))
+    (project-result (up/net-set-cellular (project-state st) cstate)))
   ;; Transition Bluetooth state (OFF/ON); refuses ON while RF-kill or shutdown is active.
   (def net-set-bluetooth ((st NetPolicyState) (bstate i64)) -> NetResult
-    (up/net-set-bluetooth st bstate))
+    (project-result (up/net-set-bluetooth (project-state st) bstate)))
   ;; Set whether the current Wi-Fi association is marked metered.
   (def net-set-wifi-metered ((st NetPolicyState) (metered bool)) -> NetPolicyState
-    (up/net-set-wifi-metered st metered))
+    (project-state (up/net-set-wifi-metered (project-state st) metered)))
   ;; Toggle Doze background-network restriction flag (tears down background active connections when ON).
-  (def net-set-doze ((st NetPolicyState) (on bool)) -> NetPolicyState (up/net-set-doze st on))
+  (def net-set-doze ((st NetPolicyState) (on bool)) -> NetPolicyState (project-state (up/net-set-doze (project-state st) on)))
   ;; Toggle Low-Power background-network restriction flag (tears down background connections when ON).
   (def net-set-low-power ((st NetPolicyState) (on bool)) -> NetPolicyState
-    (up/net-set-low-power st on))
+    (project-state (up/net-set-low-power (project-state st) on)))
   ;; Toggle Data-Saver background-network restriction flag (tears down background connections when ON).
   (def net-set-data-saver ((st NetPolicyState) (on bool)) -> NetPolicyState
-    (up/net-set-data-saver st on))
+    (project-state (up/net-set-data-saver (project-state st) on)))
 
   ;; Copy st with new Doze, Low-Power, thermal and shutdown flags, keeping every other field
   ;; (including the upstream replay fences).
@@ -871,17 +1037,16 @@
       (up/netpolicystate-next-conn-id st) (up/netpolicystate-next-fw-rule-id st)
       (up/netpolicystate-torn-down-count st) (up/netpolicystate-allowed-count st)
       (up/netpolicystate-denied-count st) (up/netpolicystate-last-barrier-gen st)
-      (up/netpolicystate-min-barrier-gen st) (up/netpolicystate-consumed-once-ids st)
-      (up/netpolicystate-consumed-once-floor st)))
+      (up/netpolicystate-min-barrier-gen st) (up/netpolicystate-consumed-once-auths st)))
 
   ;; Apply Doze, Low-Power, thermal and critical-shutdown hints from a core.power_thermal state.
   ;; Re-setting the unchanged Wi-Fi metered flag makes upstream cut radios and tear down connections.
   (def net-sync-power-hints ((st NetPolicyState) (pt-st pt/PowerThermalState)) -> NetPolicyState
     (let* ((pwr (pt/powerthermalstate-power-state pt-st))
-           (st1 (with-power-flags st (fx>= pwr (pt/PWR-DOZE)) (pt/pt-low-power-active? pt-st)
+           (st1 (with-power-flags (project-state st) (fx>= pwr (pt/PWR-DOZE)) (pt/pt-low-power-active? pt-st)
                                   (pt/pt-bg-jobs-suspended? pt-st)
                                   (fx= pwr (pt/PWR-CRITICAL-SHUTDOWN)))))
-      (up/net-set-wifi-metered st1 (up/netpolicystate-wifi-metered st1))))
+      (project-state (up/net-set-wifi-metered st1 (up/netpolicystate-wifi-metered st1)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Hostname, IP, port, and allowlist checks
@@ -911,48 +1076,48 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Return the number of registered per-app policies in st.
-  (def net-app-count ((st NetPolicyState)) -> i64 (up/net-app-count st))
+  (def net-app-count ((st NetPolicyState)) -> i64 (up/net-app-count (project-state st)))
   ;; Return the AppNetPolicy for app-id in st, or nil when absent.
   (def net-find-app ((st NetPolicyState) (app-id str)) -> (? AppNetPolicy)
-    (up/net-find-app st app-id))
-  ;; Register or update an app policy (64 apps max), rejecting reserved "sys.*" ids. Spent quota survives
+    (up/net-find-app (project-state st) app-id))
+  ;; Register or update an app policy (64 apps max), rejecting reserved ids in any letter case. Spent quota survives
   ;; removal and re-registration, and connections that break the new policy are torn down.
   (def net-register-app ((st NetPolicyState) (app-id str) (cap-mask i64) (quota-limit i64)
                          (sandboxed bool) (allowlist (list str))) -> NetResult
-    (up/net-register-app st app-id cap-mask quota-limit sandboxed allowlist))
+    (project-result (up/net-register-app (project-state st) app-id cap-mask quota-limit sandboxed allowlist)))
   ;; Configure an explicit sorted, deduplicated port allowlist (<= 16 ports in [1, 65535]) for an app,
   ;; immediately pruning any live connections of app-id whose port is no longer permitted.
   (def net-set-app-ports ((st NetPolicyState) (app-id str) (ports (list i64))) -> NetResult
-    (up/net-set-app-ports st app-id ports))
+    (project-result (up/net-set-app-ports (project-state st) app-id ports)))
   ;; Remove a registered app policy, ALWAYS succeeding even when the 128-entry tombstone ledger is full,
   ;; latching any evicted non-zero usage into monotonic evicted-quota-floor and tearing down active conns.
-  (def net-remove-app ((st NetPolicyState) (app-id str)) -> NetResult (up/net-remove-app st app-id))
+  (def net-remove-app ((st NetPolicyState) (app-id str)) -> NetResult (project-result (up/net-remove-app (project-state st) app-id)))
   ;; Privileged reset of one registered app: zeroes its spent bytes and removes its tombstone.
   ;; The evicted-quota floor stays in force until net-reset-billing clears it.
   (def net-reset-app-quota ((st NetPolicyState) (app-id str)) -> NetResult
-    (up/net-reset-app-quota st app-id))
+    (project-result (up/net-reset-app-quota (project-state st) app-id)))
   ;; Explicit billing-cycle reset: zeroes quota-used-bytes for all apps, clears tombstones, and resets floor.
-  (def net-reset-billing ((st NetPolicyState)) -> NetPolicyState (up/net-reset-billing st))
+  (def net-reset-billing ((st NetPolicyState)) -> NetPolicyState (project-state (up/net-reset-billing (project-state st))))
   ;; Return the total number of live active network connections tracked in st.
-  (def net-active-conn-count ((st NetPolicyState)) -> i64 (up/net-active-conn-count st))
+  (def net-active-conn-count ((st NetPolicyState)) -> i64 (up/net-active-conn-count (project-state st)))
   ;; Return the number of live active connections held by app-id in st.
   (def net-app-conn-count ((st NetPolicyState) (app-id str)) -> i64
-    (up/net-app-conn-count st app-id))
+    (up/net-app-conn-count (project-state st) app-id))
   ;; Lookup an ActiveConn by conn-id in st, returning nil if absent.
   (def net-find-conn ((st NetPolicyState) (conn-id i64)) -> (? ActiveConn)
-    (up/net-find-conn st conn-id))
+    (up/net-find-conn (project-state st) conn-id))
   ;; Owner-checked explicit close of an active connection by conn-id.
   (def net-close-conn ((st NetPolicyState) (conn-id i64) (app-id str)) -> NetResult
-    (up/net-close-conn st conn-id app-id))
+    (project-result (up/net-close-conn (project-state st) conn-id app-id)))
   ;; Return the number of configured firewall rules in st.
-  (def net-fw-rule-count ((st NetPolicyState)) -> i64 (up/net-fw-rule-count st))
+  (def net-fw-rule-count ((st NetPolicyState)) -> i64 (up/net-fw-rule-count (project-state st)))
   ;; Add a bounded firewall rule (max 64 rules), rejecting ID exhaustion and pruning newly blocked active conns.
   ;; FW-DENY permits broad prefixes ("*.com", "*.co.uk"); FW-ALLOW enforces strict allowlist patterns.
   (def net-add-fw-rule ((st NetPolicyState) (app-id str) (host-pattern str) (port i64) (action i64)) -> NetResult
-    (up/net-add-fw-rule st app-id host-pattern port action))
+    (project-result (up/net-add-fw-rule (project-state st) app-id host-pattern port action)))
   ;; Delete a firewall rule by rule-id and prune active connections if removing FW-ALLOW exposes FW-DENY.
   (def net-remove-fw-rule ((st NetPolicyState) (rule-id i64)) -> NetResult
-    (up/net-remove-fw-rule st rule-id))
+    (project-result (up/net-remove-fw-rule (project-state st) rule-id)))
 
   ;; ---------------------------------------------------------------------------
   ;; Read-only policy checks
@@ -965,13 +1130,13 @@
       r))
   ;; Pure read-only policy evaluation of a NetRequest (NEVER mutates state, opens conns, or charges bytes).
   (def net-check-request ((st NetPolicyState) (req NetRequest)) -> NetResult
-    (if-fences-known st (up/net-check-request st req)))
+    (let ((st0 (project-state st))) (project-result (if-fences-known st0 (up/net-check-request st0 req)))))
   ;; Pure read-only alias for net-check-request returning ok/code without mutating state.
   (def net-eval-request ((st NetPolicyState) (req NetRequest)) -> NetResult
     (net-check-request st req))
   ;; Pure read-only policy evaluation of a NetConnectReq (NEVER mutates state, opens conns, or charges bytes).
   (def net-check-connect ((st NetPolicyState) (req NetConnectReq)) -> NetResult
-    (if-fences-known st (up/net-check-connect st req)))
+    (let ((st0 (project-state st))) (project-result (if-fences-known st0 (up/net-check-connect st0 req)))))
   ;; Pure read-only alias for net-check-connect returning ok/code without mutating state.
   (def net-eval-connect ((st NetPolicyState) (req NetConnectReq)) -> NetResult
     (net-check-connect st req))
@@ -979,6 +1144,11 @@
   ;; ---------------------------------------------------------------------------
   ;; core.authority binding: grant context, admission, charging, and redirects
   ;; ---------------------------------------------------------------------------
+
+  ;; True when auth-st names an authority instance, with both halves of its PIN identity present.
+  (def- identity-usable? ((auth-st auth/AuthorityState)) -> bool
+    (and (fx> (len (auth/authoritystate-pin-salt auth-st)) 0)
+         (fx> (len (auth/authoritystate-pin-digest auth-st)) 0)))
 
   ;; True when service id svc is in the quarantined list svcs.
   (def- svc-listed? ((svc i64) (svcs (list i64))) -> bool
@@ -1022,19 +1192,21 @@
              (not (auth/authoritystate-revocation-pending auth-st)))))
 
   ;; Build the upstream authority context for app-id from auth-st; grant-id 0 means "no live grant".
-  ;; Upstream refuses everything while the lock or the revocation flag is set, and one of them is set exactly
-  ;; when lock-fenced? is true.
+  ;; Upstream refuses everything while the lock or the revocation flag is set. An authority without a
+  ;; usable identity reports no lock of its own, so upstream can refuse the missing identity itself
+  ;; while a live airplane, shutdown, revocation or quarantine fence keeps its precedence.
   (def- auth-context ((auth-st auth/AuthorityState) (app-id str) (grant-id i64)
                       (once bool)) -> up/NetAuthPolicy
     (up/make-NetAuthPolicy
-      (report-lock? auth-st)
+      (and (identity-usable? auth-st) (report-lock? auth-st))
       (auth/authoritystate-revocation-pending auth-st)
       (svc-listed? (auth/SVC-NET) (auth/authoritystate-quarantined-services auth-st))
       (auth/authoritystate-foreground-app auth-st)
       (fx> grant-id 0) app-id grant-id once
       (auth/authoritystate-focus-epoch auth-st)
       (auth/authoritystate-session-epoch auth-st)
-      (auth/authoritystate-barrier-gen auth-st)))
+      (auth/authoritystate-barrier-gen auth-st)
+      (auth/authoritystate-pin-salt auth-st) (auth/authoritystate-pin-digest auth-st)))
 
   ;; Context for traffic on connections that are already open. A LIFE-ONCE grant that is still
   ;; unconsumed never authorized an open connection, so it is not offered here.
@@ -1074,50 +1246,83 @@
     (fx< (auth/authoritystate-barrier-gen auth-st)
          (larger (up/netpolicystate-min-barrier-gen st) (up/netpolicystate-last-barrier-gen st))))
 
-  ;; Return next with the lock that st had recorded, if any. For a next that came from a stale or refused
-  ;; AuthorityState, which must never clear a recorded lock.
+  ;; Return projected next with the lock that st had recorded, if any, and its connections torn
+  ;; down. For a next that came from a stale or refused AuthorityState, which must never clear a
+  ;; recorded lock. The projection already recorded every once-bound connection, so dropping them
+  ;; here loses no replay protection, and no invented authority is synced to do it.
   (def- keep-lock ((st NetPolicyState) (next NetPolicyState)) -> NetPolicyState
-    (if (up/netpolicystate-auth-locked st)
-      (up/net-sync-policy next t (up/netpolicystate-auth-revocation-pending next)
-                          (up/netpolicystate-svc-net-quarantined next) "" 0 0
-                          (up/netpolicystate-last-barrier-gen next) nil)
-      next))
-
+    (if (not (up/netpolicystate-auth-locked st))
+      next
+      (up/make-NetPolicyState
+        (up/netpolicystate-wifi-state next) (up/netpolicystate-cell-state next)
+        (up/netpolicystate-bt-state next) (up/netpolicystate-airplane-hw next)
+        (up/netpolicystate-airplane-sw next) (up/netpolicystate-wifi-metered next)
+        (up/netpolicystate-doze-active next) (up/netpolicystate-low-power-active next)
+        (up/netpolicystate-data-saver-active next) (up/netpolicystate-thermal-bg-suspended next)
+        (up/netpolicystate-critical-shutdown-active next) t
+        (up/netpolicystate-auth-revocation-pending next) (up/netpolicystate-svc-net-quarantined next)
+        (up/netpolicystate-apps next) (up/netpolicystate-quota-tombstones next)
+        (up/netpolicystate-evicted-quota-floor next) nil (up/netpolicystate-fw-rules next)
+        (up/netpolicystate-next-conn-id next) (up/netpolicystate-next-fw-rule-id next)
+        (sat-count (up/netpolicystate-torn-down-count next)
+                   (len (up/netpolicystate-active-conns next)))
+        (up/netpolicystate-allowed-count next) (up/netpolicystate-denied-count next)
+        (up/netpolicystate-last-barrier-gen next) (up/netpolicystate-min-barrier-gen next)
+        (up/netpolicystate-consumed-once-auths next))))
   ;; Latch the lock, revocation and quarantine fences from auth-st and tear down every connection whose
   ;; epochs, barrier, foreground or grant no longer match. A barrier older than one already seen is refused
-  ;; and leaves a recorded lock in place.
+  ;; and leaves a recorded lock in place. An authority without a usable identity returns the
+  ;; projected state exactly: it clears no revocation, locks nothing and tears nothing down.
   (def net-sync-authority ((st NetPolicyState) (auth-st auth/AuthorityState)) -> NetPolicyState
-    (let ((next (up/net-sync-authority st (auth-context auth-st "" 0 nil)
-                                       (live-grants-loop (up/netpolicystate-active-conns st) auth-st nil))))
-      (if (stale-authority? st auth-st) (keep-lock st next) next)))
+    (let ((st0 (project-state st)))
+      (if (not (identity-usable? auth-st))
+        st0
+        (let ((next (project-state (up/net-sync-authority st0 (auth-context auth-st "" 0 nil)
+                                       (live-grants-loop (up/netpolicystate-active-conns st0) auth-st nil)))))
+          (project-state (if (stale-authority? st0 auth-st) (keep-lock st0 next) next))))))
 
   ;; Revoke every grant in auth-st and tear down all connections, including LIFE-ONCE streams.
   ;; Upstream raises its barrier floor first, so an AuthorityState from before the revocation stays denied.
+  ;; An authority without a usable identity is refused outright, with both states as they arrived.
   (def net-revoke-all-with-auth ((st NetPolicyState) (auth-st auth/AuthorityState)) -> NetAuthResult
-    (let ((auth1 (auth/auth-revoke-all-grants auth-st))
-          (cut (up/netauthresult-state (up/net-revoke-all-conns st))))
-      (make-NetAuthResult (net-sync-authority cut auth1) auth1 t 0 0 0)))
+    (let ((st0 (project-state st)))
+      (if (not (identity-usable? auth-st))
+        (make-NetAuthResult st0 auth-st nil (NET-ERR-INVALID-STATE) 0 0)
+        (let ((auth1 (auth/auth-revoke-all-grants auth-st))
+              (cut (up/netauthresult-state (up/net-revoke-all-conns st0))))
+          (make-NetAuthResult (net-sync-authority cut auth1) auth1 t 0 0 0)))))
 
   ;; Pair the upstream result of an operation on st with the AuthorityState the caller must keep. A refused
   ;; operation proves nothing about auth-st, so it keeps a lock recorded in st until the next sync.
   (def- with-authority ((st NetPolicyState) (r up/NetAuthResult)
                         (auth-st auth/AuthorityState)) -> NetAuthResult
-    (let ((next (up/netauthresult-state r)))
-      (make-NetAuthResult (if (up/netauthresult-ok r) next (keep-lock st next)) auth-st
+    (let ((next (project-state (up/netauthresult-state r))))
+      (make-NetAuthResult (project-state (if (up/netauthresult-ok r) next (keep-lock st next))) auth-st
                           (up/netauthresult-ok r) (up/netauthresult-code r)
                           (up/netauthresult-conn-id r) (up/netauthresult-bytes-charged r))))
+
+  ;; Pair an upstream refusal with auth-st without touching its state any further. The empty-identity
+  ;; paths use it, because keeping a recorded lock there would tear connections down for a caller
+  ;; that named no authority at all.
+  (def- direct-result ((r up/NetAuthResult) (auth-st auth/AuthorityState)) -> NetAuthResult
+    (make-NetAuthResult (project-state (up/netauthresult-state r)) auth-st
+                        (up/netauthresult-ok r) (up/netauthresult-code r)
+                        (up/netauthresult-conn-id r) (up/netauthresult-bytes-charged r)))
 
   ;; Admit and open a connection: sync fences for all apps, run every upstream check, charge quota, and
   ;; consume the LIFE-ONCE grant in the returned AuthorityState when upstream used one.
   (def net-commit-with-auth ((st NetPolicyState) (auth-st auth/AuthorityState)
                              (req NetConnectReq)) -> NetAuthResult
-    (let* ((app-id (up/netconnectreq-app-id req))
-           (r (up/net-commit-with-auth (net-sync-authority st auth-st)
+    (let* ((st0 (project-state st))
+           (app-id (up/netconnectreq-app-id req))
+           (r (up/net-commit-with-auth (if (identity-usable? auth-st) (net-sync-authority st0 auth-st) st0)
                                        (admission-context auth-st app-id) req)))
-      (with-authority st r
-        (if (up/netauthresult-consumed-once r)
-          (auth/authresult-state (auth/auth-consume-once auth-st app-id (auth/CAP-NETWORK)))
-          auth-st))))
+      (if (not (identity-usable? auth-st))
+        (direct-result r auth-st)
+        (with-authority st0 r
+          (if (up/netauthresult-consumed-once r)
+            (auth/authresult-state (auth/auth-consume-once auth-st app-id (auth/CAP-NETWORK)))
+            auth-st)))))
 
   ;; Find the exact live CapGrant for (app-id, CAP-NETWORK, target-gid) in gs matching (fep, sep).
   (def- find-exact-net-grant ((gs (list auth/CapGrant)) (app-id str) (target-gid i64)
@@ -1150,29 +1355,32 @@
   ;; even when a separate LIFE-WHILE-IN-USE grant coexists in AuthorityState).
   (def net-commit-with-exact-grant ((st NetPolicyState) (auth-st auth/AuthorityState)
                                     (grant-id i64) (req NetConnectReq)) -> NetAuthResult
-    (let* ((app-id (up/netconnectreq-app-id req))
-           (r (up/net-commit-with-auth (net-sync-authority st auth-st)
+    (let* ((st0 (project-state st))
+           (app-id (up/netconnectreq-app-id req))
+           (r (up/net-commit-with-auth (if (identity-usable? auth-st) (net-sync-authority st0 auth-st) st0)
                                        (exact-grant-context auth-st app-id grant-id) req)))
-      (with-authority st r
-        (if (up/netauthresult-consumed-once r)
-          (auth/authresult-state (auth/auth-consume-once-by-id auth-st app-id (auth/CAP-NETWORK) grant-id))
-          auth-st))))
+      (if (not (identity-usable? auth-st))
+        (direct-result r auth-st)
+        (with-authority st0 r
+          (if (up/netauthresult-consumed-once r)
+            (auth/authresult-state (auth/auth-consume-once-by-id auth-st app-id (auth/CAP-NETWORK) grant-id))
+            auth-st)))))
 
   ;; Dry-run a NetConnectReq against st and a live AuthorityState without changing either. It runs the real
   ;; commit and drops the outcome, so expired connections and connection caps give the same answer.
   (def net-evaluate-with-auth ((st NetPolicyState) (auth-st auth/AuthorityState)
                                (req NetConnectReq)) -> NetResult
-    (let ((r (net-commit-with-auth st auth-st req)))
-      (up/make-NetResult st (netauthresult-code r) (netauthresult-ok r))))
+    (let* ((st0 (project-state st)) (r (net-commit-with-auth st0 auth-st req)))
+      (up/make-NetResult st0 (netauthresult-code r) (netauthresult-ok r))))
 
   ;; Charge more stream bytes to an open connection after re-checking authority, route, stored IP,
   ;; port, firewall, metering and quota.
   (def net-charge-conn ((st NetPolicyState) (auth-st auth/AuthorityState)
                         (conn-id i64) (app-id str) (bytes i64)) -> NetAuthResult
-    (with-authority st
-      (up/net-charge-conn (net-sync-authority st auth-st) (open-conn-context auth-st app-id)
-                          conn-id app-id bytes)
-      auth-st))
+    (let* ((st0 (project-state st))
+           (r (up/net-charge-conn (if (identity-usable? auth-st) (net-sync-authority st0 auth-st) st0)
+                                  (open-conn-context auth-st app-id) conn-id app-id bytes)))
+      (if (identity-usable? auth-st) (with-authority st0 r auth-st) (direct-result r auth-st))))
 
   ;; Charge stream bytes on a connection strictly bound to exact grant-id (both LIFE-ONCE and
   ;; LIFE-WHILE-IN-USE). Refuses non-positive grant-ids and any connection whose grant-id does not
@@ -1180,34 +1388,30 @@
   (def net-charge-conn-for-grant ((st NetPolicyState) (auth-st auth/AuthorityState)
                                   (grant-id i64) (conn-id i64) (app-id str)
                                   (bytes i64)) -> NetAuthResult
-    (if (fx<= grant-id 0)
-      (make-NetAuthResult st auth-st nil (NET-ERR-CONN-NOT-FOUND) 0 0)
-      (let ((c (up/net-find-conn st conn-id)))
-        (cond
-          ((null c)
-           (with-authority st
-             (up/net-charge-conn st (exact-grant-context auth-st app-id grant-id) conn-id app-id bytes)
-             auth-st))
-          ((not (fx= (up/activeconn-grant-id c) grant-id))
-           (make-NetAuthResult st auth-st nil (NET-ERR-CONN-NOT-FOUND) 0 0))
-          ((up/activeconn-once-bound c)
-           (with-authority st
-             (up/net-charge-conn st (auth-context auth-st app-id 0 nil) conn-id app-id bytes)
-             auth-st))
-          (t
-           (with-authority st
-             (up/net-charge-conn st (exact-grant-context auth-st app-id grant-id) conn-id app-id bytes)
-             auth-st))))))
-
+    (let ((st0 (project-state st)))
+      (if (fx<= grant-id 0)
+        (make-NetAuthResult st0 auth-st nil (NET-ERR-CONN-NOT-FOUND) 0 0)
+        (let ((c (up/net-find-conn st0 conn-id)))
+          (if (and (not (null c)) (not (fx= (up/activeconn-grant-id c) grant-id)))
+            (make-NetAuthResult st0 auth-st nil (NET-ERR-CONN-NOT-FOUND) 0 0)
+            (let ((r (up/net-charge-conn st0
+                        (if (and (not (null c)) (up/activeconn-once-bound c))
+                          (auth-context auth-st app-id 0 nil)
+                          (exact-grant-context auth-st app-id grant-id))
+                        conn-id app-id bytes)))
+              (if (identity-usable? auth-st)
+                (with-authority st0 r auth-st)
+                (direct-result r auth-st))))))))
   ;; Follow a redirect on an open connection. The hop count is tracked here, not by the caller, up to
   ;; MAX-REDIRECT-HOPS, and the new host, IP, port and quota are checked again.
   (def net-redirect-conn ((st NetPolicyState) (auth-st auth/AuthorityState) (parent-conn-id i64)
                           (app-id str) (new-endpoint str) (new-port i64) (new-resolved-ip str)
                           (bytes i64)) -> NetAuthResult
-    (with-authority st
-      (up/net-redirect-conn (net-sync-authority st auth-st) (open-conn-context auth-st app-id)
-                            parent-conn-id app-id new-endpoint new-port new-resolved-ip bytes)
-      auth-st))
+    (let* ((st0 (project-state st))
+           (r (up/net-redirect-conn (if (identity-usable? auth-st) (net-sync-authority st0 auth-st) st0)
+                                    (open-conn-context auth-st app-id)
+                                    parent-conn-id app-id new-endpoint new-port new-resolved-ip bytes)))
+      (if (identity-usable? auth-st) (with-authority st0 r auth-st) (direct-result r auth-st))))
 
   ;; ---------------------------------------------------------------------------
   ;; Canonical state hash
@@ -1219,13 +1423,17 @@
       i
       (skip-bars s (fx+ i 1) (if (fx= (byte s i) 124) (fx- k 1) k))))
 
-  ;; Compute the 56-bit MOBILEOS-NET-V4 hash over every state field. The upstream replay fences come after
-  ;; the 21st "|": they are left out while unset, which keeps the fixed V4 golden hash, and hashed once set.
+  ;; Compute the 56-bit state hash over every field of the projected state, so two records that
+  ;; protect the same ids hash alike however upstream scoped them. Upstream renamed its canon and
+  ;; moved the fences after the 21st "|"; the adapter keeps its own name and leaves unset fences
+  ;; out, which keeps the fixed golden hash. A connection now hashes its opener digest too, and set
+  ;; fences hash in their flat form, so those hashes move once and then stay put.
   (def net-policy-hash ((st NetPolicyState)) -> i64
-    (let* ((canon (up/net-policy-canon st))
+    (let* ((raw (up/net-policy-canon (project-state st)))
+           (canon (cat "MOBILEOS-NET-V4" (sub raw 15 (len raw))))
            (n (len canon))
            (i (skip-bars canon 0 21))
-           (unset "0|0|0|()|")
+           (unset "0|0|()|")
            (j (fx+ i (len unset))))
       (amhal/str-fnv1a-56
         (if (and (fx<= j n) (equal (sub canon i j) unset))
