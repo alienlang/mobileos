@@ -164,24 +164,32 @@ Themes and styles, drawables, densities, locales, styled strings and complex val
 renderer does not draw is now a refusal rather than a widget that quietly disappears.
 
 `hal/linux/apk_transpile.aln --report-compat <input.apk>` is the read-only reporter that bounds the rest of the step. It
-verifies a signing block before scanning anything, then counts every unsupported opcode, method, field and resource type in
+verifies a signing block when one is present and never scans bytes whose signature failed, while a plainly unsigned APK is scanned as it stands, then counts every unsupported opcode, method, field and resource type in
 a well-formed DEX instead of stopping at the first refusal, asking `core/apk_dex.aln` what the verified subset supports.
 An APK that fails much earlier gets an honest stage line rather than an invented inventory, and the report always ends with
 the full verified parse, which remains the only verdict that matters. On the fixture, the report named four opcodes
 (`check-cast`, `const/high16`, `invoke-interface`, `invoke-super`), 22 methods, no unsupported fields, a five-register
 synthetic listener constructor, and `new-instance` of `StringBuilder`. The runtime below answers exactly that inventory, and
-the same report on the same bytes now ends with `result: compatible`.
+the same report on the same bytes now ends with `result: statically compatible (launch can still refuse)`. That wording
+matters, because a static parse cannot know that a layout ID chosen at run time exists. The scanner also has a global
+budget over encoded entries, method bodies and code units, and it charges repeated spans rather than letting shared
+class data or code turn a small APK into hours of work.
 
 ### The object model and framework surface
 
 `core/apk_framework.aln` owns the class facts casts and dispatch consult, plus the exact allowlist that turns a call into a
 bridge symbol. Every entry pins the class, name, prototype and invoke kind together, so rewriting an `invoke-interface` on
-`SharedPreferences` to a virtual call fails verification rather than finding a nearby meaning. A method the APK defines
-wins over an inherited framework entry, which keeps overrides honest, and `invoke-super` can still reach the activity
-implementation behind one.
+`SharedPreferences` to a virtual call fails verification rather than finding a nearby meaning. The key preserves the owner, name, prototype
+and invoke kind through dispatch, so the bridge can require a live receiver that's assignable to the declared owner.
+Virtual calls then dispatch on the receiver's runtime class: an APK override of `toString`, `equals`, `hashCode` or an
+Activity method wins even through an Activity reference, while `invoke-super` can still reach the implementation behind
+one. The verifier validates super calls against the caller's superclass and interface calls against an actual interface,
+and the reporter uses the same rules.
 
-Handles carry class tags, and the bridge checks the receiver's tag at run time even though the verifier already approved
-the call shape. Constructors are ordinary direct instance void methods, while `<clinit>` stays refused because nothing
+Handles carry class tags, and bridge-owned objects carry ownership too. Defined classes in the `android.`, `androidx.`,
+`java.`, `javax.` and `org.alien.` namespaces are refused, while views, editables, preferences and editors still require
+a bridge-owned handle at run time, so neither layer has to trust a class string alone. The verified launcher constructor
+runs before `onCreate`, because field initializers live there. Other constructors are ordinary direct instance void methods, while `<clinit>` stays refused because nothing
 here runs static initializers, and claiming otherwise would silently drop them. The decoder accepts `check-cast` (null
 passes, as Dalvik requires), `const/high16`, `invoke-super`, `invoke-interface`, and five invoke registers, since the
 synthetic listener constructor `d8` generates needs all five. Synthetic accessors such as the one incrementing the outer
@@ -202,7 +210,10 @@ way, and the suite checks each one:
 - `EditText.getText` returns a live `Editable`. Reading it after the user types sees the current text, because the handle
   names the widget rather than copying its characters.
 - `Editor` writes buffer until `apply` or `commit`, then land as one checked VFS write. Differently named preference
-  files namespace their keys inside the same per-package store, so a name adds no authority and shares no keys.
+  files namespace their keys inside the same per-package store, so a name adds no authority and shares no keys. Preference
+  names are 1 to 32 identifier bytes and keys are 1 to 64, while one editor may buffer at most 64 combined puts and
+  removals in 8 KiB of encoded state.
+- Listeners fire on TextView, Button and EditText alike. An EditText takes focus first and then clicks, as Android does.
 - `setText(int)` and `setHint(int)` resolve through the verified resource strings. A resource the table doesn't carry is
   an error, and text keeps the 136-byte surface limit.
 
