@@ -19,8 +19,9 @@ const ctx = canvas.getContext("2d", { alpha: false });
 const fbHashEl = document.getElementById("fb-hash");
 const stHashEl = document.getElementById("st-hash");
 const statusEl = document.getElementById("status");
+const gameBtn = document.getElementById("btn-game");
 
-let wasm = null, digBuf = 0, seq = 0n, t0 = performance.now(), lastAttested = "", neutralKey = "";
+let wasm = null, game = null, gameMode = false, gameLoading = false, digBuf = 0, seq = 0n, t0 = performance.now(), lastAttested = "", neutralKey = "";
 let handoffHostGen = 0, rafId1 = 0, rafId2 = 0, animRafId = 0, promptTimer = 0, stopped = false;
 const activePtrs = new Set();
 const nowMs = () => BigInt(Math.max(1, Math.floor(performance.now() - t0)));
@@ -69,7 +70,8 @@ function scheduleAnim() {
 // loads a new copy.
 function halt(err) {
   console.error(err);
-  wasm = null; stopped = true;
+  wasm = null; game = null; gameMode = false; stopped = true;
+  gameBtn.textContent = "Play Open Flood (Android APK)";
   endSession();
   canvas.width = W;
   fbHashEl.textContent = stHashEl.textContent = "--";
@@ -83,8 +85,8 @@ const guarded = (fn) => (e) => {
 };
 
 // View len bytes of module memory at ptr. Null, or a range that is not wholly inside the memory, is an error.
-function memView(View, ptr, len) {
-  const { buffer } = wasm.memory, at = ptr >>> 0;
+function memView(View, ptr, len, mod = wasm) {
+  const { buffer } = mod.memory, at = ptr >>> 0;
   if (at === 0 || len > buffer.byteLength - at) throw new RangeError(`bad module memory range ${at}+${len}`);
   return new View(buffer, at, len);
 }
@@ -213,9 +215,59 @@ function blitAndAttest() {
   scheduleAnim();
 }
 
+// Error text from the game module, or "" when it has none.
+function gameError() {
+  const n = game.apk_error_len();
+  if (!(n >= 0 && n <= 128)) throw new RangeError(`game error has ${n} bytes`);
+  return n ? TD.decode(memView(Uint8Array, game.apk_error_ptr(), n, game)) : "";
+}
+
+// Draw Open Flood. Its module owns placement and refuses letterbox taps.
+function blitGame() {
+  const len = game.apk_render();
+  if (len !== W * H * 4) throw new Error(gameError() || `game frame has ${len} bytes`);
+  ctx.putImageData(new ImageData(memView(Uint8ClampedArray, game.apk_fb_ptr(), len, game), W, H), 0, 0);
+  fbHashEl.textContent = hex56(game.apk_fb_hash());
+  stHashEl.textContent = `frame ${game.apk_seq()}`;
+  statusEl.textContent = gameError() || "Open Flood (signed Android APK, 0 imports)";
+}
+
+// Load the game lazily into its own instance, or return to the untouched shell.
+async function toggleGame() {
+  if (!wasm || gameLoading) return;
+  if (gameMode) {
+    gameMode = false;
+    gameBtn.textContent = "Play Open Flood (Android APK)";
+    tick();
+    return;
+  }
+  gameLoading = true;
+  try {
+    if (!game) {
+      statusEl.textContent = "Loading apk.wasm...";
+      const res = await fetch("apk.wasm");
+      if (res.ok === false) throw new Error(`apk.wasm: HTTP ${res.status}`);
+      const { instance } = await WebAssembly.instantiate(await res.arrayBuffer(), {});
+      game = instance.exports;
+      if (game.apk_init(BigInt(Date.now())) !== 0) throw new Error(gameError() || "game init failed");
+    }
+    endSession();
+    gameMode = true;
+    gameBtn.textContent = "Back to MobileOS";
+    blitGame();
+    canvas.focus({ preventScroll: true });
+  } catch (err) {
+    console.error(err);
+    game = null; gameMode = false;
+    statusEl.textContent = `Open Flood failed: ${err}`;
+  } finally { gameLoading = false; }
+}
+gameBtn.addEventListener("click", toggleGame);
+
 // Advance the module clock and draw. The wall reading rides on this tick, so a clock the
 // person sets, a daylight-saving change and a sleep all reach the shell within a second.
 const tick = guarded(() => {
+  if (gameMode) return;
   const t = nowMs();
   wasm.step_host_tick(t, nextSeq());
   sendWallClock(t);
@@ -237,12 +289,18 @@ function sendTouch(id, xfp, yfp, phase) {
 }
 
 const cancelPointer = guarded((e) => {
-  if (!activePtrs.delete(e.pointerId)) return;
+  if (gameMode || !activePtrs.delete(e.pointerId)) return;
   const [x, y] = pointerPos(e);
   sendTouch(e.pointerId, x, y, 4n);
 });
 
 canvas.addEventListener("pointerdown", guarded((e) => {
+  if (gameMode) {
+    canvas.focus({ preventScroll: true });
+    const [x, y] = pointerPos(e);
+    if (game.apk_tap(Math.floor(Number(x) / 256), Math.floor(Number(y) / 256), BigInt(Date.now())) === 0) blitGame();
+    return;
+  }
   activePtrs.add(e.pointerId);
   try { canvas.setPointerCapture(e.pointerId); } catch {}
   canvas.focus({ preventScroll: true });
@@ -250,18 +308,19 @@ canvas.addEventListener("pointerdown", guarded((e) => {
   sendTouch(e.pointerId, x, y, 1n);
 }));
 canvas.addEventListener("pointermove", guarded((e) => {
-  if (!activePtrs.has(e.pointerId)) return;
+  if (gameMode || !activePtrs.has(e.pointerId)) return;
   const [x, y] = pointerPos(e);
   sendTouch(e.pointerId, x, y, 2n);
 }));
 canvas.addEventListener("pointerup", guarded((e) => {
-  if (!activePtrs.delete(e.pointerId)) return;
+  if (gameMode || !activePtrs.delete(e.pointerId)) return;
   const [x, y] = pointerPos(e);
   sendTouch(e.pointerId, x, y, 3n);
 }));
 canvas.addEventListener("pointercancel", cancelPointer);
 canvas.addEventListener("lostpointercapture", cancelPointer);
 function blurTextSession() {
+  if (gameMode) return;
   wasm.step_text_blur();
   blitAndAttest();
 }
@@ -283,7 +342,7 @@ document.addEventListener("visibilitychange", guarded(() => { if (document.hidde
 // not supported, so the keys of a composition are ignored (229 marks them in browsers that do not set
 // isComposing yet).
 canvas.addEventListener("keydown", guarded((e) => {
-  if (typeof e.key !== "string" || e.ctrlKey || e.metaKey || e.altKey || e.isComposing || e.keyCode === 229) return;
+  if (gameMode || typeof e.key !== "string" || e.ctrlKey || e.metaKey || e.altKey || e.isComposing || e.keyCode === 229) return;
   const code = e.key === "Backspace" ? 8 : e.key === "Enter" ? 13 : e.key === "Escape" ? 27
     : e.key.length === 1 ? e.key.charCodeAt(0) : 0;
   if (!code || code > 126 || (e.key.length === 1 && code < 32)) return;
@@ -298,6 +357,7 @@ canvas.addEventListener("keydown", guarded((e) => {
 
 // Simulated Backend W preview trigger for system accessible-activate (apps cannot call step_a11y).
 document.getElementById("btn-a11y").addEventListener("click", guarded(() => {
+  if (gameMode) return;
   const reqId = wasm.prompt_req_id(), pgen = wasm.prompt_gen(), pdig = readPromptDigest();
   if (reqId <= 0n || pdig.length !== 64) { statusEl.textContent = "No open prompt for preview A11y"; return; }
   const t = nowMs();
@@ -307,6 +367,7 @@ document.getElementById("btn-a11y").addEventListener("click", guarded(() => {
 }));
 
 document.getElementById("btn-lock").addEventListener("click", guarded(() => {
+  if (gameMode) return;
   cancelNeutralHandoff();
   const t = nowMs();
   wasm.step_host_tick(t, nextSeq());
@@ -327,6 +388,12 @@ function startSession() {
 }
 
 const reset = guarded(() => {
+  if (gameMode) {
+    if (game.apk_init(BigInt(Date.now())) !== 0) throw new Error(gameError() || "game init failed");
+    blitGame();
+    canvas.focus({ preventScroll: true });
+    return;
+  }
   startSession();
   statusEl.textContent = "Reset OK";
   canvas.focus({ preventScroll: true });

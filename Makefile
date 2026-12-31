@@ -148,6 +148,10 @@ build-web: check-toolchain
 		--wasm-no-eh --wasm-no-tail-call --wasm-strip --wasm-min-pages 64 \
 		--lib-dir "$$ah/lib" --lib-dir . \
 		--file hal/web/wasm_ime_gestures.aln --out-obj build/web/ime_gestures.wasm --compiler "$$ah/build/alien-compiler$(EXE)"; \
+	"$$ah/build/alien$(EXE)" --target wasm32-unknown-unknown --lib -O2 \
+		--wasm-no-eh --wasm-no-tail-call --wasm-strip --wasm-min-pages 64 \
+		--lib-dir "$$ah/lib" --lib-dir . \
+		--file hal/web/wasm_apk.aln --out-obj build/web/apk.wasm --compiler "$$ah/build/alien-compiler$(EXE)"; \
 	cp hal/web/index.html hal/web/style.css hal/web/app.mjs build/web/
 
 # Run just the native-versus-Wasm32 parity suite against a fresh preview build. The suite compiles its own
