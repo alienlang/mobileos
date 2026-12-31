@@ -172,6 +172,12 @@ synthetic listener constructor, and `new-instance` of `StringBuilder`. The runti
 the same report on the same bytes now ends with `result: statically compatible (launch can still refuse)`. That wording
 matters, because a static parse cannot know that a layout ID chosen at run time exists. The scanner also has global budgets over encoded entries, method bodies, code units, distinct findings, finding-key bytes and decoded prototype bytes. It charges repeated spans, sorts by merging, and says when a cap truncated the report, so shared class data or thousands of distinct methods cannot turn a small APK into hours of work or an enormous report.
 
+Native entries get the same treatment, but only after a signature verifies. The diagnostic container path applies the
+archive, ratio, total-size, CRC and DEFLATE checks to `.so` and `lib/` entries, discards their payloads, and keeps names
+and sizes for at most 32 rows before saying the inventory was truncated. It doesn't parse ELF, and unsigned or tampered
+bytes don't receive an inventory at all. The report says plainly that JNI doesn't run, while the full verified parse and
+every installer path still refuse the app.
+
 ### The object model and framework surface
 
 `core/apk_framework.aln` owns the class facts casts and dispatch consult, plus the exact allowlist that turns a call into a
