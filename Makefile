@@ -170,19 +170,48 @@ serve: build-web
 clean:
 	rm -rf build .build_cache
 
-# Run the whole suite: product tests, then every hygiene gate regression. The shard is pinned so a GATE_SHARD left
-# in the environment or on the command line cannot skip cases, and the timing tests never run beside the gate.
-test: test-suite
+# Run the whole suite: product tests, then every hygiene gate regression. Both shards are pinned so a PRODUCT_SHARD or
+# GATE_SHARD left in the environment or on the command line cannot skip cases, and the timing tests never run beside
+# the gate.
+test:
+	@$(MAKE) test-suite PRODUCT_SHARD=1/1
 	@$(MAKE) test-gate GATE_SHARD=1/1
 
-# Run the root suites first, then discover suites one directory below tests/ in bytewise path order.
-# A glob with no matches is harmless; any failing suite stops the recipe.
-test-suite: test-root-suites
+# One product shard, or every product suite by default. CI runs 1/2 and 2/2 on separate runners because the gate, the
+# source checks and all of the product suites no longer fit one 45 minute job together. Timing every suite from a cold
+# cache gave about 21 minutes of product work here before the orphan checker learned to trace the shards, with no hang.
+# That tracing made the orphan suite itself the long one, and it can take over four minutes, but the split still follows
+# measured cost rather than directory size: 1/2 takes the root suites with tests/security/ and tests/workers/, and 2/2
+# takes tests/apk/, tests/ci/, tests/linux/ and tests/ui/, which leaves each side near eleven local minutes. The orphan
+# checker traces both shards and fails when their union is not every suite exactly once, and a suite in a directory that
+# neither side names fails both shards outright, so a new directory needs an assignment here in the same change.
+# The shard never reaches the suites themselves, in the environment or through MAKEFLAGS. Suites that call this Makefile
+# in a fixture (the subdirectory discovery and toolchain suffix tests) have to see the default, or they would judge a
+# shard of their tiny tree instead of the recipe they mean to test. GNU Make puts only two spellings of a command line
+# or GNUMAKEFLAGS assignment into MAKEOVERRIDES, because ::= arrives as := while += and ?= arrive with a plain =, so
+# filtering those two covers every form that can name a shard, spaces around the operator included.
+PRODUCT_SHARD ?= 1/1
+unexport PRODUCT_SHARD
+MAKEOVERRIDES := $(filter-out PRODUCT_SHARD=% PRODUCT_SHARD:=%,$(MAKEOVERRIDES))
+PRODUCT_ROOT := $(if $(filter 1/1 1/2,$(PRODUCT_SHARD)),test-root-suites,check-toolchain)
+
+# Run the root suites first when this shard owns them, then discover suites one directory below tests/ in bytewise path
+# order. A glob with no matches is harmless; any failing suite stops the recipe, and so does a shard this Makefile does
+# not define, because guessing would skip suites quietly.
+test-suite: $(PRODUCT_ROOT)
 	@set -eu; \
 	ah="$$(cd "$(ALIEN_HOME)" && pwd -P)"; \
+	case "$(PRODUCT_SHARD)" in 1/1|1/2|2/2) ;; *) echo "[FAIL] PRODUCT_SHARD=$(PRODUCT_SHARD) is not 1/1, 1/2 or 2/2" >&2; exit 1 ;; esac; \
 	export LC_ALL=C; \
 	for suite in tests/*/test_*.aln; do \
 		[ -f "$$suite" ] || continue; \
+		case "$(PRODUCT_SHARD):$$suite" in \
+			1/1:*) ;; \
+			1/2:tests/security/*|1/2:tests/workers/*) ;; \
+			2/2:tests/apk/*|2/2:tests/ci/*|2/2:tests/linux/*|2/2:tests/ui/*) ;; \
+			1/2:tests/apk/*|1/2:tests/ci/*|1/2:tests/linux/*|1/2:tests/ui/*|2/2:tests/security/*|2/2:tests/workers/*) continue ;; \
+			*) echo "[FAIL] $$suite is in a directory no product shard names; assign it in the Makefile" >&2; exit 1 ;; \
+		esac; \
 		ALIEN_HOME="$$ah" "$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" "$$suite"; \
 	done
 
@@ -237,7 +266,6 @@ test-root-suites: check-toolchain build-web
 	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_hal_linux.aln; \
 	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_linux_init.aln; \
 	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_linux_drivers.aln; \
-	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/linux/test_linux_hal_wave2_foundation.aln; \
 	ALIEN_HOME="$$ah" "$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_pkg_sandbox.aln; \
 	ALIEN_HOME="$$ah" "$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_keychain.aln; \
 	"$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --lib-dir . --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" tests/test_app_surface.aln; \

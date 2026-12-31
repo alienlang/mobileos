@@ -158,6 +158,8 @@ name reviewers, authors' affiliations, or models and providers at all.
      follow-up source changes using the new APIs.
   During CI push runs where `ALIEN_REV` changes relative to the trusted base commit, `.github/workflows/ci.yml` also
   runs the base-pinned gate with `--skip-compile` (enforcing all IP, OSS, ASCII, identity, attribution, format, and size
-  rules) and immediately compile-checks and tests all candidate sources against the new `ALIEN_REV` toolchain via
-  `make check-sources` and `make test-suite`; the gate regressions run as parallel `make test-gate GATE_SHARD=K/N` jobs.
+  rules) while parallel jobs compile-check and test all candidate sources against the new `ALIEN_REV` toolchain via
+  `make check-sources` and `make test-suite PRODUCT_SHARD=K/N`; the gate regressions run as parallel
+  `make test-gate GATE_SHARD=K/N` jobs. A new `tests/*/` directory needs a product shard assignment in `Makefile` in
+  the same change, because an unassigned directory fails both product shards.
 - Mark plans as plans and never report a skipped gate as passed.

@@ -199,6 +199,9 @@ make install-hooks ALIEN_HOME=/path/to/alien
   in `Makefile`. The native-vs-Wasm32 parity checks compare full 360 x 800 RGBA frame digests.
   A new `tests/test_*.aln` has to be added to `test-root-suites` in `Makefile`. The one exception is
   `tests/test_anti_vendor.aln`, which only `make test-gate` runs. Suites one directory deeper are found without that.
+  `PRODUCT_SHARD=1/2` or `2/2` runs the half of the product suites that CI gives one runner, split by measured cost in
+  `Makefile`. The default still runs everything, and a directory that neither half names fails both halves rather
+  than dropping its suites.
 - `make test-gate` runs the tests of the hygiene gate itself. It is slow, so `GATE_SHARD=K/N` runs one slice. Every
   slice first runs `tools/scripts/check_no_orphan_tests.aln`, which fails when a test suite exists that nothing runs or
   whose failure would go unnoticed.
@@ -236,9 +239,10 @@ of this as end-to-end native Windows support yet.
 
 ### CI
 
-- `.github/workflows/ci.yml` runs on pull requests to `main` and pushes to `main`. One job runs the gate on the commit
-  range, `make check-sources` and `make test-suite`. Two parallel jobs each run one slice of `make test-gate`. A final
-  job passes only when all of them succeed.
+- `.github/workflows/ci.yml` runs on pull requests to `main` and pushes to `main`. The gate on the commit range and
+  `make check-sources` each have a job of their own, because together with the product suites they outgrew one job
+  limit. Two parallel jobs each run one `PRODUCT_SHARD` of `make test-suite`, and two more each run one slice of
+  `make test-gate`. A final job passes only when all of them succeed.
 - `.github/workflows/pre-push-gate.yml` runs on pull requests to `main`. It takes the gate from the base commit and
   reads the proposed commits as data, so a pull request cannot change the gate that judges it there.
 - `.github/workflows/pages.yml` builds `build/web/` with the pinned `ALIEN_REV` toolchain, verifies zero Wasm32
