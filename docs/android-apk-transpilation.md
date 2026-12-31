@@ -57,7 +57,7 @@ without ART, Zygote, Binder, SurfaceFlinger, Skia, or a Linux compatibility cont
      Shim argument-kind enforcement (`ERR:TYPE`), null/invalid handle refusal (`ERR:NPE`), bounds checks (`ERR:AIOOB`,
      `ERR:NEG-ARRAY`), allocation ceilings (`ERR:OOM`), 136-byte text limit matching `core/app_surface`, deterministic
      event-boundary heap GC reclaiming unreachable transient objects/arrays, and identical intra-APK call depth capping
-     (`MAX-CALL-DEPTH = 384`, `ERR:STACK`) over 131,072 event steps and a separate 65,536-step draw budget (`ERR:FUEL`) in both Runner and AOT.
+     (`MAX-CALL-DEPTH = 384`, `ERR:STACK`) over 131,072 event steps and a separate 65,536-step draw budget (`ERR:FUEL`) in both Runner and AOT. That depth needs a real stack behind it: the runner still trapped at a 4096 KiB Wasm shadow stack, so the playground and emitted modules both require `--wasm-stack-size 8192`, and the tests recurse to the cap in each Wasm build to prove `ERR:STACK` answers before a trap can.
    - `SharedPreferences` (`prefGetInt`, `prefPutInt`, `prefGetString`, `prefPutString`) routed through `core/vfs` checked
      third-party preference APIs (`vfs-third-party-pref-read`, `vfs-third-party-pref-write`) under isolated per-package
      paths `/apps/pkg_<32hex>/prefs.kv` (reserving `app.pkg_*` across `vfs-app-id-valid?`, `vfs-cap-valid?`, all
@@ -295,9 +295,9 @@ The upstream is [GunshipPenguin/open_flood](https://github.com/GunshipPenguin/op
 `57340b42f12a31d2392a199a4f7f6ea7e6e634ce`, Open Flood 1.0.0 by GunshipPenguin (Rhys RE). It's MIT licensed, and
 `apps/open_flood_apk.aln` repeats the full license beside the bytes. We built the 16,885-byte APK directly with `aapt2`,
 `javac`, `d8`, `zipalign` and `apksigner`, targeting minSdk 21 and targetSdk 30 without Gradle, R8 or library
-desugaring. Its SHA-256 is `f24a783ceb48bee964c302105a97f17d23ced117959ee4cababd85736132e3e0`, and its signer
+desugaring. Its SHA-256 is `7bea4c95b12b1b8a4fb28b625b7e90faff519bdaaa96017b4e56195eb5385522`, and its signer
 certificate is pinned as `f625dcade16d19c834fa8cb62baf3a528a5ea481b33d5eb01f62ec09cdddb445`. The compatibility
-reporter now finds no unsupported opcodes, methods, fields or other findings in its 10 classes, 39 methods and 803 code
+reporter now finds no unsupported opcodes, methods, fields or other findings in its 10 classes, 40 methods and 821 code
 units, and the full verified parse accepts it.
 
 ### What stayed, and what changed
@@ -310,7 +310,8 @@ floating-point overload. The activity is where the visible compromises live:
   upstream's default 18 x 18 grid and six colors, so those choices can't be changed in this build.
 - The layout declares the six color buttons and a status line. Upstream built image buttons at runtime and showed
   end-of-game dialogs; here, the app's own "Excellent" or "Game Over" string appears in the status line, and New Game
-  remains a real button.
+  remains a real button. A finished flag keeps the dialog's one real rule, too: color taps do nothing after a win or
+  loss until New Game, so the counter can't run past the end.
 - Launcher and settings images, themes, menus and dialogs aren't emulated. Open Flood 1.0.0 also persisted nothing, so a
   relaunch honestly starts a fresh board instead of inventing a save feature later releases added.
 
@@ -327,8 +328,10 @@ Layouts can now use the name their resource table gives them, hold horizontal ro
 runtime class. A custom view has to be a defined `View` subclass with the inflater constructor, which runs before
 `setContentView` returns. Every launch and successful tap ends with a measure and draw pass, so `invalidate` needs no
 queue and frames stay deterministic. `Paint` and `Rect` are typed app objects, while the bridge owns the one live
-`Canvas`; a retained canvas goes stale by identity, rectangles clip to the measured view, and encoded canvas state is
-capped. `MotionEvent`, paths, bitmaps, text drawing and transforms remain refused or absent.
+`Canvas`. Only the view being measured may set a measured size, clamped to the space its band and viewport offer,
+and drawing freezes that clip when it starts. A retained canvas goes stale by identity, translucent colors refuse
+while recording, alpha zero draws nothing, and one operation budget covers the title, widgets and every custom view,
+so the bridge can't accept a frame the surface can't present. Rows too narrow to draw don't take taps either. `MotionEvent`, paths, bitmaps, text drawing and transforms remain refused or absent.
 
 ### Evidence on Android and MobileOS
 
@@ -336,11 +339,14 @@ The test starts at host time `1767225600000`, a seed a KVM Android 11 emulator r
 clock still during launch and verifying the screenshot before accepting an attempt. An independent model of Java's
 `Random` and the flood rules predicts all 324 cells. `tests/apk/test_apk_flood.aln` compares the app's drawn board with
 that model, plays colors `0 1 4 0 1 2 4 3`, checks that the current color spends no move, spends all 31 moves to reach
-"Game Over", reseeds through New Game, and installs the pinned APK through the store with zero grants. The runner,
-native AOT and zero-import Wasm32 agree on the recorded frames.
+"Game Over" and confirms play really ends, reseeds through New Game, and installs the pinned APK through the store
+with zero grants. A separate seed plays a full win, because finishing a game is what used to trap Wasm. The runner,
+native AOT, the playground module and transpiled zero-import Wasm32 agree on the recorded and winning frames.
+`docs/open-flood-evidence.md` records the image build, clock hold, tool versions, screenshot hashes, and the adapted
+activity and layout in full.
 
 The preview keeps the same boundary. `make build-web` creates `apk.wasm` from the checked-in hex, so CI doesn't need a
-JDK, and the page loads it only when a visitor asks for the game. That Wasm instance verifies the signer and package
+JDK, copies the full MIT notice beside it, and the page loads it only when a visitor asks for the game. That Wasm instance verifies the signer and package
 again, runs with no grants or imports, and never shares memory with the shell's lock screen or consent state. The README
 GIF pairs real emulator screenshots with frames read from that Wasm module at the same seed and moves; the chrome differs,
 but the boards and counters don't.
