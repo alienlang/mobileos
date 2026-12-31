@@ -1,0 +1,528 @@
+;;; core/apk_aot.aln -- Pure-Alien AOT emitter for verified APK bundles
+;;; (--caps none, Wasm32 imports=0).
+;;;
+;;; The emitter lived in core/apk_dex.aln until the real framework surface
+;;; pushed that file against its line cap, which is a fine place for a seam:
+;;; the parser and verifier decide what an APK means, and this module only
+;;; writes that meaning down as a standalone MobileOS app. Emitted methods
+;;; call the same core/apk_bridge.aln operations the runner does, so parity
+;;; is a shared implementation rather than a coincidence.
+
+(module core.apk_aot
+  (import core.apk_dex :as apk)
+  (import core.apk_framework :as fw)
+
+  (export apk-transpile-to-alien)
+
+  ;; Ceiling on emitted source, matching the old in-parser emitter.
+  (def- MAX-EMIT-BYTES () -> i64 524288)
+
+  ;; ---- Stage 4: Hardened AOT Pure-Alien App Emitter ----
+
+  ;; Helper esc-str-loop.
+  (def- esc-str-loop ((txt str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str (strbuf-push-byte! sb 34))
+      (let ((b (byte txt i)))
+        (cond
+          ((fx= b 34) (esc-str-loop txt (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
+          ((fx= b 92) (esc-str-loop txt (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
+          ((or (fx< b 32) (fx> b 126)) (esc-str-loop txt (fx+ i 1) n (strbuf-push-byte! sb 63)))
+          (t (esc-str-loop txt (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+  ;; Helper aln-quote.
+  (def- aln-quote ((txt str)) -> str
+    (esc-str-loop txt 0 (len txt) (strbuf-push-byte! (strbuf-new (fx+ (len txt) 4)) 34)))
+
+  ;; Helper emit-cmp-expr using Dalvik type-aware br/apk-val-eq? and br/apk-val-is-zero?.
+  (def- emit-cmp-expr ((op i64) (a i64) (b i64)) -> str
+    (let ((va (cat "(at regs " (str a) ")"))
+          (vb (cat "(at regs " (str b) ")"))
+          (ka (cat "(at rkinds " (str a) ")"))
+          (kb (cat "(at rkinds " (str b) ")"))
+          (sa (cat "(at sregs " (str a) ")"))
+          (sb (cat "(at sregs " (str b) ")")))
+      (cond
+        ((fx= op (apk/OP-IF-EQ)) (cat "(br/apk-val-eq? " va " " ka " " sa " " vb " " kb " " sb ")"))
+        ((fx= op (apk/OP-IF-NE)) (cat "(not (br/apk-val-eq? " va " " ka " " sa " " vb " " kb " " sb "))"))
+        ((fx= op (apk/OP-IF-LT)) (cat "(fx< " va " " vb ")"))
+        ((fx= op (apk/OP-IF-GE)) (cat "(fx>= " va " " vb ")"))
+        ((fx= op (apk/OP-IF-GT)) (cat "(fx> " va " " vb ")"))
+        ((fx= op (apk/OP-IF-LE)) (cat "(fx<= " va " " vb ")"))
+        ((fx= op (apk/OP-IF-EQZ)) (cat "(br/apk-val-is-zero? " va " " ka ")"))
+        ((fx= op (apk/OP-IF-NEZ)) (cat "(not (br/apk-val-is-zero? " va " " ka "))"))
+        ((fx= op (apk/OP-IF-LTZ)) (cat "(fx< " va " 0)"))
+        ((fx= op (apk/OP-IF-GEZ)) (cat "(fx>= " va " 0)"))
+        ((fx= op (apk/OP-IF-GTZ)) (cat "(fx> " va " 0)"))
+        (t (cat "(fx<= " va " 0)")))))
+
+  ;; Helper emit-div-branch.
+  (def- emit-div-branch ((sn str) (idx i64) (dst i64) (lhs str) (rhs str) (is-rem? bool)) -> str
+    (let ((fn (if is-rem? "br/apk-i32-rem" "br/apk-i32-div")))
+      (cat "      ((fx= pc " (str idx) ") (let ((dv (br/apk-i32-wrap " rhs "))) "
+           "(if (fx= dv 0) (br/make-ApkExecOut st a 0 \"\" (br/VK-INT) nil \"ERR:DIV0\") "
+           "(" sn " " (str (fx+ idx 1)) " (vec-set regs " (str dst) " (" fn " " lhs " dv)) "
+           "(vec-set sregs " (str dst) " \"\") (vec-set rkinds " (str dst) " (br/VK-INT)) "
+           "(br/apk-with-fuel st nf) ret \"\" (br/VK-INT) app-id a cap-mask depth))))\n")))
+
+  ;; Helper emit-binop-branch.
+  (def- emit-binop-branch ((sn str) (idx i64) (op i64) (a i64) (b i64) (c i64) (imm i64)) -> str
+    (let* ((rb (cat "(at regs " (str b) ")"))
+           (rc (cat "(at regs " (str c) ")"))
+           (si (str imm)))
+      (cond
+        ((fx= op (apk/OP-DIV-INT)) (emit-div-branch sn idx a rb rc nil))
+        ((fx= op (apk/OP-REM-INT)) (emit-div-branch sn idx a rb rc t))
+        ((or (fx= op (apk/OP-DIV-LIT16)) (fx= op (apk/OP-DIV-LIT8))) (emit-div-branch sn idx a rb si nil))
+        (t
+         (let ((expr (cond
+                       ((fx= op (apk/OP-ADD-INT)) (cat "(br/apk-i32-wrap (fx+ " rb " " rc "))"))
+                       ((fx= op (apk/OP-SUB-INT)) (cat "(br/apk-i32-wrap (fx- " rb " " rc "))"))
+                       ((fx= op (apk/OP-MUL-INT)) (cat "(br/apk-i32-wrap (fx* " rb " " rc "))"))
+                       ((or (fx= op (apk/OP-ADD-LIT16)) (fx= op (apk/OP-ADD-LIT8))) (cat "(br/apk-i32-wrap (fx+ " rb " " si "))"))
+                       (t (cat "(br/apk-i32-wrap (fx* " rb " " si "))")))))
+           (cat "      ((fx= pc " (str idx) ") (" sn " " (str (fx+ idx 1))
+                " (vec-set regs " (str a) " " expr ") (vec-set sregs " (str a) " \"\") "
+                "(vec-set rkinds " (str a) " (br/VK-INT)) (br/apk-with-fuel st nf) ret \"\" (br/VK-INT) app-id a cap-mask depth))\n"))))))
+
+  ;; Helper emit-insn-branch with full typed register kinds (rkinds), declared field descriptors, and AuthorityState.
+  (def- emit-insn-branch ((sn str) (idx i64) (ins apk/DexInsn) (flds (vec apk/DexFieldRef))) -> str
+    (let ((op (apk/dexinsn-op ins))
+          (a (apk/dexinsn-r0 ins))
+          (b (apk/dexinsn-r1 ins))
+          (c (apk/dexinsn-r2 ins))
+          (imm (apk/dexinsn-imm ins))
+          (tgt (apk/dexinsn-target ins))
+          (sym (apk/dexinsn-sym ins))
+          (nx (str (fx+ idx 1))))
+      (cond
+        ((fx= op (apk/OP-NOP))
+         (cat "      ((fx= pc " (str idx) ") (" sn " " nx " regs sregs rkinds (br/apk-with-fuel st nf) ret \"\" (br/VK-INT) app-id a cap-mask depth))\n"))
+        ((or (fx= op (apk/OP-MOVE)) (fx= op (apk/OP-MOVE-OBJECT)))
+         (cat "      ((fx= pc " (str idx) ") (" sn " " nx " (vec-set regs " (str a) " (at regs " (str b) ")) "
+              "(vec-set sregs " (str a) " (at sregs " (str b) ")) (vec-set rkinds " (str a) " (at rkinds " (str b) ")) "
+              "(br/apk-with-fuel st nf) ret \"\" (br/VK-INT) app-id a cap-mask depth))\n"))
+        ((or (fx= op (apk/OP-MOVE-RESULT)) (fx= op (apk/OP-MOVE-RESULT-OBJECT)))
+         (cat "      ((fx= pc " (str idx) ") (" sn " " nx " (vec-set regs " (str a) " ret) "
+              "(vec-set sregs " (str a) " rets) (vec-set rkinds " (str a) " retk) "
+              "(br/apk-with-fuel st nf) ret rets retk app-id a cap-mask depth))\n"))
+        ((fx= op (apk/OP-RET-VOID))
+         (cat "      ((fx= pc " (str idx) ") (br/make-ApkExecOut (br/apk-with-fuel st nf) a 0 \"\" (br/VK-INT) t \"\"))\n"))
+        ((or (fx= op (apk/OP-RET)) (fx= op (apk/OP-RET-OBJECT)))
+         (cat "      ((fx= pc " (str idx) ") (br/make-ApkExecOut (br/apk-with-fuel st nf) a (at regs " (str a) ") (at sregs " (str a) ") (at rkinds " (str a) ") t \"\"))\n"))
+        ((or (fx= op (apk/OP-CONST-4)) (fx= op (apk/OP-CONST-16)) (fx= op (apk/OP-CONST))
+        (fx= op (apk/OP-CONST-HIGH16)))
+         (cat "      ((fx= pc " (str idx) ") (" sn " " nx " (vec-set regs " (str a) " " (str (apk/apk-i32-wrap imm))
+              ") (vec-set sregs " (str a) " \"\") (vec-set rkinds " (str a) " (br/VK-INT)) (br/apk-with-fuel st nf) ret \"\" (br/VK-INT) app-id a cap-mask depth))\n"))
+        ((fx= op (apk/OP-CONST-STR))
+         (cat "      ((fx= pc " (str idx) ") (" sn " " nx " (vec-set regs " (str a) " " (str (fx+ imm 1)) ") (vec-set sregs " (str a) " " (aln-quote sym)
+              ") (vec-set rkinds " (str a) " (br/VK-STR)) (br/apk-with-fuel st nf) ret \"\" (br/VK-INT) app-id a cap-mask depth))\n"))
+        ((fx= op (apk/OP-CHECK-CAST))
+         (cat "      ((fx= pc " (str idx) ") (let ((o (br/apk-check-cast (br/apk-with-fuel st nf) a (at rkinds " (str a) ") (at regs " (str a) ") (at sregs " (str a) ") " (aln-quote sym) " (LAUNCHER-CLS)))) "
+              "(if (not (br/apkexecout-ok o)) o (" sn " " nx " (vec-set regs " (str a) " (br/apkexecout-ret o)) (vec-set sregs " (str a) " (br/apkexecout-rets o)) (vec-set rkinds " (str a) " (br/apkexecout-ret-kind o)) (br/apkexecout-st o) ret \"\" (br/VK-INT) app-id (br/apkexecout-auth o) cap-mask depth))))\n"))
+        ((fx= op (apk/OP-ARRAY-LENGTH))
+         (cat "      ((fx= pc " (str idx) ") (let ((o (br/apk-heap-arr-len (br/apk-with-fuel st nf) a (at rkinds " (str b) ") (at regs " (str b) ")))) "
+              "(if (not (br/apkexecout-ok o)) o (" sn " " nx " (vec-set regs " (str a) " (br/apkexecout-ret o)) (vec-set sregs " (str a) " \"\") (vec-set rkinds " (str a) " (br/VK-INT)) (br/apkexecout-st o) ret \"\" (br/VK-INT) app-id (br/apkexecout-auth o) cap-mask depth))))\n"))
+        ((fx= op (apk/OP-NEW-INSTANCE))
+         (cat "      ((fx= pc " (str idx) ") (let ((o (br/apk-heap-new-obj (br/apk-with-fuel st nf) a " (aln-quote sym) "))) "
+              "(if (not (br/apkexecout-ok o)) o (" sn " " nx " (vec-set regs " (str a) " (br/apkexecout-ret o)) (vec-set sregs " (str a) " \"\") (vec-set rkinds " (str a) " (br/VK-OBJ)) (br/apkexecout-st o) ret \"\" (br/VK-INT) app-id (br/apkexecout-auth o) cap-mask depth))))\n"))
+        ((fx= op (apk/OP-NEW-ARRAY))
+         (cat "      ((fx= pc " (str idx) ") (let ((o (br/apk-heap-new-arr (br/apk-with-fuel st nf) a "
+              (if (fx= imm 1) "t" "nil") " (at rkinds " (str b) ") (at regs " (str b) ")))) "
+              "(if (not (br/apkexecout-ok o)) o (" sn " " nx " (vec-set regs " (str a) " (br/apkexecout-ret o)) (vec-set sregs " (str a) " \"\") (vec-set rkinds " (str a) " (br/VK-ARR)) (br/apkexecout-st o) ret \"\" (br/VK-INT) app-id (br/apkexecout-auth o) cap-mask depth))))\n"))
+        ((fx= op (apk/OP-AGET))
+         (cat "      ((fx= pc " (str idx) ") (let ((o (br/apk-heap-aget-int (br/apk-with-fuel st nf) a (at rkinds " (str b) ") (at regs " (str b) ") (at rkinds " (str c) ") (at regs " (str c) ")))) "
+              "(if (not (br/apkexecout-ok o)) o (" sn " " nx " (vec-set regs " (str a) " (br/apkexecout-ret o)) (vec-set sregs " (str a) " \"\") (vec-set rkinds " (str a) " (br/VK-INT)) (br/apkexecout-st o) ret \"\" (br/VK-INT) app-id (br/apkexecout-auth o) cap-mask depth))))\n"))
+        ((fx= op (apk/OP-AGET-OBJECT))
+         (cat "      ((fx= pc " (str idx) ") (let ((o (br/apk-heap-aget-str (br/apk-with-fuel st nf) a (at rkinds " (str b) ") (at regs " (str b) ") (at rkinds " (str c) ") (at regs " (str c) ")))) "
+              "(if (not (br/apkexecout-ok o)) o (" sn " " nx " (vec-set regs " (str a) " (br/apkexecout-ret o)) (vec-set sregs " (str a) " (br/apkexecout-rets o)) (vec-set rkinds " (str a) " (br/apkexecout-ret-kind o)) (br/apkexecout-st o) ret \"\" (br/VK-INT) app-id (br/apkexecout-auth o) cap-mask depth))))\n"))
+        ((fx= op (apk/OP-APUT))
+         (cat "      ((fx= pc " (str idx) ") (let ((o (br/apk-heap-aput-int (br/apk-with-fuel st nf) a (at rkinds " (str b) ") (at regs " (str b) ") (at rkinds " (str c) ") (at regs " (str c) ") (at rkinds " (str a) ") (at regs " (str a) ")))) "
+              "(if (not (br/apkexecout-ok o)) o (" sn " " nx " regs sregs rkinds (br/apkexecout-st o) ret \"\" (br/VK-INT) app-id (br/apkexecout-auth o) cap-mask depth))))\n"))
+        ((fx= op (apk/OP-APUT-OBJECT))
+         (cat "      ((fx= pc " (str idx) ") (let ((o (br/apk-heap-aput-str (br/apk-with-fuel st nf) a (at rkinds " (str b) ") (at regs " (str b) ") (at rkinds " (str c) ") (at regs " (str c) ") (at rkinds " (str a) ") (at regs " (str a) ") (at sregs " (str a) ")))) "
+              "(if (not (br/apkexecout-ok o)) o (" sn " " nx " regs sregs rkinds (br/apkexecout-st o) ret \"\" (br/VK-INT) app-id (br/apkexecout-auth o) cap-mask depth))))\n"))
+        ((fx= op (apk/OP-GOTO))
+         (cat "      ((fx= pc " (str idx) ") (" sn " " (str tgt) " regs sregs rkinds (br/apk-with-fuel st nf) ret \"\" (br/VK-INT) app-id a cap-mask depth))\n"))
+        ((and (fx>= op (apk/OP-IF-EQ)) (fx<= op (apk/OP-IF-LEZ)))
+         (cat "      ((fx= pc " (str idx) ") (" sn " (if " (emit-cmp-expr op a b) " " (str tgt) " " nx
+              ") regs sregs rkinds (br/apk-with-fuel st nf) ret \"\" (br/VK-INT) app-id a cap-mask depth))\n"))
+        ((fx= op (apk/OP-IGET))
+         (cat "      ((fx= pc " (str idx) ") (let ((o (br/apk-heap-get-int (br/apk-with-fuel st nf) a (at rkinds " (str b) ") (at regs " (str b) ") " (aln-quote sym) " (LAUNCHER-CLS) " (str imm) "))) "
+              "(if (not (br/apkexecout-ok o)) o (" sn " " nx " (vec-set regs " (str a) " (br/apkexecout-ret o)) (vec-set sregs " (str a) " \"\") (vec-set rkinds " (str a) " (br/VK-INT)) (br/apkexecout-st o) ret \"\" (br/VK-INT) app-id (br/apkexecout-auth o) cap-mask depth))))\n"))
+        ((fx= op (apk/OP-IGET-OBJECT))
+         (cat "      ((fx= pc " (str idx) ") (let ((o (br/apk-heap-get-obj (br/apk-with-fuel st nf) a (at rkinds " (str b) ") (at regs " (str b) ") " (aln-quote sym) " (LAUNCHER-CLS) " (str imm) "))) "
+              "(if (not (br/apkexecout-ok o)) o (" sn " " nx " (vec-set regs " (str a) " (br/apkexecout-ret o)) (vec-set sregs " (str a) " (br/apkexecout-rets o)) (vec-set rkinds " (str a) " (br/apkexecout-ret-kind o)) (br/apkexecout-st o) ret \"\" (br/VK-INT) app-id (br/apkexecout-auth o) cap-mask depth))))\n"))
+        ((fx= op (apk/OP-IPUT))
+         (cat "      ((fx= pc " (str idx) ") (let ((o (br/apk-heap-set-int (br/apk-with-fuel st nf) a (at rkinds " (str b) ") (at regs " (str b) ") " (aln-quote sym) " (LAUNCHER-CLS) " (str imm) " (at regs " (str a) ")))) "
+              "(if (not (br/apkexecout-ok o)) o (" sn " " nx " regs sregs rkinds (br/apkexecout-st o) ret \"\" (br/VK-INT) app-id (br/apkexecout-auth o) cap-mask depth))))\n"))
+        ((fx= op (apk/OP-IPUT-OBJECT))
+         (let ((fdesc (if (and (fx>= tgt 0) (fx< tgt (len flds))) (apk/dexfieldref-type-desc (at flds tgt)) "")))
+           (cat "      ((fx= pc " (str idx) ") (let ((o (br/apk-heap-set-obj (br/apk-with-fuel st nf) a (at rkinds " (str b) ") (at regs " (str b) ") " (aln-quote sym) " (LAUNCHER-CLS) " (str imm) " " (aln-quote fdesc) " (at rkinds " (str a) ") (at regs " (str a) ") (at sregs " (str a) ")))) "
+                "(if (not (br/apkexecout-ok o)) o (" sn " " nx " regs sregs rkinds (br/apkexecout-st o) ret \"\" (br/VK-INT) app-id (br/apkexecout-auth o) cap-mask depth))))\n")))
+        ((and (fx>= op (apk/OP-INVOKE-VIRTUAL)) (fx<= op (apk/OP-INVOKE-INTERFACE)))
+         (let* ((argc (fxand imm 15)) (d (fxand (fxshr imm 4) 15)) (e (fxand (fxshr imm 8) 15))
+                (ra (if (fx>= argc 1) (cat "(at regs " (str a) ")") "0"))
+                (rb (if (fx>= argc 2) (cat "(at regs " (str b) ")") "0"))
+                (rc (if (fx>= argc 3) (cat "(at regs " (str c) ")") "0"))
+                (rd (if (fx>= argc 4) (cat "(at regs " (str d) ")") "0"))
+                (re (if (fx>= argc 5) (cat "(at regs " (str e) ")") "0"))
+                (sa (if (fx>= argc 1) (cat "(at sregs " (str a) ")") "\"\""))
+                (sb (if (fx>= argc 2) (cat "(at sregs " (str b) ")") "\"\""))
+                (sc (if (fx>= argc 3) (cat "(at sregs " (str c) ")") "\"\""))
+                (sd (if (fx>= argc 4) (cat "(at sregs " (str d) ")") "\"\""))
+                (se (if (fx>= argc 5) (cat "(at sregs " (str e) ")") "\"\""))
+                (ka (if (fx>= argc 1) (cat "(at rkinds " (str a) ")") "(br/VK-INT)"))
+                (kb (if (fx>= argc 2) (cat "(at rkinds " (str b) ")") "(br/VK-INT)"))
+                (kc (if (fx>= argc 3) (cat "(at rkinds " (str c) ")") "(br/VK-INT)"))
+                (kd (if (fx>= argc 4) (cat "(at rkinds " (str d) ")") "(br/VK-INT)"))
+                (ke (if (fx>= argc 5) (cat "(at rkinds " (str e) ")") "(br/VK-INT)"))
+                (call (cond
+                        ((fx>= tgt 0)
+                         (cat "(dex-call-mid " (str tgt) " " ra " " rb " " rc " " rd " " re " "
+                              sa " " sb " " sc " " sd " " se " " ka " " kb " " kc " " kd " " ke
+                              " (br/apk-with-fuel st nf) app-id a cap-mask depth)"))
+                        ((fx= tgt -3)
+                         (cat "(br/apk-fw-invoke " (aln-quote sym) " " ra " " rb " " rc " "
+                              sa " " sb " " sc " " ka " " kb " " kc
+                              " (br/apk-with-fuel st nf) app-id a)"))
+                        (t
+                         (cat "(br/apk-shim-invoke " (aln-quote sym) " " ra " " rb " " rc " "
+                              sa " " sb " " sc " " ka " " kb " " kc
+                              " (br/apk-with-fuel st nf) app-id a cap-mask (MANIFEST-CAP-MASK))")))))
+           (cat "      ((fx= pc " (str idx) ") (let ((o " call ")) "
+                "(if (not (br/apkexecout-ok o)) o (" sn " " nx " regs sregs rkinds (br/apkexecout-st o) "
+                "(br/apkexecout-ret o) (br/apkexecout-rets o) (br/apkexecout-ret-kind o) app-id (br/apkexecout-auth o) cap-mask depth))))\n")))
+        (t (emit-binop-branch sn idx op a b c imm)))))
+
+  ;; Helper emit-insns-loop.
+  (def- emit-insns-loop ((sn str) (iv (vec apk/DexInsn)) (flds (vec apk/DexFieldRef)) (i i64) (sb !strbuf)) -> !strbuf
+    (if (or (fx>= i (len iv)) (fx> (strbuf-len sb) (MAX-EMIT-BYTES)))
+      sb
+      (emit-insns-loop sn iv flds (fx+ i 1) (strbuf-push-str! sb (emit-insn-branch sn i (at iv i) flds)))))
+
+  ;; Helper emit-method-def enforcing exact MAX-CALL-DEPTH and instance receiver type/null checks on entry.
+  (def- emit-method-def ((mid i64) (m apk/DexMethod) (flds (vec apk/DexFieldRef)) (sb !strbuf)) -> !strbuf
+    (if (fx> (strbuf-len sb) (MAX-EMIT-BYTES))
+      sb
+      (let* ((fn-name (cat "dex-m-" (str mid)))
+             (step-name (cat fn-name "-step"))
+             (regs (apk/dexmethod-regs m))
+             (ins (apk/dexmethod-ins m))
+             (base-r (fx- regs ins))
+             (is-static (apk/dexmethod-is-static m))
+             (cls (apk/dexmethod-class-name m))
+             (hdr (cat "\n  ;; AOT-transpiled verified method #" (str mid) "\n"
+                       "  (def- " step-name " ((pc i64) (regs (vec i64)) (sregs (vec str)) (rkinds (vec i64)) "
+                       "(st br/ApkExecState) (ret i64) (rets str) (retk i64) (app-id str) (a auth/AuthorityState) "
+                       "(cap-mask i64) (depth i64)) -> br/ApkExecOut\n"
+                       "    (let ((nf (fx- (br/apkexecstate-fuel st) 1)))\n"
+                       "      (cond\n"
+                       "        ((fx< nf 0) (br/make-ApkExecOut st a 0 \"\" (br/VK-INT) nil \"ERR:FUEL\"))\n"))
+             ((sb1 !strbuf) (strbuf-push-str! sb hdr))
+             ((sb2 !strbuf) (emit-insns-loop step-name (apk/dexmethod-insns m) flds 0 sb1))
+             (r-init (cat "(let* ((r0 (br/apk-make-i64-vec " (str regs) " 0))"
+                          (if (fx>= ins 1) (cat " (r1 (vec-set r0 " (str base-r) " a0))") " (r1 r0)")
+                          (if (fx>= ins 2) (cat " (r2 (vec-set r1 " (str (fx+ base-r 1)) " a1))") " (r2 r1)")
+                          (if (fx>= ins 3) (cat " (r3 (vec-set r2 " (str (fx+ base-r 2)) " a2))") " (r3 r2)")
+                          (if (fx>= ins 4) (cat " (r4 (vec-set r3 " (str (fx+ base-r 3)) " a3))") " (r4 r3)")
+                          (if (fx>= ins 5) (cat " (r5 (vec-set r4 " (str (fx+ base-r 4)) " a4))") " (r5 r4)")
+                          " (s0 (br/apk-make-str-vec " (str regs) " \"\"))"
+                          (if (fx>= ins 1) (cat " (s1 (vec-set s0 " (str base-r) " sa0))") " (s1 s0)")
+                          (if (fx>= ins 2) (cat " (s2 (vec-set s1 " (str (fx+ base-r 1)) " sa1))") " (s2 s1)")
+                          (if (fx>= ins 3) (cat " (s3 (vec-set s2 " (str (fx+ base-r 2)) " sa2))") " (s3 s2)")
+                          (if (fx>= ins 4) (cat " (s4 (vec-set s3 " (str (fx+ base-r 3)) " sa3))") " (s4 s3)")
+                          (if (fx>= ins 5) (cat " (s5 (vec-set s4 " (str (fx+ base-r 4)) " sa4))") " (s5 s4)")
+                          " (k0v (br/apk-make-i64-vec " (str regs) " (br/VK-INT)))"
+                          (if (fx>= ins 1) (cat " (k1v (vec-set k0v " (str base-r) " k0))") " (k1v k0v)")
+                          (if (fx>= ins 2) (cat " (k2v (vec-set k1v " (str (fx+ base-r 1)) " k1))") " (k2v k1v)")
+                          (if (fx>= ins 3) (cat " (k3v (vec-set k2v " (str (fx+ base-r 2)) " k2))") " (k3v k2v)")
+                          (if (fx>= ins 4) (cat " (k4v (vec-set k3v " (str (fx+ base-r 3)) " k3))") " (k4v k3v)")
+                          (if (fx>= ins 5) (cat " (k5v (vec-set k4v " (str (fx+ base-r 4)) " k4))") " (k5v k4v)")
+                          ") (" step-name " 0 r5 s5 k5v st 0 \"\" (br/VK-INT) app-id a cap-mask depth))"))
+             (entry-body
+               (if is-static
+                 (cat "(if (fx>= depth (br/MAX-CALL-DEPTH)) "
+                      "(br/make-ApkExecOut st a 0 \"\" (br/VK-INT) nil \"ERR:STACK\") "
+                      r-init ")")
+                 (cat "(if (fx>= depth (br/MAX-CALL-DEPTH)) "
+                      "(br/make-ApkExecOut st a 0 \"\" (br/VK-INT) nil \"ERR:STACK\") "
+                      "(let ((rc (br/apk-check-receiver st a k0 a0 " (aln-quote cls) " (LAUNCHER-CLS)))) "
+                      "(if (not (br/apkexecout-ok rc)) rc " r-init ")))"))))
+        (if (fx> (strbuf-len sb2) (MAX-EMIT-BYTES))
+          sb2
+          (strbuf-push-str! sb2
+            (cat "        (t (br/make-ApkExecOut st a 0 \"\" (br/VK-INT) t \"\")))))\n\n"
+                 "  (def- " fn-name " ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) "
+                 "(sa0 str) (sa1 str) (sa2 str) (sa3 str) (sa4 str) "
+                 "(k0 i64) (k1 i64) (k2 i64) (k3 i64) (k4 i64) (st br/ApkExecState) (app-id str) "
+                 "(a auth/AuthorityState) (cap-mask i64) (depth i64)) -> br/ApkExecOut\n"
+                 "    " entry-body ")\n"))))))
+
+  ;; Helper emit-methods-loop.
+  (def- emit-methods-loop ((ms (vec apk/DexMethod)) (flds (vec apk/DexFieldRef)) (i i64) (sb !strbuf)) -> !strbuf
+    (if (or (fx>= i (len ms)) (fx> (strbuf-len sb) (MAX-EMIT-BYTES)))
+      sb
+      (emit-methods-loop ms flds (fx+ i 1) (emit-method-def i (at ms i) flds sb))))
+
+  ;; Helper emit-mid-call-cases for intra-APK multi-method calls.
+  (def- emit-mid-call-cases ((ms (vec apk/DexMethod)) (i i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i (len ms))
+      sb
+      (emit-mid-call-cases ms (fx+ i 1)
+                           (strbuf-push-str! sb
+                             (cat "      ((fx= mid " (str i) ") (dex-m-" (str i)
+                                  " a0 a1 a2 a3 a4 sa0 sa1 sa2 sa3 sa4 k0 k1 k2 k3 k4 st app-id a cap-mask (fx+ depth 1)))\n")))))
+
+  ;; Helper emit-dispatch-cases passing VK-LAUNCHER as receiver p0 at depth=0.
+  (def- emit-dispatch-cases ((ms (vec apk/DexMethod)) (lcls str) (i i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i (len ms))
+      sb
+      (let ((m (at ms i)))
+        (if (equal (apk/dexmethod-class-name m) lcls)
+          (emit-dispatch-cases ms lcls (fx+ i 1)
+                               (strbuf-push-str! sb
+                                 (cat "      ((equal name " (aln-quote (apk/dexmethod-name m)) ") "
+                                      "(dex-m-" (str i) " 0 arg 0 0 0 \"\" \"\" \"\" \"\" \"\" (br/VK-LAUNCHER) argk (br/VK-INT) (br/VK-INT) (br/VK-INT) "
+                                      "(br/apk-with-fuel st 4096) app-id a cap-mask 0))\n")))
+          (emit-dispatch-cases ms lcls (fx+ i 1) sb)))))
+
+  ;; Helper emit-widget-texts.
+  (def- emit-widget-texts ((ws (vec apk/ApkWidget)) (i i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i (len ws))
+      sb
+      (emit-widget-texts ws (fx+ i 1)
+                         (strbuf-push-str! sb (cat " " (aln-quote (apk/apkwidget-text (at ws i))))))))
+
+  ;; Helper emit-widget-descs.
+  (def- emit-widget-descs ((ws (vec apk/ApkWidget)) (i i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i (len ws))
+      sb
+      (let ((w (at ws i)))
+        (emit-widget-descs ws (fx+ i 1)
+                           (strbuf-push-str! sb
+                             (cat " (br/make-ApkWidgetDesc "
+                                  (aln-quote (apk/apkwidget-kind w)) " "
+                                  (aln-quote (apk/apkwidget-text w)) " "
+                                  (aln-quote (apk/apkwidget-hint w)) " "
+                                  (aln-quote (apk/apkwidget-on-click w)) ")"))))))
+
+  ;; Helper emit-cap-list.
+  (def- emit-cap-list ((cids (list i64)) (sb !strbuf)) -> !strbuf
+    (if (null cids)
+      sb
+      (emit-cap-list (cdr cids) (strbuf-push-str! sb (cat " " (str (car cids)))))))
+
+  ;; Helper emit-aot-preamble.
+  (def- emit-aot-preamble ((mod-name str) (man apk/ApkManifest) (lcls str) (dmask i64) (sb !strbuf)) -> !strbuf
+    (let* (((sb1 !strbuf) (strbuf-push-str! sb
+             (cat ";;; Auto-generated Pure Alien module (AlienDroid-Lite)\n"
+                  ";;; Pure --caps none MobileOS app targeting core/app_surface v1, core/authority,\n"
+                  ";;; core/vfs, and core/net_policy via core/apk_bridge.\n"
+                  "(module " mod-name "\n"
+                  "  (import core.authority :as auth)\n"
+                  "  (import core.vfs :as vfs)\n"
+                  "  (import core.net_policy :as netp)\n"
+                  "  (import core.apk_bridge :as br)\n"
+                  "  (import core.apk_framework :as fw)\n\n"
+                  "  (export AppState app-init app-init-with-env app-init-full app-on-touch app-on-text app-on-scroll\n"
+                  "          app-with-dns app-sync-net-policy app-drain-net-log app-cap-mask-from-authority\n"
+                  "          app-widget-text app-field app-last-error app-auth\n"
+                  "          app-vfs app-net app-net-log app-list-items app-focused-idx app-scroll-y\n"
+                  "          app-encode-surface-v1)\n\n"
+                  "  (struct AppState (ex br/ApkExecState) (auth auth/AuthorityState) (last-error str))\n\n"
+                  "  (def- MANIFEST-CAP-MASK () -> i64 " (str dmask) ")\n"
+                  "  (def- LAUNCHER-CLS () -> str " (aln-quote lcls) ")\n"
+                  "  (def- MANIFEST-CAPS () -> (list i64) (list")))
+           ((sb2 !strbuf) (emit-cap-list (apk/apkmanifest-cap-ids man) sb1)))
+      (strbuf-push-str! sb2
+        (cat "))\n"
+             "  (def- APP-TITLE () -> str " (aln-quote (apk/apk-clamp-text (apk/apkmanifest-package-name man))) ")\n\n"
+             "  (def- cap-bit ((cid i64)) -> i64 (if (and (fx>= cid 0) (fx<= cid 30)) (fxshl 1 cid) 0))\n"
+             "  (def- live-cap-loop ((cids (list i64)) (app-id str) (a auth/AuthorityState) (acc i64)) -> i64\n"
+             "    (if (null cids) acc\n"
+             "      (let* ((cid (car cids)) (bit (if (auth/auth-has-grant? a app-id cid) (cap-bit cid) 0)))\n"
+             "        (live-cap-loop (cdr cids) app-id a (fxor acc bit)))))\n"
+             "  (def app-cap-mask-from-authority ((app-id str) (a auth/AuthorityState)) -> i64\n"
+             "    (if (not (br/apk-valid-third-party-id? app-id)) 0\n"
+             "      (fxand (live-cap-loop (MANIFEST-CAPS) app-id a 0) (MANIFEST-CAP-MASK))))\n"))))
+
+  ;; Emit numeric widget IDs in layout order.
+  (def- emit-widget-ids ((ws (vec apk/ApkWidget)) (i i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i (len ws)) sb
+      (emit-widget-ids ws (fx+ i 1)
+                       (strbuf-push-str! sb (cat " " (str (apk/apkwidget-res-id (at ws i))))))))
+
+  ;; Emit widget kinds or hints in layout order.
+  (def- emit-widget-strs ((ws (vec apk/ApkWidget)) (i i64) (hints bool) (sb !strbuf)) -> !strbuf
+    (if (fx>= i (len ws)) sb
+      (emit-widget-strs ws (fx+ i 1) hints
+                        (strbuf-push-str! sb
+                                          (cat " " (aln-quote (if hints
+                                                                (apk/apkwidget-hint (at ws i))
+                                                                (apk/apkwidget-kind (at ws i)))))))))
+
+  ;; Emit resource strings by ID.
+  (def- emit-res-strings ((xs (list (pair i64 str))) (sb !strbuf)) -> !strbuf
+    (if (null xs) sb
+      (emit-res-strings (cdr xs)
+                        (strbuf-push-str! sb (cat " (cons " (str (car (car xs))) " "
+                                                  (aln-quote (cdr (car xs))) ")")))))
+
+  ;; Emit one class's interface names.
+  (def- emit-ifaces ((xs (list str)) (sb !strbuf)) -> !strbuf
+    (if (null xs) sb
+      (emit-ifaces (cdr xs) (strbuf-push-str! sb (cat " " (aln-quote (car xs)))))))
+
+  ;; Emit defined classes, so casts and listener checks see the runner's facts.
+  (def- emit-classes ((cs (vec fw/ApkClassDesc)) (i i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i (len cs)) sb
+      (let* (((sb1 !strbuf) (strbuf-push-str! sb
+                              (cat " (fw/make-ApkClassDesc "
+                                   (aln-quote (fw/apkclassdesc-name (at cs i))) " "
+                                   (aln-quote (fw/apkclassdesc-super (at cs i))) " (list")))
+             ((sb2 !strbuf) (emit-ifaces (fw/apkclassdesc-ifaces (at cs i)) sb1)))
+        (emit-classes cs (fx+ i 1) (strbuf-push-str! sb2 "))")))))
+
+  ;; Helper emit-aot-epilogue.
+  (def- emit-aot-epilogue ((bundle apk/ApkBundle) (ws (vec apk/ApkWidget)) (nflds i64)
+                           (listener i64) (sb !strbuf)) -> !strbuf
+    (let* (((sb1 !strbuf) (strbuf-push-str! sb
+             (cat "      (t (br/make-ApkExecOut st a 0 \"\" (br/VK-INT) t \"\"))))\n\n"
+                  "  (def- INIT-TEXTS () -> (vec str) (vec")))
+           ((sb2 !strbuf) (emit-widget-texts ws 0 sb1))
+           ((sb3 !strbuf) (strbuf-push-str! sb2 "))\n  (def- WIDGETS () -> (vec br/ApkWidgetDesc) (vec"))
+           ((sb4 !strbuf) (emit-widget-descs ws 0 sb3))
+           ((sb5 !strbuf) (strbuf-push-str! sb4 "))\n  (def- WIDGET-IDS () -> (vec i64) (vec"))
+           ((sb6 !strbuf) (emit-widget-ids ws 0 sb5))
+           ((sb7 !strbuf) (strbuf-push-str! sb6 "))\n  (def- WIDGET-KINDS () -> (vec str) (vec"))
+           ((sb8 !strbuf) (emit-widget-strs ws 0 nil sb7))
+           ((sb9 !strbuf) (strbuf-push-str! sb8 "))\n  (def- WIDGET-HINTS () -> (vec str) (vec"))
+           ((sb10 !strbuf) (emit-widget-strs ws 0 t sb9))
+           ((sb11 !strbuf) (strbuf-push-str! sb10 "))\n  (def- RES-STRINGS () -> (list (pair i64 str)) (list"))
+           ((sb12 !strbuf) (emit-res-strings (apk/apkbundle-res-strings bundle) sb11))
+           ((sb13 !strbuf) (strbuf-push-str! sb12 "))\n  (def- CLASSES () -> (vec fw/ApkClassDesc) (vec"))
+           ((sb14 !strbuf) (emit-classes (apk/dexprogram-classes (apk/apkbundle-program bundle)) 0 sb13)))
+      (strbuf-push-str! sb14
+        (cat "))\n\n"
+             "  (def app-init-full ((app-id str) (a auth/AuthorityState) (vs vfs/VfsState)\n"
+             "                      (ns netp/NetPolicyState) (dns (list (pair str (list str))))\n"
+             "                      (resps (list (pair str str)))) -> AppState\n"
+             "    (let* ((ex0 (br/apk-with-framework (br/apk-with-dns (br/apk-empty-exec-state " (str nflds) " (INIT-TEXTS) vs ns resps) dns) "
+             (str (apk/apkbundle-layout-res-id bundle))
+             " (WIDGET-IDS) (WIDGET-KINDS) (WIDGET-HINTS) (RES-STRINGS) (CLASSES) (LAUNCHER-CLS)))\n"
+             "           (mask (app-cap-mask-from-authority app-id a))\n"
+             "           (o (dispatch-method \"onCreate\" 0 (br/VK-NULL) ex0 app-id a mask)))\n"
+             "      (if (br/apkexecout-ok o)\n"
+             "        (make-AppState (br/apk-gc-heap (br/apkexecout-st o)) (br/apkexecout-auth o) \"\")\n"
+             "        (make-AppState (br/apk-rollback-preserving-security ex0 (br/apkexecout-st o))\n"
+             "                       (br/apkexecout-auth o) (br/apkexecout-err o)))))\n\n"
+             "  (def app-init-with-env ((app-id str) (a auth/AuthorityState) (vs vfs/VfsState)\n"
+             "                          (ns netp/NetPolicyState) (resps (list (pair str str)))) -> AppState\n"
+             "    (app-init-full app-id a vs ns nil resps))\n\n"
+             "  (def app-init ((app-id str) (a auth/AuthorityState)) -> AppState\n"
+             "    (app-init-full app-id a (vfs/vfs-init) (netp/net-init) nil nil))\n\n"
+             "  (def app-with-dns ((st AppState) (dns (list (pair str (list str))))) -> AppState\n"
+             "    (make-AppState (br/apk-with-dns (appstate-ex st) dns) (appstate-auth st) (appstate-last-error st)))\n\n"
+             "  (def app-sync-net-policy ((st AppState) (host-ns netp/NetPolicyState)) -> AppState\n"
+             "    (make-AppState (br/apk-sync-net-policy (appstate-ex st) host-ns) (appstate-auth st) (appstate-last-error st)))\n\n"
+             "  (def app-drain-net-log ((st AppState) (app-id str) (a auth/AuthorityState)) -> (pair (vec br/ApkHttpReq) AppState)\n"
+             "    (let ((p (br/apk-drain-net-log (appstate-ex st) app-id a)))\n"
+             "      (cons (car p) (make-AppState (cdr p) a (appstate-last-error st)))))\n\n"
+             "  (def app-on-touch ((st AppState) (app-id str) (a auth/AuthorityState)\n"
+             "                     (x i64) (y i64) (w i64) (h i64)) -> AppState\n"
+             "    (let* ((ex0 (appstate-ex st))\n"
+             "           (st-a (make-AppState ex0 a (appstate-last-error st))))\n"
+             "      (if (or (not (br/apk-ui-auth-allowed? a app-id)) (not (br/apk-fw-content-ready? ex0)))\n"
+             "        st-a\n"
+             "        (let* ((ws (WIDGETS))\n"
+             "               (ht (br/apk-hit-test ws (br/apkexecstate-lists ex0) x y w h (br/apkexecstate-scroll-y ex0)))\n"
+             "               (hk (br/hittarget-kind ht))\n"
+             "               (idx (br/hittarget-widget-idx ht)))\n"
+             "          (cond\n"
+             "            ((fx= hk 0) st-a)\n"
+             "            ((fx= hk 2) (make-AppState (br/apk-with-focus ex0 idx) a \"\"))\n"
+             "            (t\n"
+             "             (let* ((ex1 (if (fx= hk 3) (br/apk-with-list-idx ex0 (br/hittarget-row-idx ht)) ex0))\n"
+             "                    (clk (br/apkwidgetdesc-on-click (at ws idx))))\n"
+             "               (if (and (equal clk \"\") (equal (br/apk-fw-listener-class ex1 idx) \"\"))\n"
+             "                 (make-AppState ex1 a \"\")\n"
+             "                 (let* ((mask (app-cap-mask-from-authority app-id a))\n"
+             "                        (view (br/apk-fw-view-obj ex1 idx))\n"
+             "                        (o (if (not (equal (br/apk-fw-listener-class ex1 idx) \"\"))\n"
+             (if (fx>= listener 0)
+               (cat "                             (dex-m-" (str listener)
+                    " (br/apk-fw-listener-id ex1 idx) view 0 0 0 \"\" \"\" \"\" \"\" \"\" (br/apk-fw-listener-kind ex1 idx) (if (fx> view 0) (br/VK-OBJ) (br/VK-NULL)) (br/VK-INT) (br/VK-INT) (br/VK-INT) (br/apk-with-fuel ex1 4096) app-id a mask 0)\n")
+               "                             (br/make-ApkExecOut ex1 a 0 \"\" (br/VK-INT) nil \"ERR:TYPE\")\n")
+             "                             (dispatch-method clk view (if (fx> view 0) (br/VK-OBJ) (br/VK-NULL)) ex1 app-id a mask))))\n"
+             "                   (if (br/apkexecout-ok o)\n"
+             "                     (make-AppState (br/apk-gc-heap (br/apkexecout-st o)) (br/apkexecout-auth o) \"\")\n"
+             "                     (make-AppState (br/apk-rollback-preserving-security ex0 (br/apkexecout-st o))\n"
+             "                                    (br/apkexecout-auth o) (br/apkexecout-err o))))))))))))\n\n"
+             "  (def app-on-text ((st AppState) (app-id str) (a auth/AuthorityState) (txt str)) -> AppState\n"
+             "    (let* ((ex0 (appstate-ex st))\n"
+             "           (st-a (make-AppState ex0 a (appstate-last-error st))))\n"
+             "      (if (not (br/apk-ui-auth-allowed? a app-id))\n"
+             "        st-a\n"
+             "        (let ((fi (br/apkexecstate-focused-idx ex0)))\n"
+             "          (if (fx< fi 0) st-a (make-AppState (br/apk-with-text-at ex0 fi txt) a \"\"))))))\n\n"
+             "  (def app-on-scroll ((st AppState) (app-id str) (a auth/AuthorityState) (dy i64) (vh i64)) -> AppState\n"
+             "    (let* ((ex0 (appstate-ex st))\n"
+             "           (st-a (make-AppState ex0 a (appstate-last-error st))))\n"
+             "      (if (not (br/apk-ui-auth-allowed? a app-id))\n"
+             "        st-a\n"
+             "        (let ((nsy (br/apk-clamp-scroll (WIDGETS) (br/apkexecstate-lists ex0) vh\n"
+             "                                        (fx+ (br/apkexecstate-scroll-y ex0) dy))))\n"
+             "          (make-AppState (br/apk-with-scroll ex0 nsy) a \"\")))))\n\n"
+             "  (def app-widget-text ((st AppState) (idx i64)) -> str\n"
+             "    (let ((ts (br/apkexecstate-texts (appstate-ex st))))\n"
+             "      (if (or (fx< idx 0) (fx>= idx (len ts))) \"\" (at ts idx))))\n\n"
+             "  (def app-field ((st AppState) (idx i64)) -> i64\n"
+             "    (let ((fs (br/apkexecstate-flds (appstate-ex st))))\n"
+             "      (if (or (fx< idx 0) (fx>= idx (len fs))) 0 (at fs idx))))\n\n"
+             "  (def app-last-error ((st AppState)) -> str (appstate-last-error st))\n"
+             "  (def app-auth ((st AppState)) -> auth/AuthorityState (appstate-auth st))\n"
+             "  (def app-vfs ((st AppState)) -> vfs/VfsState (br/apkexecstate-vfs (appstate-ex st)))\n"
+             "  (def app-net ((st AppState)) -> netp/NetPolicyState (br/apkexecstate-net (appstate-ex st)))\n"
+             "  (def app-net-log ((st AppState)) -> (vec br/ApkHttpReq) (br/apkexecstate-net-log (appstate-ex st)))\n"
+             "  (def app-list-items ((st AppState) (idx i64)) -> (vec str)\n"
+             "    (let ((ls (br/apkexecstate-lists (appstate-ex st))))\n"
+             "      (if (or (fx< idx 0) (fx>= idx (len ls))) (vec) (at ls idx))))\n"
+             "  (def app-focused-idx ((st AppState)) -> i64 (br/apkexecstate-focused-idx (appstate-ex st)))\n"
+             "  (def app-scroll-y ((st AppState)) -> i64 (br/apkexecstate-scroll-y (appstate-ex st)))\n\n"
+             "  (def app-encode-surface-v1 ((st AppState) (vw i64) (vh i64) (gen i64) (seq i64) (epoch i64)) -> !u8-vec\n"
+             "    (br/apk-encode-surface-v1 (APP-TITLE) (WIDGETS) (appstate-ex st) vw vh gen seq epoch)))\n"))))
+
+  ;; Emit a complete, standalone, --caps none Pure-Alien MobileOS app module.
+  ;; Never interpolates untrusted APK strings into comments; validates mod-name strictly.
+  (def apk-transpile-to-alien ((bundle apk/ApkBundle) (mod-name str)) -> (apk/ApkResult str)
+    (if (not (apk/apk-valid-mod-name? mod-name))
+      (apk/ApkErr "invalid Alien module name" (apk/APK-ERR-MODNAME))
+      (let* ((man (apk/apkbundle-manifest bundle))
+             (ws (apk/apkbundle-widgets bundle))
+             (prog (apk/apkbundle-program bundle))
+             (ms (apk/dexprogram-methods prog))
+             (lcls (apk/apkbundle-launcher-class bundle))
+             (dmask (apk/apkbundle-declared-cap-mask bundle))
+             (nflds (let ((k (len (apk/dexprogram-fields prog)))) (if (fx< k 1) 1 k)))
+             ((sb0 !strbuf) (emit-aot-preamble mod-name man lcls dmask (strbuf-new 8192)))
+             ((sb1 !strbuf) (emit-methods-loop ms (apk/dexprogram-fields prog) 0 sb0))
+             ((sb2 !strbuf) (strbuf-push-str! sb1
+               (cat "\n  (def- dex-call-mid ((mid i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) "
+                    "(sa0 str) (sa1 str) (sa2 str) (sa3 str) (sa4 str) "
+                    "(k0 i64) (k1 i64) (k2 i64) (k3 i64) (k4 i64) "
+                    "(st br/ApkExecState) (app-id str) (a auth/AuthorityState) "
+                    "(cap-mask i64) (depth i64)) -> br/ApkExecOut\n"
+                    "    (cond\n")))
+             ((sb3 !strbuf) (emit-mid-call-cases ms 0 sb2))
+             ((sb4 !strbuf) (strbuf-push-str! sb3
+               (cat "      (t (br/make-ApkExecOut st a 0 \"\" (br/VK-INT) nil \"ERR:UNRESOLVED\"))))\n\n"
+                    "  (def- dispatch-method ((name str) (arg i64) (argk i64) (st br/ApkExecState) (app-id str) "
+                    "(a auth/AuthorityState) (cap-mask i64)) -> br/ApkExecOut\n"
+                    "    (cond\n")))
+             ((sb5 !strbuf) (emit-dispatch-cases ms lcls 0 sb4))
+             ((sb6 !strbuf) (emit-aot-epilogue bundle ws nflds (apk/dex-listener-method ms (apk/dexprogram-classes prog)) sb5)))
+        (if (fx> (strbuf-len sb6) (MAX-EMIT-BYTES))
+          (apk/ApkErr "AOT emitted source exceeds MAX-EMIT-BYTES" (apk/APK-ERR-EMIT-LIMIT))
+          (apk/ApkOk (strbuf-to-str sb6))))))
+)

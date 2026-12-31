@@ -42,16 +42,16 @@ without ART, Zygote, Binder, SurfaceFlinger, Skia, or a Linux compatibility cont
    under aggregate byte caps, flat class hierarchy (refusing user-class superclass inheritance fail-closed so virtual
    overrides cannot be mis-dispatched), `class_data_item` declared instance fields and field type descriptors (`I` vs
    reference), enclosing-class method ownership, unique method names per class, strictly increasing field/method indices,
-   zero `try/catch` (`tries_size == 0`), exact `ins`/prototype parameter-count parity, `()V` instance lifecycle/click
-   handler signatures (`onCreate` and `onClick` handlers in this AlienDroid-Lite subset take `this` with zero extra
-   arguments rather than Android `Bundle`/`View`), return-type opcode parity, strict `move-result`/`move-result-object`
+   zero `try/catch` (`tries_size == 0`), exact `ins`/prototype parameter-count parity, lifecycle/click handler
+   signatures in both the real shapes (`onCreate(Bundle)`, a layout click handler taking the `View`) and the synthetic
+   `()V` shape, return-type opcode parity, strict `move-result`/`move-result-object`
    adjacency AND control-flow enforcement (refusing any branch target landing on `move-result*`), register/pool/branch
    bounds, no fall-off-end control flow, bounded per-class field slots (`<= 16`), defined-class `new-instance` and `[I` /
    `[Ljava/lang/String;` `new-array` verification, exact `Lorg/alien/Shim;` descriptor resolution, exact
    `(class, name, proto)` intra-APK multi-method call resolution (checking static/direct/virtual dispatch kind and exact
    parameter arity), and global method/instruction caps.
 5. **Shared Pure Runtime Engine and Capability Bridges (`core/apk_bridge.aln`):** Pure `--caps none` (Wasm32 imports=0)
-   engine shared by both `apps/apk_runner.aln` and AOT-transpiled modules emitted by `core/apk_dex.aln`:
+   engine shared by both `apps/apk_runner.aln` and AOT-transpiled modules emitted by `core/apk_aot.aln`:
    - Typed VM register and field values (`VK-INT`, `VK-STR`, `VK-OBJ`, `VK-ARR`, `VK-NULL`, `VK-LAUNCHER`) with
      true Dalvik reference equality (`apk-val-eq?`, `apk-val-is-zero?`, interned DEX `const-string` literals vs unique
      runtime string object IDs), nullable `String[]` elements, runtime array length/index, declared field-type, and
@@ -83,7 +83,7 @@ without ART, Zygote, Binder, SurfaceFlinger, Skia, or a Linux compatibility cont
      gating on ALL interactive UI inputs (button/row touch handlers, focus, text, and scroll) with unconditional
      retention of incoming `AuthorityState` on every event branch, and `core/app_surface` v1 RGBA rendering with title bar
      drawn on top of scrolled widgets.
-6. **AOT Emitter and Mini-Android Shim Runner (`core/apk_dex.aln`, `apps/apk_runner.aln`, `hal/linux/apk_transpile.aln`):**
+6. **AOT Emitter and Mini-Android Shim Runner (`core/apk_aot.aln`, `apps/apk_runner.aln`, `hal/linux/apk_transpile.aln`):**
    `hal/linux/apk_transpile.aln` validates CLI flags fail-closed (rejecting any unknown `-*`/`--*` flag before `--` and
    extra positional arguments), bounds file reads to 4 MiB + 1 byte with `NOFOLLOW | NONBLOCK | REGONLY`, auto-verifies
    v2/v3 APK Signing Blocks whenever present, supports `--require-signed` and `--pin-cert-sha256 <hex64>` (printing all
@@ -122,7 +122,7 @@ without ART, Zygote, Binder, SurfaceFlinger, Skia, or a Linux compatibility cont
      (single-instance state threading) so consumed `LIFE-ONCE` grants and drained queues are never replayed from stale
      snapshots.
 
-## Real Android Toolchain Output (Step 4, Format First)
+## Real Android Toolchain Output (Step 4)
 
 Step 4 starts from evidence rather than from a guess about what `d8` emits. Its fixture is one offline counter and notes
 app written in ordinary Java with zero `org.alien` imports, built with OpenJDK 1.8.0_514 `javac` and `keytool`, Android
@@ -169,8 +169,104 @@ a well-formed DEX instead of stopping at the first refusal, asking `core/apk_dex
 An APK that fails much earlier gets an honest stage line rather than an invented inventory, and the report always ends with
 the full verified parse, which remains the only verdict that matters. On the fixture, the report named four opcodes
 (`check-cast`, `const/high16`, `invoke-interface`, `invoke-super`), 22 methods, no unsupported fields, a five-register
-synthetic listener constructor, and `new-instance` of `StringBuilder`. The runtime work that answers it follows separately,
-so this part of Step 4 does not yet claim the app runs.
+synthetic listener constructor, and `new-instance` of `StringBuilder`. The runtime below answers exactly that inventory, and
+the same report on the same bytes now ends with `result: compatible`.
+
+### The object model and framework surface
+
+`core/apk_framework.aln` owns the class facts casts and dispatch consult, plus the exact allowlist that turns a call into a
+bridge symbol. Every entry pins the class, name, prototype and invoke kind together, so rewriting an `invoke-interface` on
+`SharedPreferences` to a virtual call fails verification rather than finding a nearby meaning. A method the APK defines
+wins over an inherited framework entry, which keeps overrides honest, and `invoke-super` can still reach the activity
+implementation behind one.
+
+Handles carry class tags, and the bridge checks the receiver's tag at run time even though the verifier already approved
+the call shape. Constructors are ordinary direct instance void methods, while `<clinit>` stays refused because nothing
+here runs static initializers, and claiming otherwise would silently drop them. The decoder accepts `check-cast` (null
+passes, as Dalvik requires), `const/high16`, `invoke-super`, `invoke-interface`, and five invoke registers, since the
+synthetic listener constructor `d8` generates needs all five. Synthetic accessors such as the one incrementing the outer
+counter need no special case at all.
+
+Interface dispatch is deliberately narrow. The verifier accepts a click listener only when exactly one defined class
+implements `View.OnClickListener` with a virtual `onClick(View)`, so the anonymous class in the fixture dispatches without
+opening general user inheritance, which the flat superclass rule still refuses. A second anonymous listener isn't guessed
+at; verification refuses it until dispatch can carry the receiver's class through the runner and the emitter together.
+
+The mapped surface covers `Activity.onCreate(Bundle)` with a null Bundle, `setContentView(int)`, `findViewById`, the
+`View`, `TextView`, `Button` and `EditText` family, `getSharedPreferences` with its `Editor`, and a small `java.lang` core
+(`Object`, `String`, `StringBuilder`, `Integer`, `Math`). Semantics that are easy to get subtly wrong behave the Android
+way, and the suite checks each one:
+
+- `findViewById` on an unknown ID, or before a content view exists, returns null, so the later call is the NPE. A wrong
+  layout ID in `setContentView` is an error instead, and taps don't reach a screen that was never installed.
+- `EditText.getText` returns a live `Editable`. Reading it after the user types sees the current text, because the handle
+  names the widget rather than copying its characters.
+- `Editor` writes buffer until `apply` or `commit`, then land as one checked VFS write. Differently named preference
+  files namespace their keys inside the same per-package store, so a name adds no authority and shares no keys.
+- `setText(int)` and `setHint(int)` resolve through the verified resource strings. A resource the table doesn't carry is
+  an error, and text keeps the 136-byte surface limit.
+
+`org.alien.Shim` still works for the Step 2 and Step 3 suites, but it's deprecated: new fixtures should use the real
+framework names, and the Shim keeps no authority the framework mapping couldn't use anyway. Nothing in this layer reaches
+past the existing bridges, since preferences go through the same checked third-party VFS APIs, taps and typing keep the
+live authority checks, and no framework call touches the network.
+
+### Reproducing the fixture
+
+The Java is short enough to record in full, which beats describing it and hoping the description rebuilds the same shapes:
+
+```java
+package com.example.counter;
+
+import android.app.Activity;
+import android.content.SharedPreferences;
+import android.os.Bundle;
+import android.view.View;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.TextView;
+
+public class MainActivity extends Activity {
+    private int counter;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        setContentView(R.layout.activity_main);
+        final TextView count = (TextView) findViewById(R.id.count);
+        Button increment = (Button) findViewById(R.id.increment);
+        final EditText note = (EditText) findViewById(R.id.note);
+        final SharedPreferences prefs = getSharedPreferences("counter", MODE_PRIVATE);
+        counter = prefs.getInt("count", 0);
+        count.setText("Count: " + counter);
+        note.setText(prefs.getString("note", ""));
+        increment.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                counter++;
+                count.setText("Count: " + counter);
+                SharedPreferences.Editor editor = prefs.edit();
+                editor.putInt("count", counter);
+                editor.putString("note", note.getText().toString());
+                editor.apply();
+            }
+        });
+    }
+}
+```
+
+The manifest declares package `com.example.counter`, versionCode 1, minSdk 21, targetSdk 30, an application labelled
+`@string/app_name`, and one exported `.MainActivity` carrying `MAIN` plus `LAUNCHER`, with no permissions at all. The
+layout is a vertical `LinearLayout` holding a `TextView` (`@+id/count`, text `Count: 0`), a `Button` (`@+id/increment`,
+text `@string/increment`) and an `EditText` (`@+id/note`, hint `@string/note_hint`), and the strings are `app_name`
+`Counter`, `increment` `Increment`, and `note_hint` `Write a note`. Signing used a `keytool` RSA-2048 SHA256withRSA key,
+CN=Counter, O=Example, C=US, and `apksigner` verified v1, v2 and v3. Tool versions and every hash are in the paragraph
+above; the signing key itself wasn't kept, so a rebuilt fixture will hash and pin differently even when its DEX matches.
+
+`tests/apk/test_apk_real.aln` installs those bytes through the App Store with the signature required and the signer pinned,
+launches with zero granted capabilities, taps Increment, types a note, taps again, and relaunches to find `Count: 2` and
+the note intact. The runner, the native AOT module the CLI emits, and Node running zero-import Wasm32 all agree on text,
+error and both rendered frames.
 
 ## Security Boundaries and Scope
 
@@ -185,8 +281,11 @@ so this part of Step 4 does not yet claim the app runs.
 - **Hard refusals (fail-closed):** JNI native libraries (`*.so`), multi-DEX (`classes2.dex`), `try/catch` handlers
   (`tries_size > 0`), user-class inheritance, undeclared fields, branch targets on `move-result*`, unresolved method calls,
   ambiguous/missing `MAIN`+`LAUNCHER` Activity, unmapped Android permissions, non-ASCII/control strings, plaintext
-  `http://` or raw-IP URLs, unresolved or private-IP HTTPS targets, v3 proof-of-rotation lineage (`0x3ba06f8c`), and
-  runtime reflection / dynamic class loading.
+  `http://` or raw-IP URLs, unresolved or private-IP HTTPS targets, v3 proof-of-rotation lineage (`0x3ba06f8c`), runtime
+  reflection / dynamic class loading, AppCompat and AndroidX beyond the layout tags already recognized, Kotlin, JNI,
+  exceptions and `try/catch`, real networking, themes, drawables and densities, more than one click-listener
+  implementation, and `keytool` EC certificates (an upstream X.509 matter). Exceptions belong to Step 6, which is exactly
+  why the Step 4 fixture is offline.
 - **App Store / Package Sandbox wiring:** Verified pure-DEX APKs install alongside native MobileOS apps through
   `core/pkg_sandbox.aln` and `apps/app_store.aln` with mandatory manifest-to-APK binding, optional mandatory APK v2/v3
   signature and certificate SHA-256 pinning, zero ambient capabilities at install/launch, live P4 capability
@@ -204,4 +303,8 @@ so this part of Step 4 does not yet claim the app runs.
   tests/apk/test_apk_step2.aln
 "$ALIEN_HOME/build/alien-run" --lib-dir "$ALIEN_HOME/lib" --lib-dir . \
   tests/apk/test_apk_store_install.aln
+"$ALIEN_HOME/build/alien-run" --lib-dir "$ALIEN_HOME/lib" --lib-dir . \
+  hal/linux/apk_transpile.aln --report-compat path/to/signed.apk
+"$ALIEN_HOME/build/alien-run" --lib-dir "$ALIEN_HOME/lib" --lib-dir . \
+  tests/apk/test_apk_real.aln
 ```
