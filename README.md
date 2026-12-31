@@ -47,6 +47,20 @@ dwell-gated capability prompt (`GRANTS 0 -> GRANTS 1`), launching **Alien Arcade
   <img alt="AlienMobile OS live Wasm32 browser preview recording" src="docs/assets/mobileos-wasm-preview.gif" width="600">
 </p>
 
+### A Real Android Game, Side by Side
+
+Open Flood 1.0.0 by GunshipPenguin (Rhys RE) runs in the preview from a signed Android APK, verified against a pinned
+signer and given no grants or Wasm imports. The recording below gives the same APK the same starting clock and eight
+moves on an Android 11 emulator and in `apk.wasm`, so the 18 x 18 boards stay in step while each system draws its own
+chrome. This is a disclosed adaptation rather than the published APK: the game logic stays upstream, while the settings
+and info screens are absent and end-of-game dialogs become a status line. The
+[APK guide](docs/android-apk-transpilation.md#open-flood-a-real-game) records the exact revision, license, build and
+remaining refusals.
+
+<p>
+  <img alt="The same Open Flood game on an Android 11 emulator and in MobileOS Wasm32" src="docs/assets/mobileos-open-flood.gif" width="680">
+</p>
+
 ### Playable Mobile Games on AlienMobile OS (Plasma Rift 2D HDR + Hyperion 3D)
 
 Pure `--caps none` mobile games built directly on upstream `alienlang/alien` `game.core`, `game.draw`, and `game.math3d`
@@ -133,8 +147,8 @@ prompt.
 - `apps/`: pure `--caps none` app modules. The preview uses `clock.aln`, `clock_shell.aln`, `clock_cal.aln`, `calc.aln`, `notes.aln` and `settings.aln`.
   Standalone: App Store, Mobile AlienBrowser, the alarms and timers of Clock and Calendar, communications, Files, launcher and window manager,
   media and Terminal.
-- `hal/web/`: the Wasm32 entry (`wasm_entry.aln`), the preview page (`index.html`, `app.mjs`, `style.css`), and
-  `wasm_ime_gestures.aln`, a second entry used only by parity tests.
+- `hal/web/`: the Wasm32 shell entry (`wasm_entry.aln`), the lazily loaded Open Flood entry (`wasm_apk.aln`), the
+  preview page (`index.html`, `app.mjs`, `style.css`), and `wasm_ime_gestures.aln`, used only by parity tests.
 - `hal/linux/` and `hal/a64/`: the Linux and AArch64 adapters.
 - `docs/`: architecture and subsystem UI guides, plus brand icons (`docs/assets/mobileos-logo-light.svg`,
   `docs/assets/mobileos-logo-dark.svg`), banners, and animated showcase GIFs under `docs/assets/`.
@@ -190,7 +204,7 @@ make install-hooks ALIEN_HOME=/path/to/alien
 ```
 
 - `make build-web` writes the preview shell (`mobileos.wasm`), the keyboard and gesture parity module
-  (`ime_gestures.wasm`) and the page files to `build/web/`. `make clean` removes only `build/` and
+  (`ime_gestures.wasm`), Open Flood (`apk.wasm`) and the page files to `build/web/`. `make clean` removes only `build/` and
   `.build_cache/`, stale plain and `.exe` helpers included. It removes nothing else, so a foreign `.tmp`
   the repository never claimed keeps whatever its owner left there.
 - `make test-wasm-parity` builds the preview and runs just the native-versus-Wasm32 parity suite.
@@ -247,7 +261,7 @@ of this as end-to-end native Windows support yet.
 - `.github/workflows/pre-push-gate.yml` runs on pull requests to `main`. It takes the gate from the base commit and
   reads the proposed commits as data, so a pull request cannot change the gate that judges it there.
 - `.github/workflows/pages.yml` builds `build/web/` with the pinned `ALIEN_REV` toolchain, verifies zero Wasm32
-  imports on both modules, and publishes the live preview to [GitHub Pages](https://alienlang.github.io/mobileos/).
+  imports on all three modules, and publishes the live preview to [GitHub Pages](https://alienlang.github.io/mobileos/).
 - `.github/workflows/sync-alien-rev.yml` runs daily and on request. When there is a newer upstream Alien revision to
   sync, it builds and validates it with `make check-sources` and `make test-suite`. If validation passes, it opens or
   updates a pull request to move `ALIEN_REV`; if validation fails, it opens or updates an issue. It changes nothing

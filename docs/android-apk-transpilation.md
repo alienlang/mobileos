@@ -33,9 +33,9 @@ without ART, Zygote, Binder, SurfaceFlinger, Skia, or a Linux compatibility cont
    normalization. Extracts `AndroidManifest.xml` (validating third-party reverse-DNS package IDs, selecting the unique
    Activity carrying an `<intent-filter>` with both `android.intent.action.MAIN` and `android.intent.category.LAUNCHER`,
    and mapping `uses-permission`, `uses-permission-sdk-23`, and `uses-permission-sdk-m` fail-closed onto `core/authority`
-   capability IDs) and `res/layout/activity_main.xml` widget trees (`TextView`, `Button`, `EditText` with hint/focus/text
-   input, `ScrollView` for vertical viewport scrolling, and `RecyclerView` / `androidx.recyclerview.widget.RecyclerView`
-   rendering up to 4 visible rows).
+   capability IDs) and the one layout the resource table names. A vertical tree may hold `TextView`, `Button`,
+   `EditText` with hint/focus/text input, horizontal rows, a verified custom `View`, `ScrollView`, and `RecyclerView` /
+   `androidx.recyclerview.widget.RecyclerView` rendering up to 4 visible rows; deeper nesting and several layouts refuse.
 4. **Dalvik DEX v035/v039 Parser and Verifier (`core/apk_dex.aln`):** Verifies magic, `endian_tag == 0x12345678`,
    non-overlapping 4-byte-aligned tables (`string_ids`, `type_ids`, `proto_ids`, `field_ids`, `method_ids`, `class_defs`),
    Adler-32 checksum via upstream `deflate_inf`, 32-bit ULEB128 via upstream `binfmt_wire`, NUL-terminated MUTF-8 strings
@@ -46,8 +46,7 @@ without ART, Zygote, Binder, SurfaceFlinger, Skia, or a Linux compatibility cont
    signatures in both the real shapes (`onCreate(Bundle)`, a layout click handler taking the `View`) and the synthetic
    `()V` shape, return-type opcode parity, strict `move-result`/`move-result-object`
    adjacency AND control-flow enforcement (refusing any branch target landing on `move-result*`), register/pool/branch
-   bounds, no fall-off-end control flow, bounded per-class field slots (`<= 16`), defined-class `new-instance` and `[I` /
-   `[Ljava/lang/String;` `new-array` verification, exact `Lorg/alien/Shim;` descriptor resolution, exact
+   bounds, no fall-off-end control flow, bounded per-class field slots (`<= 16`), defined-class `new-instance`, typed `new-array` and exact `fill-array-data` verification, exact `Lorg/alien/Shim;` descriptor resolution, exact
    `(class, name, proto)` intra-APK multi-method call resolution (checking static/direct/virtual dispatch kind and exact
    parameter arity), and global method/instruction caps.
 5. **Shared Pure Runtime Engine and Capability Bridges (`core/apk_bridge.aln`):** Pure `--caps none` (Wasm32 imports=0)
@@ -58,7 +57,7 @@ without ART, Zygote, Binder, SurfaceFlinger, Skia, or a Linux compatibility cont
      Shim argument-kind enforcement (`ERR:TYPE`), null/invalid handle refusal (`ERR:NPE`), bounds checks (`ERR:AIOOB`,
      `ERR:NEG-ARRAY`), allocation ceilings (`ERR:OOM`), 136-byte text limit matching `core/app_surface`, deterministic
      event-boundary heap GC reclaiming unreachable transient objects/arrays, and identical intra-APK call depth capping
-     (`MAX-CALL-DEPTH = 16`, `ERR:STACK`) over a shared 4096-step fuel budget (`ERR:FUEL`) in both Runner and AOT.
+     (`MAX-CALL-DEPTH = 384`, `ERR:STACK`) over 131,072 event steps and a separate 65,536-step draw budget (`ERR:FUEL`) in both Runner and AOT.
    - `SharedPreferences` (`prefGetInt`, `prefPutInt`, `prefGetString`, `prefPutString`) routed through `core/vfs` checked
      third-party preference APIs (`vfs-third-party-pref-read`, `vfs-third-party-pref-write`) under isolated per-package
      paths `/apps/pkg_<32hex>/prefs.kv` (reserving `app.pkg_*` across `vfs-app-id-valid?`, `vfs-cap-valid?`, all
@@ -192,10 +191,9 @@ passes, as Dalvik requires), `const/high16`, `invoke-super`, `invoke-interface`,
 synthetic listener constructor `d8` generates needs all five. Synthetic accessors such as the one incrementing the outer
 counter need no special case at all. Capturing lambdas work through the same synthetic class, while a lambda that captures nothing is refused because `d8` gives it a static initializer and a static `INSTANCE` field, and this subset has neither. A private nested helper can also make `d8` generate a second constructor, which the overload restriction refuses.
 
-Interface dispatch is deliberately narrow. The verifier accepts a click listener only when exactly one defined class
-implements `View.OnClickListener` with a virtual `onClick(View)`, so the anonymous class in the fixture dispatches without
-opening general user inheritance, which the flat superclass rule still refuses. A second anonymous listener isn't guessed
-at; verification refuses it until dispatch can carry the receiver's class through the runner and the emitter together.
+Interface dispatch is deliberately narrow. The verifier requires every defined `View.OnClickListener` implementation to
+carry a virtual `onClick(View)`, and both the runner and emitter dispatch by the receiver's runtime class, without opening
+general user inheritance, which the flat superclass rule still refuses.
 
 The mapped surface covers `Activity.onCreate(Bundle)` with a null Bundle, `setContentView(int)`, `findViewById`, the
 `View`, `TextView`, `Button` and `EditText` family, `getSharedPreferences` with its `Editor`, and a small `java.lang` core
@@ -276,6 +274,71 @@ launches with zero granted capabilities, taps Increment, types a note, taps agai
 the note intact. The runner, the native AOT module the CLI emits, and Node running zero-import Wasm32 all agree on text,
 error and both rendered frames.
 
+## Open Flood: A Real Game
+
+Open Flood is the first third-party app this subset carries, and it landed on the third rung we considered: small,
+disclosed adaptations to real open-source code, with the game's own logic intact. We didn't take a published APK. A
+bounded spike over F-Droid games and calculators found the modern Gradle output doing more damage than the apps
+themselves, since older packages stopped at unsigned alignment padding or ZIP ratio caps, one signed package used an
+unsupported signature algorithm, and measurement copies then exposed AndroidX, floating point, exceptions, menus, file
+IO, styled strings and hundreds of unsupported methods. Those measurement copies were never presented as published
+inputs. Unmodified source wasn't practical either, because the promising apps still needed AppCompat, dialogs, runtime
+view construction or broader graphics than an honest, bounded subset should pretend to have.
+
+The upstream is [GunshipPenguin/open_flood](https://github.com/GunshipPenguin/open_flood) at commit
+`57340b42f12a31d2392a199a4f7f6ea7e6e634ce`, Open Flood 1.0.0 by GunshipPenguin (Rhys RE). It's MIT licensed, and
+`apps/open_flood_apk.aln` repeats the full license beside the bytes. We built the 16,885-byte APK directly with `aapt2`,
+`javac`, `d8`, `zipalign` and `apksigner`, targeting minSdk 21 and targetSdk 30 without Gradle, R8 or library
+desugaring. Its SHA-256 is `f24a783ceb48bee964c302105a97f17d23ced117959ee4cababd85736132e3e0`, and its signer
+certificate is pinned as `f625dcade16d19c834fa8cb62baf3a528a5ea481b33d5eb01f62ec09cdddb445`. The compatibility
+reporter now finds no unsupported opcodes, methods, fields or other findings in its 10 classes, 39 methods and 803 code
+units, and the full verified parse accepts it.
+
+### What stayed, and what changed
+
+`GameSettings.java` is unchanged. `Game.java` loses one Java `assert`, while its board generation, recursive flood fill,
+step budget and win check stay upstream. `FloodView.java` passes a reusable `Rect` to `drawRect` instead of using the
+floating-point overload. The activity is where the visible compromises live:
+
+- Plain `Activity` replaces AppCompat, and the settings and info screens are absent rather than stubbed. The board keeps
+  upstream's default 18 x 18 grid and six colors, so those choices can't be changed in this build.
+- The layout declares the six color buttons and a status line. Upstream built image buttons at runtime and showed
+  end-of-game dialogs; here, the app's own "Excellent" or "Game Over" string appears in the status line, and New Game
+  remains a real button.
+- Launcher and settings images, themes, menus and dialogs aren't emulated. Open Flood 1.0.0 also persisted nothing, so a
+  relaunch honestly starts a fresh board instead of inventing a save feature later releases added.
+
+### The runtime the game needed
+
+The additions follow the same rule as Step 4: exact allowlists, caps, and no ambient authority. Heap arrays carry their
+verified descriptor, so a `Paint[]` refuses a `Rect` at store time and the collector follows board rows. The verifier
+admits exact `fill-array-data`, `const-class`, integer two-address arithmetic, and one narrow `Array.newInstance` shape
+for `new int[n][m]`; general reflection still refuses. The host clock enters as explicit launch and touch input, keeps a
+bounded long tag through `move-result-wide`, and seeds Java's published 48-bit `Random` algorithm. There isn't a general
+long or floating-point runtime hiding behind that path.
+
+Layouts can now use the name their resource table gives them, hold horizontal rows, and dispatch several listeners by
+runtime class. A custom view has to be a defined `View` subclass with the inflater constructor, which runs before
+`setContentView` returns. Every launch and successful tap ends with a measure and draw pass, so `invalidate` needs no
+queue and frames stay deterministic. `Paint` and `Rect` are typed app objects, while the bridge owns the one live
+`Canvas`; a retained canvas goes stale by identity, rectangles clip to the measured view, and encoded canvas state is
+capped. `MotionEvent`, paths, bitmaps, text drawing and transforms remain refused or absent.
+
+### Evidence on Android and MobileOS
+
+The test starts at host time `1767225600000`, a seed a KVM Android 11 emulator reproduced exactly by holding its guest
+clock still during launch and verifying the screenshot before accepting an attempt. An independent model of Java's
+`Random` and the flood rules predicts all 324 cells. `tests/apk/test_apk_flood.aln` compares the app's drawn board with
+that model, plays colors `0 1 4 0 1 2 4 3`, checks that the current color spends no move, spends all 31 moves to reach
+"Game Over", reseeds through New Game, and installs the pinned APK through the store with zero grants. The runner,
+native AOT and zero-import Wasm32 agree on the recorded frames.
+
+The preview keeps the same boundary. `make build-web` creates `apk.wasm` from the checked-in hex, so CI doesn't need a
+JDK, and the page loads it only when a visitor asks for the game. That Wasm instance verifies the signer and package
+again, runs with no grants or imports, and never shares memory with the shell's lock screen or consent state. The README
+GIF pairs real emulator screenshots with frames read from that Wasm module at the same seed and moves; the chrome differs,
+but the boards and counters don't.
+
 ## Security Boundaries and Scope
 
 - **Signed vs unsigned entry points:** `apk-parse-signed-bundle` verifies APK Signature Scheme v2/v3 cryptographic
@@ -291,8 +354,8 @@ error and both rendered frames.
   ambiguous/missing `MAIN`+`LAUNCHER` Activity, unmapped Android permissions, non-ASCII/control strings, plaintext
   `http://` or raw-IP URLs, unresolved or private-IP HTTPS targets, v3 proof-of-rotation lineage (`0x3ba06f8c`), runtime
   reflection / dynamic class loading, AppCompat and AndroidX beyond the layout tags already recognized, Kotlin, JNI,
-  exceptions and `try/catch`, real networking, themes, drawables and densities, more than one click-listener
-  implementation, and `keytool` EC certificates (an upstream X.509 matter). Exceptions belong to Step 6, which is exactly
+  exceptions and `try/catch`, general longs and floating point, `MotionEvent`, paths and bitmaps, real networking,
+  themes, drawables and densities, and `keytool` EC certificates (an upstream X.509 matter). Exceptions belong to Step 6, which is exactly
   why the Step 4 fixture is offline.
 - **App Store / Package Sandbox wiring:** Verified pure-DEX APKs install alongside native MobileOS apps through
   `core/pkg_sandbox.aln` and `apps/app_store.aln` with mandatory manifest-to-APK binding, optional mandatory APK v2/v3
@@ -315,4 +378,9 @@ error and both rendered frames.
   hal/linux/apk_transpile.aln --report-compat path/to/signed.apk
 "$ALIEN_HOME/build/alien-run" --lib-dir "$ALIEN_HOME/lib" --lib-dir . \
   tests/apk/test_apk_real.aln
+"$ALIEN_HOME/build/alien-run" --lib-dir "$ALIEN_HOME/lib" --lib-dir . \
+  tests/apk/test_apk_flood.aln
+make build-web ALIEN_HOME="$ALIEN_HOME"
+"$ALIEN_HOME/build/alien-run" --lib-dir "$ALIEN_HOME/lib" --lib-dir . \
+  tests/apk/test_apk_web.aln
 ```
