@@ -171,9 +171,7 @@ the full verified parse, which remains the only verdict that matters. On the fix
 (`check-cast`, `const/high16`, `invoke-interface`, `invoke-super`), 22 methods, no unsupported fields, a five-register
 synthetic listener constructor, and `new-instance` of `StringBuilder`. The runtime below answers exactly that inventory, and
 the same report on the same bytes now ends with `result: statically compatible (launch can still refuse)`. That wording
-matters, because a static parse cannot know that a layout ID chosen at run time exists. The scanner also has a global
-budget over encoded entries, method bodies and code units, and it charges repeated spans rather than letting shared
-class data or code turn a small APK into hours of work.
+matters, because a static parse cannot know that a layout ID chosen at run time exists. The scanner also has global budgets over encoded entries, method bodies, code units, distinct findings, finding-key bytes and decoded prototype bytes. It charges repeated spans, sorts by merging, and says when a cap truncated the report, so shared class data or thousands of distinct methods cannot turn a small APK into hours of work or an enormous report.
 
 ### The object model and framework surface
 
@@ -182,8 +180,7 @@ bridge symbol. Every entry pins the class, name, prototype and invoke kind toget
 `SharedPreferences` to a virtual call fails verification rather than finding a nearby meaning. The key preserves the owner, name, prototype
 and invoke kind through dispatch, so the bridge can require a live receiver that's assignable to the declared owner.
 Virtual calls then dispatch on the receiver's runtime class: an APK override of `toString`, `equals`, `hashCode` or an
-Activity method wins even through an Activity reference, while `invoke-super` can still reach the implementation behind
-one. The verifier validates super calls against the caller's superclass and interface calls against an actual interface,
+Activity method wins even through an Activity reference, while `invoke-super` reaches `Activity.onCreate`, the one super call ordinary Java in this subset needs; `super.setContentView` and other super methods stay refused. The verifier validates super calls against the caller's superclass and interface calls against an actual interface,
 and the reporter uses the same rules.
 
 Handles carry class tags, and bridge-owned objects carry ownership too. Defined classes in the `android.`, `androidx.`,
