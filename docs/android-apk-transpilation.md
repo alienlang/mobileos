@@ -190,7 +190,7 @@ runs before `onCreate`, because field initializers live there. Other constructor
 here runs static initializers, and claiming otherwise would silently drop them. The decoder accepts `check-cast` (null
 passes, as Dalvik requires), `const/high16`, `invoke-super`, `invoke-interface`, and five invoke registers, since the
 synthetic listener constructor `d8` generates needs all five. Synthetic accessors such as the one incrementing the outer
-counter need no special case at all.
+counter need no special case at all. Capturing lambdas work through the same synthetic class, while a lambda that captures nothing is refused because `d8` gives it a static initializer and a static `INSTANCE` field, and this subset has neither.
 
 Interface dispatch is deliberately narrow. The verifier accepts a click listener only when exactly one defined class
 implements `View.OnClickListener` with a virtual `onClick(View)`, so the anonymous class in the fixture dispatches without
