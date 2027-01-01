@@ -162,4 +162,29 @@ name reviewers, authors' affiliations, or models and providers at all.
   `make check-sources` and `make test-suite PRODUCT_SHARD=K/N`; the gate regressions run as parallel
   `make test-gate GATE_SHARD=K/N` jobs. A new `tests/*/` directory needs a product shard assignment in `Makefile` in
   the same change, because an unassigned directory fails both product shards.
+- The gate understands `--shard K/N`, and CI doesn't use it yet. The gate slices the introduced range into N
+  contiguous pieces from its own enumeration and judges only piece K. The whole-range net diff and the `--pr`
+  merged-tree checks belong to shard 1 alone, merged tree included when a PR introduces no commits but its
+  endpoints differ, so every commit still gets judged exactly once between the shards. Shard 1 isn't an average
+  shard, because earlier slices take the remainder and its whole-range work rides on top of that, so expect it to
+  run longest and size a matrix for it. `GATE_RANGE_SHARD=K/8 make check-pre-push-shard` runs one piece locally,
+  and the supported selector is an environment value or no value at all, with unset meaning `1/1`. Make expands
+  `:=`, `::=`, `:::=` and `!=` before it reads the Makefile, and the last two then look just like a typed recursive
+  value, so the target captures the value's origin where this Makefile sets the capture up rather than trusting its
+  spelling. It refuses every other effective origin that capture can see, which includes the command line,
+  `MAKEFLAGS` and `GNUMAKEFLAGS`, along with a selector assignment, target-specific ones included, supplied through
+  `--eval`, `MAKEFILES` or another makefile read before this one. An assignment make doesn't apply can't select
+  anything, so a `?=` beside an environment value or a plain `--eval` under `-e` leaves the environment value in
+  charge. The order is the whole point of that makefile case, though, because a makefile read before this one says
+  nothing about one read after it: makefile code that runs after the capture can replace it. Late `$(eval ...)`, later
+  makefiles, and target-specific overrides of the internal `GATE_RANGE_SHARD_ORIGIN` and `GATE_RANGE_SHARD_VALUE`
+  capture variables are unsupported hostile invocations, alongside caller-supplied recipes, `SHELL` and dry-run
+  options, and the target doesn't promise to refuse any of them. CI
+  calls the gate itself rather than this target, and the workflow can only start passing the flag in a follow-up,
+  because a push run copies the gate from `PUSH_BEFORE` and the older gate refuses an unknown `--shard`:
+  capability first, caller second, as with `ALIEN_REV` above. That follow-up's matrix must pass every job the same
+  pinned base and head SHAs, plus its own shard, on the gate command line, and it mustn't let a runner resolve a
+  moving ref for itself or fall back to a default shard. Exact-once also assumes every runner computes the same
+  `git rev-list` order for that pinned range on the same runner image, since different endpoints or a different
+  order could judge a commit twice or leave it out altogether.
 - Mark plans as plans and never report a skipped gate as passed.

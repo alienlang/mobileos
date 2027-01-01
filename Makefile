@@ -35,7 +35,7 @@ PRE_PUSH_BRANCH := $(shell git rev-parse --abbrev-ref HEAD 2>/dev/null)
 PRE_PUSH_FF_FLAG ?= $(if $(filter main,$(PRE_PUSH_BRANCH)),$(if $(filter root,$(PRE_PUSH_BASE)),,--require-ff),)
 INSTALL_HOOKS_REF ?= HEAD
 
-.PHONY: check check-quick check-pre-push check-clean check-toolchain check-sources build-web serve clean test test-suite test-root-suites test-gate test-wasm-parity install-hooks
+.PHONY: check check-quick check-pre-push check-pre-push-shard check-clean check-toolchain check-sources build-web serve clean test test-suite test-root-suites test-gate test-wasm-parity install-hooks
 
 PORT ?= 8080
 
@@ -89,6 +89,48 @@ check-pre-push: check-toolchain
 	@$(GATE_COPY); \
 	ALIEN_HOME="$$ah" "$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" "$$gdir/check_pre_push.aln" --self-test; \
 	$(GATE_RANGE)
+
+# Run the range check for one shard of the committed gate. GATE_RANGE_SHARD names this run's slice of the
+# range (1/1, or one of the eight shards a caller may split it into), and the gate itself partitions the
+# range, so every commit is judged exactly once between the shards. The target refuses any other shard
+# instead of quietly judging a slice of the range twice or not at all.
+# The supported selector is an environment value or no value at all, and unset means 1/1. The target refuses
+# everything else the capture below can see. Make expands some command line operators (:=, ::=, :::= and !=) before it
+# reads this file, and a computed :::= or != then reports recursive flavor just like a typed 8/8, so no list of
+# spellings can recover what the person supplied. The target therefore captures $(origin ...) in its own context,
+# where the capture lines stand, and accepts only an environment value. That refuses an effective assignment from the
+# command line, which is also how make reports assignments carried by MAKEFLAGS or GNUMAKEFLAGS, along with a selector
+# assignment supplied through --eval or -E (in either flags variable too), MAKEFILES, or another makefile read before
+# this one, because make has read all of those before it reaches the capture. A target-specific selector assignment
+# counts too. MAKEOVERRIDES can't support the contract, because it leaves out --eval and file assignments and a caller
+# can clear it. An assignment that make doesn't apply can't select anything: ?= beside an environment value, or a
+# plain --eval under -e, leaves make reporting that environment value, and that value is what runs.
+# The makefile read before this one doesn't stand for extra makefiles in general, and the difference matters. The
+# capture is only a record of what make had read by then, so makefile code that runs after it can replace it. Late
+# $(eval ...), later makefiles (a makefile read after this one, last included), and target-specific overrides of the
+# internal GATE_RANGE_SHARD_ORIGIN and GATE_RANGE_SHARD_VALUE capture variables are unsupported hostile invocations.
+# Caller-supplied recipes, SHELL and dry-run options belong in the same category, since they can bypass any make
+# target, and this target doesn't promise to refuse any of them. The hooks and CI remain the trusted gate.
+# No default assignment may stand above the capture, because ?= 1/1 would turn an unset selector into a
+# file assignment and hide the distinction the recipe needs. $(value ...) hands the shell the environment
+# text through an internal variable and never through the recipe text, so shell parsing can't eat literal
+# quotes and make can't expand $(shell ...), $x or ${x} into the empty eighth shard, which passes without
+# judging a commit. CI calls the gate directly and doesn't pass --shard yet: a push run copies the gate
+# from PUSH_BEFORE, so this capability has to land before the workflow can use it.
+check-pre-push-shard: override export GATE_RANGE_SHARD_ORIGIN := $(origin GATE_RANGE_SHARD)
+check-pre-push-shard: override export GATE_RANGE_SHARD_VALUE := $(value GATE_RANGE_SHARD)
+check-pre-push-shard: check-toolchain
+	@set -eu; \
+	ah="$$(cd "$(ALIEN_HOME)" && pwd -P)"; \
+	case "$$GATE_RANGE_SHARD_ORIGIN" in \
+		undefined) GATE_RANGE_SHARD=1/1 ;; \
+		environment|'environment override') GATE_RANGE_SHARD="$$GATE_RANGE_SHARD_VALUE" ;; \
+		*) printf '%s\n' "[FAIL] GATE_RANGE_SHARD must come from the environment, but make reports its origin as $$GATE_RANGE_SHARD_ORIGIN; set it before make, as in GATE_RANGE_SHARD=K/8 make check-pre-push-shard" >&2; exit 1 ;; \
+	esac; \
+	case "$$GATE_RANGE_SHARD" in 1/1|1/8|2/8|3/8|4/8|5/8|6/8|7/8|8/8) ;; *) printf '%s\n' "[FAIL] GATE_RANGE_SHARD=$$GATE_RANGE_SHARD is not 1/1, 1/8, 2/8, 3/8, 4/8, 5/8, 6/8, 7/8 or 8/8" >&2; exit 1 ;; esac; \
+	$(GATE_COPY); \
+	ALIEN_HOME="$$ah" "$$ah/build/alien-run$(EXE)" --lib-dir "$$ah/lib" --cli "$$ah/build/alien$(EXE)" --compiler "$$ah/build/alien-compiler$(EXE)" "$$gdir/check_pre_push.aln" \
+		--base "$(PRE_PUSH_BASE)" --head "$(HEAD)" --trusted-ref "$(HEAD)" $(PRE_PUSH_FF_FLAG) --shard "$$GATE_RANGE_SHARD"
 
 # Format and compile-check every committed .aln and .als file in HEAD by materializing raw blobs directly
 # via `git ls-tree` + `git cat-file blob` (POSIX /bin/sh and dash safe; zero checkout-index so local
