@@ -27,6 +27,14 @@ const nowMs = () => BigInt(Math.max(1, Math.floor(performance.now() - t0)));
 const nextSeq = () => (seq += 1n);
 const hex56 = (v) => "0x" + BigInt(v).toString(16).padStart(14, "0");
 
+// One trusted wall clock reading for the monotonic time t. Date reports the epoch and the
+// offset that applies right now, daylight saving included, so the module never has to
+// guess a time zone. Date counts the offset the other way round, hence the sign.
+function sendWallClock(t) {
+  const d = new Date();
+  wasm.step_wall_clock(BigInt(d.getTime()), BigInt(-Math.round(d.getTimezoneOffset())), t);
+}
+
 // Cancel any in-flight neutral-handoff rAF callbacks and bump monotonic host generation (never reset).
 function cancelNeutralHandoff() {
   handoffHostGen += 1;
@@ -205,9 +213,12 @@ function blitAndAttest() {
   scheduleAnim();
 }
 
-// Advance the module clock and draw.
+// Advance the module clock and draw. The wall reading rides on this tick, so a clock the
+// person sets, a daylight-saving change and a sleep all reach the shell within a second.
 const tick = guarded(() => {
-  wasm.step_host_tick(nowMs(), nextSeq());
+  const t = nowMs();
+  wasm.step_host_tick(t, nextSeq());
+  sendWallClock(t);
   blitAndAttest();
 });
 
@@ -309,6 +320,7 @@ function startSession() {
   endSession();
   seq = 0n; t0 = performance.now(); lastAttested = "";
   if (wasm.init(W, H) !== 0) throw new Error("wasm init failed");
+  sendWallClock(nowMs());
   digBuf = wasm.dig_buf_ptr() >>> 0;
   memView(Uint8Array, digBuf, 64); // All 64 bytes must be in the module memory before any prompt opens.
   blitAndAttest();

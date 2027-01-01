@@ -3,10 +3,13 @@
 MobileOS includes five productivity and system-administration UIs written in pure `--caps none` Alien, each built on
 upstream `os.*` libraries and verified against deterministic `360 x 800` RGBA rendering and authority boundaries.
 
-**Status:** A basic Settings view (`apps/settings.aln`), Clock (`apps/clock.aln`), Calculator (`apps/calc.aln`), and
-Notes (`apps/notes.aln`) run live in the `hal/web/` preview. `apps/terminal.aln`, `apps/files.aln`,
-`apps/clock_cal.aln`, `apps/app_store.aln`, and the full tabbed Settings UI are standalone host-tested modules not yet
-connected to the preview shell. Gate P7 has an in-process isolation harness in
+**Status:** Settings with its Display, Privacy, Sound and About sections (`apps/settings.aln`), Clock and
+Calendar (`apps/clock_shell.aln` over
+`apps/clock.aln` and `apps/clock_cal.aln`), Calculator (`apps/calc.aln`), and Notes (`apps/notes.aln`) run live in
+the `hal/web/` preview. `apps/terminal.aln`, `apps/files.aln`, `apps/app_store.aln`, the alarms and timers of
+`apps/clock_cal.aln` are standalone host-tested modules not yet connected to the preview shell. Rows the
+preview host cannot honor, such as brightness and volume, say so in Settings instead of pretending to apply.
+Gate P7 has an in-process isolation harness in
 `tests/workers/test_p7_isolation_harness.aln` (see docs/ARCHITECTURE.md Section 8.1); live hostile-app process
 isolation on device or emulator is still open, and current sandbox checks enforce in-process policy only.
 
@@ -36,6 +39,18 @@ isolation on device or emulator is still open, and current sandbox checks enforc
   Timers, monotonic Stopwatch with laps, and a full Gregorian Calendar month grid (`os.calendar`).
 - **Agenda and Conflict Highlighting:** Highlights the selected date, displays day dots across the month grid, and
   lists scheduled events with overlap/conflict markers (`[CONF]`).
+- **Live in the Preview Shell:** `apps/clock_shell.aln` puts the Clock half (trusted local time and date plus the
+  stopwatch) and a Calendar half (month grid, previous, today and next, day selection, and the selected day's
+  agenda) inside the shell's own layout, paging, lock, consent and shade rules. The host reports wall clock
+  readings with the UTC offset that applies at that moment, so daylight saving needs no time zone table. Until a
+  host reports one, and again after an invalid or jumped reading, every clock in the shell says so instead of
+  showing a demo time; a jump re-anchors only when the next reading confirms it. Untrusted wire and UI clock
+  ticks move nothing but their sequence number, while the trusted host tick carries its own receipt to the wall
+  clock, stopwatch and animation. The calendar opens on the trusted date of the first surface that actually
+  carries one, so a fault screen, a covered view or a page holding only its agenda or switch does not record a
+  date nobody saw. Later visits keep the day that was showing. The shell has no
+  event store or editor yet, so its agenda honestly says `NO EVENTS` rather than seeding samples, and alarms and
+  timers stay in the standalone module until the shell can set one.
 
 ## Signed Sandbox App Store (`apps/app_store.aln`, `core/pkg_sandbox.aln`)
 
@@ -65,6 +80,7 @@ isolation on device or emulator is still open, and current sandbox checks enforc
   [tests/test_files_app.aln](../tests/test_files_app.aln),
   [tests/test_files_vfs.aln](../tests/test_files_vfs.aln),
   [tests/test_clock_cal.aln](../tests/test_clock_cal.aln),
+  [tests/ui/test_clock_shell.aln](../tests/ui/test_clock_shell.aln),
   [tests/test_app_store.aln](../tests/test_app_store.aln),
   [tests/test_pkg_sandbox.aln](../tests/test_pkg_sandbox.aln),
   [tests/test_settings_app.aln](../tests/test_settings_app.aln),

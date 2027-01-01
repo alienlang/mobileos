@@ -15,11 +15,12 @@ A mobile operating system designed around capabilities, written in [Alien](https
 **Status: Milestone 1a foundation preview, in progress.** The mobile core is pure Alien (`--caps none`, no host
 capabilities) and runs as a browser preview compiled to Wasm32. The preview features the Alien Obsidian visual theme,
 fixed-point 60 Hz transition animations and interactive swipe gestures, a lock screen with PIN entry, a launcher,
-dwell-animated permission prompts, Clock, Calculator, Notes (with an on-screen keyboard), a basic Settings view, and
+dwell-animated permission prompts, Clock and Calendar in trusted local time, Calculator, Notes (with an on-screen
+keyboard), Settings with Display, Privacy, Sound and About, and
 **Alien Arcade** with playable **Plasma Rift 2D HDR** and **Hyperion 3D**.
 
-The standalone multi-window launcher, Mobile AlienBrowser, Comms, Media and Camera, VT100 Terminal, Files, Clock and
-Calendar, App Store, and full tabbed Settings modules each render full `360 x 800` RGBA surfaces and have their own
+The standalone multi-window launcher, Mobile AlienBrowser, Comms, Media and Camera, VT100 Terminal, Files, the
+alarms and timers of Clock and Calendar, and App Store modules each render full `360 x 800` RGBA surfaces and have their own
 product test suites, though they are not yet wired into the single `hal/web/` preview shell.
 
 Not verified or not built yet:
@@ -129,9 +130,9 @@ prompt.
   Replay recording is off by default.
 - Other `core/` modules: accessibility, calendar, keyboard, gestures, notifications, window management, virtual file
   system, keychain, message store, network policy, power and thermal policy, and package sandbox.
-- `apps/`: pure `--caps none` app modules. The preview uses `clock.aln`, `calc.aln`, `notes.aln` and `settings.aln`.
-  Standalone: App Store, Mobile AlienBrowser, Clock and Calendar, communications, Files, launcher and window manager,
-  media, Terminal, and the full tabbed Settings app.
+- `apps/`: pure `--caps none` app modules. The preview uses `clock.aln`, `clock_shell.aln`, `clock_cal.aln`, `calc.aln`, `notes.aln` and `settings.aln`.
+  Standalone: App Store, Mobile AlienBrowser, the alarms and timers of Clock and Calendar, communications, Files, launcher and window manager,
+  media and Terminal.
 - `hal/web/`: the Wasm32 entry (`wasm_entry.aln`), the preview page (`index.html`, `app.mjs`, `style.css`), and
   `wasm_ime_gestures.aln`, a second entry used only by parity tests.
 - `hal/linux/` and `hal/a64/`: the Linux and AArch64 adapters.

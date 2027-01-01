@@ -3,12 +3,13 @@
 Status: **Milestone 1a foundation preview**, in progress. These parts run together in the Backend W Wasm32 browser
 preview: the AMHAL-1 codec (version 1 of the message protocol between userspace and its host backend), the authority
 and consent module, the 32-bit RGBA software compositor, and a shell with a lock screen, a launcher, permission
-prompts, an on-screen keyboard in Notes, and four apps (Clock, Calculator, Notes and a basic Settings view).
+prompts, an on-screen keyboard in Notes, and four apps (Clock and Calendar, Calculator, Notes, and Settings
+with its four sections).
 `core/` and `apps/` are pure Alien (`--caps none`, no host capabilities).
 
-Other modules have their own tests but are not connected to the preview: the tabbed Settings app, the notification
-center, Clock and Calendar, Mobile AlienBrowser, Terminal, media, Files, communications, launcher and window manager,
-App Store, gestures, keychain, attestation policy, and power and network policy. The Linux and AArch64 HAL adapters are
+Other modules have their own tests but are not connected to the preview: the notification
+center, the alarms and timers of the standalone Clock and Calendar module, Mobile AlienBrowser, Terminal, media,
+Files, communications, launcher and window manager, App Store, gestures, keychain, attestation policy, and power and network policy. The Linux and AArch64 HAL adapters are
 tested on a host with simulated devices. Section 2.1 lists what comes from upstream, and Section 8 gives the gate
 status.
 
