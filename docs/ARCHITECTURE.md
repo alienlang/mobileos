@@ -511,6 +511,12 @@ nothing, and gives the user a recognizable system strip and gesture to spot a fa
   - The decision binds to the request, button, app identity, focus/session epoch, `present-gen` and `content-digest`,
     and is consumed once by `authority`. Any delayed, reordered, ambiguous or superseded presentation evidence, or any
     change in content, focus, visibility, mode or input continuity up to that completion watermark, cancels it.
+- **Covering the display spends the prompt's exposure, not the request.** When something else takes the whole
+  display, as Open Flood takes the preview canvas, the trusted display channel reports the shell covered before the
+  first covering frame. The authority then takes its prompt-change path with the digest it already holds, so
+  `present-gen` moves on while presentation, an armed touch and any pending decision go. Time behind the covering
+  surface can't count toward dwell, because nobody could see the prompt then. The shell's return draws the prompt
+  first and attests the fresh generation afterwards, and only a whole new dwell can answer it.
 - **A request is accepted only if** the app is in the foreground, had a recent user gesture, and is not in a cooldown.
 - The system supplies the app name and all prompt wording. Text from an app is one quoted, length-limited line with
   control and direction-override characters removed.
@@ -964,12 +970,15 @@ transport. This is a direction, not a commitment, and it has two hard parts:
 - The core, the compositor and the four preview apps compile to one Wasm32 module with zero imports. The page blits
   compositor RGBA bytes to a canvas via `putImageData` unchanged, and never draws text or shapes with Canvas2D. Pointer
   events become touch frames.
-- The page simulates the trusted host channels it uses: display confirmation (`step_presented`, `step_presented_frame`),
-  the Preview A11y button (`step_a11y`), source heartbeats, and service revocation replies. None of them is hardware
+- The page simulates the trusted host channels it uses: display confirmation (`step_presented`, `step_presented_frame`,
+  plus `step_display_covered` before Open Flood takes the canvas), monotonic host ticks and wall clock readings
+  (`step_host_tick`, `step_wall_clock`), the Preview A11y button (`step_a11y`), source heartbeats, and service
+  revocation replies. Neither tick runs while the game covers the canvas, and the shell's return takes a fresh
+  wall reading before it draws, so covered time earns no dwell and dates no calendar. None of them is hardware
   KMS/DRM scanout or an OS-authenticated service.
 - Headless parity tests drive the same scripted trace through the native shell and the Backend W Wasm32 entry.
-- A separate Wasm32 entry exercises the keyboard and gesture modules in parity tests. The preview page currently
-  loads only the shell entry.
+- A separate Wasm32 entry exercises the keyboard and gesture modules in parity tests. The preview page loads the
+  shell entry first and the Open Flood entry only when the visitor asks to play.
 - It is not a security boundary. The preview relies on the browser's isolation, not ours.
 
 ## 8. Gates

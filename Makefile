@@ -193,6 +193,9 @@ test:
 # takes tests/apk/, tests/ci/, tests/linux/ and tests/ui/, which leaves each side near eleven local minutes. The orphan
 # checker traces both shards and fails when their union is not every suite exactly once, and a suite in a directory that
 # neither side names fails both shards outright, so a new directory needs an assignment here in the same change.
+# Every shard builds the web artifacts before any of its suites run. Shards run on
+# separate runners, so a suite below tests/apk/ that reads build/web can't borrow what the root suites built
+# somewhere else, and keeping the build in each shard costs far less than splitting a directory across shards.
 # The shard never reaches the suites themselves, in the environment or through MAKEFLAGS. Suites that call this Makefile
 # in a fixture (the subdirectory discovery and toolchain suffix tests) have to see the default, or they would judge a
 # shard of their tiny tree instead of the recipe they mean to test. GNU Make puts only two spellings of a command line
@@ -201,7 +204,7 @@ test:
 PRODUCT_SHARD ?= 1/1
 unexport PRODUCT_SHARD
 MAKEOVERRIDES := $(filter-out PRODUCT_SHARD=% PRODUCT_SHARD:=%,$(MAKEOVERRIDES))
-PRODUCT_ROOT := $(if $(filter 1/1 1/2,$(PRODUCT_SHARD)),test-root-suites,check-toolchain)
+PRODUCT_ROOT := $(if $(filter 1/1 1/2,$(PRODUCT_SHARD)),test-root-suites,build-web)
 
 # Run the root suites first when this shard owns them, then discover suites one directory below tests/ in bytewise path
 # order. A glob with no matches is harmless; any failing suite stops the recipe, and so does a shard this Makefile does

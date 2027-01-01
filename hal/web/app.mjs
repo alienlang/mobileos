@@ -18,7 +18,7 @@ const ctx = canvas.getContext("2d", { alpha: false });
 const fbHashEl = document.getElementById("fb-hash"), stHashEl = document.getElementById("st-hash");
 const statusEl = document.getElementById("status"), gameBtn = document.getElementById("btn-game");
 
-let wasm = null, game = null, gameMode = false, gameLoading = false, digBuf = 0, seq = 0n, t0 = performance.now(), lastAttested = "", neutralKey = "";
+let wasm = null, game = null, gameMode = false, gameLoadingGen = -1, digBuf = 0, seq = 0n, t0 = performance.now(), lastAttested = "", neutralKey = "";
 let handoffHostGen = 0, rafId1 = 0, rafId2 = 0, animRafId = 0, promptTimer = 0, stopped = false, pendingNeutral = null, sessionGen = 0;
 const activePtrs = new Set();
 const nowMs = () => BigInt(Math.max(1, Math.floor(performance.now() - t0)));
@@ -240,8 +240,8 @@ function blitGame() {
   statusEl.textContent = gameError() || "Open Flood (signed Android APK, 0 imports)";
 }
 
-// Return to the shell exactly as a live session: redraw it, resume a neutral
-// handoff or prompt that was waiting, and make the controls tell the truth.
+// Return to the shell as a live session: redraw it and resume a neutral handoff. A waiting prompt
+// earns its fresh presentation from that redraw, so its dwell starts here.
 function restoreShell(status) {
   gameMode = false;
   gameBtn.textContent = "Play Open Flood (Android APK)";
@@ -261,18 +261,17 @@ function gameFailed(err) {
   } else { gameMode = false; gameBtn.textContent = "Play Open Flood (Android APK)"; }
 }
 
-// Load the game lazily into its own instance, or return to the untouched shell. This
-// listener is async, so guarded can't wrap it: shell work gets its own halt below,
-// while load and game errors keep going to gameFailed.
+// Load the game lazily, or bring the shell back. This listener is async, so shell work gets its own
+// halt below. A load owns Play only for its session, so Reset frees it while a fetch is still held.
 async function toggleGame() {
-  if (!wasm || gameLoading) return;
+  if (!wasm || gameLoadingGen === sessionGen) return;
   if (gameMode) {
     try { restoreShell("Ready (Wasm32 0 imports)"); canvas.focus({ preventScroll: true }); }
     catch (err) { halt(err); }
     return;
   }
   const shell = wasm, gen = sessionGen;
-  gameLoading = true;
+  gameLoadingGen = gen;
   try {
     if (!game) {
       statusEl.textContent = "Loading apk.wasm...";
@@ -284,18 +283,19 @@ async function toggleGame() {
       if (game.apk_init(BigInt(Date.now())) !== 0) throw new Error(gameError() || "game init failed");
     }
     if (wasm !== shell || gen !== sessionGen || stopped) return;
-    // Ending shell input calls shell exports, so a trap here isn't the game's.
-    try { stopInput(); } catch (err) { halt(err); return; }
+    // A trap in this shell work isn't the game's. Covering comes last, since the redraw that ends
+    // input would otherwise attest the fresh prompt generation before the game covers it.
+    try { stopInput(); const t = nowMs(); wasm.step_display_covered(t, nextSeq(), t); }
+    catch (err) { halt(err); return; }
     endSession(true);
     gameMode = true;
     gameBtn.textContent = "Back to MobileOS";
     blitGame();
     canvas.focus({ preventScroll: true });
   } catch (err) {
-    // A load that fails after Reset or a halt belongs to a session that's gone.
-    // It must not overwrite the new shell's status.
+    // A load that fails after Reset or a halt must not overwrite the new shell's status.
     if (wasm === shell && gen === sessionGen && !stopped) gameFailed(err);
-  } finally { gameLoading = false; }
+  } finally { if (gameLoadingGen === gen) gameLoadingGen = -1; }
 }
 gameBtn.addEventListener("click", toggleGame);
 
