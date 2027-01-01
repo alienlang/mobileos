@@ -9,6 +9,8 @@
 ;;; ERR:STACK, ERR:VFS-DENIED, ERR:NET-DENIED), live core/authority + core/vfs
 ;;; (SharedPreferences) + core/net_policy (HttpURLConnection) capability checks,
 ;;; and bit-exact core/app_surface v1 RGBA parity against AOT-transpiled modules.
+;;; Suspended Dalvik callers live on the heap and one self-tail loop drives
+;;; every instruction, so host stack depth never follows app call depth.
 
 (module apps.apk_runner
   (import core.apk_dex :as apk)
@@ -38,10 +40,18 @@
     (auth auth/AuthorityState)
     (last-error str))
 
-  ;; One execution step, so helpers never recurse into the loop.
-  (struct ExecStep (out (? br/ApkExecOut)) (pc i64) (regs (vec i64)) (sregs (vec str))
-          (rkinds (vec i64)) (st br/ApkExecState) (ret i64) (rets str) (retk i64)
-          (auth auth/AuthorityState))
+  ;; One suspended Dalvik caller, kept on the heap instead of the host stack.
+  ;; post 0 resumes it, 1 appends a toString result, 2 runs later constructors.
+  (struct ExecFrame (insns (vec apk/DexInsn)) (pc i64) (regs (vec i64))
+          (sregs (vec str)) (rkinds (vec i64)) (depth i64) (post i64) (i i64)
+          (va i64) (sa str) (ka i64))
+
+  ;; The interpreter at a call or return boundary. out is set only at the
+  ;; end, and stack holds every caller, so host depth never follows app depth.
+  (struct ExecMachine (out (? br/ApkExecOut)) (insns (vec apk/DexInsn)) (pc i64)
+          (regs (vec i64)) (sregs (vec str)) (rkinds (vec i64))
+          (st br/ApkExecState) (ret i64) (rets str) (retk i64)
+          (auth auth/AuthorityState) (stack (list ExecFrame)) (depth i64))
 
   ;; Convert ApkWidget vector to shared core/apk_bridge ApkWidgetDesc vector.
   (def- to-widget-descs-loop ((ws (vec apk/ApkWidget)) (i i64) (acc (vec br/ApkWidgetDesc))) -> (vec br/ApkWidgetDesc)
@@ -87,56 +97,107 @@
           i
           (find-override ms (fx+ i 1) cls nm proto)))))
 
+  ;; Finish a whole Dalvik call tree. Every caller propagates an error as it
+  ;; stands, so no suspended frame needs to run on the way out.
+  (def- exec-done ((o br/ApkExecOut)) -> ExecMachine
+    (make-ExecMachine o (vec) 0 (vec) (vec) (vec) (br/apkexecout-st o) 0 ""
+                      (br/VK-INT) (br/apkexecout-auth o) nil 0))
+
+  ;; The same caller with the work its callee's return still owes.
+  (def- frame-with-post ((f ExecFrame) (post i64) (i i64) (va i64) (sa str)
+                         (ka i64)) -> ExecFrame
+    (make-ExecFrame (execframe-insns f) (execframe-pc f) (execframe-regs f)
+                    (execframe-sregs f) (execframe-rkinds f) (execframe-depth f)
+                    post i va sa ka))
+
+  ;; Resume a caller just past its invoke, or finish when the invoke refused.
+  (def- resume-caller ((f ExecFrame) (o br/ApkExecOut)
+                       (stack (list ExecFrame))) -> ExecMachine
+    (if (not (br/apkexecout-ok o))
+      (exec-done o)
+      (make-ExecMachine nil (execframe-insns f) (fx+ (execframe-pc f) 1)
+                        (execframe-regs f) (execframe-sregs f)
+                        (execframe-rkinds f) (br/apkexecout-st o)
+                        (br/apkexecout-ret o) (br/apkexecout-rets o)
+                        (br/apkexecout-ret-kind o) (br/apkexecout-auth o)
+                        stack (execframe-depth f))))
+
+  ;; The next custom view slot at or after i in the current content view, or -1.
+  ;; A constructor may replace that view, so each return asks the live state.
+  (def- next-custom ((st br/ApkExecState) (i i64)) -> i64
+    (cond
+      ((fx>= i (len (br/apkexecstate-texts st))) -1)
+      ((equal (br/apk-fw-custom-class st i) "") (next-custom st (fx+ i 1)))
+      (t i)))
+
+  ;; Run inflater constructors from slot i on, one suspended caller frame for
+  ;; the whole sequence, before setContentView returns to that caller.
+  (def- exec-custom-ctors ((ms (vec apk/DexMethod)) (lcls str) (f ExecFrame)
+                           (stack (list ExecFrame)) (st br/ApkExecState)
+                           (a auth/AuthorityState) (i i64)) -> ExecMachine
+    (let ((j (next-custom st i)))
+      (if (fx< j 0)
+        (resume-caller f (br/make-ApkExecOut st a 0 "" (br/VK-INT) t "") stack)
+        (enter-mid ms lcls
+                   (apk/dex-method-index ms (br/apk-fw-custom-class st j) "<init>"
+                                         "(Landroid/content/Context;Landroid/util/AttributeSet;)V")
+                   (br/apk-fw-view-obj st j) 0 (br/apk-fw-attr-obj st j) 0 0
+                   "" "" "" "" "" (br/VK-OBJ) (br/VK-LAUNCHER) (br/VK-OBJ)
+                   (br/VK-INT) (br/VK-INT) st a (fx+ (execframe-depth f) 1)
+                   (cons (frame-with-post f 2 j 0 "" 0) stack)))))
+
+  ;; Deliver a successful return to the frame that owes the next step.
+  ;; With no frame left, the return is the whole call tree's answer.
+  (def- exec-return ((ms (vec apk/DexMethod)) (lcls str) (app-id str)
+                     (o br/ApkExecOut) (stack (list ExecFrame))) -> ExecMachine
+    (if (null stack)
+      (exec-done o)
+      (let ((f (car stack)))
+        (cond
+          ;; StringBuilder.append(Object) still owes the bridge its string.
+          ((fx= (execframe-post f) 1)
+           (resume-caller f
+                          (br/apk-fw-invoke
+                            (fw/apk-fw-call 110 "Ljava/lang/StringBuilder;" "append"
+                                            "(Ljava/lang/String;)Ljava/lang/StringBuilder;" "")
+                            (execframe-va f) (br/apkexecout-ret o) 0
+                            (execframe-sa f) (br/apkexecout-rets o) ""
+                            (execframe-ka f) (br/apkexecout-ret-kind o) (br/VK-INT)
+                            (br/apkexecout-st o) app-id (br/apkexecout-auth o))
+                          (cdr stack)))
+          ((fx= (execframe-post f) 2)
+           (exec-custom-ctors ms lcls f (cdr stack) (br/apkexecout-st o)
+                              (br/apkexecout-auth o) (fx+ (execframe-i f) 1)))
+          (t (resume-caller f o (cdr stack)))))))
+
   ;; Dispatch View.OnClickListener.onClick by the receiver's runtime class.
   ;; The verifier proved every implementation, and this still refuses a
   ;; null, wrong or dangling receiver rather than guessing an implementation.
-  (def- exec-listener-call ((ms (vec apk/DexMethod)) (flds (vec apk/DexFieldRef)) (lcls str)
+  (def- exec-listener-call ((ms (vec apk/DexMethod)) (lcls str)
                             (va i64) (vb i64) (sa str) (sb str) (ka i64) (kb i64)
-                            (st br/ApkExecState) (app-id str) (a auth/AuthorityState)
-                            (cap-mask i64) (dmask i64) (depth i64)) -> br/ApkExecOut
+                            (st br/ApkExecState) (a auth/AuthorityState)
+                            (f ExecFrame) (stack (list ExecFrame))) -> ExecMachine
     (let* ((cls (br/apk-runtime-class st ka va))
            (mid (apk/dex-listener-method-for ms cls)))
       (cond
         ((or (fx= ka (br/VK-NULL)) (and (fx= ka (br/VK-INT)) (fx= va 0)))
-         (br/make-ApkExecOut st a 0 "" (br/VK-INT) nil "ERR:NPE"))
-        ((fx< mid 0) (br/make-ApkExecOut st a 0 "" (br/VK-INT) nil "ERR:TYPE"))
-        (t (exec-mid ms flds lcls mid va vb 0 0 0 sa sb "" "" "" ka kb
-                     (br/VK-INT) (br/VK-INT) (br/VK-INT) st app-id a cap-mask dmask
-                     (fx+ depth 1))))))
-
-  ;; Run inflater constructors for custom views, in layout order, before
-  ;; setContentView returns and findViewById can name them.
-  (def- exec-custom-ctors ((ms (vec apk/DexMethod)) (flds (vec apk/DexFieldRef))
-                           (lcls str) (i i64) (st br/ApkExecState) (app-id str)
-                           (a auth/AuthorityState) (cap-mask i64) (dmask i64)
-                           (depth i64)) -> br/ApkExecOut
-    (cond
-      ((fx>= i (len (br/apkexecstate-texts st)))
-       (br/make-ApkExecOut st a 0 "" (br/VK-INT) t ""))
-      ((equal (br/apk-fw-custom-class st i) "")
-       (exec-custom-ctors ms flds lcls (fx+ i 1) st app-id a cap-mask dmask depth))
-      (t (let* ((mid (apk/dex-method-index ms (br/apk-fw-custom-class st i) "<init>"
-                                           "(Landroid/content/Context;Landroid/util/AttributeSet;)V"))
-                (o (exec-mid ms flds lcls mid (br/apk-fw-view-obj st i) 0
-                             (br/apk-fw-attr-obj st i) 0 0 "" "" "" "" ""
-                             (br/VK-OBJ) (br/VK-LAUNCHER) (br/VK-OBJ)
-                             (br/VK-INT) (br/VK-INT) st app-id a cap-mask dmask
-                             (fx+ depth 1))))
-           (if (br/apkexecout-ok o)
-             (exec-custom-ctors ms flds lcls (fx+ i 1) (br/apkexecout-st o) app-id
-                                (br/apkexecout-auth o) cap-mask dmask depth)
-             o)))))
+         (exec-done (br/make-ApkExecOut st a 0 "" (br/VK-INT) nil "ERR:NPE")))
+        ((fx< mid 0)
+         (exec-done (br/make-ApkExecOut st a 0 "" (br/VK-INT) nil "ERR:TYPE")))
+        (t (enter-mid ms lcls mid va vb 0 0 0 sa sb "" "" "" ka kb
+                      (br/VK-INT) (br/VK-INT) (br/VK-INT) st a
+                      (fx+ (execframe-depth f) 1) (cons f stack))))))
 
   ;; Dispatch a virtual framework call to the receiver's runtime override
   ;; when there is one, and to the bridge otherwise. The owner check runs
   ;; first, so an override can never widen what the reference admitted.
-  (def- exec-framework ((ms (vec apk/DexMethod)) (flds (vec apk/DexFieldRef)) (lcls str)
+  (def- exec-framework ((ms (vec apk/DexMethod)) (lcls str)
                         (sym str) (va i64) (vb i64) (vc i64) (vd i64) (ve i64)
                         (sa str) (sb str) (sc str) (sd str) (se str)
                         (ka i64) (kb i64) (kc i64) (kd i64) (ke i64)
                         (st br/ApkExecState) (app-id str)
-                        (a auth/AuthorityState) (cap-mask i64) (dmask i64)
-                        (depth i64)) -> br/ApkExecOut
+                        (a auth/AuthorityState) (f ExecFrame)
+                        (stack (list ExecFrame))) -> ExecMachine
     (let* ((parts (fw/apk-fw-call-parts sym))
            (chk (br/apk-fw-check-owner st a sym ka va))
            (mid (if (equal (at parts 4) "110")
@@ -144,7 +205,7 @@
                                  (at parts 2) (at parts 3))
                   -1)))
       (cond
-        ((not (br/apkexecout-ok chk)) chk)
+        ((not (br/apkexecout-ok chk)) (exec-done chk))
         ;; Implicit toString dispatches on the argument, not the receiver.
         ((or (equal (at parts 0) "fw-str-of-obj") (equal (at parts 0) "fw-sb-append-obj"))
          (let* ((obj? (equal (at parts 0) "fw-str-of-obj"))
@@ -152,49 +213,42 @@
                 (tm (find-override ms 0 (br/apk-runtime-class st k v)
                                    "toString" "()Ljava/lang/String;")))
            (if (fx< tm 0)
-             (br/apk-fw-invoke5 sym va vb vc vd ve sa sb sc ka kb kc kd ke st app-id a)
-             (let ((o (exec-mid ms flds lcls tm v 0 0 0 0 sv "" "" "" ""
-                                k (br/VK-INT) (br/VK-INT) (br/VK-INT) (br/VK-INT)
-                                st app-id a cap-mask dmask (fx+ depth 1))))
-               (cond
-                 ((not (br/apkexecout-ok o)) o)
-                 (obj? o)
-                 (t (br/apk-fw-invoke
-                      (fw/apk-fw-call 110 "Ljava/lang/StringBuilder;" "append"
-                                      "(Ljava/lang/String;)Ljava/lang/StringBuilder;" "")
-                      va (br/apkexecout-ret o) 0 sa (br/apkexecout-rets o) ""
-                      ka (br/apkexecout-ret-kind o) (br/VK-INT)
-                      (br/apkexecout-st o) app-id (br/apkexecout-auth o))))))))
+             (resume-caller f (br/apk-fw-invoke5 sym va vb vc vd ve sa sb sc ka kb kc kd ke st app-id a)
+                            stack)
+             (enter-mid ms lcls tm v 0 0 0 0 sv "" "" "" ""
+                        k (br/VK-INT) (br/VK-INT) (br/VK-INT) (br/VK-INT)
+                        st a (fx+ (execframe-depth f) 1)
+                        (cons (if obj? f (frame-with-post f 1 0 va sa ka)) stack)))))
         ((fx>= mid 0)
-         (exec-mid ms flds lcls mid va vb vc vd ve sa sb sc sd se
-                   ka kb kc kd ke st app-id a cap-mask dmask (fx+ depth 1)))
+         (enter-mid ms lcls mid va vb vc vd ve sa sb sc sd se
+                    ka kb kc kd ke st a (fx+ (execframe-depth f) 1) (cons f stack)))
         (t (let ((o (br/apk-fw-invoke5 sym va vb vc vd ve sa sb sc ka kb kc kd ke
                                        st app-id a)))
              (if (and (br/apkexecout-ok o) (equal (at parts 0) "fw-set-content"))
-               (exec-custom-ctors ms flds lcls 0 (br/apkexecout-st o) app-id
-                                   (br/apkexecout-auth o) cap-mask dmask depth)
-               o))))))
+               (exec-custom-ctors ms lcls f stack (br/apkexecout-st o)
+                                  (br/apkexecout-auth o) 0)
+               (resume-caller f o stack)))))))
 
-  ;; Execute a verified Dalvik method index with exact MAX-CALL-DEPTH, receiver type/null check,
-  ;; declared field descriptors, typed register kinds, and shared fuel.
-  (def- exec-mid ((ms (vec apk/DexMethod)) (flds (vec apk/DexFieldRef)) (lcls str) (mid i64)
-                  (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)
-                  (sa0 str) (sa1 str) (sa2 str) (sa3 str) (sa4 str)
-                  (k0 i64) (k1 i64) (k2 i64) (k3 i64) (k4 i64)
-                  (st br/ApkExecState) (app-id str) (a auth/AuthorityState)
-                  (cap-mask i64) (dmask i64) (depth i64)) -> br/ApkExecOut
+  ;; Enter one verified Dalvik method over a suspended stack, with exact
+  ;; MAX-CALL-DEPTH, the receiver check, typed registers and shared fuel.
+  (def- enter-mid ((ms (vec apk/DexMethod)) (lcls str) (mid i64)
+                   (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)
+                   (sa0 str) (sa1 str) (sa2 str) (sa3 str) (sa4 str)
+                   (k0 i64) (k1 i64) (k2 i64) (k3 i64) (k4 i64)
+                   (st br/ApkExecState) (a auth/AuthorityState) (depth i64)
+                   (stack (list ExecFrame))) -> ExecMachine
     (cond
       ((fx>= depth (br/MAX-CALL-DEPTH))
-       (br/make-ApkExecOut st a 0 "" (br/VK-INT) nil "ERR:STACK"))
+       (exec-done (br/make-ApkExecOut st a 0 "" (br/VK-INT) nil "ERR:STACK")))
       ((or (fx< mid 0) (fx>= mid (len ms)))
-       (br/make-ApkExecOut st a 0 "" (br/VK-INT) nil "ERR:UNRESOLVED"))
+       (exec-done (br/make-ApkExecOut st a 0 "" (br/VK-INT) nil "ERR:UNRESOLVED")))
       (t
        (let* ((m (at ms mid))
               (rc (if (apk/dexmethod-is-static m)
                     (br/make-ApkExecOut st a 0 "" (br/VK-INT) t "")
                     (br/apk-check-receiver st a k0 a0 (apk/dexmethod-class-name m) lcls))))
          (if (not (br/apkexecout-ok rc))
-           rc
+           (exec-done rc)
            (let* ((nregs (apk/dexmethod-regs m))
                   (nins (apk/dexmethod-ins m))
                   (base-r (fx- nregs nins))
@@ -216,18 +270,46 @@
                   (kv3 (if (fx>= nins 3) (vec-set kv2 (fx+ base-r 2) k2) kv2))
                   (kv4 (if (fx>= nins 4) (vec-set kv3 (fx+ base-r 3) k3) kv3))
                   (kv5 (if (fx>= nins 5) (vec-set kv4 (fx+ base-r 4) k4) kv4)))
-             (exec-loop ms flds lcls (apk/dexmethod-insns m) 0 r5 s5 kv5 st 0 "" (br/VK-INT)
-                        app-id a cap-mask dmask depth)))))))
+             (make-ExecMachine nil (apk/dexmethod-insns m) 0 r5 s5 kv5 st 0 ""
+                               (br/VK-INT) a stack depth)))))))
 
-  ;; Execute verified Dalvik bytecode instructions sharing ApkExecState, AuthorityState, and fuel.
+  ;; Execute a verified Dalvik method index and everything it calls.
+  (def- exec-mid ((ms (vec apk/DexMethod)) (flds (vec apk/DexFieldRef)) (lcls str) (mid i64)
+                  (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)
+                  (sa0 str) (sa1 str) (sa2 str) (sa3 str) (sa4 str)
+                  (k0 i64) (k1 i64) (k2 i64) (k3 i64) (k4 i64)
+                  (st br/ApkExecState) (app-id str) (a auth/AuthorityState)
+                  (cap-mask i64) (dmask i64) (depth i64)) -> br/ApkExecOut
+    (let* ((q (enter-mid ms lcls mid a0 a1 a2 a3 a4 sa0 sa1 sa2 sa3 sa4
+                         k0 k1 k2 k3 k4 st a depth nil))
+           (o (execmachine-out q)))
+      (if (not (null o)) o
+        (exec-loop ms flds lcls (execmachine-insns q) (execmachine-pc q)
+                   (execmachine-regs q) (execmachine-sregs q) (execmachine-rkinds q)
+                   (execmachine-st q) (execmachine-ret q) (execmachine-rets q)
+                   (execmachine-retk q) app-id (execmachine-auth q) cap-mask dmask
+                   (execmachine-depth q) (execmachine-stack q)))))
+
+  ;; Run simple Dalvik instructions in this self-tail loop, sharing state and
+  ;; fuel. Calls and returns come back as a machine for the loop to resume.
   (def- exec-loop ((ms (vec apk/DexMethod)) (flds (vec apk/DexFieldRef)) (lcls str) (insns (vec apk/DexInsn)) (pc i64)
                    (regs (vec i64)) (sregs (vec str)) (rkinds (vec i64)) (st br/ApkExecState)
                    (ret i64) (rets str) (retk i64) (app-id str) (a auth/AuthorityState)
-                   (cap-mask i64) (dmask i64) (depth i64)) -> br/ApkExecOut
+                   (cap-mask i64) (dmask i64) (depth i64)
+                   (stack (list ExecFrame))) -> br/ApkExecOut
     (let ((nf (fx- (br/apkexecstate-fuel st) 1)))
       (cond
         ((fx< nf 0) (br/make-ApkExecOut st a 0 "" (br/VK-INT) nil "ERR:FUEL"))
-        ((or (fx< pc 0) (fx>= pc (len insns))) (br/make-ApkExecOut st a 0 "" (br/VK-INT) t ""))
+        ((or (fx< pc 0) (fx>= pc (len insns)))
+         (let* ((q (exec-return ms lcls app-id
+                                (br/make-ApkExecOut st a 0 "" (br/VK-INT) t "") stack))
+                (o (execmachine-out q)))
+           (if (not (null o)) o
+             (exec-loop ms flds lcls (execmachine-insns q) (execmachine-pc q)
+                        (execmachine-regs q) (execmachine-sregs q) (execmachine-rkinds q)
+                        (execmachine-st q) (execmachine-ret q) (execmachine-rets q)
+                        (execmachine-retk q) app-id (execmachine-auth q) cap-mask dmask
+                        (execmachine-depth q) (execmachine-stack q)))))
         (t
          (let* ((ins (at insns pc))
                 (op (apk/dexinsn-op ins))
@@ -240,158 +322,157 @@
                 (stf (br/apk-with-fuel st nf)))
            (cond
              ((fx= op (apk/OP-NOP))
-              (exec-loop ms flds lcls insns (fx+ pc 1) regs sregs rkinds stf ret "" (br/VK-INT) app-id a cap-mask dmask depth))
+              (exec-loop ms flds lcls insns (fx+ pc 1)
+               regs sregs rkinds
+               stf ret "" (br/VK-INT) app-id a cap-mask dmask depth stack))
              ((or (fx= op (apk/OP-MOVE)) (fx= op (apk/OP-MOVE-OBJECT)))
               (exec-loop ms flds lcls insns (fx+ pc 1)
-                         (vec-set regs ra (at regs rb))
-                         (vec-set sregs ra (at sregs rb))
-                         (vec-set rkinds ra (at rkinds rb))
-                         stf ret "" (br/VK-INT) app-id a cap-mask dmask depth))
+               (vec-set regs ra (at regs rb)) (vec-set sregs ra (at sregs rb)) (vec-set rkinds ra (at rkinds rb))
+               stf ret "" (br/VK-INT) app-id a cap-mask dmask depth stack))
              ((or (fx= op (apk/OP-MOVE-RESULT)) (fx= op (apk/OP-MOVE-RESULT-OBJECT)))
               (exec-loop ms flds lcls insns (fx+ pc 1)
-                         (vec-set regs ra ret)
-                         (vec-set sregs ra rets)
-                         (vec-set rkinds ra retk)
-                         stf ret rets retk app-id a cap-mask dmask depth))
+               (vec-set regs ra ret) (vec-set sregs ra rets) (vec-set rkinds ra retk)
+               stf ret rets retk app-id a cap-mask dmask depth stack))
              ((fx= op (apk/OP-MOVE-RESULT-WIDE))
               (exec-loop ms flds lcls insns (fx+ pc 1)
-                         (vec-set (vec-set regs ra ret) (fx+ ra 1) 0)
-                         (vec-set (vec-set sregs ra "") (fx+ ra 1) "")
-                         (vec-set (vec-set rkinds ra retk) (fx+ ra 1) (br/VK-INT))
-                         stf ret rets retk app-id a cap-mask dmask depth))
-             ((fx= op (apk/OP-RET-VOID))
-              (br/make-ApkExecOut stf a 0 "" (br/VK-INT) t ""))
-             ((or (fx= op (apk/OP-RET)) (fx= op (apk/OP-RET-OBJECT)))
-              (br/make-ApkExecOut stf a (at regs ra) (at sregs ra) (at rkinds ra) t ""))
+               (vec-set (vec-set regs ra ret) (fx+ ra 1) 0) (vec-set (vec-set sregs ra "") (fx+ ra 1) "") (vec-set (vec-set rkinds ra retk) (fx+ ra 1) (br/VK-INT))
+               stf ret rets retk app-id a cap-mask dmask depth stack))
              ((or (fx= op (apk/OP-CONST-4)) (fx= op (apk/OP-CONST-16)) (fx= op (apk/OP-CONST))
                   (fx= op (apk/OP-CONST-HIGH16)))
               (exec-loop ms flds lcls insns (fx+ pc 1)
-                         (vec-set regs ra (br/apk-i32-wrap imm))
-                         (vec-set sregs ra "")
-                         (vec-set rkinds ra (br/VK-INT))
-                         stf ret "" (br/VK-INT) app-id a cap-mask dmask depth))
+               (vec-set regs ra (br/apk-i32-wrap imm)) (vec-set sregs ra "") (vec-set rkinds ra (br/VK-INT))
+               stf ret "" (br/VK-INT) app-id a cap-mask dmask depth stack))
              ((fx= op (apk/OP-CONST-STR))
               (exec-loop ms flds lcls insns (fx+ pc 1)
-                         (vec-set regs ra (fx+ imm 1))
-                         (vec-set sregs ra sym)
-                         (vec-set rkinds ra (br/VK-STR))
-                         stf ret "" (br/VK-INT) app-id a cap-mask dmask depth))
+               (vec-set regs ra (fx+ imm 1)) (vec-set sregs ra sym) (vec-set rkinds ra (br/VK-STR))
+               stf ret "" (br/VK-INT) app-id a cap-mask dmask depth stack))
              ((fx= op (apk/OP-CONST-CLASS))
-              (exec-loop ms flds lcls insns (fx+ pc 1) (vec-set regs ra 1)
-                         (vec-set sregs ra sym) (vec-set rkinds ra (br/VK-CLASS))
-                         stf ret "" (br/VK-INT) app-id a cap-mask dmask depth))
+              (exec-loop ms flds lcls insns (fx+ pc 1)
+               (vec-set regs ra 1) (vec-set sregs ra sym) (vec-set rkinds ra (br/VK-CLASS))
+               stf ret "" (br/VK-INT) app-id a cap-mask dmask depth stack))
              ((fx= op (apk/OP-FILL-ARRAY))
               (let ((o (br/apk-heap-fill-array stf a (at rkinds ra) (at regs ra) sym)))
                 (if (not (br/apkexecout-ok o)) o
-                  (exec-loop ms flds lcls insns (fx+ pc 1) regs sregs rkinds
-                             (br/apkexecout-st o) ret "" (br/VK-INT) app-id
-                             (br/apkexecout-auth o) cap-mask dmask depth))))
+                  (exec-loop ms flds lcls insns (fx+ pc 1)
+                   regs sregs rkinds
+                   (br/apkexecout-st o) ret "" (br/VK-INT) app-id (br/apkexecout-auth o) cap-mask dmask depth stack))))
              ((fx= op (apk/OP-CHECK-CAST))
               (let ((o (br/apk-check-cast stf a (at rkinds ra) (at regs ra) (at sregs ra) sym lcls)))
                 (if (not (br/apkexecout-ok o))
                   o
                   (exec-loop ms flds lcls insns (fx+ pc 1)
-                             (vec-set regs ra (br/apkexecout-ret o))
-                             (vec-set sregs ra (br/apkexecout-rets o))
-                             (vec-set rkinds ra (br/apkexecout-ret-kind o))
-                             (br/apkexecout-st o) ret "" (br/VK-INT) app-id (br/apkexecout-auth o) cap-mask dmask depth))))
+                   (vec-set regs ra (br/apkexecout-ret o)) (vec-set sregs ra (br/apkexecout-rets o)) (vec-set rkinds ra (br/apkexecout-ret-kind o))
+                   (br/apkexecout-st o) ret "" (br/VK-INT) app-id (br/apkexecout-auth o) cap-mask dmask depth stack))))
              ((fx= op (apk/OP-ARRAY-LENGTH))
               (let ((o (br/apk-heap-arr-len stf a (at rkinds rb) (at regs rb))))
                 (if (not (br/apkexecout-ok o))
                   o
                   (exec-loop ms flds lcls insns (fx+ pc 1)
-                             (vec-set regs ra (br/apkexecout-ret o))
-                             (vec-set sregs ra "")
-                             (vec-set rkinds ra (br/VK-INT))
-                             (br/apkexecout-st o) ret "" (br/VK-INT) app-id (br/apkexecout-auth o) cap-mask dmask depth))))
+                   (vec-set regs ra (br/apkexecout-ret o)) (vec-set sregs ra "") (vec-set rkinds ra (br/VK-INT))
+                   (br/apkexecout-st o) ret "" (br/VK-INT) app-id (br/apkexecout-auth o) cap-mask dmask depth stack))))
              ((fx= op (apk/OP-NEW-INSTANCE))
               (let ((o (br/apk-heap-new-obj stf a sym)))
                 (if (not (br/apkexecout-ok o))
                   o
                   (exec-loop ms flds lcls insns (fx+ pc 1)
-                             (vec-set regs ra (br/apkexecout-ret o))
-                             (vec-set sregs ra "")
-                             (vec-set rkinds ra (br/VK-OBJ))
-                             (br/apkexecout-st o) ret "" (br/VK-INT) app-id (br/apkexecout-auth o) cap-mask dmask depth))))
+                   (vec-set regs ra (br/apkexecout-ret o)) (vec-set sregs ra "") (vec-set rkinds ra (br/VK-OBJ))
+                   (br/apkexecout-st o) ret "" (br/VK-INT) app-id (br/apkexecout-auth o) cap-mask dmask depth stack))))
              ((fx= op (apk/OP-NEW-ARRAY))
               (let ((o (br/apk-heap-new-arr stf a sym (at rkinds rb) (at regs rb))))
                 (if (not (br/apkexecout-ok o))
                   o
                   (exec-loop ms flds lcls insns (fx+ pc 1)
-                             (vec-set regs ra (br/apkexecout-ret o))
-                             (vec-set sregs ra "")
-                             (vec-set rkinds ra (br/VK-ARR))
-                             (br/apkexecout-st o) ret "" (br/VK-INT) app-id (br/apkexecout-auth o) cap-mask dmask depth))))
+                   (vec-set regs ra (br/apkexecout-ret o)) (vec-set sregs ra "") (vec-set rkinds ra (br/VK-ARR))
+                   (br/apkexecout-st o) ret "" (br/VK-INT) app-id (br/apkexecout-auth o) cap-mask dmask depth stack))))
              ((fx= op (apk/OP-AGET))
               (let ((o (br/apk-heap-aget-int stf a (at rkinds rb) (at regs rb) (at rkinds rc) (at regs rc))))
                 (if (not (br/apkexecout-ok o))
                   o
                   (exec-loop ms flds lcls insns (fx+ pc 1)
-                             (vec-set regs ra (br/apkexecout-ret o))
-                             (vec-set sregs ra "")
-                             (vec-set rkinds ra (br/VK-INT))
-                             (br/apkexecout-st o) ret "" (br/VK-INT) app-id (br/apkexecout-auth o) cap-mask dmask depth))))
+                   (vec-set regs ra (br/apkexecout-ret o)) (vec-set sregs ra "") (vec-set rkinds ra (br/VK-INT))
+                   (br/apkexecout-st o) ret "" (br/VK-INT) app-id (br/apkexecout-auth o) cap-mask dmask depth stack))))
              ((fx= op (apk/OP-AGET-OBJECT))
               (let ((o (br/apk-heap-aget-str stf a (at rkinds rb) (at regs rb) (at rkinds rc) (at regs rc))))
                 (if (not (br/apkexecout-ok o))
                   o
                   (exec-loop ms flds lcls insns (fx+ pc 1)
-                             (vec-set regs ra (br/apkexecout-ret o))
-                             (vec-set sregs ra (br/apkexecout-rets o))
-                             (vec-set rkinds ra (br/apkexecout-ret-kind o))
-                             (br/apkexecout-st o) ret "" (br/VK-INT) app-id (br/apkexecout-auth o) cap-mask dmask depth))))
+                   (vec-set regs ra (br/apkexecout-ret o)) (vec-set sregs ra (br/apkexecout-rets o)) (vec-set rkinds ra (br/apkexecout-ret-kind o))
+                   (br/apkexecout-st o) ret "" (br/VK-INT) app-id (br/apkexecout-auth o) cap-mask dmask depth stack))))
              ((fx= op (apk/OP-APUT))
               (let ((o (br/apk-heap-aput-int stf a (at rkinds rb) (at regs rb) (at rkinds rc) (at regs rc)
                                              (at rkinds ra) (at regs ra))))
                 (if (not (br/apkexecout-ok o))
                   o
-                  (exec-loop ms flds lcls insns (fx+ pc 1) regs sregs rkinds
-                             (br/apkexecout-st o) ret "" (br/VK-INT) app-id (br/apkexecout-auth o) cap-mask dmask depth))))
+                  (exec-loop ms flds lcls insns (fx+ pc 1)
+                   regs sregs rkinds
+                   (br/apkexecout-st o) ret "" (br/VK-INT) app-id (br/apkexecout-auth o) cap-mask dmask depth stack))))
              ((fx= op (apk/OP-APUT-OBJECT))
               (let ((o (br/apk-heap-aput-str stf a (at rkinds rb) (at regs rb) (at rkinds rc) (at regs rc)
                                              (at rkinds ra) (at regs ra) (at sregs ra))))
                 (if (not (br/apkexecout-ok o))
                   o
-                  (exec-loop ms flds lcls insns (fx+ pc 1) regs sregs rkinds
-                             (br/apkexecout-st o) ret "" (br/VK-INT) app-id (br/apkexecout-auth o) cap-mask dmask depth))))
+                  (exec-loop ms flds lcls insns (fx+ pc 1)
+                   regs sregs rkinds
+                   (br/apkexecout-st o) ret "" (br/VK-INT) app-id (br/apkexecout-auth o) cap-mask dmask depth stack))))
              ((fx= op (apk/OP-GOTO))
-              (exec-loop ms flds lcls insns tgt regs sregs rkinds stf ret "" (br/VK-INT) app-id a cap-mask dmask depth))
+              (exec-loop ms flds lcls insns tgt
+               regs sregs rkinds
+               stf ret "" (br/VK-INT) app-id a cap-mask dmask depth stack))
              ((and (fx>= op (apk/OP-IF-EQ)) (fx<= op (apk/OP-IF-LEZ)))
               (let ((vb (if (fx>= op (apk/OP-IF-EQZ)) 0 (at regs rb)))
                     (kb (if (fx>= op (apk/OP-IF-EQZ)) (br/VK-INT) (at rkinds rb)))
                     (sb (if (fx>= op (apk/OP-IF-EQZ)) "" (at sregs rb))))
                 (exec-loop ms flds lcls insns (if (eval-cmp op (at regs ra) (at rkinds ra) (at sregs ra) vb kb sb) tgt (fx+ pc 1))
-                           regs sregs rkinds stf ret "" (br/VK-INT) app-id a cap-mask dmask depth)))
-             (t
-              (let* ((q (exec-rest ms flds lcls insns pc regs sregs rkinds stf ret rets retk app-id a cap-mask dmask depth op ra rb rc imm tgt sym))
-                     (o (execstep-out q)))
-                (if (not (null o)) o
-(exec-loop ms flds lcls insns (execstep-pc q) (execstep-regs q) (execstep-sregs q)
- (execstep-rkinds q) (execstep-st q) (execstep-ret q) (execstep-rets q)
- (execstep-retk q) app-id (execstep-auth q) cap-mask dmask depth))))))))))
+                 regs sregs rkinds
+                 stf ret "" (br/VK-INT) app-id a cap-mask dmask depth stack)))
+             (t (let* ((q (exec-rest ms flds lcls insns pc regs sregs rkinds stf ret rets retk
+                                     app-id a cap-mask dmask depth stack op ra rb rc imm tgt sym))
+                       (o (execmachine-out q)))
+                  (if (not (null o)) o
+                    (exec-loop ms flds lcls (execmachine-insns q) (execmachine-pc q)
+                               (execmachine-regs q) (execmachine-sregs q) (execmachine-rkinds q)
+                               (execmachine-st q) (execmachine-ret q) (execmachine-rets q)
+                               (execmachine-retk q) app-id (execmachine-auth q) cap-mask dmask
+                               (execmachine-depth q) (execmachine-stack q)))))))))))
 
   ;; Fields, invokes and arithmetic, split from exec-loop at a natural seam.
   (def- exec-rest ((ms (vec apk/DexMethod)) (flds (vec apk/DexFieldRef)) (lcls str) (insns (vec apk/DexInsn)) (pc i64)
                    (regs (vec i64)) (sregs (vec str)) (rkinds (vec i64)) (stf br/ApkExecState)
                    (ret i64) (rets str) (retk i64) (app-id str) (a auth/AuthorityState)
-                   (cap-mask i64) (dmask i64) (depth i64) (op i64) (ra i64) (rb i64) (rc i64)
-                   (imm i64) (tgt i64) (sym str)) -> ExecStep
+                   (cap-mask i64) (dmask i64) (depth i64) (stack (list ExecFrame))
+                   (op i64) (ra i64) (rb i64) (rc i64)
+                   (imm i64) (tgt i64) (sym str)) -> ExecMachine
     (cond
+             ((fx= op (apk/OP-RET-VOID))
+              (exec-return ms lcls app-id (br/make-ApkExecOut stf a 0 "" (br/VK-INT) t "") stack))
+             ((or (fx= op (apk/OP-RET)) (fx= op (apk/OP-RET-OBJECT)))
+              (exec-return ms lcls app-id
+                           (br/make-ApkExecOut stf a (at regs ra) (at sregs ra) (at rkinds ra) t "")
+                           stack))
              ((fx= op (apk/OP-IGET))
               (let ((o (br/apk-heap-get-int stf a (at rkinds rb) (at regs rb) sym lcls imm)))
                 (if (not (br/apkexecout-ok o))
-                  (make-ExecStep o pc regs sregs rkinds stf ret rets retk a)
-                  (make-ExecStep nil (fx+ pc 1) (vec-set regs ra (br/apkexecout-ret o)) (vec-set sregs ra "") (vec-set rkinds ra (br/VK-INT)) (br/apkexecout-st o) ret "" (br/VK-INT) (br/apkexecout-auth o)))))
+                  (make-ExecMachine o insns pc regs sregs rkinds stf ret rets retk a stack depth)
+                  (make-ExecMachine nil insns (fx+ pc 1)
+                   (vec-set regs ra (br/apkexecout-ret o)) (vec-set sregs ra "") (vec-set rkinds ra (br/VK-INT))
+                   (br/apkexecout-st o) ret "" (br/VK-INT) (br/apkexecout-auth o)
+                   stack depth))))
              ((fx= op (apk/OP-IGET-OBJECT))
               (let ((o (br/apk-heap-get-obj stf a (at rkinds rb) (at regs rb) sym lcls imm)))
                 (if (not (br/apkexecout-ok o))
-                  (make-ExecStep o pc regs sregs rkinds stf ret rets retk a)
-                  (make-ExecStep nil (fx+ pc 1) (vec-set regs ra (br/apkexecout-ret o)) (vec-set sregs ra (br/apkexecout-rets o)) (vec-set rkinds ra (br/apkexecout-ret-kind o)) (br/apkexecout-st o) ret "" (br/VK-INT) (br/apkexecout-auth o)))))
+                  (make-ExecMachine o insns pc regs sregs rkinds stf ret rets retk a stack depth)
+                  (make-ExecMachine nil insns (fx+ pc 1)
+                   (vec-set regs ra (br/apkexecout-ret o)) (vec-set sregs ra (br/apkexecout-rets o)) (vec-set rkinds ra (br/apkexecout-ret-kind o))
+                   (br/apkexecout-st o) ret "" (br/VK-INT) (br/apkexecout-auth o)
+                   stack depth))))
              ((fx= op (apk/OP-IPUT))
               (let ((o (br/apk-heap-set-int stf a (at rkinds rb) (at regs rb) sym lcls imm (at regs ra))))
                 (if (not (br/apkexecout-ok o))
-                  (make-ExecStep o pc regs sregs rkinds stf ret rets retk a)
-                  (make-ExecStep nil (fx+ pc 1) regs sregs rkinds (br/apkexecout-st o) ret "" (br/VK-INT) (br/apkexecout-auth o)))))
+                  (make-ExecMachine o insns pc regs sregs rkinds stf ret rets retk a stack depth)
+                  (make-ExecMachine nil insns (fx+ pc 1)
+                   regs sregs rkinds
+                   (br/apkexecout-st o) ret "" (br/VK-INT) (br/apkexecout-auth o)
+                   stack depth))))
              ((fx= op (apk/OP-IPUT-OBJECT))
               (let* ((fdesc (if (and (fx>= tgt 0) (fx< tgt (len flds)))
                               (apk/dexfieldref-type-desc (at flds tgt))
@@ -399,8 +480,11 @@
                      (o (br/apk-heap-set-obj stf a (at rkinds rb) (at regs rb) sym lcls imm fdesc
                                              (at rkinds ra) (at regs ra) (at sregs ra))))
                 (if (not (br/apkexecout-ok o))
-                  (make-ExecStep o pc regs sregs rkinds stf ret rets retk a)
-                  (make-ExecStep nil (fx+ pc 1) regs sregs rkinds (br/apkexecout-st o) ret "" (br/VK-INT) (br/apkexecout-auth o)))))
+                  (make-ExecMachine o insns pc regs sregs rkinds stf ret rets retk a stack depth)
+                  (make-ExecMachine nil insns (fx+ pc 1)
+                   regs sregs rkinds
+                   (br/apkexecout-st o) ret "" (br/VK-INT) (br/apkexecout-auth o)
+                   stack depth))))
              ((and (fx>= op (apk/OP-INVOKE-VIRTUAL)) (fx<= op (apk/OP-INVOKE-INTERFACE)))
               (let* ((argc (fxand imm 15))
                      (rd (fxand (fxshr imm 4) 15))
@@ -420,32 +504,37 @@
                      (kc (if (fx>= argc 3) (at rkinds rc) (br/VK-INT)))
                      (kd (if (fx>= argc 4) (at rkinds rd) (br/VK-INT)))
                      (ke (if (fx>= argc 5) (at rkinds re) (br/VK-INT)))
-                     (o (cond
-                          ((fx>= tgt 0)
-                           (exec-mid ms flds lcls tgt va vb vc vd ve sa sb sc sd se
-                                     ka kb kc kd ke stf app-id a cap-mask dmask (fx+ depth 1)))
-                          ((fx= tgt -4)
-                           (exec-listener-call ms flds lcls va vb sa sb ka kb stf app-id a
-                                               cap-mask dmask depth))
-                          ((fx= tgt -3)
-                           (exec-framework ms flds lcls sym va vb vc vd ve sa sb sc sd se ka kb kc kd ke stf app-id a cap-mask dmask depth))
-                          (t
-                           (br/apk-shim-invoke sym va vb vc sa sb sc ka kb kc
-                                               stf app-id a cap-mask dmask)))))
-                (if (not (br/apkexecout-ok o))
-                  (make-ExecStep o pc regs sregs rkinds stf ret rets retk a)
-                  (make-ExecStep nil (fx+ pc 1) regs sregs rkinds (br/apkexecout-st o) (br/apkexecout-ret o) (br/apkexecout-rets o) (br/apkexecout-ret-kind o) (br/apkexecout-auth o)))))
+                     (f (make-ExecFrame insns pc regs sregs rkinds depth 0 0 0 "" 0)))
+                (cond
+                  ((fx>= tgt 0)
+                   (enter-mid ms lcls tgt va vb vc vd ve sa sb sc sd se
+                              ka kb kc kd ke stf a (fx+ depth 1) (cons f stack)))
+                  ((fx= tgt -4)
+                   (exec-listener-call ms lcls va vb sa sb ka kb stf a f stack))
+                  ((fx= tgt -3)
+                   (exec-framework ms lcls sym va vb vc vd ve sa sb sc sd se
+                                   ka kb kc kd ke stf app-id a f stack))
+                  (t (resume-caller f
+                                    (br/apk-shim-invoke sym va vb vc sa sb sc ka kb kc
+                                                        stf app-id a cap-mask dmask)
+                                    stack)))))
              ((or (fx= op (apk/OP-DIV-INT)) (fx= op (apk/OP-REM-INT))
                   (fx= op (apk/OP-DIV-LIT16)) (fx= op (apk/OP-DIV-LIT8)))
               (let* ((lhs (at regs rb))
                      (rhs (if (or (fx= op (apk/OP-DIV-LIT16)) (fx= op (apk/OP-DIV-LIT8))) imm (at regs rc)))
                      (dv (br/apk-i32-wrap rhs)))
                 (if (fx= dv 0)
-                  (make-ExecStep (br/make-ApkExecOut stf a 0 "" (br/VK-INT) nil "ERR:DIV0") pc regs sregs rkinds stf ret rets retk a)
+                  (make-ExecMachine (br/make-ApkExecOut stf a 0 "" (br/VK-INT) nil "ERR:DIV0") insns pc
+                   regs sregs rkinds
+                   stf ret rets retk a
+                   stack depth)
                   (let ((res (if (fx= op (apk/OP-REM-INT))
                                (br/apk-i32-rem lhs dv)
                                (br/apk-i32-div lhs dv))))
-                    (make-ExecStep nil (fx+ pc 1) (vec-set regs ra res) (vec-set sregs ra "") (vec-set rkinds ra (br/VK-INT)) stf ret "" (br/VK-INT) a)))))
+                    (make-ExecMachine nil insns (fx+ pc 1)
+                     (vec-set regs ra res) (vec-set sregs ra "") (vec-set rkinds ra (br/VK-INT))
+                     stf ret "" (br/VK-INT) a
+                     stack depth)))))
              (t
               (let* ((lhs (at regs rb))
                      (res (cond
@@ -455,7 +544,10 @@
                             ((or (fx= op (apk/OP-ADD-LIT16)) (fx= op (apk/OP-ADD-LIT8)))
                              (br/apk-i32-wrap (fx+ lhs imm)))
                             (t (br/apk-i32-wrap (fx* lhs imm))))))
-                (make-ExecStep nil (fx+ pc 1) (vec-set regs ra res) (vec-set sregs ra "") (vec-set rkinds ra (br/VK-INT)) stf ret "" (br/VK-INT) a)))))
+                (make-ExecMachine nil insns (fx+ pc 1)
+                 (vec-set regs ra res) (vec-set sregs ra "") (vec-set rkinds ra (br/VK-INT))
+                 stf ret "" (br/VK-INT) a
+                 stack depth)))))
 
   ;; Find launcher Activity method index by name, or -1 if absent.
   (def- find-launcher-method ((ms (vec apk/DexMethod)) (i i64) (lcls str) (name str)) -> i64
