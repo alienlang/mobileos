@@ -5,8 +5,7 @@
 // Backend A (microkernel IPC) and Backend B (Linux kernel/compositor) bind real channels.
 
 const W = 360, H = 800, MODE_EPOCH = 1n, TD = new TextDecoder();
-const EV_TOUCH = 1, EV_KEY = 2, EV_LOCK = 7;
-const CMD_QUERY_HB = 2, CMD_REVOKE = 3, CMD_FORCE_KILL = 4;
+const EV_TOUCH = 1, EV_KEY = 2, EV_LOCK = 7, CMD_QUERY_HB = 2, CMD_REVOKE = 3, CMD_FORCE_KILL = 4;
 const CMD_PRESENT_LOCK = 5, CMD_PRESENT_NEUTRAL = 6;
 // More commands than the module can queue: 52, and one slot for each reserved kind and service.
 const MAX_CMDS = 256;
@@ -16,10 +15,8 @@ const MAX_PX = 32767;
 
 const canvas = document.getElementById("screen");
 const ctx = canvas.getContext("2d", { alpha: false });
-const fbHashEl = document.getElementById("fb-hash");
-const stHashEl = document.getElementById("st-hash");
-const statusEl = document.getElementById("status");
-const gameBtn = document.getElementById("btn-game");
+const fbHashEl = document.getElementById("fb-hash"), stHashEl = document.getElementById("st-hash");
+const statusEl = document.getElementById("status"), gameBtn = document.getElementById("btn-game");
 
 let wasm = null, game = null, gameMode = false, gameLoading = false, digBuf = 0, seq = 0n, t0 = performance.now(), lastAttested = "", neutralKey = "";
 let handoffHostGen = 0, rafId1 = 0, rafId2 = 0, animRafId = 0, promptTimer = 0, stopped = false, pendingNeutral = null, sessionGen = 0;
@@ -28,9 +25,8 @@ const nowMs = () => BigInt(Math.max(1, Math.floor(performance.now() - t0)));
 const nextSeq = () => (seq += 1n);
 const hex56 = (v) => "0x" + BigInt(v).toString(16).padStart(14, "0");
 
-// One trusted wall clock reading for the monotonic time t. Date reports the epoch and the
-// offset that applies right now, daylight saving included, so the module never has to
-// guess a time zone. Date counts the offset the other way round, hence the sign.
+// One trusted wall clock reading for the monotonic time t. Date reports the epoch and the offset that
+// applies right now, daylight saving included, so the module never has to guess a time zone. Date counts it the other way round.
 function sendWallClock(t) {
   const d = new Date();
   wasm.step_wall_clock(BigInt(d.getTime()), BigInt(-Math.round(d.getTimezoneOffset())), t);
@@ -66,9 +62,7 @@ function scheduleNeutral() {
 function endSession(keepNeutral = false) {
   cancelNeutralHandoff(keepNeutral);
   if (animRafId) { cancelAnimationFrame(animRafId); animRafId = 0; }
-  clearTimeout(promptTimer);
-  promptTimer = 0;
-  activePtrs.clear();
+  clearTimeout(promptTimer); promptTimer = 0; activePtrs.clear();
 }
 
 // Schedule a 60 fps animation tick ONLY while the module reports an active transition, gesture, dwell bar, or game.
@@ -83,9 +77,8 @@ function scheduleAnim() {
   }));
 }
 
-// Stop after an error. A module that trapped or gave an impossible answer may be half updated, so drop it, clear
-// the screen (setting the width does that) and both hashes so that no old frame looks live, and say so. Reset
-// loads a new copy.
+// Stop after an error. A module that trapped or gave an impossible answer may be half updated, so drop it, clear the
+// screen (setting the width does that) and both hashes so no old frame looks live, and say so. Reset loads a new copy.
 function halt(err) {
   console.error(err);
   wasm = null; game = null; gameMode = false; stopped = true; sessionGen += 1;
@@ -178,10 +171,9 @@ function blitCanvas() {
   stHashEl.textContent = hex56(wasm.state_hash());
 }
 
-// Blit RGBA pixels via Canvas 2D putImageData; in Backend W browser preview, post-blit
-// step_presented / step_presented_frame simulate trusted display scanout attestation.
-// Neutral handoff frames (fkind=2) blit now and defer attestation + Home render across two nested
-// requestAnimationFrame ticks so the browser gets a real paint opportunity displaying neutral first.
+// Blit RGBA pixels via Canvas 2D putImageData; in Backend W browser preview, post-blit step_presented /
+// step_presented_frame simulate trusted display scanout attestation. Neutral handoff frames (fkind=2) blit now and
+// defer attestation + Home render across two nested requestAnimationFrame ticks, so neutral really paints first.
 function blitAndAttest() {
   const pendingFrames = [];
   if (drainCommands(pendingFrames)) drainCommands(pendingFrames);
@@ -224,6 +216,13 @@ function blitAndAttest() {
   scheduleAnim();
 }
 
+// Advance the module clock and draw. The wall reading rides on this tick, so a clock the person sets,
+// a daylight-saving change and a sleep all reach the shell within a second. The return from the game
+// calls this same step, so it can't draw a clock extrapolated across covered time.
+function advanceShell() {
+  const t = nowMs(); wasm.step_host_tick(t, nextSeq()); sendWallClock(t); blitAndAttest();
+}
+
 // Error text from the game module, or "" when it has none.
 function gameError() {
   const n = game.apk_error_len();
@@ -247,25 +246,31 @@ function restoreShell(status) {
   gameMode = false;
   gameBtn.textContent = "Play Open Flood (Android APK)";
   if (!wasm) return;
-  const t = nowMs();
-  wasm.step_host_tick(t, nextSeq());
-  blitAndAttest();
+  advanceShell();
   scheduleNeutral();
   statusEl.textContent = status;
 }
 
-// A game trap belongs to the game. Drop only its instance and restore the shell.
+// A game trap belongs to the game, so drop only its instance and restore the shell. Restoring can trap too,
+// though, and that shell trap must stop the preview wherever the game failed. Handling it here keeps callers honest.
 function gameFailed(err) {
   console.error(err);
   game = null;
-  if (wasm && !stopped) restoreShell(`Open Flood failed: ${err}`);
-  else { gameMode = false; gameBtn.textContent = "Play Open Flood (Android APK)"; }
+  if (wasm && !stopped) {
+    try { restoreShell(`Open Flood failed: ${err}`); } catch (shellErr) { halt(shellErr); }
+  } else { gameMode = false; gameBtn.textContent = "Play Open Flood (Android APK)"; }
 }
 
-// Load the game lazily into its own instance, or return to the untouched shell.
+// Load the game lazily into its own instance, or return to the untouched shell. This
+// listener is async, so guarded can't wrap it: shell work gets its own halt below,
+// while load and game errors keep going to gameFailed.
 async function toggleGame() {
   if (!wasm || gameLoading) return;
-  if (gameMode) { restoreShell("Ready (Wasm32 0 imports)"); canvas.focus({ preventScroll: true }); return; }
+  if (gameMode) {
+    try { restoreShell("Ready (Wasm32 0 imports)"); canvas.focus({ preventScroll: true }); }
+    catch (err) { halt(err); }
+    return;
+  }
   const shell = wasm, gen = sessionGen;
   gameLoading = true;
   try {
@@ -279,27 +284,23 @@ async function toggleGame() {
       if (game.apk_init(BigInt(Date.now())) !== 0) throw new Error(gameError() || "game init failed");
     }
     if (wasm !== shell || gen !== sessionGen || stopped) return;
-    stopInput();
+    // Ending shell input calls shell exports, so a trap here isn't the game's.
+    try { stopInput(); } catch (err) { halt(err); return; }
     endSession(true);
     gameMode = true;
     gameBtn.textContent = "Back to MobileOS";
     blitGame();
     canvas.focus({ preventScroll: true });
   } catch (err) {
-    gameFailed(err);
+    // A load that fails after Reset or a halt belongs to a session that's gone.
+    // It must not overwrite the new shell's status.
+    if (wasm === shell && gen === sessionGen && !stopped) gameFailed(err);
   } finally { gameLoading = false; }
 }
 gameBtn.addEventListener("click", toggleGame);
 
-// Advance the module clock and draw. The wall reading rides on this tick, so a clock the
-// person sets, a daylight-saving change and a sleep all reach the shell within a second.
-const tick = guarded(() => {
-  if (gameMode) return;
-  const t = nowMs();
-  wasm.step_host_tick(t, nextSeq());
-  sendWallClock(t);
-  blitAndAttest();
-});
+// The interval and prompt timer do nothing while the game covers the canvas.
+const tick = guarded(() => { if (!gameMode) advanceShell(); });
 
 function pointerPos(e) {
   const r = canvas.getBoundingClientRect();
@@ -348,11 +349,7 @@ canvas.addEventListener("pointerup", guarded((e) => {
 }));
 canvas.addEventListener("pointercancel", cancelPointer);
 canvas.addEventListener("lostpointercapture", cancelPointer);
-function blurTextSession() {
-  if (gameMode) return;
-  wasm.step_text_blur();
-  blitAndAttest();
-}
+function blurTextSession() { if (!gameMode) { wasm.step_text_blur(); blitAndAttest(); } }
 
 // Release every pointer and end text input when the page can no longer see them finish.
 function stopInput() {
@@ -367,9 +364,8 @@ canvas.addEventListener("blur", guarded(blurTextSession));
 window.addEventListener("blur", guarded(stopInput));
 document.addEventListener("visibilitychange", guarded(() => { if (document.hidden) stopInput(); }));
 
-// Keys reach the shell only while the canvas has focus, for PIN entry and every app alike. Composed text is
-// not supported, so the keys of a composition are ignored (229 marks them in browsers that do not set
-// isComposing yet).
+// Keys reach the shell only while the canvas has focus, for PIN entry and every app alike. Composed text is not
+// supported, so composition keys are ignored (229 marks them in browsers that do not set isComposing yet).
 canvas.addEventListener("keydown", guarded((e) => {
   if (gameMode || typeof e.key !== "string" || e.ctrlKey || e.metaKey || e.altKey || e.isComposing || e.keyCode === 229) return;
   const code = e.key === "Backspace" ? 8 : e.key === "Enter" ? 13 : e.key === "Escape" ? 27

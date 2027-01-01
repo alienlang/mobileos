@@ -57,7 +57,7 @@ without ART, Zygote, Binder, SurfaceFlinger, Skia, or a Linux compatibility cont
      Shim argument-kind enforcement (`ERR:TYPE`), null/invalid handle refusal (`ERR:NPE`), bounds checks (`ERR:AIOOB`,
      `ERR:NEG-ARRAY`), allocation ceilings (`ERR:OOM`), 136-byte text limit matching `core/app_surface`, deterministic
      event-boundary heap GC reclaiming unreachable transient objects/arrays, and identical intra-APK call depth capping
-     (`MAX-CALL-DEPTH = 384`, `ERR:STACK`) over 131,072 event steps and a separate 65,536-step draw budget (`ERR:FUEL`) in both Runner and AOT. That depth needs a real stack behind it: the runner still trapped at a 4096 KiB Wasm shadow stack, so the playground and emitted modules both require `--wasm-stack-size 8192`, and the tests recurse to the cap in each Wasm build to prove `ERR:STACK` answers before a trap can.
+     (`MAX-CALL-DEPTH = 384`, `ERR:STACK`) over 131,072 event steps and a separate 65,536-step draw budget (`ERR:FUEL`) in both Runner and AOT. That depth needs a real stack behind it, and the two Wasm builds don't get there the same way. The preview runner is a fixed interpreter, so the Makefile keeps its portable `-O2 --wasm-no-eh --wasm-no-tail-call --wasm-stack-size 8192` flags. Emitted code used to give every method one host function, which meant that `-O2` fixed large arithmetic methods but a recursive method with forty real framework calls still exhausted Node's host stack. The emitter now runs eight instructions per chunk through a shared tail-recursive runner and splits every dispatcher into eight-case links, so method and app size no longer decide a frame. Transpiled Wasm still needs `-O2 --wasm-no-eh --wasm-stack-size 8192` on a host with tail calls, and you shouldn't pass `--wasm-no-tail-call`, because the fixed chain from a chunk through dispatch to the next method otherwise stays on the host stack at all 384 levels. The tests recurse to the cap through a draw, 240 add-int instructions, and 160 real `setText` calls in each build, so `ERR:STACK` has to answer before either stack can trap.
    - `SharedPreferences` (`prefGetInt`, `prefPutInt`, `prefGetString`, `prefPutString`) routed through `core/vfs` checked
      third-party preference APIs (`vfs-third-party-pref-read`, `vfs-third-party-pref-write`) under isolated per-package
      paths `/apps/pkg_<32hex>/prefs.kv` (reserving `app.pkg_*` across `vfs-app-id-valid?`, `vfs-cap-valid?`, all
@@ -331,7 +331,10 @@ queue and frames stay deterministic. `Paint` and `Rect` are typed app objects, w
 `Canvas`. Only the view being measured may set a measured size, clamped to the space its band and viewport offer,
 and drawing freezes that clip when it starts. A retained canvas goes stale by identity, translucent colors refuse
 while recording, alpha zero draws nothing, and one operation budget covers the title, widgets and every custom view,
-so the bridge can't accept a frame the surface can't present. Rows too narrow to draw don't take taps either. `MotionEvent`, paths, bitmaps, text drawing and transforms remain refused or absent.
+so the bridge can't record more operations than the surface allows. The surface also charges for the pixels each
+operation touches, and that second limit can still refuse a recorded frame: 50 full 320x320 rectangles present
+fine, while 120 pass the bridge and then fail surface validation with `ERR:BUDGET` (227). The host reports that
+refusal instead of presenting a partial frame. Rows too narrow to draw don't take taps either. `MotionEvent`, paths, bitmaps, text drawing and transforms remain refused or absent.
 
 ### Evidence on Android and MobileOS
 

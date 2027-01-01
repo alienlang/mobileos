@@ -135,7 +135,9 @@ check-sources:
 		find . -type f -name '*.als' -print0 | xargs -0 -r sh -c 'set -e; ah="$$1"; obj="$$2"; shift 2; for f in "$$@"; do \
 			"$$ah/build/alien$(EXE)" --target aarch64-none --alien-s --file "$$f" --out-obj "$$obj" --compiler "$$ah/build/alien-compiler$(EXE)"; done' _ "$$ah" "$$obj")
 
-# Build Backend W Wasm32 browser preview into build/web/ (zero imports).
+# Build Backend W Wasm32 browser preview into build/web/ (zero imports). The APK runner is a fixed
+# interpreter, so it keeps --wasm-no-tail-call at -O2 with an 8192 KiB shadow stack. Transpiled modules
+# have a different contract and need a tail-call host; their emitted header and the APK guide state it.
 build-web: check-toolchain
 	@set -eu; \
 	ah="$$(cd "$(ALIEN_HOME)" && pwd -P)"; \

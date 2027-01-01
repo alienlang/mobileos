@@ -39,9 +39,12 @@ run with the current bytes.
 Setting the guest clock once wasn't precise enough, because process start put
 the seed hundreds of milliseconds after the target second. Three guest loops
 therefore kept setting the wall clock to the same whole second while the app
-launched:
+launched. The image is a userdebug build, but adbd doesn't start as root, so
+`adb root` comes first and the clock command waits for adbd to come back:
 
 ```sh
+adb -s emulator-5554 root
+adb -s emulator-5554 wait-for-device
 adb -s emulator-5554 shell "
   date -u @1767225600 >/dev/null
   n=0; pids=
